@@ -1,6 +1,6 @@
 # nexcab
 
-NexCab 工作区构建、本机管理 IPC（CAB-002）、SSH 传输原型（CAB-003）、节点协议基线（CAB-004）与初始化流程（CAB-005）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。第三方依赖按任务验证后锁定于 `Cargo.lock`：`nexcab-platform` 的 Windows 目标使用 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）；`nexcab-transport` 使用 `russh 0.52.1` 与 `tokio 1.54.2`（传递依赖含 `windows-sys 0.59.0`，由 `home 0.5.11` 在 Windows 目标使用）；`nexcab-protocol` 使用 `rmp 0.8.15`、`rmp-serde 1.3.1` 与 `serde 1.0.230`（`serde_derive`）；`nexcab-daemon` 使用 `nexcab-transport`（内部路径依赖，复用节点密钥编解码）与 `rusqlite 0.37.0`（`bundled` 特性，传递 `libsqlite3-sys 0.35.0`），仅在测试使用 `tempfile 3.27.0`（`nexcab-platform` 测试亦使用同一锁定版本）。`Cargo.lock` 共锁定 205 个包。
+NexCab 工作区构建、本机管理 IPC（CAB-002）、SSH 传输原型（CAB-003）、节点协议基线（CAB-004）、初始化流程（CAB-005）与管理接口（CAB-006）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。第三方依赖按任务验证后锁定于 `Cargo.lock`：`nexcab-platform` 的 Windows 目标使用 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）；`nexcab-transport` 使用 `russh 0.52.1` 与 `tokio 1.54.2`（传递依赖含 `windows-sys 0.59.0`，由 `home 0.5.11` 在 Windows 目标使用）；`nexcab-protocol` 使用 `rmp 0.8.15`、`rmp-serde 1.3.1` 与 `serde 1.0.230`（`serde_derive`）；`nexcab-daemon` 使用 `nexcab-transport`（内部路径依赖，复用节点密钥编解码）与 `rusqlite 0.37.0`（`bundled` 特性，传递 `libsqlite3-sys 0.35.0`），仅在测试使用 `tempfile 3.27.0`（`nexcab-platform` 测试亦使用同一锁定版本）；CAB-006 仅新增工作区内依赖边（`nexcab-cli` → `nexcab-client`/`nexcab-platform`/`nexcab-protocol`，测试使用 `nexcab-daemon` 与 `tempfile`）与 Unix 目标的 `libc 0.2.191` 直接依赖（`nexcab-platform`、`nexcab-daemon`，原本已是传递依赖）。`Cargo.lock` 仍锁定 205 个包。
 
 ## 工作区
 
@@ -98,7 +98,7 @@ Linux 实际执行 13/13 通过；Windows 目标（`x86_64-pc-windows-gnu`）编
 | 平台 | 默认端点 | 权限与安全约束 |
 |---|---|---|
 | Linux | `$XDG_RUNTIME_DIR/nexcab/admin.sock`（未设置时返回 `MissingRuntimeDir`，不回退到 `/tmp`） | 父目录不存在时以 `0700` 创建；已存在的父目录若 group/other 可写则拒绝（`InsecureDirectory`）；socket 文件 `0600`；绑定前不覆盖任何非 socket 文件 |
-| Windows | `\\.\pipe\nexcab-admin-<USERNAME>` | 使用 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝远程客户端；首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，同名管道已存在时返回 `EndpointInUse`；沿用进程默认安全描述符（标准令牌下为创建用户、LocalSystem、Administrators），显式按用户收紧 ACL 留待后续 |
+| Windows | `\\.\pipe\nexcab-admin-<USERNAME>` | 使用 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝远程客户端；首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，同名管道已存在时返回 `EndpointInUse`；CAB-002 原沿用进程默认安全描述符，CAB-006 已改为显式按当前用户 SID 的受保护 DACL（见下节），真机 ACL 效果待验证 |
 
 ### 端点清理与重启
 
@@ -112,7 +112,7 @@ Linux 实际执行 13/13 通过；Windows 目标（`x86_64-pc-windows-gnu`）编
 - 客户端错误（`AdminError`）：`Ipc`（未启动为 `IpcError::NotRunning`；Windows 实例均忙且等待超时为 `IpcError::Busy`）、`Frame`、`ConnectionClosed`（未收到响应服务端关闭）、`Decode`（未知消息）、`UnexpectedMessage`。
 - 服务端错误（`ServeError`）：`Ipc`、`Frame`、`Decode`、`UnexpectedMessage`。干净断连在帧边界返回 `Ok(已响应请求数)`；截断帧、超限帧或未知消息只关闭当前连接并返回对应错误，监听器保持可用。
 
-当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。CAB-004 交付时工作区测试 73 个（CAB-005 契约实现后为 129 个，见下一节）：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 18 个、嵌套分配回归 1 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 7 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+CAB-002 交付时两个可执行入口只输出版本并退出、服务端消息仅为最小 `ping`/`pong`；CAB-006 已接入完整管理协议、常驻 `nexcabd` 与 `nexcab status`（见『管理协议与状态命令（CAB-006）』）。CAB-004 交付时工作区测试 73 个（CAB-005 契约实现后为 129 个，CAB-006 后为 163 个）：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 18 个、嵌套分配回归 1 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 7 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
 
 ## 初始化与本机身份（CAB-005）
 
@@ -125,19 +125,36 @@ Linux 实际执行 13/13 通过；Windows 目标（`x86_64-pc-windows-gnu`）编
 | `daemon::logging` | 追加写 `logs/nexcabd.log`（Unix `0600`），单行 `<unix-seconds> <LEVEL> <message>`；PEM 块替换为 `[redacted]`，换行折叠为空格；运行日志只记录 `node_id`、路径与 schema 版本 |
 | `daemon::storage` | NexCab 专用库契约（R03 后重评方案）：`open_database` 事务外开启并回读 `PRAGMA foreign_keys=1`，`migrate` 校验连接前提（外键开启、无活动事务/附加库/临时对象）；`BEGIN IMMEDIATE` 内读版本、按需执行迁移、在提交版本前运行版本契约（v1 见下）并在已标版本库复验且不补建；`StorageError` 区分 `ConnectionConfig`/`IncompatibleSchema`/`Sqlite`。v1 契约仅接纳三类模板（标准 `node_id TEXT PRIMARY KEY NOT NULL`、`node_id TEXT NOT NULL UNIQUE`、末尾 `UNIQUE(node_id)`，后两者可带 `CONSTRAINT <name>`，支持 `abc$check` 与注释/引号边界），完整枚举 `main.sqlite_schema` 仅允许快照表、对应隐式自动索引与确认的 `sqlite_stat1/3/4`（拒绝其他表/视图/触发器/显式索引）；用 `table_xinfo`、`foreign_key_list`、`index_list/xinfo`（单列升序 BINARY `node_id`）交叉验证，并准备真实共享读写语句验证冲突目标；不兼容时保留原目录、数据与 `user_version`，不关闭约束、不自动修复/重写 |
 | `daemon::directory_store` | `DirectoryStore::open` 先执行迁移；新增 `schema_version()` 与 `close()`，原快照读写与错误语义不变 |
-| `daemon::runtime` | `DaemonRuntime::initialize(_in)` 串行执行：准备私有目录 → 确保 `config.toml`（缺失时创建英文注释占位，不覆盖已有文件）→ 打开日志 → 加载/创建身份 → 打开并迁移 SQLite；`shutdown()` 刷盘关闭日志与 SQLite 连接、可重复调用，关闭后拒绝 store 访问；`Drop` 兜底关闭。未接入管理协议或常驻循环（属 CAB-006） |
+| `daemon::runtime` | `DaemonRuntime::initialize(_in)` 串行执行：准备私有目录 → 确保 `config.toml`（缺失时创建英文注释占位，不覆盖已有文件）→ 打开日志 → 加载/创建身份 → 打开并迁移 SQLite；`shutdown()` 刷盘关闭日志与 SQLite 连接、可重复调用，关闭后拒绝 store 访问；`Drop` 兜底关闭。CAB-006 起提供 `status()` 快照与日志写入方法并接入常驻入口（见下节） |
 
 验证（R03 后契约实现）：Linux `Linux 7.0.0-48-generic x86_64`、`rustc/cargo 1.100.0`、离线、`CARGO_HOME=target/cab004-cargo-home`、`TMPDIR=/tmp`（IPC 测试需短临时路径，`admin_ipc` 受 Unix socket `sun_path` 107 字节限制）、全新目录 `CARGO_TARGET_DIR=$PWD/target/verify-cab005-contract-linux`。`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo build --workspace --locked` 全部退出 0；**129/129** 通过（相对 R02 的 119 新增 10 项、移除 0：`storage_migrations` 18→26，新增 8 项契约/外键/对象/回滚测试；`nexcab-daemon` 库单元 0→2，模板匹配器单测；其余计数：平台单元 10、协议单元 15、节点协议 18、分配回归 1、传输单元 4、SSH 传输 13、`admin_ipc` 15、`admin_ipc_local` 1、`directory_store` 7、`identity` 9、`runtime_lifecycle` 7、`shutdown_resources` 1）。`nexcab`/`nexcabd` 输出版本不变。覆盖专用连接前提（外键开启回读、关闭连接拒绝但不切换、活动事务/附加库/临时对象拒绝）、三类模板与 `abc$check`/引号/注释边界及真实 CHECK/尾随子句拒绝、完整对象目录白名单（额外表/视图/持久触发器/显式索引拒绝）、结构反例（R01/R02 全部双版本）、外键五类反例（空父表/父行匹配/自引用/缺父表/反向引用）、v1 空库/负数/未来版本、迁移中途与建表后契约失败回滚、启动后测试连接触发器写失败回滚与同 store 重试、标准主键与纯 UNIQUE 双节点同版本写入更新重启、CAB-004 历史库双节点读写重启、失败启动 25 次 FD 与修复后身份读写恢复。
 
 Windows 目标（`x86_64-pc-windows-gnu`，容器 `nexcab-win-cross:local`，离线，R03 后契约实现全新目录 `verify-cab005-contract-win`）：`cargo build --workspace --locked --target x86_64-pc-windows-gnu` 与 `cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu` 均退出 0 且无警告，含新增测试可执行文件链接产出（产物哈希与新增符号见实施报告）；Windows 真机运行、GitHub CI 实际执行与最低 Rust 1.85 仍未验证。范围边界：不实现管理协议/CLI/常驻（CAB-006）、TOML 参数解析（CAB-006/007）或服务注册；`config.toml` 仅为不覆盖的占位文件。
 
+## 管理协议与状态命令（CAB-006）
+
+`nexcab-protocol::admin` 定义本机管理协议基线 1.0，`nexcab-client` 实现客户端请求与错误分类，`nexcab-daemon` 常驻入口提供管理服务，`nexcab-cli` 提供 `nexcab status` 与退出码；协议规范见[本机管理协议](docs/api/2026-12-14-本机管理协议.md)。
+
+| 模块 | 说明 |
+|---|---|
+| `protocol::admin` | 管理协议独立于节点协议与软件版本：`AdminProtocolVersion(1.0)`，major 必须相同、同 major 取较小 minor、major 0 非法；请求/响应信封携带 `protocol`，命名 MessagePack 编码（沿用 CAB-002 的 64 KiB 有界帧）；请求 `ping`/`status`，响应 `pong`/`status{software_version,node_id,schema_version}`/`error{code,message}`；错误码 `incompatible_version`、`unsupported_request`、`internal`；未知可选字段忽略，未知请求类型或损坏负载由服务端返回 `unsupported_request` 错误响应并保持监听器可用 |
+| `client` | `AdminClient::ping`/`status`/`request`；`AdminError` 区分未启动（`Ipc(IpcError::NotRunning)`）、版本不兼容（`IncompatibleVersion`，来自响应信封 major 不符或 `incompatible_version` 错误码）、服务端错误（`ServerError`）、连接关闭/帧/解码/编码/未预期响应与其它 IPC 错误；端点权限拒绝为 `IpcError::AccessDenied` |
+| `daemon::admin` | `AdminServer::bind(endpoint, DaemonStatus)` 接收守护进程状态快照；`serve_one` 与 Unix `serve_one_timeout`；协议级错误转为错误响应，帧截断/超限只关闭当前连接 |
+| `daemon` 入口 `nexcabd` | `--home <path>`/`--version`/`--help`；无参数初始化 CAB-005 运行时、绑定用户管理端点并循环服务连接，日志追加 `admin endpoint listening: <endpoint>`；Unix 上 SIGINT/SIGTERM 以 200 ms 轮询间隔干净停止（移除 socket、冲刷并关闭 SQLite 与日志，退出码 0）；启动/监听失败退出码 1，用法错误 2；Windows 仅阻塞在管道接受，信号优雅停止未实现 |
+| `cli` 入口 `nexcab` | `status` 输出 `daemon: running`、`software_version`、`node_id`、`schema_version`（重复查询逐字一致）；`--version` 输出 `nexcab 0.1.0`；退出码：0 成功、2 用法错误、3 未启动、4 协议版本不兼容、5 请求失败（含端点解析失败、权限拒绝、服务器错误、连接关闭、解码/帧错误、响应类型不符） |
+| 管理面用户隔离 | Unix：socket `0600`、父目录 `0700` 且必须属当前有效用户且 group/other 不可写；客户端拒绝非当前用户拥有的 socket，Linux 上用 `SO_PEERCRED` 核对对端有效用户，`PermissionDenied` 映射为 `AccessDenied`。Windows：`CreateNamedPipeW` 传入显式受保护 DACL，仅授权当前进程令牌用户 SID（SDDL `D:P(A;;GA;;;<当前用户 SID>)`），`PIPE_REJECT_REMOTE_CLIENTS` 保持；`ERROR_ACCESS_DENIED` 映射为 `AccessDenied` |
+
+Linux 验证（`Linux 7.0.0-48-generic x86_64`、`rustc/cargo 1.100.0`、离线、`CARGO_HOME=target/cab004-cargo-home`、`TMPDIR=/tmp`、全新输出目录 `target/verify-cab006-linux`）：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo build --workspace --locked` 全部退出 0；**163/163** 通过（既有 129 + 新增 34：`nexcab-protocol` 单元 15→20、`nexcab-daemon` 库单元 2→8、`admin_ipc` 15→22、`status_cli` 11、`admin_daemon_e2e` 5；`nexcab-cli` 单元 0、`admin_ipc_local` 1、`directory_store` 7、`identity` 9、`runtime_lifecycle` 7、`shutdown_resources` 1、`storage_migrations` 26、`nexcab-platform` 单元 10、节点协议 18、分配回归 1、传输单元 4、SSH 传输 13）。`nexcab --version`/`nexcabd --version` 分别输出 `nexcab 0.1.0`/`nexcabd 0.1.0`。短 `TMPDIR=/tmp` 仍为 Unix socket 107 字节路径上限所需。
+
+Windows 目标（`x86_64-pc-windows-gnu`，容器 `nexcab-win-cross:local`，离线，全新目录 `verify-cab006-win-final`）：`cargo build --workspace --locked --target x86_64-pc-windows-gnu` 与 `cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu` 均退出 0 且无警告；Windows 真机运行、命名管道 DACL 属主/非属主实测、GitHub CI 实际执行与最低 Rust 1.85 仍未验证。范围边界：不含 CAB-007 服务注册、TOML 配置解析、公网中继或传输重构。
+
 ## 运行可执行目标
 
-两个程序无参数运行时输出程序名、空格和版本号：
+`--version` 输出程序名、空格和版本号；`nexcabd` 无参数启动常驻守护进程，`nexcab status` 查询运行中的守护进程。
 
 ```sh
-cargo run --bin nexcab
-cargo run --bin nexcabd
+cargo run --bin nexcab -- --version
+cargo run --bin nexcabd -- --version
 ```
 
 期望输出分别为：
@@ -149,6 +166,6 @@ nexcabd 0.1.0
 
 ## CI
 
-`.github/workflows/ci.yml` 在 Linux 与 Windows 上执行格式检查、`--locked` 的 check、Clippy（警告视为错误）、test、build，并断言 `nexcab` 与 `nexcabd` 的无参数版本输出。工作流仅使用 `contents: read` 权限。`Cargo.lock` 由主会话统一生成并提交，CI 通过 `--locked` 保证依赖清单一致。
+`.github/workflows/ci.yml` 在 Linux 与 Windows 上执行格式检查、`--locked` 的 check、Clippy（警告视为错误）、test、build，并断言 `nexcab --version` 与 `nexcabd --version` 的版本输出。工作流仅使用 `contents: read` 权限。`Cargo.lock` 由主会话统一生成并提交，CI 通过 `--locked` 保证依赖清单一致。
 
 
