@@ -21,9 +21,9 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::lifecycle::{
-    FAILURE_DRAIN_TIMEOUT, FAILURE_TASK_COLLECT_TIMEOUT, FAILURE_TASK_PANIC, FAILURE_TASKS_ABORTED,
-    FAILURE_TASKS_REMAIN, StopCause, StopCoordinator, drain_deadline_for,
-    task_collection_deadline_for,
+    FAILURE_DRAIN_TIMEOUT, FAILURE_TASK_COLLECT_TIMEOUT, FAILURE_TASK_PANIC,
+    FAILURE_TASK_UNEXPECTED_CANCEL, FAILURE_TASKS_ABORTED, FAILURE_TASKS_REMAIN, StopCause,
+    StopCoordinator, deadline_exceeded, drain_deadline_for, task_collection_deadline_for,
 };
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
 
@@ -672,22 +672,29 @@ impl GatewayListener {
         let _ = self.connection_stop_tx.send(true);
     }
 
-    fn reap_finished(&mut self, after_abort: bool) {
-        let mut task_panic = false;
-        while let Some(result) = self.tasks.try_join_next() {
-            if let Err(error) = result {
-                if error.is_cancelled() {
-                    if !after_abort {
-                        task_panic = true;
-                    }
-                } else {
-                    task_panic = true;
-                }
+    fn classify_join_result(
+        &mut self,
+        result: Result<(), tokio::task::JoinError>,
+        after_abort: bool,
+    ) {
+        if let Err(error) = result {
+            if after_abort && error.is_cancelled() {
+                // Expected cancellation after abort_all.
+            } else if error.is_cancelled() {
+                self.coordinator
+                    .mark_failure(FAILURE_TASK_UNEXPECTED_CANCEL);
+            } else {
+                self.coordinator.mark_failure(FAILURE_TASK_PANIC);
             }
         }
-        if task_panic {
-            self.coordinator.mark_failure(FAILURE_TASK_PANIC);
+    }
+
+    fn reap_finished(&mut self, after_abort: bool) -> bool {
+        let before = self.coordinator.failures();
+        while let Some(result) = self.tasks.try_join_next() {
+            self.classify_join_result(result, after_abort);
         }
+        self.coordinator.failures() != before
     }
 
     fn record_listener_error(&mut self, error: io::Error) {
@@ -815,8 +822,9 @@ impl GatewayListener {
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
                     joined = self.tasks.join_next() => {
-                        if joined.is_none() {
-                            break;
+                        match joined {
+                            Some(result) => self.classify_join_result(result, false),
+                            None => break,
                         }
                     }
                 }
@@ -845,8 +853,9 @@ impl GatewayListener {
                 self.coordinator.mark_failure(FAILURE_TASK_COLLECT_TIMEOUT);
             }
             if join_timed_out {
-                if self.tasks.join_next().await.is_none() {
-                    break;
+                match self.tasks.join_next().await {
+                    Some(result) => self.classify_join_result(result, true),
+                    None => break,
                 }
             } else {
                 let remaining = collect_deadline.saturating_duration_since(now);
@@ -858,16 +867,26 @@ impl GatewayListener {
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
                     joined = self.tasks.join_next() => {
-                        if joined.is_none() {
-                            break;
+                        match joined {
+                            Some(result) => self.classify_join_result(result, true),
+                            None => break,
                         }
                     }
                 }
             }
         }
         self.reap_finished(true);
+        let collected_instant = Instant::now();
+        // Independently evaluate the final completion event against the shared
+        // T0+120ms deadline, even if the task set is now empty and even when
+        // other failures are already present. Completion exactly at the
+        // deadline is not an overrun.
+        if deadline_exceeded(collected_instant, collect_deadline) {
+            join_timed_out = true;
+            self.coordinator.mark_failure(FAILURE_TASK_COLLECT_TIMEOUT);
+        }
         let tasks_collected_elapsed = collect_started.elapsed();
-        let tasks_collected_at = Some(Instant::now().saturating_duration_since(t0));
+        let tasks_collected_at = Some(collected_instant.saturating_duration_since(t0));
         let active_tasks_after = self.coordinator.active_tasks();
         if active_tasks_after != 0 {
             self.coordinator.mark_failure(FAILURE_TASKS_REMAIN);
@@ -1885,7 +1904,8 @@ async fn connect_upstream(host: &str, port: u16) -> io::Result<TcpStream> {
 mod lifecycle_tests {
     use super::*;
     use crate::lifecycle::{
-        FAILURE_DRAIN_TIMEOUT, FAILURE_LISTENER, FAILURE_PANIC, FAILURE_TASKS_ABORTED,
+        FAILURE_DRAIN_TIMEOUT, FAILURE_LISTENER, FAILURE_PANIC, FAILURE_TASK_COLLECT_TIMEOUT,
+        FAILURE_TASK_PANIC, FAILURE_TASK_UNEXPECTED_CANCEL, FAILURE_TASKS_ABORTED,
     };
 
     struct EmptySource;
@@ -1957,5 +1977,69 @@ mod lifecycle_tests {
         assert_eq!(outcome.active_tasks_after, 0);
         assert!(coordinator.failures() & FAILURE_PANIC != 0);
         assert!(coordinator.failures() & FAILURE_TASKS_ABORTED != 0);
+        assert_eq!(coordinator.failures() & FAILURE_TASK_UNEXPECTED_CANCEL, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_join_panic_is_classified_and_marks_task_panic() {
+        let server = Arc::new(GatewayServer::new(Arc::new(EmptySource)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let coordinator = Arc::new(StopCoordinator::new());
+        let mut supervised =
+            GatewayListener::new(Arc::clone(&server), listener, Arc::clone(&coordinator));
+        let task_guard = CoordinatorTaskGuard::new(Arc::clone(&coordinator));
+        supervised.tasks.spawn(async move {
+            let _task_guard = task_guard;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            panic!("injected connection task panic");
+        });
+        coordinator.request_stop(StopCause::Signal);
+        let outcome = supervised.finish(false).await;
+        assert_eq!(outcome.active_tasks_after, 0);
+        assert!(coordinator.failures() & FAILURE_TASK_PANIC != 0);
+        assert_eq!(coordinator.failures() & FAILURE_TASK_UNEXPECTED_CANCEL, 0);
+        assert!(!outcome.panicked);
+    }
+
+    #[tokio::test]
+    async fn unexpected_cancelled_task_is_classified_separately_from_expected_abort() {
+        let server = Arc::new(GatewayServer::new(Arc::new(EmptySource)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let coordinator = Arc::new(StopCoordinator::new());
+        let mut supervised =
+            GatewayListener::new(Arc::clone(&server), listener, Arc::clone(&coordinator));
+        let task_guard = CoordinatorTaskGuard::new(Arc::clone(&coordinator));
+        let abort_handle = supervised.tasks.spawn(async move {
+            let _task_guard = task_guard;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        abort_handle.abort();
+        coordinator.request_stop(StopCause::Signal);
+        let _ = supervised.finish(false).await;
+        assert!(coordinator.failures() & FAILURE_TASK_UNEXPECTED_CANCEL != 0);
+        assert_eq!(coordinator.failures() & FAILURE_TASK_PANIC, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn final_collection_after_deadline_is_diagnosed_even_when_set_is_empty() {
+        let server = Arc::new(GatewayServer::new(Arc::new(EmptySource)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let coordinator = Arc::new(StopCoordinator::new());
+        let mut supervised =
+            GatewayListener::new(Arc::clone(&server), listener, Arc::clone(&coordinator));
+        let task_guard = CoordinatorTaskGuard::new(Arc::clone(&coordinator));
+        supervised.tasks.spawn(async move {
+            let _task_guard = task_guard;
+            tokio::time::sleep(Duration::from_millis(125)).await;
+        });
+        coordinator.request_stop(StopCause::Signal);
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let outcome = supervised.finish(false).await;
+        assert_eq!(outcome.active_tasks_after, 0);
+        assert_eq!(outcome.aborted_connections, 0);
+        assert!(!outcome.drain_timed_out);
+        assert!(outcome.join_timed_out);
+        assert!(coordinator.failures() & FAILURE_TASK_COLLECT_TIMEOUT != 0);
+        assert!(outcome.tasks_collected_at.expect("collected time") > Duration::from_millis(120));
     }
 }

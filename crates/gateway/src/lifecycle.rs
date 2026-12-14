@@ -48,6 +48,8 @@ pub const FAILURE_TASKS_REMAIN: u64 = 1 << 12;
 pub const FAILURE_LOG_FLUSH: u64 = 1 << 13;
 /// Failure bit: cleanup/release failure.
 pub const FAILURE_CLEANUP: u64 = 1 << 14;
+/// Failure bit: a connection task was cancelled unexpectedly before abort.
+pub const FAILURE_TASK_UNEXPECTED_CANCEL: u64 = 1 << 15;
 
 /// Reason for the first stop observation or a later failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +292,7 @@ impl StopCoordinator {
             (FAILURE_TASKS_REMAIN, "tasks_remain"),
             (FAILURE_LOG_FLUSH, "log_flush"),
             (FAILURE_CLEANUP, "cleanup"),
+            (FAILURE_TASK_UNEXPECTED_CANCEL, "task_unexpected_cancel"),
         ];
         let mut output = Vec::new();
         for (bit, name) in names {

@@ -153,11 +153,13 @@ use nexcab_gateway::{
 /// Startup timeout for the dedicated gateway runtime thread handshake.
 pub const GATEWAY_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ServiceFault {
     None,
     #[cfg(test)]
-    PanicAfterReady,
+    PanicAfterReady {
+        trigger: Option<std::path::PathBuf>,
+    },
 }
 
 /// Structured result returned by the gateway thread and consumed once by the
@@ -319,7 +321,21 @@ fn run_gateway_thread_inner(
             match fault {
                 ServiceFault::None => gateway_listener.run().await,
                 #[cfg(test)]
-                ServiceFault::PanicAfterReady => panic!("injected gateway panic after ready"),
+                ServiceFault::PanicAfterReady { trigger } => {
+                    if let Some(path) = trigger {
+                        tokio::select! {
+                            _ = gateway_listener.run() => {}
+                            _ = async {
+                                while !path.exists() {
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                panic!("injected gateway panic after ready");
+                            } => {}
+                        }
+                    } else {
+                        panic!("injected gateway panic after ready");
+                    }
+                }
             }
         })
     }));
@@ -389,7 +405,24 @@ impl GatewayService {
             listen_addr,
             routes,
             coordinator,
-            ServiceFault::PanicAfterReady,
+            ServiceFault::PanicAfterReady { trigger: None },
+        )
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn spawn_test_panic_with_trigger(
+        listen_addr: SocketAddr,
+        routes: Arc<RegistryRouteSource>,
+        coordinator: Arc<StopCoordinator>,
+        trigger: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        Self::spawn_with_fault(
+            listen_addr,
+            routes,
+            coordinator,
+            ServiceFault::PanicAfterReady {
+                trigger: Some(trigger),
+            },
         )
     }
 

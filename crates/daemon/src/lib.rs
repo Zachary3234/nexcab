@@ -4,6 +4,7 @@
 //! administration pieces for integration tests and later tasks.
 
 pub mod admin;
+pub mod app;
 mod atomic_file;
 pub mod config;
 pub mod directory_store;
