@@ -454,7 +454,7 @@ fn incompatible_request_returns_version_error_and_listener_stays_usable() {
         match response.body {
             AdminResponseBody::Error { code, message } => {
                 assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-                assert!(message.contains("daemon 1.0"));
+                assert!(message.contains("daemon 1.1"));
                 assert!(message.contains("client 2.0"));
             }
             other => panic!("unexpected response body: {other:?}"),
@@ -483,7 +483,7 @@ fn client_reports_incompatible_daemon_version() {
             let response = AdminResponse::error(
                 AdminProtocolVersion::new(2, 0),
                 AdminErrorCode::IncompatibleVersion,
-                "incompatible management protocol version: daemon 2.0, client 1.0",
+                "incompatible management protocol version: daemon 2.0, client 1.1",
             );
             write_response(stream, &response);
         },

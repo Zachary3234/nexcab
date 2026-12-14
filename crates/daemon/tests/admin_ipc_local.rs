@@ -4,12 +4,15 @@
 //! compiles and links against the named pipe implementation and is run on a
 //! real Windows host.
 
+use std::fs;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use nexcab_client::AdminClient;
 use nexcab_daemon::admin::AdminServer;
-use nexcab_protocol::admin::DaemonStatus;
+use nexcab_daemon::services::ServiceRegistry;
+use nexcab_protocol::admin::{DaemonStatus, NotificationStatus, ServiceEndpointType};
 
 fn sample_status() -> DaemonStatus {
     DaemonStatus {
@@ -90,5 +93,47 @@ fn roundtrips_ping_over_local_ipc_endpoint() {
             .expect("server thread panicked")
             .expect("serve connection");
         assert_eq!(served, 2);
+    });
+}
+
+#[test]
+fn roundtrips_service_commands_over_local_ipc_endpoint() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let services_dir = temp.path().join("services");
+    fs::create_dir(&services_dir).expect("create services directory");
+    let (registry, _receiver) =
+        ServiceRegistry::open(&services_dir, 8).expect("open service registry");
+    let (_guard, endpoint) = local_endpoint::unique_endpoint("services");
+    let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::new(registry))
+        .expect("bind admin server");
+    let content = r#"
+name = "Web"
+[[entries]]
+id = "api"
+endpoint_type = "http_path"
+endpoint = "/api/"
+upstream = "http://127.0.0.1:8080/"
+"#;
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one());
+        let mut client = AdminClient::connect(&endpoint).expect("connect admin client");
+        let added = client.service_add("web", content).expect("add service");
+        assert_eq!(added.snapshot_version, 1);
+        assert_eq!(added.notification, NotificationStatus::Delivered);
+        let listed = client.service_list().expect("list services");
+        assert_eq!(listed.snapshot_version, 1);
+        assert_eq!(listed.groups.len(), 1);
+        assert_eq!(
+            listed.groups[0].entries[0].endpoint_type,
+            ServiceEndpointType::HttpPath
+        );
+        let shown = client.service_show("web").expect("show service");
+        assert_eq!(shown.group.group_id, "web");
+        drop(client);
+        let served = handle
+            .join()
+            .expect("server thread panicked")
+            .expect("serve connection");
+        assert_eq!(served, 3);
     });
 }

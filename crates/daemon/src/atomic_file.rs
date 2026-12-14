@@ -81,6 +81,65 @@ where
     }
 }
 
+/// Writes or replaces a file at `path` atomically.
+///
+/// The contents are written to a unique temporary file in the same directory,
+/// flushed to disk, and then renamed over the destination. On failure the
+/// temporary file is removed and the destination is left unchanged.
+pub(crate) fn write_replace_file<E>(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<io::Error>,
+{
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let parent = match parent {
+        Some(parent) => parent,
+        None => {
+            return Err(E::from(invalid_input(
+                "file path must include a parent directory",
+            )));
+        }
+    };
+    let file_name = match path.file_name() {
+        Some(name) => name.to_string_lossy(),
+        None => return Err(E::from(invalid_input("file path must include a file name"))),
+    };
+    let temp_path = next_temp_path(parent, &file_name);
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut file = options.open(&temp_path).map_err(E::from)?;
+    let write_result = write(&mut file).and_then(|()| {
+        file.flush().map_err(E::from)?;
+        file.sync_all().map_err(E::from)
+    });
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(E::from(error));
+    }
+    sync_directory(parent);
+    Ok(())
+}
+
 fn invalid_input(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -99,7 +158,7 @@ fn next_temp_path(parent: &Path, file_name: &str) -> PathBuf {
     ))
 }
 
-fn sync_directory(directory: &Path) {
+pub(crate) fn sync_directory(directory: &Path) {
     #[cfg(unix)]
     {
         if let Ok(handle) = File::open(directory) {

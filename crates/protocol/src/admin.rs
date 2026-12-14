@@ -7,19 +7,27 @@
 //! negotiate the lower minor version; a different major version is rejected
 //! with an explicit error response that carries the daemon protocol version.
 //!
-//! The baseline defines two requests (`ping` and `status`) and three response
-//! shapes (`pong`, `status`, and `error`). Unknown request types and malformed
-//! payloads are rejected with an `unsupported_request` error response. Unknown
-//! fields inside a known message are ignored so that compatible minor versions
-//! can append optional fields.
+//! Protocol 1.0 defines two requests (`ping` and `status`) and three response
+//! shapes (`pong`, `status`, and `error`). CAB-007 adds protocol 1.1 service
+//! registration requests (`service_add`, `service_update`, `service_remove`,
+//! `service_enable`, `service_disable`, `service_list`, `service_show`, and
+//! `reload`) plus typed service views and `service_changed`, `service_list`,
+//! and `service_show` responses. Service requests require a negotiated minor
+//! version of at least 1. Unknown request types and malformed payloads are
+//! rejected with an `unsupported_request` error response. Unknown fields
+//! inside a known message are ignored so that compatible minor versions can
+//! append optional fields.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Management protocol baseline version defined by CAB-006.
+/// Management protocol version implemented by this build.
+///
+/// Minor 0 is the CAB-006 baseline (`ping`, `status`); minor 1 adds CAB-007
+/// service registration requests and responses within the same major.
 pub const ADMIN_PROTOCOL_VERSION: AdminProtocolVersion =
-    AdminProtocolVersion { major: 1, minor: 0 };
+    AdminProtocolVersion { major: 1, minor: 1 };
 
 /// Management protocol version exchanged by local administration messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -110,13 +118,236 @@ pub struct DaemonStatus {
 }
 
 /// Management request body, tagged by its `type` field on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AdminRequestBody {
     /// Liveness request.
     Ping,
     /// Daemon status request.
     Status,
+    /// Add a new service group from TOML content (protocol minor >= 1).
+    ServiceAdd {
+        /// Group id derived from the service file stem.
+        group_id: String,
+        /// Validated TOML document content.
+        toml: String,
+    },
+    /// Replace an existing service group from TOML content (minor >= 1).
+    ServiceUpdate {
+        /// Existing group id.
+        group_id: String,
+        /// Validated TOML document content.
+        toml: String,
+    },
+    /// Remove an existing service group (minor >= 1).
+    ServiceRemove {
+        /// Existing group id.
+        group_id: String,
+    },
+    /// Enable an existing service group (minor >= 1).
+    ServiceEnable {
+        /// Existing group id.
+        group_id: String,
+    },
+    /// Disable an existing service group (minor >= 1).
+    ServiceDisable {
+        /// Existing group id.
+        group_id: String,
+    },
+    /// List service groups from the current snapshot (minor >= 1).
+    ServiceList,
+    /// Show one service group from the current snapshot (minor >= 1).
+    ServiceShow {
+        /// Group id to query.
+        group_id: String,
+    },
+    /// Reload all service files from disk (minor >= 1).
+    Reload,
+}
+
+impl AdminRequestBody {
+    /// Minimum protocol minor version required to send this request.
+    pub const fn min_minor(&self) -> u16 {
+        match self {
+            Self::Ping | Self::Status => 0,
+            Self::ServiceAdd { .. }
+            | Self::ServiceUpdate { .. }
+            | Self::ServiceRemove { .. }
+            | Self::ServiceEnable { .. }
+            | Self::ServiceDisable { .. }
+            | Self::ServiceList
+            | Self::ServiceShow { .. }
+            | Self::Reload => 1,
+        }
+    }
+}
+
+/// Service entry endpoint type exposed by the management protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceEndpointType {
+    /// HTTP gateway path registration.
+    HttpPath,
+    /// TCP upstream registration.
+    TcpPort,
+}
+
+impl ServiceEndpointType {
+    /// Returns the canonical lowercase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HttpPath => "http_path",
+            Self::TcpPort => "tcp_port",
+        }
+    }
+}
+
+impl fmt::Display for ServiceEndpointType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Visibility exposed by service management views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceVisibility {
+    /// Only reachable on the local node.
+    Local,
+    /// Shared with authorized peers.
+    Shared,
+}
+
+impl ServiceVisibility {
+    /// Returns the canonical lowercase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Shared => "shared",
+        }
+    }
+}
+
+impl fmt::Display for ServiceVisibility {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Optional health-check declaration exposed by service views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServiceHealthCheck {
+    /// HTTP probe path.
+    Http {
+        /// Probe path starting with `/`.
+        path: String,
+    },
+    /// TCP connect probe.
+    Tcp {
+        /// Probe port.
+        port: u16,
+        /// Optional payload sent after connecting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<String>,
+    },
+}
+
+/// One service entry in a management view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceEntryView {
+    /// Unique entry identifier across the node snapshot.
+    pub entry_id: String,
+    /// Display name.
+    pub name: String,
+    /// Endpoint kind.
+    pub endpoint_type: ServiceEndpointType,
+    /// Registered HTTP path; absent for TCP entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Validated upstream declaration for local administration.
+    pub upstream: String,
+    /// Effective visibility after applying the group default.
+    pub visibility: ServiceVisibility,
+    /// Whether HTTP calls require a token.
+    pub auth: bool,
+    /// Effective health-check declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<ServiceHealthCheck>,
+}
+
+/// One service group in a management view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceGroupView {
+    /// Group identifier.
+    pub group_id: String,
+    /// Display name.
+    pub name: String,
+    /// Default visibility.
+    pub visibility: ServiceVisibility,
+    /// Whether the group is enabled.
+    pub enabled: bool,
+    /// Optional group-level health-check default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<ServiceHealthCheck>,
+    /// Entries in deterministic entry-id order.
+    pub entries: Vec<ServiceEntryView>,
+}
+
+/// Observable notification delivery status after a snapshot commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationStatus {
+    /// Notification enqueued to all module subscribers.
+    Delivered,
+    /// Bounded queue was full; the committed snapshot remains published.
+    QueueFull,
+    /// Module receiver was closed; the committed snapshot remains published.
+    ReceiverClosed,
+}
+
+impl NotificationStatus {
+    /// Returns the canonical lowercase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::QueueFull => "queue_full",
+            Self::ReceiverClosed => "receiver_closed",
+        }
+    }
+}
+
+impl fmt::Display for NotificationStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Result of a successful service mutation or reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceChange {
+    /// Snapshot version after the committed change.
+    pub snapshot_version: u64,
+    /// Notification outcome after publication.
+    pub notification: NotificationStatus,
+}
+
+/// Result of a service list query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceListResult {
+    /// Current snapshot version.
+    pub snapshot_version: u64,
+    /// Sorted service groups.
+    pub groups: Vec<ServiceGroupView>,
+}
+
+/// Result of a service show query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceShowResult {
+    /// Current snapshot version.
+    pub snapshot_version: u64,
+    /// Requested service group.
+    pub group: ServiceGroupView,
 }
 
 /// Machine-readable error codes returned by the daemon.
@@ -129,6 +360,16 @@ pub enum AdminErrorCode {
     UnsupportedRequest,
     /// The daemon failed to serve a valid request.
     Internal,
+    /// Service TOML or field validation failed.
+    InvalidService,
+    /// Adding a service group that already exists.
+    ServiceExists,
+    /// Requested service group does not exist.
+    ServiceNotFound,
+    /// Service definition conflicts with existing entries or endpoints.
+    ServiceConflict,
+    /// Durable service file persistence failed; the previous snapshot remains.
+    CommitFailed,
 }
 
 impl fmt::Display for AdminErrorCode {
@@ -137,6 +378,11 @@ impl fmt::Display for AdminErrorCode {
             Self::IncompatibleVersion => "incompatible_version",
             Self::UnsupportedRequest => "unsupported_request",
             Self::Internal => "internal",
+            Self::InvalidService => "invalid_service",
+            Self::ServiceExists => "service_exists",
+            Self::ServiceNotFound => "service_not_found",
+            Self::ServiceConflict => "service_conflict",
+            Self::CommitFailed => "commit_failed",
         };
         formatter.write_str(text)
     }
@@ -153,6 +399,27 @@ pub enum AdminResponseBody {
         /// Daemon status snapshot.
         status: DaemonStatus,
     },
+    /// Response to a successful service mutation or reload.
+    ServiceChanged {
+        /// Snapshot version after the committed change.
+        snapshot_version: u64,
+        /// Notification delivery outcome.
+        notification: NotificationStatus,
+    },
+    /// Response to a service list request.
+    ServiceList {
+        /// Current snapshot version.
+        snapshot_version: u64,
+        /// Sorted service groups.
+        groups: Vec<ServiceGroupView>,
+    },
+    /// Response to a service show request.
+    ServiceShow {
+        /// Current snapshot version.
+        snapshot_version: u64,
+        /// Requested service group.
+        group: ServiceGroupView,
+    },
     /// Error response carrying a stable code and a human-readable message.
     Error {
         /// Stable error code.
@@ -163,7 +430,7 @@ pub enum AdminResponseBody {
 }
 
 /// Management request envelope carrying the client protocol version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminRequest {
     /// Management protocol version used by the client.
     pub protocol: AdminProtocolVersion,
@@ -257,8 +524,9 @@ mod tests {
 
     use super::{
         ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest,
-        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, decode_request,
-        decode_response, encode_request, encode_response,
+        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, NotificationStatus,
+        ServiceEndpointType, ServiceEntryView, ServiceGroupView, ServiceHealthCheck,
+        ServiceVisibility, decode_request, decode_response, encode_request, encode_response,
     };
 
     fn sample_status() -> DaemonStatus {
@@ -287,7 +555,27 @@ mod tests {
             v20.negotiate(v10),
             Err(super::AdminVersionError::IncompatibleMajor { .. })
         ));
-        assert_eq!(ADMIN_PROTOCOL_VERSION, v10);
+        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 1));
+        assert_eq!(
+            ADMIN_PROTOCOL_VERSION.negotiate(v10),
+            Ok(v10),
+            "protocol 1.1 must negotiate down to 1.0"
+        );
+    }
+
+    #[test]
+    fn service_requests_require_minor_one() {
+        assert_eq!(AdminRequestBody::Ping.min_minor(), 0);
+        assert_eq!(AdminRequestBody::Status.min_minor(), 0);
+        assert_eq!(AdminRequestBody::ServiceList.min_minor(), 1);
+        assert_eq!(AdminRequestBody::Reload.min_minor(), 1);
+        assert_eq!(
+            AdminRequestBody::ServiceShow {
+                group_id: "web".to_owned()
+            }
+            .min_minor(),
+            1
+        );
     }
 
     #[test]
@@ -305,7 +593,54 @@ mod tests {
 
     #[test]
     fn requests_roundtrip() {
-        for body in [AdminRequestBody::Ping, AdminRequestBody::Status] {
+        let sample_group = ServiceGroupView {
+            group_id: "web".to_owned(),
+            name: "Web".to_owned(),
+            visibility: ServiceVisibility::Local,
+            enabled: true,
+            health_check: Some(ServiceHealthCheck::Http {
+                path: "/health".to_owned(),
+            }),
+            entries: vec![ServiceEntryView {
+                entry_id: "api".to_owned(),
+                name: "API".to_owned(),
+                endpoint_type: ServiceEndpointType::HttpPath,
+                endpoint: Some("/api/".to_owned()),
+                upstream: "http://127.0.0.1:8080/".to_owned(),
+                visibility: ServiceVisibility::Shared,
+                auth: true,
+                health_check: Some(ServiceHealthCheck::Tcp {
+                    port: 8080,
+                    payload: Some("ping".to_owned()),
+                }),
+            }],
+        };
+        for body in [
+            AdminRequestBody::Ping,
+            AdminRequestBody::Status,
+            AdminRequestBody::ServiceAdd {
+                group_id: "web".to_owned(),
+                toml: "name = \"Web\"\n".to_owned(),
+            },
+            AdminRequestBody::ServiceUpdate {
+                group_id: "web".to_owned(),
+                toml: "name = \"Web\"\n".to_owned(),
+            },
+            AdminRequestBody::ServiceRemove {
+                group_id: "web".to_owned(),
+            },
+            AdminRequestBody::ServiceEnable {
+                group_id: "web".to_owned(),
+            },
+            AdminRequestBody::ServiceDisable {
+                group_id: "web".to_owned(),
+            },
+            AdminRequestBody::ServiceList,
+            AdminRequestBody::ServiceShow {
+                group_id: "web".to_owned(),
+            },
+            AdminRequestBody::Reload,
+        ] {
             let request = AdminRequest {
                 protocol: ADMIN_PROTOCOL_VERSION,
                 body,
@@ -313,6 +648,7 @@ mod tests {
             let payload = encode_request(&request).expect("encode request");
             assert_eq!(decode_request(&payload), Ok(request));
         }
+        assert_eq!(sample_group.entries.len(), 1);
     }
 
     #[test]
@@ -343,6 +679,41 @@ mod tests {
                 AdminErrorCode::Internal,
                 "status unavailable",
             ),
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::ServiceChanged {
+                    snapshot_version: 2,
+                    notification: NotificationStatus::Delivered,
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::ServiceList {
+                    snapshot_version: 2,
+                    groups: vec![ServiceGroupView {
+                        group_id: "web".to_owned(),
+                        name: "Web".to_owned(),
+                        visibility: ServiceVisibility::Local,
+                        enabled: true,
+                        health_check: None,
+                        entries: vec![],
+                    }],
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::ServiceShow {
+                    snapshot_version: 2,
+                    group: ServiceGroupView {
+                        group_id: "web".to_owned(),
+                        name: "Web".to_owned(),
+                        visibility: ServiceVisibility::Local,
+                        enabled: false,
+                        health_check: None,
+                        entries: vec![],
+                    },
+                },
+            },
         ];
         for response in responses {
             let payload = encode_response(&response).expect("encode response");

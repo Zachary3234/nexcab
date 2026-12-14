@@ -162,14 +162,15 @@ fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             return ExitCode::from(EXIT_FAILURE);
         }
     };
-    let server = match AdminServer::bind(&endpoint, runtime.status()) {
-        Ok(server) => server,
-        Err(error) => {
-            eprintln!("nexcabd: {error}");
-            let _ = runtime.shutdown();
-            return ExitCode::from(EXIT_FAILURE);
-        }
-    };
+    let server =
+        match AdminServer::bind_with_services(&endpoint, runtime.status(), runtime.services()) {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("nexcabd: {error}");
+                let _ = runtime.shutdown();
+                return ExitCode::from(EXIT_FAILURE);
+            }
+        };
     if let Err(error) = runtime.log_info(&format!("admin endpoint listening: {endpoint}")) {
         eprintln!("nexcabd: {error}");
         drop(server);

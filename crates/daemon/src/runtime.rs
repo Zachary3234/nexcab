@@ -10,6 +10,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 use nexcab_platform::paths::{HomeError, HomeLayout};
 use nexcab_protocol::admin::DaemonStatus;
@@ -18,6 +20,9 @@ use crate::atomic_file::write_new_file;
 use crate::directory_store::{DirectoryStore, StoreError};
 use crate::identity::{Identity, IdentityError};
 use crate::logging::{LogError, Logger};
+use crate::services::{
+    ROUTE_NOTIFICATION_QUEUE_CAPACITY, RouteChangeNotification, ServiceError, ServiceRegistry,
+};
 
 /// Initial content of a new static configuration file.
 ///
@@ -37,6 +42,8 @@ pub enum RuntimeError {
     Identity(IdentityError),
     /// SQLite open, migration, or shutdown failed.
     Storage(StoreError),
+    /// Service configuration loading or validation failed.
+    Services(ServiceError),
     /// Log file open or write failed.
     Log(LogError),
     /// Filesystem operation failed.
@@ -53,6 +60,7 @@ impl fmt::Display for RuntimeError {
             Self::Home(error) => write!(formatter, "daemon home error: {error}"),
             Self::Identity(error) => write!(formatter, "daemon identity error: {error}"),
             Self::Storage(error) => write!(formatter, "daemon storage error: {error}"),
+            Self::Services(error) => write!(formatter, "daemon services error: {error}"),
             Self::Log(error) => write!(formatter, "daemon log error: {error}"),
             Self::Io(error) => write!(formatter, "daemon runtime I/O error: {error}"),
             Self::ConfigNotAFile(path) => write!(
@@ -71,6 +79,7 @@ impl std::error::Error for RuntimeError {
             Self::Home(error) => Some(error),
             Self::Identity(error) => Some(error),
             Self::Storage(error) => Some(error),
+            Self::Services(error) => Some(error),
             Self::Log(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::ConfigNotAFile(_) | Self::Shutdown => None,
@@ -102,6 +111,12 @@ impl From<StoreError> for RuntimeError {
     }
 }
 
+impl From<ServiceError> for RuntimeError {
+    fn from(error: ServiceError) -> Self {
+        Self::Services(error)
+    }
+}
+
 impl From<LogError> for RuntimeError {
     fn from(error: LogError) -> Self {
         Self::Log(error)
@@ -116,6 +131,8 @@ pub struct DaemonRuntime {
     store: Option<DirectoryStore>,
     logger: Option<Logger>,
     schema_version: u32,
+    services: Arc<ServiceRegistry>,
+    route_notifications: Mutex<Receiver<RouteChangeNotification>>,
 }
 
 impl DaemonRuntime {
@@ -150,6 +167,15 @@ impl DaemonRuntime {
         let store = DirectoryStore::open(&home.database_path())?;
         let schema_version = store.schema_version();
         logger.info(&format!("storage ready: schema_version={schema_version}"))?;
+
+        let (services, route_notifications) =
+            ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
+        let snapshot = services.current_snapshot();
+        logger.info(&format!(
+            "services ready: groups={} snapshot_version={}",
+            snapshot.groups().len(),
+            snapshot.version()
+        ))?;
         logger.flush()?;
 
         Ok(Self {
@@ -158,6 +184,8 @@ impl DaemonRuntime {
             store: Some(store),
             logger: Some(logger),
             schema_version,
+            services: Arc::new(services),
+            route_notifications: Mutex::new(route_notifications),
         })
     }
 
@@ -226,6 +254,23 @@ impl DaemonRuntime {
     /// Returns the open directory store for mutation.
     pub fn store_mut(&mut self) -> Result<&mut DirectoryStore, RuntimeError> {
         self.store.as_mut().ok_or(RuntimeError::Shutdown)
+    }
+
+    /// Returns a shared handle to the local service registry.
+    ///
+    /// The registry publishes immutable route snapshots independently of the
+    /// SQLite directory store; callers can keep using published snapshots after
+    /// `shutdown()` closes SQLite.
+    pub fn services(&self) -> Arc<ServiceRegistry> {
+        Arc::clone(&self.services)
+    }
+
+    /// Pops one pending route-change notification, if any.
+    pub fn try_recv_route_notification(&self) -> Option<RouteChangeNotification> {
+        match self.route_notifications.lock() {
+            Ok(receiver) => receiver.try_recv().ok(),
+            Err(_) => None,
+        }
     }
 
     /// Flushes and closes the log and closes the SQLite connection.

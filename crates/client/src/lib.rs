@@ -11,7 +11,8 @@ use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminDecodeError, AdminEncodeError, AdminErrorCode,
     AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponse, AdminResponseBody,
-    DaemonStatus, decode_response, encode_request,
+    DaemonStatus, ServiceChange, ServiceListResult, ServiceShowResult, decode_response,
+    encode_request,
 };
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
@@ -164,6 +165,95 @@ impl AdminClient {
     pub fn status(&mut self) -> Result<DaemonStatus, AdminError> {
         match self.request(AdminRequestBody::Status)? {
             AdminResponseBody::Status { status } => Ok(status),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Adds a new service group from TOML content.
+    pub fn service_add(&mut self, group_id: &str, toml: &str) -> Result<ServiceChange, AdminError> {
+        self.service_change(AdminRequestBody::ServiceAdd {
+            group_id: group_id.to_owned(),
+            toml: toml.to_owned(),
+        })
+    }
+
+    /// Replaces an existing service group from TOML content.
+    pub fn service_update(
+        &mut self,
+        group_id: &str,
+        toml: &str,
+    ) -> Result<ServiceChange, AdminError> {
+        self.service_change(AdminRequestBody::ServiceUpdate {
+            group_id: group_id.to_owned(),
+            toml: toml.to_owned(),
+        })
+    }
+
+    /// Removes an existing service group.
+    pub fn service_remove(&mut self, group_id: &str) -> Result<ServiceChange, AdminError> {
+        self.service_change(AdminRequestBody::ServiceRemove {
+            group_id: group_id.to_owned(),
+        })
+    }
+
+    /// Enables an existing service group.
+    pub fn service_enable(&mut self, group_id: &str) -> Result<ServiceChange, AdminError> {
+        self.service_change(AdminRequestBody::ServiceEnable {
+            group_id: group_id.to_owned(),
+        })
+    }
+
+    /// Disables an existing service group.
+    pub fn service_disable(&mut self, group_id: &str) -> Result<ServiceChange, AdminError> {
+        self.service_change(AdminRequestBody::ServiceDisable {
+            group_id: group_id.to_owned(),
+        })
+    }
+
+    /// Lists service groups from the current snapshot.
+    pub fn service_list(&mut self) -> Result<ServiceListResult, AdminError> {
+        match self.request(AdminRequestBody::ServiceList)? {
+            AdminResponseBody::ServiceList {
+                snapshot_version,
+                groups,
+            } => Ok(ServiceListResult {
+                snapshot_version,
+                groups,
+            }),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Shows one service group from the current snapshot.
+    pub fn service_show(&mut self, group_id: &str) -> Result<ServiceShowResult, AdminError> {
+        match self.request(AdminRequestBody::ServiceShow {
+            group_id: group_id.to_owned(),
+        })? {
+            AdminResponseBody::ServiceShow {
+                snapshot_version,
+                group,
+            } => Ok(ServiceShowResult {
+                snapshot_version,
+                group,
+            }),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Reloads all service files from disk.
+    pub fn reload(&mut self) -> Result<ServiceChange, AdminError> {
+        self.service_change(AdminRequestBody::Reload)
+    }
+
+    fn service_change(&mut self, body: AdminRequestBody) -> Result<ServiceChange, AdminError> {
+        match self.request(body)? {
+            AdminResponseBody::ServiceChanged {
+                snapshot_version,
+                notification,
+            } => Ok(ServiceChange {
+                snapshot_version,
+                notification,
+            }),
             _ => Err(AdminError::UnexpectedResponse),
         }
     }

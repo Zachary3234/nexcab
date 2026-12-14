@@ -11,7 +11,7 @@ use nexcab_client::{AdminClient, AdminError};
 use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody,
-    AdminResponseBody, decode_response, encode_request,
+    AdminResponseBody, NotificationStatus, decode_response, encode_request,
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
 
@@ -293,7 +293,7 @@ fn real_daemon_returns_protocol_errors_and_keeps_serving() {
     match response.body {
         AdminResponseBody::Error { code, message } => {
             assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-            assert!(message.contains("daemon 1.0"));
+            assert!(message.contains("daemon 1.1"));
             assert!(message.contains("client 2.0"));
         }
         other => panic!("unexpected response body: {other:?}"),
@@ -826,4 +826,123 @@ fn real_daemon_stops_within_budget_during_continuous_requests() {
         completed.load(Ordering::SeqCst) >= 5,
         "continuous requests should have completed before shutdown"
     );
+}
+
+const SERVICE_WEB: &str = r#"
+name = "Web"
+visibility = "shared"
+[[entries]]
+id = "api"
+name = "Web API"
+endpoint_type = "http_path"
+endpoint = "/web/"
+upstream = "http://127.0.0.1:8080/v1/"
+"#;
+
+const SERVICE_WEB_UPDATED: &str = r#"
+name = "Web 2"
+visibility = "shared"
+[[entries]]
+id = "api"
+name = "Web API 2"
+endpoint_type = "http_path"
+endpoint = "/web2/"
+upstream = "http://127.0.0.1:8081/"
+"#;
+
+const SERVICE_CONFLICT: &str = r#"
+[[entries]]
+id = "conflict"
+endpoint_type = "http_path"
+endpoint = "/web/models"
+upstream = "127.0.0.1:9090"
+"#;
+
+#[test]
+fn real_daemon_serves_service_registration_and_restart_recovery() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let mut client = AdminClient::connect(&endpoint).expect("connect to real daemon");
+    let empty = client.service_list().expect("initial service list");
+    assert_eq!(empty.snapshot_version, 0);
+    assert!(empty.groups.is_empty());
+
+    let added = client
+        .service_add("web", SERVICE_WEB)
+        .expect("add service through real daemon");
+    assert_eq!(added.snapshot_version, 1);
+    assert_eq!(added.notification, NotificationStatus::Delivered);
+    let listed = client.service_list().expect("list after add");
+    assert_eq!(listed.snapshot_version, 1);
+    assert_eq!(listed.groups.len(), 1);
+    assert_eq!(listed.groups[0].group_id, "web");
+    assert_eq!(
+        listed.groups[0].entries[0].endpoint.as_deref(),
+        Some("/web/")
+    );
+
+    match client
+        .service_add("web", SERVICE_WEB)
+        .expect_err("duplicate add")
+    {
+        AdminError::ServerError { code, .. } => {
+            assert_eq!(code, AdminErrorCode::ServiceExists);
+        }
+        other => panic!("unexpected duplicate result: {other:?}"),
+    }
+    match client
+        .service_add("conflict", SERVICE_CONFLICT)
+        .expect_err("conflicting add")
+    {
+        AdminError::ServerError { code, .. } => {
+            assert_eq!(code, AdminErrorCode::ServiceConflict);
+        }
+        other => panic!("unexpected conflict result: {other:?}"),
+    }
+    let unchanged = client.service_list().expect("list after rejected changes");
+    assert_eq!(unchanged.snapshot_version, 1);
+    assert_eq!(unchanged.groups.len(), 1);
+
+    let updated = client
+        .service_update("web", SERVICE_WEB_UPDATED)
+        .expect("update service");
+    assert_eq!(updated.snapshot_version, 2);
+    assert_eq!(updated.notification, NotificationStatus::Delivered);
+    assert_eq!(
+        client.service_show("web").expect("show updated").group.name,
+        "Web 2"
+    );
+    drop(client);
+
+    let exit = daemon.shutdown();
+    assert_eq!(exit.code(), Some(0));
+
+    let mut restarted = DaemonProcess::spawn(runtime.path(), &home_path);
+    restarted.wait_for_socket(&endpoint);
+    let mut client = AdminClient::connect(&endpoint).expect("connect after restart");
+    let restored = client.service_list().expect("list after restart");
+    assert_eq!(restored.snapshot_version, 0);
+    assert_eq!(restored.groups.len(), 1);
+    assert_eq!(restored.groups[0].name, "Web 2");
+    assert_eq!(
+        restored.groups[0].entries[0].endpoint.as_deref(),
+        Some("/web2/")
+    );
+    let removed = client.service_remove("web").expect("remove after restart");
+    assert_eq!(removed.snapshot_version, 1);
+    assert!(
+        client
+            .service_list()
+            .expect("empty after remove")
+            .groups
+            .is_empty()
+    );
+    drop(client);
+    let exit = restarted.shutdown();
+    assert_eq!(exit.code(), Some(0));
 }

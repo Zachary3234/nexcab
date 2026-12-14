@@ -362,3 +362,30 @@ fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
         .expect("load snapshots after repair");
     recovered.shutdown().expect("shutdown recovered runtime");
 }
+
+#[test]
+fn initialize_rejects_invalid_service_file_and_recovers_without_modifying_it() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    let mut initial = DaemonRuntime::initialize(Some(&home_path)).expect("initial runtime");
+    initial.shutdown().expect("shutdown initial runtime");
+    let invalid_path = home_path.join("services").join("web.toml");
+    std::fs::write(&invalid_path, "entries = [").expect("write invalid services file");
+
+    let error = DaemonRuntime::initialize(Some(&home_path))
+        .expect_err("invalid service configuration must fail initialization");
+    assert!(
+        matches!(error, RuntimeError::Services(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&invalid_path).expect("invalid file remains"),
+        "entries = ["
+    );
+
+    std::fs::remove_file(&invalid_path).expect("remove invalid services file");
+    let mut recovered = DaemonRuntime::initialize(Some(&home_path)).expect("initialize after fix");
+    assert_eq!(recovered.schema_version(), 1);
+    assert_eq!(recovered.services().snapshot_version(), 0);
+    recovered.shutdown().expect("shutdown recovered runtime");
+}

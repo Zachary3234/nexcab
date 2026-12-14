@@ -1,0 +1,344 @@
+#![cfg(unix)]
+
+//! Unix integration tests for CAB-007 service commands over the local admin IPC.
+
+use std::fs;
+use std::io::Write;
+use std::sync::Arc;
+use std::thread;
+
+use nexcab_client::{AdminClient, AdminError};
+use nexcab_daemon::admin::AdminServer;
+use nexcab_daemon::services::{RouteChangeNotification, ServiceRegistry};
+use nexcab_platform::{AdminEndpoint, IpcStream};
+use nexcab_protocol::admin::{
+    ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody,
+    AdminResponseBody, DaemonStatus, NotificationStatus, ServiceEndpointType, ServiceVisibility,
+    decode_response, encode_request,
+};
+use nexcab_protocol::frame::{read_frame, write_frame};
+
+const WEB: &str = r#"
+name = "Web"
+visibility = "shared"
+[[entries]]
+id = "api"
+name = "Web API"
+endpoint_type = "http_path"
+endpoint = "/web/"
+upstream = "http://127.0.0.1:8080/v1/"
+visibility = "local"
+"#;
+
+const WEB_UPDATED: &str = r#"
+name = "Web 2"
+visibility = "shared"
+[[entries]]
+id = "api"
+name = "Web API 2"
+endpoint_type = "http_path"
+endpoint = "/web2/"
+upstream = "http://127.0.0.1:8081/"
+"#;
+
+const CONFLICT: &str = r#"
+[[entries]]
+id = "conflict"
+endpoint_type = "http_path"
+endpoint = "/web/models"
+upstream = "127.0.0.1:9090"
+"#;
+
+const CONFLICT_UPDATED: &str = r#"
+[[entries]]
+id = "conflict"
+endpoint_type = "http_path"
+endpoint = "/other/models"
+upstream = "127.0.0.1:9090"
+"#;
+
+const OTHER: &str = r#"
+name = "Other"
+[[entries]]
+id = "other"
+endpoint_type = "http_path"
+endpoint = "/other/"
+upstream = "127.0.0.1:9091"
+"#;
+
+fn sample_status() -> DaemonStatus {
+    DaemonStatus {
+        software_version: "0.1.0".to_owned(),
+        node_id: "a".repeat(64),
+        schema_version: 1,
+    }
+}
+
+fn temporary_registry(
+    capacity: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<ServiceRegistry>,
+    std::sync::mpsc::Receiver<RouteChangeNotification>,
+) {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let services_dir = temp.path().join("services");
+    fs::create_dir(&services_dir).expect("create services directory");
+    let (registry, receiver) =
+        ServiceRegistry::open(&services_dir, capacity).expect("open service registry");
+    (temp, Arc::new(registry), receiver)
+}
+
+fn roundtrip<F>(registry: Arc<ServiceRegistry>, test: F)
+where
+    F: FnOnce(&AdminEndpoint) -> usize,
+{
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
+    let server = AdminServer::bind_with_services(&endpoint, sample_status(), registry)
+        .expect("bind admin server");
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one().expect("serve one connection"));
+        let expected = test(&endpoint);
+        let served = handle.join().expect("server thread panicked");
+        assert_eq!(served, expected);
+    });
+}
+
+fn server_error(error: AdminError) -> (AdminErrorCode, String) {
+    match error {
+        AdminError::ServerError { code, message } => (code, message),
+        other => panic!("expected server error, got {other:?}"),
+    }
+}
+
+#[test]
+fn service_commands_crud_queries_and_errors_over_admin_connection() {
+    let (_temp, registry, _receiver) = temporary_registry(16);
+    roundtrip(Arc::clone(&registry), |endpoint| {
+        let mut client = AdminClient::connect(endpoint).expect("connect admin client");
+        let mut requests = 0usize;
+
+        let empty = client.service_list().expect("initial list");
+        requests += 1;
+        assert_eq!(empty.snapshot_version, 0);
+        assert!(empty.groups.is_empty());
+
+        let added = client.service_add("web", WEB).expect("add web");
+        requests += 1;
+        assert_eq!(added.snapshot_version, 1);
+        assert_eq!(added.notification, NotificationStatus::Delivered);
+
+        let listed = client.service_list().expect("list after add");
+        requests += 1;
+        assert_eq!(listed.snapshot_version, 1);
+        assert_eq!(listed.groups.len(), 1);
+        let group = &listed.groups[0];
+        assert_eq!(group.group_id, "web");
+        assert_eq!(group.name, "Web");
+        assert_eq!(group.visibility, ServiceVisibility::Shared);
+        assert!(group.enabled);
+        let entry = &group.entries[0];
+        assert_eq!(entry.entry_id, "api");
+        assert_eq!(entry.endpoint_type, ServiceEndpointType::HttpPath);
+        assert_eq!(entry.endpoint.as_deref(), Some("/web/"));
+        assert_eq!(entry.upstream, "http://127.0.0.1:8080/v1/");
+        assert_eq!(entry.visibility, ServiceVisibility::Local);
+        assert!(!entry.auth);
+
+        let shown = client.service_show("web").expect("show web");
+        requests += 1;
+        assert_eq!(shown.snapshot_version, 1);
+        assert_eq!(shown.group, listed.groups[0]);
+
+        let (code, message) = server_error(client.service_add("web", WEB).expect_err("duplicate"));
+        requests += 1;
+        assert_eq!(code, AdminErrorCode::ServiceExists);
+        assert!(message.contains("already exists"));
+
+        let (code, _) = server_error(
+            client
+                .service_add("broken", "entries = [")
+                .expect_err("invalid toml"),
+        );
+        requests += 1;
+        assert_eq!(code, AdminErrorCode::InvalidService);
+
+        let (code, _) = server_error(
+            client
+                .service_add("conflict", CONFLICT)
+                .expect_err("endpoint conflict"),
+        );
+        requests += 1;
+        assert_eq!(code, AdminErrorCode::ServiceConflict);
+        assert_eq!(
+            client
+                .service_list()
+                .expect("list after failures")
+                .groups
+                .len(),
+            1
+        );
+        requests += 1;
+
+        let updated = client
+            .service_update("web", WEB_UPDATED)
+            .expect("update web");
+        requests += 1;
+        assert_eq!(updated.snapshot_version, 2);
+        assert_eq!(updated.notification, NotificationStatus::Delivered);
+        let shown = client.service_show("web").expect("show updated");
+        requests += 1;
+        assert_eq!(shown.snapshot_version, 2);
+        assert_eq!(shown.group.name, "Web 2");
+        assert_eq!(shown.group.entries[0].endpoint.as_deref(), Some("/web2/"));
+
+        let other = client.service_add("other", OTHER).expect("add other");
+        requests += 1;
+        assert_eq!(other.snapshot_version, 3);
+        let (code, _) = server_error(
+            client
+                .service_update("web", CONFLICT_UPDATED)
+                .expect_err("conflict"),
+        );
+        requests += 1;
+        assert_eq!(code, AdminErrorCode::ServiceConflict);
+        let unchanged = client.service_show("web").expect("show after conflict");
+        requests += 1;
+        assert_eq!(unchanged.snapshot_version, 3);
+        assert_eq!(unchanged.group.name, "Web 2");
+
+        let disabled = client.service_disable("web").expect("disable web");
+        requests += 1;
+        assert_eq!(disabled.snapshot_version, 4);
+        let shown = client.service_show("web").expect("show disabled");
+        requests += 1;
+        assert!(!shown.group.enabled);
+
+        let enabled = client.service_enable("web").expect("enable web");
+        requests += 1;
+        assert_eq!(enabled.snapshot_version, 5);
+        assert!(
+            client
+                .service_show("web")
+                .expect("show enabled")
+                .group
+                .enabled
+        );
+        requests += 1;
+
+        let (code, _) = server_error(client.service_remove("missing").expect_err("missing"));
+        requests += 1;
+        assert_eq!(code, AdminErrorCode::ServiceNotFound);
+        let (code, _) = server_error(client.service_show("missing").expect_err("missing show"));
+        requests += 1;
+        assert_eq!(code, AdminErrorCode::ServiceNotFound);
+
+        let removed = client.service_remove("web").expect("remove web");
+        requests += 1;
+        assert_eq!(removed.snapshot_version, 6);
+        let (code, _) = server_error(client.service_show("web").expect_err("removed show"));
+        requests += 1;
+        assert_eq!(code, AdminErrorCode::ServiceNotFound);
+
+        // External edit applies only after explicit reload.
+        fs::write(registry.services_dir().join("external.toml"), WEB)
+            .expect("write external service file");
+        let reloaded = client.reload().expect("reload external file");
+        requests += 1;
+        assert_eq!(reloaded.snapshot_version, 7);
+        assert_eq!(
+            client
+                .service_list()
+                .expect("list after reload")
+                .groups
+                .len(),
+            2
+        );
+        requests += 1;
+
+        drop(client);
+        requests
+    });
+}
+
+#[test]
+fn protocol_minor_zero_service_request_is_rejected_and_connection_recovers() {
+    let (_temp, registry, _receiver) = temporary_registry(8);
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
+    let server = AdminServer::bind_with_services(&endpoint, sample_status(), registry)
+        .expect("bind admin server");
+
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one().expect("serve raw connection"));
+        let mut stream = IpcStream::connect(&endpoint).expect("connect raw stream");
+
+        let old_request = AdminRequest {
+            protocol: AdminProtocolVersion::new(1, 0),
+            body: AdminRequestBody::ServiceList,
+        };
+        let payload = encode_request(&old_request).expect("encode old request");
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &payload).expect("frame old request");
+        stream.write_all(&frame).expect("write old request");
+        let payload = read_frame(&mut stream)
+            .expect("read response")
+            .expect("response present");
+        let response = decode_response(&payload).expect("decode response");
+        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 0));
+        match response.body {
+            AdminResponseBody::Error { code, message } => {
+                assert_eq!(code, AdminErrorCode::UnsupportedRequest);
+                assert!(message.contains("protocol minor 1"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let status_request = AdminRequest {
+            protocol: AdminProtocolVersion::new(1, 0),
+            body: AdminRequestBody::Status,
+        };
+        let payload = encode_request(&status_request).expect("encode status");
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &payload).expect("frame status");
+        stream.write_all(&frame).expect("write status");
+        let payload = read_frame(&mut stream)
+            .expect("read status response")
+            .expect("status response present");
+        let response = decode_response(&payload).expect("decode status response");
+        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 0));
+        assert!(matches!(response.body, AdminResponseBody::Status { .. }));
+        drop(stream);
+        assert_eq!(handle.join().expect("raw server thread"), 2);
+    });
+
+    // A subsequent normal connection still works after the rejected request.
+    let (services, receiver) = {
+        let services_dir = runtime.path().join("services");
+        fs::create_dir(&services_dir).expect("create services dir");
+        ServiceRegistry::open(&services_dir, 4).expect("open services")
+    };
+    let _ = receiver;
+    let second_runtime = tempfile::tempdir().expect("second runtime temp dir");
+    let second_endpoint =
+        AdminEndpoint::from_path(second_runtime.path().join("nexcab").join("admin.sock"));
+    let server =
+        AdminServer::bind_with_services(&second_endpoint, sample_status(), Arc::new(services))
+            .expect("bind second admin server");
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one().expect("serve normal connection"));
+        let mut client = AdminClient::connect(&second_endpoint).expect("connect normal client");
+        let listed = client
+            .service_list()
+            .expect("service list after old request");
+        assert_eq!(listed.snapshot_version, 0);
+        drop(client);
+        assert_eq!(handle.join().expect("normal server thread"), 1);
+    });
+}
+
+#[test]
+fn current_protocol_version_is_negotiated_for_service_requests() {
+    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 1));
+}
