@@ -1,6 +1,6 @@
 # nexcab
 
-NexCab 工作区构建、本机管理 IPC（CAB-002）与 SSH 传输原型（CAB-003）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。第三方依赖按任务验证后锁定于 `Cargo.lock`：`nexcab-platform` 的 Windows 目标使用 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）；`nexcab-transport` 使用 `russh 0.52.1` 与 `tokio 1.54.2`（传递依赖含 `windows-sys 0.59.0`，由 `home 0.5.11` 在 Windows 目标使用）。其余包暂无第三方依赖。
+NexCab 工作区构建、本机管理 IPC（CAB-002）、SSH 传输原型（CAB-003）与节点协议基线（CAB-004）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。第三方依赖按任务验证后锁定于 `Cargo.lock`：`nexcab-platform` 的 Windows 目标使用 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）；`nexcab-transport` 使用 `russh 0.52.1` 与 `tokio 1.54.2`（传递依赖含 `windows-sys 0.59.0`，由 `home 0.5.11` 在 Windows 目标使用）；`nexcab-protocol` 使用 `rmp-serde 1.3.1` 与 `serde 1.0.230`（`serde_derive`）；`nexcab-daemon` 使用 `rusqlite 0.37.0`（`bundled` 特性，传递 `libsqlite3-sys 0.35.0`）并仅在测试使用 `tempfile 3.27.0`。`Cargo.lock` 共锁定 205 个包。
 
 ## 工作区
 
@@ -39,6 +39,28 @@ Windows 交叉编译与链接（Linux 宿主机可使用带 `x86_64-w64-mingw32-
 cargo build --workspace --locked --target x86_64-pc-windows-gnu
 cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu
 ```
+
+## 节点协议基线（CAB-004）
+
+`nexcab-protocol` 定义节点间 MessagePack 帧、消息与版本兼容基线（协议 1.0），`nexcab-daemon` 提供最小 SQLite 目录快照持久化样例。规范见[节点协议帧规范](docs/protocols/2026-12-14-NexCab节点协议帧规范.md)、[协议版本兼容表](docs/protocols/2026-12-14-协议版本兼容表.md)与[消息样本](docs/protocols/samples/README.md)。
+
+| 类型 | 说明 |
+|---|---|
+| `node_frame` | 4 字节大端长度 + MessagePack 负载，负载 1..=1 MiB（`MAX_NODE_FRAME_BYTES = 1048576`）；`NodeFrameDecoder` 支持分段与连续帧，`read_frame` / `write_frame` 用于阻塞流；超限头部在分配负载前拒绝，错误后解码器毒化 |
+| `node_message` | `hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`；`{"type": ..., "body": ...}` 命名映射编码，未知字段忽略、未知类型/缺失字段/尾随字节/非法字段值拒绝；目录不携带 `upstream` |
+| `version` | `ProtocolVersion`（`PROTOCOL_VERSION = 1.0`）Major 不同拒绝、同 Major 取较小 Minor；`negotiate_capabilities` 逐项选最高共同显式版本，无共同版本禁用，能力不授予权限 |
+| `directory_store` | 基线表 `directory_snapshots(node_id, node_name, version, snapshot)`，事务替换每个来源的完整快照，重启后加载一致；版本化迁移与生命周期由 CAB-005 完成 |
+
+样本位于 `docs/protocols/samples/`（可解码帧 8 个，其中 `hello_v2_0` 用于兼容拒绝；帧拒绝 3 个；消息拒绝 6 个），以完整帧十六进制保存，测试加载样本并校验解码、重编码一致与拒绝错误。`directory_update.frame.hex` 另作为 SQLite 重启往返样本：写入临时数据库、释放连接、重新打开并比较完整 `DirectoryUpdate`，同时覆盖替换、空快照清空来源、多来源隔离、损坏负载与元数据不匹配拒绝。
+
+测试位于 `crates/protocol/tests/node_protocol.rs`（13 项）与 `crates/daemon/tests/directory_store.rs`（6 项），另有 `nexcab-protocol` 单元测试 15 项（含既有管理帧 8 项）。运行：
+
+```sh
+cargo test -p nexcab-protocol --locked
+cargo test -p nexcab-daemon --locked
+```
+
+范围边界：本任务不实现 `hello` 会话流程与不兼容关闭动作（CAB-010）、`service.invoke` 转发语义（CAB-014）、健康过期处理（CAB-013）、撤销宽限期（CAB-015）与 SQLite 迁移/关闭流程（CAB-005）。通道打开成功不代表业务已接收：被动端队列满返回 `CHANNEL_OPEN_FAILURE`，主动端队列满时超额通道先确认后立即关闭；帧层遇到写入错误或截断按失败处理，不重试。Linux 实际执行通过；Windows 目标（`x86_64-pc-windows-gnu`）编译链接通过（含 `node_protocol` 与 `directory_store` 测试可执行文件），Windows 真机运行、GitHub CI 实际执行与最低 Rust 1.85 仍未验证。
 
 ## SSH 传输原型（CAB-003）
 
@@ -90,7 +112,7 @@ Linux 实际执行 13/13 通过；Windows 目标（`x86_64-pc-windows-gnu`）编
 - 客户端错误（`AdminError`）：`Ipc`（未启动为 `IpcError::NotRunning`；Windows 实例均忙且等待超时为 `IpcError::Busy`）、`Frame`、`ConnectionClosed`（未收到响应服务端关闭）、`Decode`（未知消息）、`UnexpectedMessage`。
 - 服务端错误（`ServeError`）：`Ipc`、`Frame`、`Decode`、`UnexpectedMessage`。干净断连在帧边界返回 `Ok(已响应请求数)`；截断帧、超限帧或未知消息只关闭当前连接并返回对应错误，监听器保持可用。
 
-当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。工作区测试共 40 个：协议帧与最小消息 8 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。工作区测试共 66 个：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 13 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 6 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
 
 ## 运行可执行目标
 

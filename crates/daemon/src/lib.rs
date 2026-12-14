@@ -4,3 +4,4 @@
 //! administration pieces for integration tests and later tasks.
 
 pub mod admin;
+pub mod directory_store;

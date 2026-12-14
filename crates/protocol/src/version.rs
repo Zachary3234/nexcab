@@ -1,0 +1,238 @@
+//! Node protocol version and capability negotiation.
+//!
+//! The node protocol uses an independent `major.minor` version that does not
+//! track the software release version. Different major versions are
+//! incompatible; within one major version, minor differences are negotiated to
+//! the lower minor supported by both sides.
+//!
+//! Optional capabilities are negotiated per session from explicit version
+//! lists. Only versions listed by both sides are eligible, the highest common
+//! version is selected, and capabilities without a common version are
+//! disabled for the session. Capability results never grant service access.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Protocol version exchanged in `hello` messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProtocolVersion {
+    /// Major version. Receivers reject a different major version.
+    pub major: u16,
+    /// Minor version. Backward-compatible additions stay within one major.
+    pub minor: u16,
+}
+
+/// Node protocol baseline version defined by CAB-004.
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+
+/// Capability name mapped to the positive versions supported for that capability.
+pub type CapabilityMap = BTreeMap<String, Vec<u32>>;
+
+/// Negotiated capability name mapped to the selected single version.
+pub type NegotiatedCapabilities = BTreeMap<String, u32>;
+
+/// Failures while validating or negotiating protocol versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionError {
+    /// Protocol major version zero is reserved and not valid on the wire.
+    InvalidMajor { version: ProtocolVersion },
+    /// The two sides do not share a protocol major version.
+    IncompatibleMajor {
+        local: ProtocolVersion,
+        peer: ProtocolVersion,
+    },
+}
+
+impl fmt::Display for VersionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMajor { version } => {
+                write!(
+                    formatter,
+                    "protocol version {version} has invalid major version zero"
+                )
+            }
+            Self::IncompatibleMajor { local, peer } => write!(
+                formatter,
+                "incompatible protocol major versions: local {local}, peer {peer}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VersionError {}
+
+impl ProtocolVersion {
+    /// Creates a protocol version.
+    pub const fn new(major: u16, minor: u16) -> Self {
+        Self { major, minor }
+    }
+
+    /// Rejects version zero majors reserved for invalid or absent values.
+    pub fn validate(self) -> Result<(), VersionError> {
+        if self.major == 0 {
+            Err(VersionError::InvalidMajor { version: self })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Negotiates one session protocol version with a peer.
+    ///
+    /// A different major version is rejected. Within the same major version the
+    /// negotiated minor is the lower of both sides so neither side is required
+    /// to implement features it did not announce.
+    pub fn negotiate(self, peer: Self) -> Result<Self, VersionError> {
+        self.validate()?;
+        peer.validate()?;
+        if self.major != peer.major {
+            return Err(VersionError::IncompatibleMajor { local: self, peer });
+        }
+        Ok(Self {
+            major: self.major,
+            minor: self.minor.min(peer.minor),
+        })
+    }
+}
+
+impl fmt::Display for ProtocolVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// Failures while validating capability maps or negotiating capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapabilityError {
+    /// Capability names must be short lowercase ASCII identifiers.
+    InvalidName { name: String },
+    /// Capability versions are positive integers; zero is invalid.
+    NonPositiveVersion { capability: String, version: u32 },
+    /// A capability listed the same version more than once.
+    DuplicateVersion { capability: String, version: u32 },
+}
+
+impl fmt::Display for CapabilityError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName { name } => write!(formatter, "invalid capability name: {name:?}"),
+            Self::NonPositiveVersion {
+                capability,
+                version,
+            } => write!(
+                formatter,
+                "capability {capability:?} lists non-positive version {version}"
+            ),
+            Self::DuplicateVersion {
+                capability,
+                version,
+            } => write!(
+                formatter,
+                "capability {capability:?} lists version {version} more than once"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CapabilityError {}
+
+/// Validates every capability name and version list.
+pub fn validate_capabilities(capabilities: &CapabilityMap) -> Result<(), CapabilityError> {
+    for (name, versions) in capabilities {
+        let valid_name = !name.is_empty()
+            && name.len() <= 64
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'-' | b'_')
+            });
+        if !valid_name {
+            return Err(CapabilityError::InvalidName { name: name.clone() });
+        }
+        let mut seen = BTreeSet::new();
+        for &version in versions {
+            if version == 0 {
+                return Err(CapabilityError::NonPositiveVersion {
+                    capability: name.clone(),
+                    version,
+                });
+            }
+            if !seen.insert(version) {
+                return Err(CapabilityError::DuplicateVersion {
+                    capability: name.clone(),
+                    version,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Negotiates optional capabilities for one session.
+///
+/// Unknown capabilities are ignored unless both sides explicitly list them.
+/// The highest common explicit version is selected for every common capability;
+/// capabilities without a common version are absent from the result. Empty
+/// input maps are valid and produce an empty result.
+pub fn negotiate_capabilities(
+    local: &CapabilityMap,
+    peer: &CapabilityMap,
+) -> Result<NegotiatedCapabilities, CapabilityError> {
+    validate_capabilities(local)?;
+    validate_capabilities(peer)?;
+    let mut negotiated = NegotiatedCapabilities::new();
+    for (name, local_versions) in local {
+        let Some(peer_versions) = peer.get(name) else {
+            continue;
+        };
+        let best = local_versions
+            .iter()
+            .filter(|version| peer_versions.contains(version))
+            .max()
+            .copied();
+        if let Some(version) = best {
+            negotiated.insert(name.clone(), version);
+        }
+    }
+    Ok(negotiated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CapabilityMap, ProtocolVersion, negotiate_capabilities};
+
+    #[test]
+    fn same_major_negotiates_lower_minor() {
+        let local = ProtocolVersion::new(1, 2);
+        let peer = ProtocolVersion::new(1, 1);
+        assert_eq!(local.negotiate(peer), Ok(ProtocolVersion::new(1, 1)));
+    }
+
+    #[test]
+    fn different_major_is_rejected() {
+        let local = ProtocolVersion::new(1, 0);
+        let peer = ProtocolVersion::new(2, 0);
+        assert!(local.negotiate(peer).is_err());
+    }
+
+    #[test]
+    fn capability_selection_uses_highest_common_version() {
+        let local: CapabilityMap = [
+            ("tcp".to_string(), vec![1, 2]),
+            ("file.transfer".to_string(), vec![1]),
+        ]
+        .into_iter()
+        .collect();
+        let peer: CapabilityMap = [
+            ("tcp".to_string(), vec![2, 3]),
+            ("file.transfer".to_string(), vec![2]),
+        ]
+        .into_iter()
+        .collect();
+        let negotiated = negotiate_capabilities(&local, &peer).expect("valid capabilities");
+        assert_eq!(negotiated.get("tcp"), Some(&2));
+        assert_eq!(negotiated.get("file.transfer"), None);
+    }
+}
