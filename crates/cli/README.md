@@ -76,8 +76,8 @@ notification: enqueued|queue_full|receiver_closed
 | 文件 | 职责 |
 |---|---|
 | [`src/main.rs`](src/main.rs) | 唯一实现文件：`parse_args`/`parse_service_args` 解析命令，`main` 映射版本/帮助/用法错误，`connect` 解析默认用户管理端点并连接，`run_command` 分派状态与全部服务命令，`run_service_file` 读取 TOML，`print_*` 输出，`report_error` 按错误类型映射退出码 |
-| [`tests/status_cli.rs`](tests/status_cli.rs) | 11 项 Unix 集成测试：真实 `AdminServer` 与 `nexcab` 子进程，覆盖状态输出、未启动、版本不兼容、请求失败、帮助/版本、用法错误等 |
-| [`tests/service_cli.rs`](tests/service_cli.rs) | 4 项 Unix 集成测试：真实 daemon 服务注册表与 `nexcab service` 子进程，覆盖 add/update/remove/enable/disable/show/list/reload 与输出、退出码、错误分类 |
+| [`tests/status_cli.rs`](tests/status_cli.rs) | 11 项 Unix 集成测试（均启动 `nexcab` 子进程）：1 项真实 `AdminServer` 状态往返；6 项用 `UnixListener` 模拟协议响应/断连；3 项无服务或端点不可用（无监听、残留 socket、缺 `XDG_RUNTIME_DIR`）；1 项纯参数/帮助/版本输出 |
+| [`tests/service_cli.rs`](tests/service_cli.rs) | 4 项 Unix 集成测试（均启动 `nexcab` 子进程）：3 项真实 `AdminServer` + `ServiceRegistry`（服务 CRUD/reload、`response_too_large`/`reload_required`、超长错误回退）；1 项纯参数/用法错误且不连接服务端 |
 | [`Cargo.toml`](Cargo.toml) | 二进制目标 `nexcab`；依赖 `nexcab-client`、`nexcab-platform`、`nexcab-protocol`；开发依赖 `nexcab-daemon`、`tempfile 3.27` |
 
 实现细节：
@@ -101,7 +101,7 @@ notification: enqueued|queue_full|receiver_closed
 - `service add|update|remove|enable|disable|show|list` 与 `reload` 全部管理命令。
 - 文件读取、组 ID 从 `.toml` 文件名推导、TOML 内容经管理帧发送。
 - 成功/用法/未启动/版本不兼容/请求失败五类退出码映射与 stderr 诊断。
-- Unix 上通过真实 `AdminServer`/`nexcab` 子进程集成测试验证。
+- Unix 上通过 15 项 `nexcab` 子进程集成测试验证（4 项经真实 `AdminServer`，6 项用模拟响应测试协议错误分类，3 项覆盖无服务/端点不可用，2 项纯参数测试不连接服务端）。
 
 ## 部分实现 / 原型 / 未实现项
 
@@ -116,7 +116,11 @@ notification: enqueued|queue_full|receiver_closed
 cargo test -p nexcab-cli --locked
 ```
 
-- 集成测试 15 项（`status_cli` 11 + `service_cli` 4），全部为 Unix 条件测试，启动真实 `nexcab` 子进程与真实 `AdminServer`/`ServiceRegistry`。
+- 集成测试 15 项（`status_cli` 11 + `service_cli` 4），全部为 Unix 条件测试，均启动真实 `nexcab` 子进程；按服务端条件区分：
+  - **真实 `AdminServer` 4 项**：`status_cli` 1 项（绑定 `AdminServer::bind` 并连续服务两次完整状态往返）、`service_cli` 3 项（`AdminServer::bind_with_services` + `ServiceRegistry`，覆盖 add/update/remove/enable/disable/show/list/reload 与输出、`response_too_large`/`reload_required`、超长错误回退与无副作用）；
+  - **模拟协议响应 6 项**（均在 `status_cli`）：使用 `UnixListener` 伪造服务端响应，覆盖 `incompatible_version` 错误响应、响应信封 major 不符、服务端 `internal` 错误、连接关闭无响应、畸形响应帧、意外响应类型（`Pong`）；这些用例不经过真实 `AdminServer`；
+  - **无服务/端点不可用 3 项**（均在 `status_cli`）：无守护进程监听、残留旧 socket 文件、缺少 `XDG_RUNTIME_DIR` 导致端点解析失败（退出码 3 或 5）；
+  - **纯参数/用法测试 2 项**：`status_cli` 1 项（`--version`/`--help`、缺参、未知命令、多余参数）与 `service_cli` 1 项（12 组缺少参数、未知子命令、非 `.toml` 扩展名）在连接前以退出码 2 结束，不访问守护进程。
 - 真实进程端到端覆盖也出现在 `nexcab-daemon` 的 `gateway_daemon_e2e`（9 项，Unix），其中调用真实 `nexcab` 完成 add/update/remove/list/show/status 及 H1/H2 场景。
 - Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
 - Windows 目标：仅编译链接通过；Unix 测试在 Windows 为空测试，Windows 真机运行未验证。

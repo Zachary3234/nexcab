@@ -36,17 +36,22 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
     )
     .await?;
 
-    // Active side: node key plus the pinned peer host key.
+    // Active side: node key plus the pinned peer host key. Dial the actual
+    // bound address (supports port 0); drive dial and accept concurrently so
+    // the server can accept the TCP connection within the handshake deadline.
     let config = ClientConfig::new(
         client_key.private_key().clone(),
         server_key.public_key().clone(),
     );
-    let mut client_session = dial(addr, config).await?;
-    let mut server_session = listener.accept().await?;
+    let listen_addr = listener.local_addr()?;
+    let (client_result, server_result) = tokio::join!(dial(listen_addr, config), listener.accept());
+    let client_session = client_result?;
+    let mut server_session = server_result?;
 
     // Either side can open a business stream on demand.
     let client_stream = client_session.open_stream().await?;
     let server_stream = server_session.accept_stream().await;
+    assert!(server_stream.is_some(), "peer opened a stream");
     let _ = (client_stream, server_stream);
     Ok(())
 }
@@ -57,10 +62,10 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | 接口 | 说明 |
 |---|---|
 | `NodeKeypair` | `generate()` 生成随机 Ed25519 密钥；`from_private_key`、`public_key`、`private_key`、`fingerprint()`（OpenSSH `SHA256:` 指纹）、`from_openssh(pem)`（只接受 Ed25519）、`write_openssh(writer)`、`is_ed25519()`、`node_id()`（公钥 SHA-256 指纹的 64 位小写 hex）；`Debug` 不输出私钥材料 |
-| `ServerConfig` | `new(host_key, authorized_client_keys)`、`with_handshake_timeout(Duration)`；默认握手超时 10 秒（`DEFAULT_HANDSHAKE_TIMEOUT`） |
-| `TransportListener` | `bind(addr, config)`、`local_addr()`、`accepted_connections()`、`accept()`（等待认证完成返回 `TransportSession`） |
+| `ServerConfig` | `new(host_key, authorized_client_keys)`、`with_handshake_timeout(Duration)`；默认握手超时 10 秒（`DEFAULT_HANDSHAKE_TIMEOUT`），只对已接入 TCP 连接后的 SSH 握手与认证计时 |
+| `TransportListener` | `bind(addr, config)`、`local_addr()`、`accepted_connections()`、`accept()`（先等待 TCP 连接接入，再等待 SSH 握手与认证完成返回 `TransportSession`；接入前的等待不受默认 10 秒握手超时限制） |
 | `ClientConfig` | `new(client_key, expected_server_key)`、`with_handshake_timeout(Duration)` |
-| `dial(addr, config)` | 建立 TCP 连接、执行 SSH 握手、校验固定 host key、以节点密钥认证并返回 `TransportSession` |
+| `dial(addr, config)` | 建立 TCP 连接、执行 SSH 握手、校验固定 host key、以节点密钥认证并返回 `TransportSession`；从发起 TCP 连接起共享同一绝对截止时间（默认 10 秒） |
 | `TransportSession` | `open_stream()`、`accept_stream()`、`is_closed()`、`close()`；Drop 时关闭底层 TCP 连接 |
 | `TransportStream` | `AsyncRead + AsyncWrite`；关闭/释放只影响对应通道 |
 | `TransportError` | `Io`、`Ssh`、`Key`、`UnsupportedKeyAlgorithm`、`AuthenticationRejected`、`HandshakeFailed`、`HandshakeTimeout`、`SessionClosed` |
@@ -69,9 +74,10 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 认证与连接语义：
 
 - 认证只接受 `publickey` 方法；服务端只接受配置列表中精确匹配的公钥；客户端通过 `check_server_key` 校验固定的对端 host key；
-- 握手、认证共享同一绝对截止时间；TCP 连接、SSH 握手或认证任一阶段超时均返回 `HandshakeTimeout`，并关闭底层连接；
+- `dial` 从发起 TCP 连接起计时，TCP 连接、SSH 握手、host key 校验与认证共享同一绝对截止时间（默认 10 秒，可配置）；任一阶段超时返回 `HandshakeTimeout` 并关闭底层连接；
+- `TransportListener::accept` 先等待来客 TCP 连接接入，该等待**本身没有默认 10 秒超时**（无连接时可一直等待）；TCP 接入之后才创建握手截止时间，对 SSH 握手与认证应用默认 10 秒（可通过 `ServerConfig::with_handshake_timeout` 配置）预算，接入后超时返回 `HandshakeTimeout` 并关闭底层连接；
 - 每端待接收流队列容量为 64。队列满时被动端拒绝超额通道（对端收到 `CHANNEL_OPEN_FAILURE`），主动端立即关闭超额通道（对端读到 EOF），两种情况都不阻塞 SSH 事件循环，既有流可继续读写；队列排空后新通道恢复可用；
-- 连接持有同步关闭句柄：握手超时、调用方取消 `dial`/`accept` future、释放 `TransportSession` 都会关闭底层 TCP 连接，使对端在有界时间内观察到 EOF，不依赖 russh 后台任务自行退出。
+- 连接持有同步关闭句柄：拨号超时、接入后握手超时、调用方取消 `dial`/`accept` future、释放 `TransportSession` 都会关闭底层 TCP 连接，使对端在有界时间内观察到 EOF，不依赖 russh 后台任务自行退出。
 
 ## 内部实现与源码地图
 
@@ -98,7 +104,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 仅授权公钥列表可认证；用户名为固定的 `nexcab`。
 - 会话内任一端按需开通 `session` 通道作为业务流；`TransportStream` 读写与关闭隔离。
 - 单会话多维并发流、超过初始窗口的大负载传输。
-- 握手/认证共享截止时间的超时处理，超时/取消/释放时有界关闭底层连接并用同步关闭句柄使对端观察到 EOF。
+- 主动拨号自 TCP 连接起、被动端自 TCP 接入后起的握手/认证共享截止时间超时处理；超时/取消/释放时有界关闭底层连接并用同步关闭句柄使对端观察到 EOF。
 - 有界待接收流队列（64）与满队列行为：被动端拒绝超额通道，主动端立即关闭超额通道，不阻塞事件循环，排空后恢复。
 - `NodeKeypair` 生成、OpenSSH PEM 导出/导入、只接受 Ed25519、`node_id`/指纹派生、`Debug` 不泄露私钥。
 
@@ -118,7 +124,7 @@ cargo test -p nexcab-transport --locked
 ```
 
 - 单元测试 4 项（`keys.rs`：Ed25519 往返与 node_id 稳定、非 Ed25519 拒绝、Debug 不泄露私钥、损坏/加密 PEM 拒绝）。
-- 集成测试 13 项（`tests/ssh_transport.rs`），其中 `repeated_failed_dials_release_connections` 为 `target_os = "linux"` 条件测试（检查描述符不增长）；测试绑定回环端口并覆盖完整握手、认证、流并发、超时、取消、连接释放、满队列隔离与恢复。
+- 集成测试 13 项（`tests/ssh_transport.rs`），其中 `repeated_failed_dials_release_connections` 为 `target_os = "linux"` 条件测试（检查描述符不增长）；测试绑定回环端口（含端口 0，使用 `listener.local_addr()` 的实际地址并以 `tokio::join!` 并发驱动 `dial`/`accept`）并覆盖完整握手、认证、流并发、超时、取消、连接释放、满队列隔离与恢复。
 - Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
 - Windows 目标（`x86_64-pc-windows-gnu`）：仅编译链接通过；Windows 真机运行与网络行为未验证。
 - GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
@@ -129,7 +135,7 @@ cargo test -p nexcab-transport --locked
 - 仅支持 Ed25519 节点密钥；其他算法导入返回 `UnsupportedKeyAlgorithm`。
 - 被动端对超额通道拒绝（`CHANNEL_OPEN_FAILURE`），主动端对超额通道先确认后立即关闭（依赖 russh 在回调前确认通道的行为）；上限为常量 `INCOMING_STREAM_QUEUE = 64`，不可运行时配置。
 - 待接收队列满时不会阻塞等待；依赖流队列排空后恢复，不保证无限并发开流。
-- `dial`/`accept`/握手超时默认 10 秒，可配置；会话建立后单流读写没有内建超时或空闲超时。
+- `dial` 从发起 TCP 连接起对连接/握手/认证共享默认 10 秒截止时间（`ClientConfig::with_handshake_timeout` 可配）；`accept()` 等待来客 TCP 接入本身没有默认 10 秒超时，TCP 接入后才以 `ServerConfig::with_handshake_timeout` 的默认 10 秒预算执行 SSH 握手与认证；会话建立后单流读写没有内建超时或空闲超时。
 - 私钥 PEM 由 `write_openssh` 直接写出，不提供口令加密格式；身份文件权限保护由 `nexcab-daemon` 负责。
 - 当前没有连接重连、自动地址重解析或会话恢复；会话关闭后需调用方重新 `dial`。
 - SSH 配置使用 russh 默认值（含默认加密/算法选择），未针对 FIPS/特定平台合规性验证。
