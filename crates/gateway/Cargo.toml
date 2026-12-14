@@ -1,0 +1,6 @@
+[package]
+name = "nexcab-gateway"
+description = "Gateway: HTTP mapping, streaming proxy, and TCP listen-and-forward"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true

@@ -1,0 +1,6 @@
+[package]
+name = "nexcab-client"
+description = "Management client: invokes the daemon via the local admin interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true

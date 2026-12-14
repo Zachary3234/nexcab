@@ -1,0 +1,6 @@
+[package]
+name = "nexcab-transport"
+description = "Transport layer: SSH sessions, control channel, and on-demand bidirectional data streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true

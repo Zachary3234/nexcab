@@ -1,0 +1,6 @@
+[package]
+name = "nexcab-core"
+description = "Core domain model: nodes, relations, services, visibility and matching rules, independent of I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true

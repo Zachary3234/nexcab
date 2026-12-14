@@ -1,0 +1,10 @@
+[package]
+name = "nexcab-cli"
+description = "nexcab command-line tool: command parsing and presentation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nexcab"
+path = "src/main.rs"

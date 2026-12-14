@@ -1,0 +1,10 @@
+[package]
+name = "nexcab-daemon"
+description = "nexcabd daemon: module assembly and local administration, the only resident process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nexcabd"
+path = "src/main.rs"

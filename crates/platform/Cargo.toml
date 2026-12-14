@@ -1,0 +1,6 @@
+[package]
+name = "nexcab-platform"
+description = "Platform adaptation: platform IPC and paths"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true

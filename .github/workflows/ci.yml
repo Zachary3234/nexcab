@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Locked check
+        run: cargo check --workspace --locked
+
+      - name: Locked test
+        run: cargo test --workspace --locked
+
+      - name: Locked build
+        run: cargo build --workspace --locked
+
+      - name: Assert nexcab version
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(cargo run --locked --quiet --bin nexcab)"
+          expected="nexcab 0.1.0"
+          if [ "$output" != "$expected" ]; then
+            echo "nexcab version mismatch: got '$output', expected '$expected'" >&2
+            exit 1
+          fi
+
+      - name: Assert nexcabd version
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(cargo run --locked --quiet --bin nexcabd)"
+          expected="nexcabd 0.1.0"
+          if [ "$output" != "$expected" ]; then
+            echo "nexcabd version mismatch: got '$output', expected '$expected'" >&2
+            exit 1
+          fi
