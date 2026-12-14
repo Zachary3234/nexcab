@@ -17,11 +17,11 @@ use nexcab_platform::IpcStream;
 use nexcab_platform::{AdminEndpoint, IpcError, IpcListener};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminEncodeError, AdminErrorCode, AdminRequestBody, AdminResponse,
-    AdminResponseBody, DaemonStatus, NotificationStatus, ServiceEndpointType, ServiceEntryView,
-    ServiceGroupView, ServiceHealthCheck, ServiceVisibility, decode_request, encode_response,
+    AdminResponseBody, DaemonStatus, NotificationStatus, decode_request, encode_response,
 };
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
+use crate::services::view::{group_view, groups_views};
 use crate::services::{CommitOutcome, NotificationOutcome, ServiceError, ServiceRegistry};
 
 /// Failures while accepting or serving one local administration connection.
@@ -248,7 +248,7 @@ fn respond_to(
                     protocol: negotiated,
                     body: AdminResponseBody::ServiceList {
                         snapshot_version: snapshot.version(),
-                        groups: snapshot.groups().iter().map(group_view).collect(),
+                        groups: groups_views(&snapshot),
                     },
                 }
             }
@@ -321,65 +321,18 @@ fn service_error_response(
         ServiceError::NotFound { .. } => AdminErrorCode::ServiceNotFound,
         ServiceError::Conflict { .. } => AdminErrorCode::ServiceConflict,
         ServiceError::CommitFailed { .. } => AdminErrorCode::CommitFailed,
+        ServiceError::ReloadRequired { .. } => AdminErrorCode::ReloadRequired,
+        ServiceError::ResponseTooLarge { .. } => AdminErrorCode::ResponseTooLarge,
+        ServiceError::EncodeFailed { .. } => AdminErrorCode::Internal,
     };
     AdminResponse::error(protocol, code, error.to_string())
 }
 
 fn notification_status(outcome: NotificationOutcome) -> NotificationStatus {
     match outcome {
-        NotificationOutcome::Delivered => NotificationStatus::Delivered,
+        NotificationOutcome::Enqueued => NotificationStatus::Enqueued,
         NotificationOutcome::QueueFull => NotificationStatus::QueueFull,
         NotificationOutcome::ReceiverClosed => NotificationStatus::ReceiverClosed,
-    }
-}
-
-fn visibility_to_protocol(visibility: nexcab_core::Visibility) -> ServiceVisibility {
-    match visibility {
-        nexcab_core::Visibility::Local => ServiceVisibility::Local,
-        nexcab_core::Visibility::Shared => ServiceVisibility::Shared,
-    }
-}
-
-fn endpoint_type_to_protocol(endpoint_type: nexcab_core::EndpointType) -> ServiceEndpointType {
-    match endpoint_type {
-        nexcab_core::EndpointType::HttpPath => ServiceEndpointType::HttpPath,
-        nexcab_core::EndpointType::TcpPort => ServiceEndpointType::TcpPort,
-    }
-}
-
-fn health_check_to_protocol(health_check: &nexcab_core::HealthCheck) -> ServiceHealthCheck {
-    match health_check {
-        nexcab_core::HealthCheck::Http { path } => ServiceHealthCheck::Http { path: path.clone() },
-        nexcab_core::HealthCheck::Tcp { port, payload } => ServiceHealthCheck::Tcp {
-            port: *port,
-            payload: payload.clone(),
-        },
-    }
-}
-
-fn group_view(group: &nexcab_core::ServiceGroup) -> ServiceGroupView {
-    ServiceGroupView {
-        group_id: group.group_id.clone(),
-        name: group.name.clone(),
-        visibility: visibility_to_protocol(group.visibility),
-        enabled: group.enabled,
-        health_check: group.health_check.as_ref().map(health_check_to_protocol),
-        entries: group
-            .entries
-            .iter()
-            .map(|entry| ServiceEntryView {
-                entry_id: entry.entry_id.clone(),
-                name: entry.name.clone(),
-                endpoint_type: endpoint_type_to_protocol(entry.endpoint_type),
-                endpoint: entry.endpoint.clone(),
-                upstream: entry.upstream.display().to_owned(),
-                visibility: visibility_to_protocol(entry.effective_visibility(group)),
-                auth: entry.auth,
-                health_check: entry
-                    .effective_health_check(group)
-                    .map(health_check_to_protocol),
-            })
-            .collect(),
     }
 }
 
@@ -553,6 +506,27 @@ mod tests {
                     message: "disk full".to_owned(),
                 },
                 AdminErrorCode::CommitFailed,
+            ),
+            (
+                ServiceError::ReloadRequired {
+                    group_id: "web".to_owned(),
+                },
+                AdminErrorCode::ReloadRequired,
+            ),
+            (
+                ServiceError::ResponseTooLarge {
+                    response: "service_list",
+                    group_id: None,
+                    bytes: 70_000,
+                    limit: 65_536,
+                },
+                AdminErrorCode::ResponseTooLarge,
+            ),
+            (
+                ServiceError::EncodeFailed {
+                    message: "encode".to_owned(),
+                },
+                AdminErrorCode::Internal,
             ),
         ];
         for (error, expected) in cases {

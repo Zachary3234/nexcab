@@ -12,8 +12,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// Maximum length in bytes for service group ids and entry ids.
+/// Maximum length in bytes for service entry ids.
 pub const MAX_ID_BYTES: usize = 256;
+/// Maximum length in bytes for a service group id.
+///
+/// The authoritative file name is `<group_id>.toml`; keeping the group id at
+/// most 250 ASCII bytes leaves the full file name (`250 + 5 = 255`) within the
+/// common Linux NAME_MAX and Windows NTFS component limits.
+pub const MAX_GROUP_ID_BYTES: usize = 250;
 /// Maximum length in bytes for display names.
 pub const MAX_NAME_BYTES: usize = 256;
 /// Maximum length in bytes for HTTP endpoint and upstream paths.
@@ -371,24 +377,44 @@ fn validate_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows reserved device names rejected case-insensitively as the first
+/// dot-separated segment of a service group id.
+const WINDOWS_RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// Validates a service group id derived from a service file name.
+///
+/// The rules are platform-neutral so the same home directory behaves the same
+/// on Linux and Windows: ASCII letters/digits plus `-_.`, starting with an
+/// alphanumeric byte, at most 250 bytes (`<group_id>.toml` at most 255),
+/// no trailing `.`, and not a Windows reserved device name as its first
+/// dot-separated segment (for example `CON`, `nul.v1`, or `COM1.backup`).
 pub fn validate_group_id(group_id: &str) -> Result<(), ValidationError> {
-    let valid = !group_id.is_empty()
-        && group_id.len() <= MAX_ID_BYTES
-        && group_id
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && group_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if valid {
-        Ok(())
-    } else {
-        Err(ValidationError::InvalidGroupId {
+    let bytes = group_id.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= MAX_GROUP_ID_BYTES
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && bytes.last() != Some(&b'.');
+    if !valid {
+        return Err(ValidationError::InvalidGroupId {
             group_id: group_id.to_owned(),
-        })
+        });
     }
+    let first_segment = group_id.split('.').next().unwrap_or(group_id);
+    if WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(first_segment))
+    {
+        return Err(ValidationError::InvalidGroupId {
+            group_id: group_id.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_name(field: &'static str, value: &str) -> Result<(), ValidationError> {
@@ -592,6 +618,8 @@ pub enum ValidationError {
     DuplicateEntryId { entry_id: String },
     /// Group id repeats in a snapshot.
     DuplicateGroupId { group_id: String },
+    /// Two group ids collide case-insensitively on case-insensitive filesystems.
+    CaseInsensitiveGroupCollision { first: String, second: String },
     /// Two HTTP endpoints have overlapping match sets.
     EndpointConflict {
         first_entry_id: String,
@@ -608,7 +636,7 @@ impl fmt::Display for ValidationError {
         match self {
             Self::InvalidGroupId { group_id } => write!(
                 formatter,
-                "group id {group_id:?} must be 1..={MAX_ID_BYTES} ASCII letters, digits, '-', '_' or '.' and start alphanumeric"
+                "group id {group_id:?} must be 1..={MAX_GROUP_ID_BYTES} ASCII letters, digits, '-', '_' or '.', start alphanumeric, not end with '.', and not use a Windows reserved device name"
             ),
             Self::InvalidEntryId { entry_id } => {
                 write!(formatter, "entry id {entry_id:?} is invalid")
@@ -670,6 +698,10 @@ impl fmt::Display for ValidationError {
             Self::DuplicateGroupId { group_id } => {
                 write!(formatter, "duplicate service group id {group_id:?}")
             }
+            Self::CaseInsensitiveGroupCollision { first, second } => write!(
+                formatter,
+                "service group ids {first:?} and {second:?} collide case-insensitively"
+            ),
             Self::EndpointConflict {
                 first_entry_id,
                 second_entry_id,
@@ -720,6 +752,8 @@ impl RouteSnapshot {
     pub fn build(version: u64, mut groups: Vec<ServiceGroup>) -> Result<Self, ValidationError> {
         groups.sort_by(|left, right| left.group_id.cmp(&right.group_id));
         let mut seen_groups = BTreeSet::new();
+        let mut seen_group_names: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         let mut seen_entries = BTreeSet::new();
         let mut http_endpoints: Vec<(String, String)> = Vec::new();
         for group in &mut groups {
@@ -728,6 +762,17 @@ impl RouteSnapshot {
                 return Err(ValidationError::DuplicateGroupId {
                     group_id: group.group_id.clone(),
                 });
+            }
+            let normalized = group.group_id.to_ascii_lowercase();
+            if let Some(existing) = seen_group_names.get(&normalized) {
+                if existing != &group.group_id {
+                    return Err(ValidationError::CaseInsensitiveGroupCollision {
+                        first: existing.clone(),
+                        second: group.group_id.clone(),
+                    });
+                }
+            } else {
+                seen_group_names.insert(normalized, group.group_id.clone());
             }
             group
                 .entries
@@ -840,6 +885,20 @@ mod tests {
         http_endpoints_overlap, validate_group_id,
     };
 
+    fn group_with_id(group_id: &str) -> ServiceGroup {
+        ServiceGroup {
+            group_id: group_id.to_owned(),
+            name: "Group".to_owned(),
+            visibility: Visibility::Local,
+            enabled: true,
+            health_check: None,
+            entries: vec![http_entry(
+                &format!("entry-{group_id}"),
+                &format!("/api-{group_id}/"),
+            )],
+        }
+    }
+
     fn upstream(raw: &str, endpoint_type: EndpointType, entry_id: &str) -> Upstream {
         Upstream::parse(raw, endpoint_type, entry_id).expect("valid upstream")
     }
@@ -889,15 +948,55 @@ mod tests {
 
     #[test]
     fn group_ids_accept_safe_file_stems_only() {
-        for valid in ["ollama", "gpu-01", "my_service", "a.b", "A1"] {
+        for valid in [
+            "ollama",
+            "gpu-01",
+            "my_service",
+            "a.b",
+            "A1",
+            "console",
+            "conx",
+        ] {
             assert!(validate_group_id(valid).is_ok(), "expected {valid} valid");
         }
-        for invalid in ["", ".hidden", "-dash", "_under", "a/b", "a b", "a:b", "组"] {
+        assert!(validate_group_id(&"a".repeat(240)).is_ok());
+        assert!(validate_group_id(&"a".repeat(250)).is_ok());
+        assert!(validate_group_id(&"a".repeat(251)).is_err());
+        for invalid in [
+            "",
+            ".hidden",
+            "-dash",
+            "_under",
+            "a/b",
+            "a b",
+            "a:b",
+            "组",
+            "a.",
+            "CON",
+            "con",
+            "nul.v1",
+            "COM1",
+            "com9.backup",
+            "LPT1",
+            "prn.toml",
+        ] {
             assert!(
                 validate_group_id(invalid).is_err(),
                 "expected {invalid} invalid"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_rejects_case_insensitive_group_id_collisions() {
+        let collision = vec![group_with_id("Alpha"), group_with_id("alpha")];
+        let error = RouteSnapshot::build(1, collision).expect_err("case collision");
+        assert!(matches!(
+            error,
+            super::ValidationError::CaseInsensitiveGroupCollision { .. }
+        ));
+        let distinct = vec![group_with_id("Alpha"), group_with_id("beta")];
+        assert!(RouteSnapshot::build(1, distinct).is_ok());
     }
 
     #[test]

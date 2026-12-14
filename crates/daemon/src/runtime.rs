@@ -10,8 +10,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nexcab_platform::paths::{HomeError, HomeLayout};
 use nexcab_protocol::admin::DaemonStatus;
@@ -21,7 +20,7 @@ use crate::directory_store::{DirectoryStore, StoreError};
 use crate::identity::{Identity, IdentityError};
 use crate::logging::{LogError, Logger};
 use crate::services::{
-    ROUTE_NOTIFICATION_QUEUE_CAPACITY, RouteChangeNotification, ServiceError, ServiceRegistry,
+    ROUTE_NOTIFICATION_QUEUE_CAPACITY, RouteChangeConsumer, ServiceError, ServiceRegistry,
 };
 
 /// Initial content of a new static configuration file.
@@ -132,7 +131,7 @@ pub struct DaemonRuntime {
     logger: Option<Logger>,
     schema_version: u32,
     services: Arc<ServiceRegistry>,
-    route_notifications: Mutex<Receiver<RouteChangeNotification>>,
+    route_changes: RouteChangeConsumer,
 }
 
 impl DaemonRuntime {
@@ -168,7 +167,7 @@ impl DaemonRuntime {
         let schema_version = store.schema_version();
         logger.info(&format!("storage ready: schema_version={schema_version}"))?;
 
-        let (services, route_notifications) =
+        let (services, route_changes) =
             ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
         let snapshot = services.current_snapshot();
         logger.info(&format!(
@@ -185,7 +184,7 @@ impl DaemonRuntime {
             logger: Some(logger),
             schema_version,
             services: Arc::new(services),
-            route_notifications: Mutex::new(route_notifications),
+            route_changes,
         })
     }
 
@@ -265,12 +264,14 @@ impl DaemonRuntime {
         Arc::clone(&self.services)
     }
 
-    /// Pops one pending route-change notification, if any.
-    pub fn try_recv_route_notification(&self) -> Option<RouteChangeNotification> {
-        match self.route_notifications.lock() {
-            Ok(receiver) => receiver.try_recv().ok(),
-            Err(_) => None,
-        }
+    /// Returns the consumer end of the bounded route-change hint queue.
+    ///
+    /// The runtime deliberately does not drain this queue automatically; a
+    /// module using it must follow the consumer contract on
+    /// [`RouteChangeConsumer`] (first read and overflow recovery via
+    /// `sync_latest`).
+    pub fn route_change_consumer(&self) -> &RouteChangeConsumer {
+        &self.route_changes
     }
 
     /// Flushes and closes the log and closes the SQLite connection.

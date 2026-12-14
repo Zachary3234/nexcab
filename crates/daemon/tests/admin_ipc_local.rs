@@ -119,7 +119,7 @@ upstream = "http://127.0.0.1:8080/"
         let mut client = AdminClient::connect(&endpoint).expect("connect admin client");
         let added = client.service_add("web", content).expect("add service");
         assert_eq!(added.snapshot_version, 1);
-        assert_eq!(added.notification, NotificationStatus::Delivered);
+        assert_eq!(added.notification, NotificationStatus::Enqueued);
         let listed = client.service_list().expect("list services");
         assert_eq!(listed.snapshot_version, 1);
         assert_eq!(listed.groups.len(), 1);

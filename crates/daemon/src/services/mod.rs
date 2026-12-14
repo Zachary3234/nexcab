@@ -10,13 +10,15 @@
 
 pub mod config;
 pub mod registry;
+pub(crate) mod view;
 
 use std::fmt;
 
 pub use config::{parse_service_group, render_enabled_update};
 pub use registry::{
     CommitOutcome, DEFAULT_NOTIFICATION_QUEUE_CAPACITY, NotificationOutcome,
-    ROUTE_NOTIFICATION_QUEUE_CAPACITY, RouteChangeKind, RouteChangeNotification, ServiceRegistry,
+    ROUTE_NOTIFICATION_QUEUE_CAPACITY, RouteChangeConsumer, RouteChangeKind,
+    RouteChangeNotification, ServiceRegistry,
 };
 
 use nexcab_core::ValidationError;
@@ -43,6 +45,17 @@ pub enum ServiceError {
     Conflict { message: String },
     /// Durable file commit failed before any snapshot publication.
     CommitFailed { group_id: String, message: String },
+    /// The authoritative file changed or disappeared since it was loaded.
+    ReloadRequired { group_id: String },
+    /// A required query response cannot fit in one bounded admin frame.
+    ResponseTooLarge {
+        response: &'static str,
+        group_id: Option<String>,
+        bytes: usize,
+        limit: usize,
+    },
+    /// A management response could not be encoded.
+    EncodeFailed { message: String },
 }
 
 impl fmt::Display for ServiceError {
@@ -74,6 +87,28 @@ impl fmt::Display for ServiceError {
                 formatter,
                 "service group {group_id:?} commit failed: {message}"
             ),
+            Self::ReloadRequired { group_id } => write!(
+                formatter,
+                "service group {group_id:?} has unloaded on-disk changes; run reload first"
+            ),
+            Self::ResponseTooLarge {
+                response,
+                group_id,
+                bytes,
+                limit,
+            } => match group_id {
+                Some(group_id) => write!(
+                    formatter,
+                    "{response} response for group {group_id:?} requires {bytes} bytes, exceeding the {limit}-byte admin frame limit"
+                ),
+                None => write!(
+                    formatter,
+                    "{response} response requires {bytes} bytes, exceeding the {limit}-byte admin frame limit"
+                ),
+            },
+            Self::EncodeFailed { message } => {
+                write!(formatter, "service response encoding failed: {message}")
+            }
         }
     }
 }

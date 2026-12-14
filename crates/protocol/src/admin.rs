@@ -298,11 +298,13 @@ pub struct ServiceGroupView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationStatus {
-    /// Notification enqueued to all module subscribers.
-    Delivered,
-    /// Bounded queue was full; the committed snapshot remains published.
+    /// Notification was placed in the bounded queue; this is a hint, not proof
+    /// that any module has consumed it.
+    Enqueued,
+    /// Bounded queue was full; the hint was dropped and the committed snapshot
+    /// remains published for consumers to read.
     QueueFull,
-    /// Module receiver was closed; the committed snapshot remains published.
+    /// Consumer receiver was closed; the committed snapshot remains published.
     ReceiverClosed,
 }
 
@@ -310,7 +312,7 @@ impl NotificationStatus {
     /// Returns the canonical lowercase name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Delivered => "delivered",
+            Self::Enqueued => "enqueued",
             Self::QueueFull => "queue_full",
             Self::ReceiverClosed => "receiver_closed",
         }
@@ -370,6 +372,10 @@ pub enum AdminErrorCode {
     ServiceConflict,
     /// Durable service file persistence failed; the previous snapshot remains.
     CommitFailed,
+    /// The target service file changed on disk since it was loaded; reload first.
+    ReloadRequired,
+    /// A committed service could not be represented by a bounded query response.
+    ResponseTooLarge,
 }
 
 impl fmt::Display for AdminErrorCode {
@@ -383,6 +389,8 @@ impl fmt::Display for AdminErrorCode {
             Self::ServiceNotFound => "service_not_found",
             Self::ServiceConflict => "service_conflict",
             Self::CommitFailed => "commit_failed",
+            Self::ReloadRequired => "reload_required",
+            Self::ResponseTooLarge => "response_too_large",
         };
         formatter.write_str(text)
     }
@@ -683,7 +691,7 @@ mod tests {
                 protocol: ADMIN_PROTOCOL_VERSION,
                 body: AdminResponseBody::ServiceChanged {
                     snapshot_version: 2,
-                    notification: NotificationStatus::Delivered,
+                    notification: NotificationStatus::Enqueued,
                 },
             },
             AdminResponse {

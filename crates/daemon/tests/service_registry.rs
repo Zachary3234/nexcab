@@ -4,10 +4,28 @@ use std::fs;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
+use nexcab_core::{
+    EndpointType as CoreEndpointType, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream,
+    Visibility as CoreVisibility,
+};
+#[cfg(unix)]
+use nexcab_daemon::admin::AdminServer;
 use nexcab_daemon::runtime::DaemonRuntime;
 use nexcab_daemon::services::{
-    NotificationOutcome, RouteChangeKind, ServiceError, ServiceRegistry,
+    NotificationOutcome, RouteChangeConsumer, RouteChangeKind, ServiceError, ServiceRegistry,
+    parse_service_group,
 };
+#[cfg(unix)]
+use nexcab_platform::{AdminEndpoint, IpcStream};
+use nexcab_protocol::admin::{
+    ADMIN_PROTOCOL_VERSION, AdminResponse, AdminResponseBody, ServiceEndpointType,
+    ServiceEntryView, ServiceGroupView, ServiceHealthCheck, ServiceVisibility, encode_response,
+};
+#[cfg(unix)]
+use nexcab_protocol::admin::{AdminRequest, AdminRequestBody, decode_response, encode_request};
+use nexcab_protocol::frame::MAX_ADMIN_FRAME_BYTES;
+#[cfg(unix)]
+use nexcab_protocol::frame::{read_frame, write_frame};
 use nexcab_protocol::node_message::DirectoryUpdate;
 use rusqlite::Connection;
 
@@ -64,17 +82,29 @@ upstream = "127.0.0.1:22"
 fn open_registry(
     label: &str,
     capacity: usize,
-) -> (
-    tempfile::TempDir,
-    ServiceRegistry,
-    std::sync::mpsc::Receiver<nexcab_daemon::services::RouteChangeNotification>,
-) {
+) -> (tempfile::TempDir, ServiceRegistry, RouteChangeConsumer) {
     let temp = tempfile::tempdir().expect("temp directory");
     let services_dir = temp.path().join(label);
     fs::create_dir(&services_dir).expect("create services directory");
     let (registry, receiver) =
         ServiceRegistry::open(&services_dir, capacity).expect("open registry");
     (temp, registry, receiver)
+}
+
+fn drain_versions(consumer: &RouteChangeConsumer) -> Vec<u64> {
+    let mut versions = Vec::new();
+    while let Some(notification) = consumer.try_recv() {
+        versions.push(notification.version());
+    }
+    versions
+}
+
+fn drain_kinds(consumer: &RouteChangeConsumer) -> Vec<RouteChangeKind> {
+    let mut kinds = Vec::new();
+    while let Some(notification) = consumer.try_recv() {
+        kinds.push(notification.kind);
+    }
+    kinds
 }
 
 #[test]
@@ -86,7 +116,7 @@ fn toml_import_crud_and_immediate_snapshot_queries() {
 
     let added = registry.add_group("web", WEB).expect("add web");
     assert_eq!(added.snapshot_version, 1);
-    assert_eq!(added.notification, NotificationOutcome::Delivered);
+    assert_eq!(added.notification, NotificationOutcome::Enqueued);
     let first = registry.current_snapshot();
     assert_eq!(first.version(), 1);
     let web = first.group("web").expect("group visible immediately");
@@ -154,9 +184,9 @@ fn toml_import_crud_and_immediate_snapshot_queries() {
     assert!(!registry.services_dir().join("other.toml").exists());
     assert!(final_snapshot.group("web").is_some());
 
-    let versions: Vec<u64> = receiver.try_iter().map(|item| item.version()).collect();
+    let versions: Vec<u64> = drain_versions(&receiver);
     assert_eq!(versions, vec![1, 2, 3, 4, 5]);
-    let kinds: Vec<RouteChangeKind> = receiver.try_iter().map(|item| item.kind).collect();
+    let kinds: Vec<RouteChangeKind> = drain_kinds(&receiver);
     assert!(kinds.is_empty());
 }
 
@@ -178,7 +208,7 @@ fn notifications_are_sent_after_publication_and_keep_snapshot_order() {
     assert_eq!(second.version(), 2);
     assert_eq!(second.snapshot.group("web").expect("web").name, "Web");
     assert_eq!(registry.snapshot_version(), 2);
-    assert!(receiver.try_recv().is_err());
+    assert!(receiver.try_recv().is_none());
 }
 
 #[test]
@@ -279,7 +309,7 @@ fn reload_applies_valid_external_edits_and_preserves_old_on_failure() {
 
     let reloaded = registry.reload().expect("reload valid edit");
     assert_eq!(reloaded.snapshot_version, 2);
-    assert_eq!(reloaded.notification, NotificationOutcome::Delivered);
+    assert_eq!(reloaded.notification, NotificationOutcome::Enqueued);
     let snapshot = registry.current_snapshot();
     assert_eq!(snapshot.version(), 2);
     assert_eq!(snapshot.group("web").expect("web").name, "Web Updated");
@@ -486,7 +516,7 @@ fn concurrent_commits_are_serialized_and_conflicts_advance_version_once() {
     assert_eq!(snapshot.version(), 2);
     assert!(snapshot.group("web").is_some());
     assert!(snapshot.group("other").is_some());
-    let notification_versions: Vec<u64> = receiver.try_iter().map(|item| item.version()).collect();
+    let notification_versions: Vec<u64> = drain_versions(&receiver);
     assert_eq!(notification_versions.len(), 2);
 
     let conflict_content = r#"
@@ -546,7 +576,7 @@ upstream = "127.0.0.1:8080"
             .join(format!("{}.toml", race_groups[0]))
             .exists()
     );
-    let remaining: Vec<u64> = receiver.try_iter().map(|item| item.version()).collect();
+    let remaining: Vec<u64> = drain_versions(&receiver);
     assert_eq!(remaining, vec![3]);
 }
 
@@ -554,7 +584,7 @@ upstream = "127.0.0.1:8080"
 fn queue_full_and_closed_receiver_are_observable_without_rollback() {
     let (_temp, registry, receiver) = open_registry("services", 1);
     let first = registry.add_group("web", WEB).expect("first add");
-    assert_eq!(first.notification, NotificationOutcome::Delivered);
+    assert_eq!(first.notification, NotificationOutcome::Enqueued);
     let second = registry.add_group("other", OTHER).expect("second add");
     assert_eq!(second.snapshot_version, 2);
     assert_eq!(second.notification, NotificationOutcome::QueueFull);
@@ -567,7 +597,7 @@ fn queue_full_and_closed_receiver_are_observable_without_rollback() {
 
     let third = registry.set_enabled("web", false).expect("disable web");
     assert_eq!(third.snapshot_version, 3);
-    assert_eq!(third.notification, NotificationOutcome::Delivered);
+    assert_eq!(third.notification, NotificationOutcome::Enqueued);
     assert!(
         !registry
             .current_snapshot()
@@ -631,7 +661,7 @@ fn real_persistence_failure_preserves_old_file_snapshot_and_version() {
         before_file
     );
     assert!(!registry.services_dir().join("other.toml").exists());
-    assert!(!registry.services_dir().join(".web.toml.tmp").exists());
+    assert_no_temp_files(registry.services_dir());
 
     let updated = registry
         .update_group("web", WEB_UPDATED)
@@ -703,7 +733,7 @@ fn sqlite_directory_commit_failure_is_isolated_from_service_snapshot() {
     assert!(before_service_commit.match_http("/web/x").is_some());
     let added = registry.add_group("other", OTHER).expect("add other");
     assert_eq!(added.snapshot_version, 2);
-    assert_eq!(added.notification, NotificationOutcome::Delivered);
+    assert_eq!(added.notification, NotificationOutcome::Enqueued);
     let after_service_commit = registry.current_snapshot();
     assert_eq!(after_service_commit.version(), 2);
     assert!(after_service_commit.group("other").is_some());
@@ -732,4 +762,870 @@ fn sqlite_directory_commit_failure_is_isolated_from_service_snapshot() {
     assert!(restored.group("web").is_some());
     assert!(restored.group("other").is_some());
     reopened.shutdown().expect("shutdown reopened runtime");
+}
+
+// --- R01 regression helpers and tests ---
+
+fn protocol_visibility(visibility: CoreVisibility) -> ServiceVisibility {
+    match visibility {
+        CoreVisibility::Local => ServiceVisibility::Local,
+        CoreVisibility::Shared => ServiceVisibility::Shared,
+    }
+}
+
+fn protocol_group_view(group: &ServiceGroup) -> ServiceGroupView {
+    ServiceGroupView {
+        group_id: group.group_id.clone(),
+        name: group.name.clone(),
+        visibility: protocol_visibility(group.visibility),
+        enabled: group.enabled,
+        health_check: group
+            .health_check
+            .as_ref()
+            .map(|health_check| match health_check {
+                nexcab_core::HealthCheck::Http { path } => {
+                    ServiceHealthCheck::Http { path: path.clone() }
+                }
+                nexcab_core::HealthCheck::Tcp { port, payload } => ServiceHealthCheck::Tcp {
+                    port: *port,
+                    payload: payload.clone(),
+                },
+            }),
+        entries: group
+            .entries
+            .iter()
+            .map(|entry| ServiceEntryView {
+                entry_id: entry.entry_id.clone(),
+                name: entry.name.clone(),
+                endpoint_type: match entry.endpoint_type {
+                    CoreEndpointType::HttpPath => ServiceEndpointType::HttpPath,
+                    CoreEndpointType::TcpPort => ServiceEndpointType::TcpPort,
+                },
+                endpoint: entry.endpoint.clone(),
+                upstream: entry.upstream.display().to_owned(),
+                visibility: protocol_visibility(entry.effective_visibility(group)),
+                auth: entry.auth,
+                health_check: entry.effective_health_check(group).map(|health_check| {
+                    match health_check {
+                        nexcab_core::HealthCheck::Http { path } => {
+                            ServiceHealthCheck::Http { path: path.clone() }
+                        }
+                        nexcab_core::HealthCheck::Tcp { port, payload } => {
+                            ServiceHealthCheck::Tcp {
+                                port: *port,
+                                payload: payload.clone(),
+                            }
+                        }
+                    }
+                }),
+            })
+            .collect(),
+    }
+}
+
+fn encoded_list_len(snapshot: &RouteSnapshot) -> usize {
+    let response = AdminResponse {
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminResponseBody::ServiceList {
+            snapshot_version: snapshot.version(),
+            groups: snapshot.groups().iter().map(protocol_group_view).collect(),
+        },
+    };
+    encode_response(&response).expect("encode list").len()
+}
+
+fn encoded_show_len(snapshot: &RouteSnapshot, group_id: &str) -> usize {
+    let response = AdminResponse {
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminResponseBody::ServiceShow {
+            snapshot_version: snapshot.version(),
+            group: protocol_group_view(snapshot.group(group_id).expect("group")),
+        },
+    };
+    encode_response(&response).expect("encode show").len()
+}
+
+fn assert_no_temp_files(directory: &std::path::Path) {
+    for entry in fs::read_dir(directory).expect("read services directory") {
+        let entry = entry.expect("directory entry");
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.starts_with(".nexcab-tmp-") && !name.ends_with(".tmp"),
+            "unexpected temp file left behind: {name}"
+        );
+    }
+}
+
+fn boundary_group_toml(group_id: &str, total: usize, last_extra: usize) -> String {
+    let mut content = "name = \"Boundary\"\n".to_owned();
+    for index in 0..total {
+        let endpoint = if index + 1 == total {
+            format!("/{group_id}/{index}/{}", "x".repeat(290 + last_extra))
+        } else {
+            format!("/{group_id}/{index}")
+        };
+        content.push_str(&format!(
+            "[[entries]]\nid = \"{group_id}-entry-{index}\"\nname = \"name-{index}\"\nendpoint_type = \"http_path\"\nendpoint = \"{endpoint}\"\nupstream = \"http://127.0.0.1:8080/\"\n"
+        ));
+    }
+    content
+}
+
+fn boundary_group_model(group_id: &str, total: usize, last_extra: usize) -> ServiceGroup {
+    let upstream = Upstream::parse(
+        "http://127.0.0.1:8080/",
+        CoreEndpointType::HttpPath,
+        "entry",
+    )
+    .expect("valid upstream");
+    let mut entries = Vec::with_capacity(total);
+    for index in 0..total {
+        let endpoint = if index + 1 == total {
+            format!("/{group_id}/{index}/{}", "x".repeat(290 + last_extra))
+        } else {
+            format!("/{group_id}/{index}")
+        };
+        entries.push(ServiceEntry {
+            entry_id: format!("{group_id}-entry-{index}"),
+            name: format!("name-{index}"),
+            endpoint_type: CoreEndpointType::HttpPath,
+            endpoint: Some(endpoint),
+            upstream: upstream.clone(),
+            visibility: None,
+            auth: false,
+            health_check: None,
+        });
+    }
+    ServiceGroup {
+        group_id: group_id.to_owned(),
+        name: "Boundary".to_owned(),
+        visibility: CoreVisibility::Local,
+        enabled: true,
+        health_check: None,
+        entries,
+    }
+}
+
+fn find_boundary_toml(
+    group_id: &str,
+    target: usize,
+    measure: impl Fn(&RouteSnapshot) -> usize,
+) -> String {
+    let mut total = 1usize;
+    loop {
+        let group = boundary_group_model(group_id, total, 0);
+        let snapshot = RouteSnapshot::build(1, vec![group]).expect("valid boundary snapshot");
+        let size = measure(&snapshot);
+        assert!(size <= target, "baseline overshot target");
+        let next_group = boundary_group_model(group_id, total + 1, 0);
+        let next_snapshot = RouteSnapshot::build(1, vec![next_group]).expect("valid next");
+        if measure(&next_snapshot) > target {
+            let extra = target - size;
+            let candidate = boundary_group_toml(group_id, total, extra);
+            let candidate_group =
+                parse_service_group(group_id, &candidate).expect("parse candidate");
+            let candidate_snapshot =
+                RouteSnapshot::build(1, vec![candidate_group]).expect("valid candidate");
+            assert_eq!(measure(&candidate_snapshot), target);
+            return candidate;
+        }
+        total += 1;
+    }
+}
+
+fn r01_single_group_toml() -> String {
+    let mut content = "name = \"Web\"\nvisibility = \"shared\"\n".to_owned();
+    for index in 0..180 {
+        let id = format!("{}{index}", "a".repeat(200));
+        content.push_str(&format!(
+            "[[entries]]\nid = \"{id}\"\nendpoint_type = \"http_path\"\nendpoint = \"/0/{index}\"\nupstream = \"http://127.0.0.1:8080/\"\n"
+        ));
+    }
+    content
+}
+
+fn r01_aggregate_group_toml(group_id: &str) -> String {
+    let mut content = "name = \"Web\"\nvisibility = \"shared\"\n".to_owned();
+    for index in 0..350 {
+        content.push_str(&format!(
+            "[[entries]]\nid = \"api{group_id}_{index}\"\nendpoint_type = \"http_path\"\nendpoint = \"/{group_id}/{index}\"\nupstream = \"http://127.0.0.1:8080/\"\n"
+        ));
+    }
+    content
+}
+
+fn edited_web_toml() -> String {
+    WEB.replace("endpoint = \"/web/\"", "endpoint = \"/edited/\"")
+}
+
+#[test]
+fn r01_oversized_single_and_aggregate_groups_are_rejected_before_commit() {
+    let single = r01_single_group_toml();
+    assert!(
+        single.len() < MAX_ADMIN_FRAME_BYTES,
+        "R01 input must itself fit the request frame: {}",
+        single.len()
+    );
+    let single_group = parse_service_group("g", &single).expect("parse R01 single group");
+    let single_snapshot =
+        RouteSnapshot::build(1, vec![single_group]).expect("valid R01 single snapshot");
+    assert!(
+        encoded_show_len(&single_snapshot, "g") > MAX_ADMIN_FRAME_BYTES,
+        "R01 single show must overflow frame ({} bytes)",
+        encoded_show_len(&single_snapshot, "g")
+    );
+
+    let (_temp, registry, consumer) = open_registry("services", 8);
+    let error = registry
+        .add_group("g", &single)
+        .expect_err("oversized single group must be rejected before commit");
+    assert!(matches!(
+        error,
+        ServiceError::ResponseTooLarge {
+            response: "service_show",
+            ..
+        }
+    ));
+    assert!(!registry.services_dir().join("g.toml").exists());
+    assert_eq!(registry.snapshot_version(), 0);
+    assert!(registry.current_snapshot().groups().is_empty());
+    assert!(consumer.try_recv().is_none());
+
+    let content_a = r01_aggregate_group_toml("a");
+    let content_b = r01_aggregate_group_toml("b");
+    assert!(content_a.len() < MAX_ADMIN_FRAME_BYTES);
+    assert!(content_b.len() < MAX_ADMIN_FRAME_BYTES);
+    let group_a = parse_service_group("a", &content_a).expect("parse a");
+    let group_b = parse_service_group("b", &content_b).expect("parse b");
+    let snapshot_a = RouteSnapshot::build(1, vec![group_a.clone()]).expect("valid a");
+    let snapshot_ab = RouteSnapshot::build(2, vec![group_a, group_b]).expect("valid ab");
+    assert!(
+        encoded_show_len(&snapshot_a, "a") <= MAX_ADMIN_FRAME_BYTES,
+        "single gate show should fit: {}",
+        encoded_show_len(&snapshot_a, "a")
+    );
+    assert!(
+        encoded_list_len(&snapshot_ab) > MAX_ADMIN_FRAME_BYTES,
+        "aggregate list should overflow: {}",
+        encoded_list_len(&snapshot_ab)
+    );
+
+    let first = registry
+        .add_group("a", &content_a)
+        .expect("add first group");
+    assert_eq!(first.snapshot_version, 1);
+    let before = registry.current_snapshot();
+    let error = registry
+        .add_group("b", &content_b)
+        .expect_err("aggregate list overflow must reject second group");
+    assert!(matches!(
+        error,
+        ServiceError::ResponseTooLarge {
+            response: "service_list",
+            ..
+        }
+    ));
+    let after = registry.current_snapshot();
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(registry.snapshot_version(), 1);
+    assert!(!registry.services_dir().join("b.toml").exists());
+    assert_eq!(drain_versions(&consumer), vec![1]);
+}
+
+#[test]
+fn update_candidate_overflow_is_rejected_without_changing_old_state() {
+    let content_a = r01_aggregate_group_toml("a");
+    let content_b = r01_aggregate_group_toml("b");
+    let group_b = parse_service_group("b", &content_b).expect("parse b");
+    let snapshot_ab = RouteSnapshot::build(
+        2,
+        vec![
+            parse_service_group("a", &content_a).expect("parse a"),
+            group_b,
+        ],
+    )
+    .expect("valid ab");
+    assert!(encoded_list_len(&snapshot_ab) > MAX_ADMIN_FRAME_BYTES);
+
+    let (_temp, registry, consumer) = open_registry("services", 8);
+    registry.add_group("a", &content_a).expect("add a");
+    registry.add_group("b", OTHER).expect("add small b");
+    let before = registry.current_snapshot();
+    let before_file = fs::read_to_string(registry.services_dir().join("b.toml")).expect("read b");
+    let before_versions = drain_versions(&consumer);
+    assert_eq!(before_versions, vec![1, 2]);
+
+    let error = registry
+        .update_group("b", &content_b)
+        .expect_err("candidate list overflow must reject update");
+    assert!(matches!(
+        error,
+        ServiceError::ResponseTooLarge {
+            response: "service_list",
+            ..
+        }
+    ));
+    let after = registry.current_snapshot();
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(registry.snapshot_version(), 2);
+    assert_eq!(
+        fs::read_to_string(registry.services_dir().join("b.toml")).expect("read b after"),
+        before_file
+    );
+    assert!(consumer.try_recv().is_none());
+}
+
+#[test]
+fn boundary_exact_limit_group_is_queryable_and_one_more_byte_rejected() {
+    let exact = find_boundary_toml("bound", MAX_ADMIN_FRAME_BYTES, encoded_list_len);
+    let over = find_boundary_toml("bound", MAX_ADMIN_FRAME_BYTES + 1, encoded_list_len);
+
+    let (_temp, registry, consumer) = open_registry("services", 8);
+    let outcome = registry
+        .add_group("bound", &exact)
+        .expect("exact frame-limit group accepted");
+    assert_eq!(outcome.snapshot_version, 1);
+    assert_eq!(outcome.notification, NotificationOutcome::Enqueued);
+    let snapshot = registry.current_snapshot();
+    assert_eq!(encoded_list_len(&snapshot), MAX_ADMIN_FRAME_BYTES);
+    assert_eq!(
+        encoded_show_len(&snapshot, "bound"),
+        MAX_ADMIN_FRAME_BYTES - 2
+    );
+
+    let registry = Arc::new(registry);
+    #[cfg(unix)]
+    {
+        let runtime = tempfile::tempdir().expect("runtime temp dir");
+        let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
+        let server = AdminServer::bind_with_services(
+            &endpoint,
+            nexcab_protocol::admin::DaemonStatus {
+                software_version: "0.1.0".to_owned(),
+                node_id: "a".repeat(64),
+                schema_version: 1,
+            },
+            Arc::clone(&registry),
+        )
+        .expect("bind admin server");
+        thread::scope(|scope| {
+            let handle =
+                scope.spawn(|| server.serve_one().expect("serve boundary query connection"));
+            let mut stream = IpcStream::connect(&endpoint).expect("connect raw admin stream");
+            let list_request = AdminRequest {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminRequestBody::ServiceList,
+            };
+            let payload = encode_request(&list_request).expect("encode list");
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &payload).expect("frame list");
+            std::io::Write::write_all(&mut stream, &frame).expect("write list");
+            let payload = read_frame(&mut stream)
+                .expect("read list response")
+                .expect("list response present");
+            let response = decode_response(&payload).expect("decode list response");
+            match response.body {
+                AdminResponseBody::ServiceList {
+                    snapshot_version,
+                    groups,
+                } => {
+                    assert_eq!(snapshot_version, 1);
+                    assert_eq!(groups.len(), 1);
+                    assert_eq!(groups[0].group_id, "bound");
+                }
+                other => panic!("unexpected list response: {other:?}"),
+            }
+
+            let show_request = AdminRequest {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminRequestBody::ServiceShow {
+                    group_id: "bound".to_owned(),
+                },
+            };
+            let payload = encode_request(&show_request).expect("encode show");
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &payload).expect("frame show");
+            std::io::Write::write_all(&mut stream, &frame).expect("write show");
+            let payload = read_frame(&mut stream)
+                .expect("read show response")
+                .expect("show response present");
+            let response = decode_response(&payload).expect("decode show response");
+            assert!(matches!(
+                response.body,
+                AdminResponseBody::ServiceShow {
+                    snapshot_version: 1,
+                    ..
+                }
+            ));
+            drop(stream);
+            assert_eq!(handle.join().expect("server thread"), 2);
+        });
+    }
+
+    let before = registry.current_snapshot();
+    let before_file =
+        fs::read_to_string(registry.services_dir().join("bound.toml")).expect("read bound");
+    let error = registry
+        .update_group("bound", &over)
+        .expect_err("one byte over limit must be rejected");
+    assert!(matches!(
+        error,
+        ServiceError::ResponseTooLarge {
+            response: "service_list",
+            bytes,
+            limit,
+            ..
+        } if bytes == MAX_ADMIN_FRAME_BYTES + 1 && limit == MAX_ADMIN_FRAME_BYTES
+    ));
+    assert!(Arc::ptr_eq(&before, &registry.current_snapshot()));
+    assert_eq!(registry.snapshot_version(), 1);
+    assert_eq!(
+        fs::read_to_string(registry.services_dir().join("bound.toml")).expect("read bound after"),
+        before_file
+    );
+    assert_eq!(drain_versions(&consumer), vec![1]);
+}
+
+#[test]
+fn boundary_one_over_group_is_rejected_without_side_effects() {
+    let over = find_boundary_toml("too-big", MAX_ADMIN_FRAME_BYTES + 1, encoded_list_len);
+    let (_temp, registry, consumer) = open_registry("services", 8);
+    let error = registry
+        .add_group("too-big", &over)
+        .expect_err("one byte over limit must be rejected");
+    assert!(matches!(error, ServiceError::ResponseTooLarge { .. }));
+    assert!(!registry.services_dir().join("too-big.toml").exists());
+    assert_eq!(registry.snapshot_version(), 0);
+    assert!(registry.current_snapshot().groups().is_empty());
+    assert!(consumer.try_recv().is_none());
+    assert_no_temp_files(registry.services_dir());
+}
+
+#[test]
+fn startup_and_reload_reject_oversized_candidates_without_partial_state() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let services_dir = temp.path().join("services");
+    fs::create_dir(&services_dir).expect("create services directory");
+    let too_big = find_boundary_toml("startup", MAX_ADMIN_FRAME_BYTES + 1, encoded_list_len);
+    let path = services_dir.join("startup.toml");
+    fs::write(&path, &too_big).expect("write oversized startup file");
+    let error = ServiceRegistry::open(&services_dir, 8).expect_err("startup must reject oversized");
+    assert!(matches!(error, ServiceError::ResponseTooLarge { .. }));
+    assert_eq!(
+        fs::read_to_string(&path).expect("oversized file remains"),
+        too_big
+    );
+
+    fs::remove_file(&path).expect("remove oversized startup file");
+    let (registry, consumer) =
+        ServiceRegistry::open(&services_dir, 8).expect("open empty registry");
+    registry.add_group("web", WEB).expect("add web");
+    let before = registry.current_snapshot();
+    let web_before = fs::read_to_string(services_dir.join("web.toml")).expect("read web");
+
+    let external_big = services_dir.join("big.toml");
+    fs::write(&external_big, &too_big).expect("write oversized external file");
+    let error = registry
+        .reload()
+        .expect_err("reload must reject oversized candidate");
+    assert!(matches!(error, ServiceError::ResponseTooLarge { .. }));
+    assert!(Arc::ptr_eq(&before, &registry.current_snapshot()));
+    assert_eq!(registry.snapshot_version(), 1);
+    assert_eq!(
+        fs::read_to_string(services_dir.join("web.toml")).expect("web remains"),
+        web_before
+    );
+    assert_eq!(
+        fs::read_to_string(&external_big).expect("external oversized remains"),
+        too_big
+    );
+    assert_eq!(drain_versions(&consumer), vec![1]);
+
+    fs::remove_file(&external_big).expect("remove oversized external file");
+    let group_a = find_boundary_toml("a", MAX_ADMIN_FRAME_BYTES - 2000, |snapshot| {
+        encoded_show_len(snapshot, "a")
+    });
+    let group_b = find_boundary_toml("b", MAX_ADMIN_FRAME_BYTES - 2000, |snapshot| {
+        encoded_show_len(snapshot, "b")
+    });
+    fs::write(services_dir.join("a.toml"), &group_a).expect("write a");
+    fs::write(services_dir.join("b.toml"), &group_b).expect("write b");
+    let error = registry
+        .reload()
+        .expect_err("reload must reject aggregate list overflow");
+    assert!(matches!(
+        error,
+        ServiceError::ResponseTooLarge {
+            response: "service_list",
+            ..
+        }
+    ));
+    assert!(Arc::ptr_eq(&before, &registry.current_snapshot()));
+    assert_eq!(registry.snapshot_version(), 1);
+    assert!(services_dir.join("a.toml").exists());
+    assert!(services_dir.join("b.toml").exists());
+    assert_eq!(
+        fs::read_to_string(services_dir.join("a.toml")).expect("a remains"),
+        group_a
+    );
+
+    fs::remove_file(services_dir.join("a.toml")).expect("remove a");
+    fs::remove_file(services_dir.join("b.toml")).expect("remove b");
+    let reloaded = registry
+        .reload()
+        .expect("reload after removing oversized files");
+    assert_eq!(reloaded.snapshot_version, 2);
+    assert!(registry.current_snapshot().group("web").is_some());
+}
+
+#[test]
+fn external_edits_are_not_applied_by_enable_disable_update_or_remove() {
+    let (_temp, registry, consumer) = open_registry("services", 8);
+    registry.add_group("web", WEB).expect("add web");
+    let _ = drain_versions(&consumer);
+    let path = registry.services_dir().join("web.toml");
+    let edited = edited_web_toml();
+    fs::write(&path, &edited).expect("external edit");
+    let baseline = registry.current_snapshot();
+    let baseline_file = fs::read_to_string(&path).expect("read edited file");
+
+    for result in [
+        registry.set_enabled("web", false),
+        registry.set_enabled("web", true),
+        registry.update_group("web", WEB_UPDATED),
+        registry.remove_group("web"),
+    ] {
+        let error = result.expect_err("unloaded external edit must reject mutation");
+        assert!(
+            matches!(error, ServiceError::ReloadRequired { .. }),
+            "unexpected error: {error:?}"
+        );
+        assert!(Arc::ptr_eq(&baseline, &registry.current_snapshot()));
+        assert_eq!(registry.snapshot_version(), 1);
+        assert_eq!(
+            fs::read_to_string(&path).expect("disk edit preserved"),
+            baseline_file
+        );
+        assert_eq!(
+            baseline.group("web").expect("old snapshot").entries[0]
+                .endpoint
+                .as_deref(),
+            Some("/web/")
+        );
+        assert!(consumer.try_recv().is_none());
+    }
+
+    let reloaded = registry.reload().expect("explicit reload accepts edit");
+    assert_eq!(reloaded.snapshot_version, 2);
+    let edited_snapshot = registry.current_snapshot();
+    assert_eq!(
+        edited_snapshot.group("web").expect("web").entries[0]
+            .endpoint
+            .as_deref(),
+        Some("/edited/")
+    );
+    let disabled = registry
+        .set_enabled("web", false)
+        .expect("disable after reload");
+    assert_eq!(disabled.snapshot_version, 3);
+    let updated = registry
+        .update_group("web", WEB_UPDATED)
+        .expect("update after reload");
+    assert_eq!(updated.snapshot_version, 4);
+    let removed = registry.remove_group("web").expect("remove after reload");
+    assert_eq!(removed.snapshot_version, 5);
+    assert!(!path.exists());
+
+    // External deletion of a loaded file is also an unloaded change.
+    registry.add_group("other", OTHER).expect("add other");
+    let other_path = registry.services_dir().join("other.toml");
+    fs::remove_file(&other_path).expect("external delete");
+    let before_delete_snapshot = registry.current_snapshot();
+    let error = registry
+        .set_enabled("other", false)
+        .expect_err("external deletion must reject");
+    assert!(matches!(error, ServiceError::ReloadRequired { .. }));
+    assert!(Arc::ptr_eq(
+        &before_delete_snapshot,
+        &registry.current_snapshot()
+    ));
+    assert!(registry.current_snapshot().group("other").is_some());
+    let reloaded = registry.reload().expect("reload after external deletion");
+    assert_eq!(reloaded.snapshot_version, 7);
+    assert!(registry.current_snapshot().group("other").is_none());
+    assert!(!other_path.exists());
+}
+
+#[test]
+fn reload_failure_from_other_group_has_no_partial_application() {
+    let (_temp, registry, consumer) = open_registry("services", 8);
+    registry.add_group("web", WEB).expect("add web");
+    registry.add_group("other", OTHER).expect("add other");
+    let _ = drain_versions(&consumer);
+    let baseline = registry.current_snapshot();
+    let web_path = registry.services_dir().join("web.toml");
+    let other_path = registry.services_dir().join("other.toml");
+    let edited_web = edited_web_toml();
+    fs::write(&web_path, &edited_web).expect("edit web");
+    fs::write(&other_path, "entries = [").expect("invalid other");
+    let error = registry
+        .reload()
+        .expect_err("invalid other must fail reload");
+    assert!(matches!(error, ServiceError::Parse { .. }));
+    assert!(Arc::ptr_eq(&baseline, &registry.current_snapshot()));
+    assert_eq!(registry.snapshot_version(), 2);
+    assert_eq!(
+        baseline.group("web").expect("web").entries[0]
+            .endpoint
+            .as_deref(),
+        Some("/web/")
+    );
+    assert_eq!(
+        fs::read_to_string(&web_path).expect("web edit preserved"),
+        edited_web
+    );
+    assert_eq!(
+        fs::read_to_string(&other_path).expect("invalid other preserved"),
+        "entries = ["
+    );
+    assert!(consumer.try_recv().is_none());
+
+    fs::write(&other_path, OTHER).expect("restore valid other");
+    let reloaded = registry.reload().expect("reload after fixing other");
+    assert_eq!(reloaded.snapshot_version, 3);
+    let snapshot = registry.current_snapshot();
+    assert_eq!(
+        snapshot.group("web").expect("web").entries[0]
+            .endpoint
+            .as_deref(),
+        Some("/edited/")
+    );
+    assert!(snapshot.group("other").is_some());
+}
+
+#[test]
+fn long_group_ids_support_full_crud_restart_and_platform_boundaries() {
+    let long_id = "a".repeat(240);
+    let max_id = "b".repeat(250);
+    let content = |group_id: &str, endpoint: &str| {
+        format!(
+            "name = \"Long\"\n[[entries]]\nid = \"{group_id}-api\"\nendpoint_type = \"http_path\"\nendpoint = \"{endpoint}\"\nupstream = \"127.0.0.1:8080\"\n"
+        )
+    };
+    let long_content = content(&long_id, "/long/");
+    let updated_content = long_content.replace("/long/", "/long2/");
+    let max_content = content(&max_id, "/max/");
+
+    let temp = tempfile::tempdir().expect("temp directory");
+    let services_dir = temp.path().join("services");
+    fs::create_dir(&services_dir).expect("create services directory");
+    {
+        let (registry, consumer) = ServiceRegistry::open(&services_dir, 8).expect("open registry");
+        assert_eq!(
+            registry
+                .add_group(&long_id, &long_content)
+                .expect("add long group")
+                .snapshot_version,
+            1
+        );
+        let file = services_dir.join(format!("{long_id}.toml"));
+        assert_eq!(
+            file.file_name().expect("file name").len(),
+            long_id.len() + ".toml".len()
+        );
+        assert!(file.is_file());
+        assert_no_temp_files(&services_dir);
+        assert!(registry.current_snapshot().group(&long_id).is_some());
+        assert!(encoded_show_len(&registry.current_snapshot(), &long_id) <= MAX_ADMIN_FRAME_BYTES);
+
+        assert_eq!(
+            registry
+                .update_group(&long_id, &updated_content)
+                .expect("update long group")
+                .snapshot_version,
+            2
+        );
+        assert_eq!(
+            registry
+                .set_enabled(&long_id, false)
+                .expect("disable long group")
+                .snapshot_version,
+            3
+        );
+        assert_eq!(
+            registry
+                .set_enabled(&long_id, true)
+                .expect("enable long group")
+                .snapshot_version,
+            4
+        );
+        assert_no_temp_files(&services_dir);
+        assert_eq!(
+            registry
+                .add_group(&max_id, &max_content)
+                .expect("add 250-byte group id")
+                .snapshot_version,
+            5
+        );
+        assert_no_temp_files(&services_dir);
+        assert!(services_dir.join(format!("{max_id}.toml")).is_file());
+        let _ = consumer;
+    }
+
+    let (restored, consumer) = ServiceRegistry::open(&services_dir, 8).expect("reopen registry");
+    assert_eq!(restored.snapshot_version(), 0);
+    let long_group = restored.current_snapshot();
+    assert_eq!(
+        long_group
+            .group(&long_id)
+            .expect("long group restored")
+            .entries[0]
+            .endpoint
+            .as_deref(),
+        Some("/long2/")
+    );
+    assert!(long_group.group(&max_id).is_some());
+    assert_eq!(
+        restored
+            .update_group(&long_id, &long_content)
+            .expect("update long group after restart")
+            .snapshot_version,
+        1
+    );
+    assert_eq!(
+        restored
+            .set_enabled(&long_id, false)
+            .expect("disable after restart")
+            .snapshot_version,
+        2
+    );
+    assert_eq!(
+        restored
+            .remove_group(&long_id)
+            .expect("remove long group")
+            .snapshot_version,
+        3
+    );
+    assert!(!services_dir.join(format!("{long_id}.toml")).exists());
+    assert_no_temp_files(&services_dir);
+
+    assert_eq!(drain_versions(&consumer), vec![1, 2, 3]);
+    let before = restored.current_snapshot();
+    let too_long = "c".repeat(251);
+    let error = restored
+        .add_group(&too_long, &content(&too_long, "/too-long/"))
+        .expect_err("251-byte group id must be rejected");
+    assert!(matches!(error, ServiceError::InvalidGroupId { .. }));
+    for reserved in ["CON", "con", "nul.v1", "COM1", "LPT9.backup", "trailing."] {
+        let content = content(reserved, "/reserved/");
+        let error = restored
+            .add_group(reserved, &content)
+            .expect_err("reserved/invalid group id must be rejected");
+        assert!(
+            matches!(error, ServiceError::InvalidGroupId { .. }),
+            "unexpected error for {reserved}: {error:?}"
+        );
+        assert!(!services_dir.join(format!("{reserved}.toml")).exists());
+    }
+    assert!(Arc::ptr_eq(&before, &restored.current_snapshot()));
+    assert_eq!(restored.snapshot_version(), 3);
+    assert!(consumer.try_recv().is_none());
+}
+
+#[test]
+fn case_insensitive_group_ids_collide_and_external_collisions_fail_startup() {
+    let (_temp, registry, consumer) = open_registry("services", 8);
+    registry.add_group("web", WEB).expect("add web");
+    let before = registry.current_snapshot();
+    let error = registry
+        .add_group("Web", &OTHER.replace("/other/", "/other2/"))
+        .expect_err("case-colliding group id");
+    assert!(matches!(error, ServiceError::Conflict { .. }));
+    assert!(Arc::ptr_eq(&before, &registry.current_snapshot()));
+    assert_eq!(registry.snapshot_version(), 1);
+    assert!(!registry.services_dir().join("Web.toml").exists());
+    assert_eq!(drain_versions(&consumer), vec![1]);
+
+    let temp = tempfile::tempdir().expect("temp directory");
+    let services_dir = temp.path().join("services");
+    fs::create_dir(&services_dir).expect("create services directory");
+    let alpha = "[[entries]]\nid = \"alpha-api\"\nendpoint_type = \"http_path\"\nendpoint = \"/alpha/\"\nupstream = \"127.0.0.1:8080\"\n";
+    let upper = "[[entries]]\nid = \"upper-api\"\nendpoint_type = \"http_path\"\nendpoint = \"/upper/\"\nupstream = \"127.0.0.1:8080\"\n";
+    #[cfg(unix)]
+    {
+        fs::write(services_dir.join("Alpha.toml"), alpha).expect("write Alpha");
+        fs::write(services_dir.join("alpha.toml"), upper).expect("write alpha");
+        let error = ServiceRegistry::open(&services_dir, 8).expect_err("case collision startup");
+        assert!(matches!(error, ServiceError::Conflict { .. }));
+        assert_eq!(
+            fs::read_to_string(services_dir.join("Alpha.toml")).expect("Alpha"),
+            alpha
+        );
+        assert_eq!(
+            fs::read_to_string(services_dir.join("alpha.toml")).expect("alpha"),
+            upper
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (alpha, upper);
+    }
+}
+
+#[test]
+fn consumer_contract_recovers_latest_after_more_than_32_commits() {
+    let (_temp, registry, consumer) = open_registry("services", 32);
+    let initial = consumer.sync_latest(&registry);
+    assert_eq!(initial.version(), 0);
+    assert!(initial.groups().is_empty());
+
+    let mut outcomes = Vec::new();
+    for index in 0..40u32 {
+        let group_id = format!("g{index}");
+        let content = format!(
+            "name = \"G{index}\"\n[[entries]]\nid = \"{group_id}-api\"\nendpoint_type = \"http_path\"\nendpoint = \"/g{index}/\"\nupstream = \"127.0.0.1:8080\"\n"
+        );
+        let outcome = registry.add_group(&group_id, &content).expect("add group");
+        assert_eq!(outcome.snapshot_version, u64::from(index) + 1);
+        outcomes.push(outcome.notification);
+    }
+    assert!(
+        outcomes[..32]
+            .iter()
+            .all(|outcome| *outcome == NotificationOutcome::Enqueued)
+    );
+    assert!(
+        outcomes[32..]
+            .iter()
+            .all(|outcome| *outcome == NotificationOutcome::QueueFull)
+    );
+    assert_eq!(registry.snapshot_version(), 40);
+
+    let mut applied_version = 0u64;
+    let mut seen = 0usize;
+    while let Some(notification) = consumer.try_recv() {
+        seen += 1;
+        assert!(notification.version() > applied_version);
+        applied_version = notification.version();
+    }
+    assert_eq!(seen, 32);
+    assert_eq!(applied_version, 32);
+    assert!(consumer.try_recv().is_none());
+
+    // Overflow recovery: re-read the latest published snapshot.
+    let recovered = consumer.sync_latest(&registry);
+    assert_eq!(recovered.version(), 40);
+    assert!(recovered.group("g39").is_some());
+    applied_version = recovered.version();
+    assert_eq!(applied_version, 40);
+
+    let content = "name = \"G40\"\n[[entries]]\nid = \"g40-api\"\nendpoint_type = \"http_path\"\nendpoint = \"/g40/\"\nupstream = \"127.0.0.1:8080\"\n";
+    let next = registry.add_group("g40", content).expect("add g40");
+    assert_eq!(next.snapshot_version, 41);
+    assert_eq!(next.notification, NotificationOutcome::Enqueued);
+    let notification = consumer.try_recv().expect("post-recovery notification");
+    assert_eq!(notification.version(), 41);
+    assert!(notification.snapshot.group("g40").is_some());
+    assert_eq!(consumer.sync_latest(&registry).version(), 41);
 }

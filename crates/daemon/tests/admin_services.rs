@@ -9,7 +9,7 @@ use std::thread;
 
 use nexcab_client::{AdminClient, AdminError};
 use nexcab_daemon::admin::AdminServer;
-use nexcab_daemon::services::{RouteChangeNotification, ServiceRegistry};
+use nexcab_daemon::services::{RouteChangeConsumer, ServiceRegistry};
 use nexcab_platform::{AdminEndpoint, IpcStream};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody,
@@ -66,6 +66,17 @@ endpoint = "/other/"
 upstream = "127.0.0.1:9091"
 "#;
 
+fn oversized_group_toml() -> String {
+    let mut content = "name = \"Web\"\nvisibility = \"shared\"\n".to_owned();
+    for index in 0..180 {
+        let id = format!("{}{index}", "a".repeat(200));
+        content.push_str(&format!(
+            "[[entries]]\nid = \"{id}\"\nendpoint_type = \"http_path\"\nendpoint = \"/0/{index}\"\nupstream = \"http://127.0.0.1:8080/\"\n"
+        ));
+    }
+    content
+}
+
 fn sample_status() -> DaemonStatus {
     DaemonStatus {
         software_version: "0.1.0".to_owned(),
@@ -76,11 +87,7 @@ fn sample_status() -> DaemonStatus {
 
 fn temporary_registry(
     capacity: usize,
-) -> (
-    tempfile::TempDir,
-    Arc<ServiceRegistry>,
-    std::sync::mpsc::Receiver<RouteChangeNotification>,
-) {
+) -> (tempfile::TempDir, Arc<ServiceRegistry>, RouteChangeConsumer) {
     let temp = tempfile::tempdir().expect("temp directory");
     let services_dir = temp.path().join("services");
     fs::create_dir(&services_dir).expect("create services directory");
@@ -127,7 +134,7 @@ fn service_commands_crud_queries_and_errors_over_admin_connection() {
         let added = client.service_add("web", WEB).expect("add web");
         requests += 1;
         assert_eq!(added.snapshot_version, 1);
-        assert_eq!(added.notification, NotificationStatus::Delivered);
+        assert_eq!(added.notification, NotificationStatus::Enqueued);
 
         let listed = client.service_list().expect("list after add");
         requests += 1;
@@ -186,7 +193,7 @@ fn service_commands_crud_queries_and_errors_over_admin_connection() {
             .expect("update web");
         requests += 1;
         assert_eq!(updated.snapshot_version, 2);
-        assert_eq!(updated.notification, NotificationStatus::Delivered);
+        assert_eq!(updated.notification, NotificationStatus::Enqueued);
         let shown = client.service_show("web").expect("show updated");
         requests += 1;
         assert_eq!(shown.snapshot_version, 2);
@@ -341,4 +348,63 @@ fn protocol_minor_zero_service_request_is_rejected_and_connection_recovers() {
 #[test]
 fn current_protocol_version_is_negotiated_for_service_requests() {
     assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 1));
+}
+
+#[test]
+fn oversized_and_unloaded_edit_errors_are_structured_over_admin() {
+    let (_temp, registry, consumer) = temporary_registry(8);
+    let oversized = oversized_group_toml();
+    roundtrip(Arc::clone(&registry), |endpoint| {
+        let mut client = AdminClient::connect(endpoint).expect("connect admin client");
+        let (code, message) = server_error(
+            client
+                .service_add("g", &oversized)
+                .expect_err("oversized group must be rejected"),
+        );
+        assert_eq!(code, AdminErrorCode::ResponseTooLarge);
+        assert!(message.contains("exceeding the 65536-byte"));
+        let listed = client
+            .service_list()
+            .expect("list after oversized rejection");
+        assert_eq!(listed.snapshot_version, 0);
+        assert!(listed.groups.is_empty());
+        drop(client);
+        2
+    });
+    assert!(!registry.services_dir().join("g.toml").exists());
+    assert!(consumer.try_recv().is_none());
+
+    roundtrip(Arc::clone(&registry), |endpoint| {
+        let mut client = AdminClient::connect(endpoint).expect("connect admin client");
+        let added = client.service_add("web", WEB).expect("add web");
+        assert_eq!(added.snapshot_version, 1);
+        let path = registry.services_dir().join("web.toml");
+        let edited = WEB.replace("endpoint = \"/web/\"", "endpoint = \"/edited/\"");
+        fs::write(&path, &edited).expect("external edit web file");
+        let (code, message) = server_error(
+            client
+                .service_disable("web")
+                .expect_err("unloaded edit must reject disable"),
+        );
+        assert_eq!(code, AdminErrorCode::ReloadRequired);
+        assert!(message.contains("run reload first"));
+        let shown = client
+            .service_show("web")
+            .expect("old snapshot still shown");
+        assert_eq!(shown.snapshot_version, 1);
+        assert_eq!(shown.group.entries[0].endpoint.as_deref(), Some("/web/"));
+        assert_eq!(
+            fs::read_to_string(&path).expect("disk edit preserved"),
+            edited
+        );
+        let reloaded = client.reload().expect("reload external edit");
+        assert_eq!(reloaded.snapshot_version, 2);
+        assert_eq!(reloaded.notification, NotificationStatus::Enqueued);
+        let shown = client.service_show("web").expect("edited snapshot shown");
+        assert_eq!(shown.group.entries[0].endpoint.as_deref(), Some("/edited/"));
+        let disabled = client.service_disable("web").expect("disable after reload");
+        assert_eq!(disabled.snapshot_version, 3);
+        drop(client);
+        6
+    });
 }

@@ -1,9 +1,19 @@
-//! Atomic creation of files that must never replace an existing file.
+//! Atomic creation and replacement of files.
 //!
-//! The contents are written to a unique temporary file in the same directory,
-//! flushed to disk, and then installed with a hard link. A hard link fails
-//! atomically when the destination already exists, so concurrent initializers
-//! converge on a single first writer and never overwrite the winning file.
+//! The contents are written to a short, unique temporary file in the same
+//! directory, flushed and synced to disk, then installed with a hard link
+//! (create-only) or renamed over the destination (replace). The temporary name
+//! is independent of the final file name so the full 255-byte component limit
+//! remains available to callers with long service group names.
+//!
+//! The install operation (hard link, rename, or remove) is the commit point:
+//! before it, failures remove the temporary file and leave the destination
+//! untouched; after it, the change is effective on disk even if the process
+//! exits before returning a response to the caller. Post-install cleanup of a
+//! temporary link and directory sync failures are deliberately best effort and
+//! are not rolled back. Directory `sync_all` is performed only on Unix and its
+//! errors are ignored; Windows performs no directory sync. These operations do
+//! not claim power-loss atomicity and have not been crash-tested.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -37,11 +47,10 @@ where
             )));
         }
     };
-    let file_name = match path.file_name() {
-        Some(name) => name.to_string_lossy(),
-        None => return Err(E::from(invalid_input("file path must include a file name"))),
-    };
-    let temp_path = next_temp_path(parent, &file_name);
+    if path.file_name().is_none() {
+        return Err(E::from(invalid_input("file path must include a file name")));
+    }
+    let temp_path = next_temp_path(parent);
 
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -105,11 +114,10 @@ where
             )));
         }
     };
-    let file_name = match path.file_name() {
-        Some(name) => name.to_string_lossy(),
-        None => return Err(E::from(invalid_input("file path must include a file name"))),
-    };
-    let temp_path = next_temp_path(parent, &file_name);
+    if path.file_name().is_none() {
+        return Err(E::from(invalid_input("file path must include a file name")));
+    }
+    let temp_path = next_temp_path(parent);
 
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -144,20 +152,31 @@ fn invalid_input(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn next_temp_path(parent: &Path, file_name: &str) -> PathBuf {
+/// Builds a short temporary name independent of the final file name.
+///
+/// The `.tmp` suffix is ignored by service directory loading. Keeping this
+/// component short avoids exceeding platform filename limits when the final
+/// `<group_id>.toml` name is near its 255-byte boundary.
+fn next_temp_path(parent: &Path) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(
-        ".{file_name}.{}.{}.{}.tmp",
+        ".nexcab-tmp-{}-{}-{}.tmp",
         std::process::id(),
         nonce,
         counter
     ))
 }
 
+/// Best-effort durability aid after a successful file install.
+///
+/// The install itself is the commit point; errors opening or syncing the
+/// directory are intentionally ignored because the file operation already
+/// succeeded and cannot be rolled back safely. Windows performs no directory
+/// sync. Callers must not treat this as a power-loss consistency guarantee.
 pub(crate) fn sync_directory(directory: &Path) {
     #[cfg(unix)]
     {

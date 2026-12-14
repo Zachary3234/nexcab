@@ -1,6 +1,7 @@
 //! Serialized service configuration commits, immutable snapshot publication,
 //! and bounded module notifications.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -22,12 +23,13 @@ pub const ROUTE_NOTIFICATION_QUEUE_CAPACITY: usize = DEFAULT_NOTIFICATION_QUEUE_
 /// Observable outcome of delivering one route-change notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationOutcome {
-    /// Every module subscriber accepted the notification.
-    Delivered,
-    /// The bounded queue was full; the notification was dropped without
-    /// blocking or rolling back the committed snapshot.
+    /// The hint was placed in the bounded queue; this does not mean any module
+    /// has consumed it yet.
+    Enqueued,
+    /// The bounded queue was full; the hint was dropped without blocking or
+    /// rolling back the committed snapshot.
     QueueFull,
-    /// The receiver was closed; the notification was dropped without blocking
+    /// The consumer receiver was closed; the hint was dropped without blocking
     /// or rolling back the committed snapshot.
     ReceiverClosed,
 }
@@ -36,7 +38,7 @@ impl NotificationOutcome {
     /// Returns the stable lowercase name used in the management protocol.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Delivered => "delivered",
+            Self::Enqueued => "enqueued",
             Self::QueueFull => "queue_full",
             Self::ReceiverClosed => "receiver_closed",
         }
@@ -81,6 +83,57 @@ impl RouteChangeNotification {
     /// Returns the published snapshot version.
     pub fn version(&self) -> u64 {
         self.snapshot.version()
+    }
+}
+
+/// Non-blocking consumer end of the bounded route-change notification queue.
+///
+/// Notifications are advisory hints and are not guaranteed to be delivered for
+/// every commit. Consumer contract:
+/// 1. On first read (and before relying on hints), call [`Self::sync_latest`]
+///    to obtain the current published snapshot from the registry.
+/// 2. Consume available hints with [`Self::try_recv`]; a hint carries the
+///    immutable snapshot version it was published for. Ignore stale versions.
+/// 3. After draining available hints, or whenever a commit reported
+///    `queue_full`, call [`Self::sync_latest`] again to recover the latest
+///    published snapshot, including changes whose hints were dropped.
+///
+/// The daemon runtime keeps this consumer without draining it automatically;
+/// future modules must follow the contract above.
+#[derive(Debug)]
+pub struct RouteChangeConsumer {
+    receiver: Mutex<Receiver<RouteChangeNotification>>,
+}
+
+impl RouteChangeConsumer {
+    fn new(receiver: Receiver<RouteChangeNotification>) -> Self {
+        Self {
+            receiver: Mutex::new(receiver),
+        }
+    }
+
+    /// Returns one queued hint without blocking, or `None` when no hint is
+    /// currently pending. Absence of a hint does not mean no newer snapshot
+    /// exists; use [`Self::sync_latest`] to reconcile.
+    pub fn try_recv(&self) -> Option<RouteChangeNotification> {
+        match self.receiver.lock() {
+            Ok(receiver) => receiver.try_recv().ok(),
+            Err(poisoned) => poisoned.into_inner().try_recv().ok(),
+        }
+    }
+
+    /// Discards queued hints and returns the registry's current published
+    /// snapshot. Use for the first read and after queue overflow or after
+    /// consuming pending hints to recover the latest state.
+    pub fn sync_latest(&self, registry: &ServiceRegistry) -> Arc<RouteSnapshot> {
+        {
+            let receiver = match self.receiver.lock() {
+                Ok(receiver) => receiver,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while receiver.try_recv().is_ok() {}
+        }
+        registry.current_snapshot()
     }
 }
 
@@ -209,6 +262,7 @@ impl ServiceFileStore for TomlFileStore {
 struct RegistryState {
     version: u64,
     sender: SyncSender<RouteChangeNotification>,
+    loaded_contents: BTreeMap<String, String>,
 }
 
 /// Thread-safe local service registry with serialized commits.
@@ -239,13 +293,14 @@ impl ServiceRegistry {
     /// Loads the service directory and creates a registry with a bounded
     /// notification queue of `queue_capacity` entries.
     ///
-    /// Invalid TOML, duplicate entry ids, or overlapping HTTP endpoints in the
-    /// on-disk configuration fail the open without modifying any file. The
-    /// initial restored snapshot has version `0`.
+    /// Invalid TOML, duplicate entry ids, overlapping HTTP endpoints, or a
+    /// candidate whose list/show responses exceed the admin frame limit fail
+    /// the open without modifying any file. The initial restored snapshot has
+    /// version `0`.
     pub fn open(
         services_dir: impl Into<PathBuf>,
         queue_capacity: usize,
-    ) -> Result<(Self, Receiver<RouteChangeNotification>), ServiceError> {
+    ) -> Result<(Self, RouteChangeConsumer), ServiceError> {
         let directory = services_dir.into();
         let store = Box::new(TomlFileStore {
             directory: directory.clone(),
@@ -257,7 +312,7 @@ impl ServiceRegistry {
         services_dir: PathBuf,
         store: Box<dyn ServiceFileStore>,
         queue_capacity: usize,
-    ) -> Result<(Self, Receiver<RouteChangeNotification>), ServiceError> {
+    ) -> Result<(Self, RouteChangeConsumer), ServiceError> {
         if queue_capacity == 0 {
             return Err(ServiceError::InvalidConfig {
                 group_id: String::new(),
@@ -266,19 +321,25 @@ impl ServiceRegistry {
         }
         let files = store.load_all()?;
         let mut groups = Vec::with_capacity(files.len());
+        let mut loaded_contents = BTreeMap::new();
         for (group_id, content) in files {
             groups.push(parse_service_group(&group_id, &content)?);
+            loaded_contents.insert(group_id, content);
         }
-        let snapshot = RouteSnapshot::build(0, groups).map_err(snapshot_error)?;
+        let snapshot = build_snapshot(0, groups)?;
         let (sender, receiver) = sync_channel(queue_capacity);
         Ok((
             Self {
                 services_dir,
                 store,
-                state: Mutex::new(RegistryState { version: 0, sender }),
+                state: Mutex::new(RegistryState {
+                    version: 0,
+                    sender,
+                    loaded_contents,
+                }),
                 snapshot: RwLock::new(Arc::new(snapshot)),
             },
-            receiver,
+            RouteChangeConsumer::new(receiver),
         ))
     }
 
@@ -322,6 +383,10 @@ impl ServiceRegistry {
                 kind: RouteChangeKind::Add,
                 group_id: Some(group_id.to_owned()),
                 snapshot: candidate,
+                loaded_change: LoadedChange::Upsert {
+                    group_id: group_id.to_owned(),
+                    content: content.to_owned(),
+                },
             })
         })
     }
@@ -339,6 +404,7 @@ impl ServiceRegistry {
                     group_id: group_id.to_owned(),
                 });
             }
+            self.require_loaded_content(state, group_id)?;
             let groups: Vec<ServiceGroup> = current
                 .groups()
                 .iter()
@@ -357,6 +423,10 @@ impl ServiceRegistry {
                 kind: RouteChangeKind::Update,
                 group_id: Some(group_id.to_owned()),
                 snapshot: candidate,
+                loaded_change: LoadedChange::Upsert {
+                    group_id: group_id.to_owned(),
+                    content: content.to_owned(),
+                },
             })
         })
     }
@@ -372,6 +442,7 @@ impl ServiceRegistry {
                     group_id: group_id.to_owned(),
                 });
             }
+            self.require_loaded_content(state, group_id)?;
             let groups: Vec<ServiceGroup> = current
                 .groups()
                 .iter()
@@ -380,11 +451,18 @@ impl ServiceRegistry {
                 .collect();
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
-            let _removed = self.store.remove(group_id)?;
+            if !self.store.remove(group_id)? {
+                return Err(ServiceError::ReloadRequired {
+                    group_id: group_id.to_owned(),
+                });
+            }
             Ok(PreparedCommit {
                 kind: RouteChangeKind::Remove,
                 group_id: Some(group_id.to_owned()),
                 snapshot: candidate,
+                loaded_change: LoadedChange::Remove {
+                    group_id: group_id.to_owned(),
+                },
             })
         })
     }
@@ -404,12 +482,7 @@ impl ServiceRegistry {
                     group_id: group_id.to_owned(),
                 });
             }
-            let Some(content) = self.store.read(group_id)? else {
-                return Err(ServiceError::CommitFailed {
-                    group_id: group_id.to_owned(),
-                    message: "service file is missing".to_owned(),
-                });
-            };
+            let content = self.require_loaded_content(state, group_id)?;
             let updated = render_enabled_update(group_id, &content, enabled)?;
             let group = parse_service_group(group_id, &updated)?;
             let groups: Vec<ServiceGroup> = current
@@ -434,6 +507,10 @@ impl ServiceRegistry {
                 },
                 group_id: Some(group_id.to_owned()),
                 snapshot: candidate,
+                loaded_change: LoadedChange::Upsert {
+                    group_id: group_id.to_owned(),
+                    content: updated,
+                },
             })
         })
     }
@@ -446,8 +523,10 @@ impl ServiceRegistry {
         self.commit_with(|state, _current| {
             let files = self.store.load_all()?;
             let mut groups = Vec::with_capacity(files.len());
+            let mut loaded_contents = BTreeMap::new();
             for (group_id, content) in files {
                 groups.push(parse_service_group(&group_id, &content)?);
+                loaded_contents.insert(group_id, content);
             }
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
@@ -455,8 +534,30 @@ impl ServiceRegistry {
                 kind: RouteChangeKind::Reload,
                 group_id: None,
                 snapshot: candidate,
+                loaded_change: LoadedChange::ReplaceAll(loaded_contents),
             })
         })
+    }
+
+    fn require_loaded_content(
+        &self,
+        state: &RegistryState,
+        group_id: &str,
+    ) -> Result<String, ServiceError> {
+        let expected =
+            state
+                .loaded_contents
+                .get(group_id)
+                .ok_or_else(|| ServiceError::CommitFailed {
+                    group_id: group_id.to_owned(),
+                    message: "loaded service content is unavailable".to_owned(),
+                })?;
+        match self.store.read(group_id)? {
+            Some(actual) if actual == *expected => Ok(actual),
+            Some(_) | None => Err(ServiceError::ReloadRequired {
+                group_id: group_id.to_owned(),
+            }),
+        }
     }
 
     fn commit_with(
@@ -469,6 +570,17 @@ impl ServiceRegistry {
         })?;
         let current = self.current_snapshot();
         let prepared = prepare(&mut state, &current)?;
+        match prepared.loaded_change {
+            LoadedChange::Upsert { group_id, content } => {
+                state.loaded_contents.insert(group_id, content);
+            }
+            LoadedChange::Remove { group_id } => {
+                state.loaded_contents.remove(&group_id);
+            }
+            LoadedChange::ReplaceAll(contents) => {
+                state.loaded_contents = contents;
+            }
+        }
         let published = Arc::new(prepared.snapshot);
         // Durable persistence already succeeded inside `prepare`. Advance the
         // committed version, publish the immutable snapshot, then enqueue the
@@ -486,7 +598,7 @@ impl ServiceRegistry {
             group_id: prepared.group_id,
             snapshot: published,
         }) {
-            Ok(()) => NotificationOutcome::Delivered,
+            Ok(()) => NotificationOutcome::Enqueued,
             Err(TrySendError::Full(_)) => NotificationOutcome::QueueFull,
             Err(TrySendError::Disconnected(_)) => NotificationOutcome::ReceiverClosed,
         };
@@ -501,6 +613,13 @@ struct PreparedCommit {
     kind: RouteChangeKind,
     group_id: Option<String>,
     snapshot: RouteSnapshot,
+    loaded_change: LoadedChange,
+}
+
+enum LoadedChange {
+    Upsert { group_id: String, content: String },
+    Remove { group_id: String },
+    ReplaceAll(BTreeMap<String, String>),
 }
 
 fn next_version(version: u64) -> Result<u64, ServiceError> {
@@ -513,14 +632,17 @@ fn next_version(version: u64) -> Result<u64, ServiceError> {
 }
 
 fn build_snapshot(version: u64, groups: Vec<ServiceGroup>) -> Result<RouteSnapshot, ServiceError> {
-    RouteSnapshot::build(version, groups).map_err(snapshot_error)
+    let snapshot = RouteSnapshot::build(version, groups).map_err(snapshot_error)?;
+    super::view::validate_snapshot_query_responses(&snapshot)?;
+    Ok(snapshot)
 }
 
 fn snapshot_error(error: ValidationError) -> ServiceError {
     match &error {
         ValidationError::DuplicateEntryId { .. }
         | ValidationError::EndpointConflict { .. }
-        | ValidationError::DuplicateGroupId { .. } => ServiceError::Conflict {
+        | ValidationError::DuplicateGroupId { .. }
+        | ValidationError::CaseInsensitiveGroupCollision { .. } => ServiceError::Conflict {
             message: error.to_string(),
         },
         _ => map_validation_error("", error),
@@ -649,12 +771,7 @@ upstream = "127.0.0.1:9090"
         }
     }
 
-    fn registry_with_store(
-        store: FakeStore,
-    ) -> (
-        ServiceRegistry,
-        std::sync::mpsc::Receiver<super::RouteChangeNotification>,
-    ) {
+    fn registry_with_store(store: FakeStore) -> (ServiceRegistry, super::RouteChangeConsumer) {
         ServiceRegistry::open_with_store(
             std::path::PathBuf::from("/virtual/services"),
             Box::new(store),
@@ -667,7 +784,7 @@ upstream = "127.0.0.1:9090"
     fn failed_add_keeps_old_snapshot_and_version() {
         let store = FakeStore::default();
         store.fail_create("web");
-        let (registry, _receiver) = registry_with_store(store);
+        let (registry, _consumer) = registry_with_store(store);
         let before = registry.current_snapshot();
         let error = registry
             .add_group("web", WEB)
@@ -684,7 +801,7 @@ upstream = "127.0.0.1:9090"
         let store = FakeStore::default();
         store.fail_replace("web");
         store.insert("web", WEB);
-        let (registry, _receiver) = registry_with_store(store);
+        let (registry, _consumer) = registry_with_store(store);
         let before = registry.current_snapshot();
         let error = registry
             .update_group("web", OTHER)
@@ -702,7 +819,7 @@ upstream = "127.0.0.1:9090"
         let store = FakeStore::default();
         store.fail_remove("web");
         store.insert("web", WEB);
-        let (registry, _receiver) = registry_with_store(store);
+        let (registry, _consumer) = registry_with_store(store);
         let before = registry.current_snapshot();
         let error = registry.remove_group("web").expect_err("remove must fail");
         assert!(matches!(error, ServiceError::CommitFailed { .. }));
@@ -716,7 +833,7 @@ upstream = "127.0.0.1:9090"
     fn failed_reload_keeps_old_snapshot_and_version() {
         let store = FakeStore::default();
         store.insert("web", WEB);
-        let (registry, _receiver) = registry_with_store(store);
+        let (registry, _consumer) = registry_with_store(store);
         let before = registry.current_snapshot();
         let failing_store = FakeStore::default();
         failing_store.fail_load();
@@ -733,7 +850,7 @@ upstream = "127.0.0.1:9090"
     #[test]
     fn queue_full_and_closed_receiver_do_not_roll_back_commits() {
         let store = FakeStore::default();
-        let (registry, receiver) = ServiceRegistry::open_with_store(
+        let (registry, consumer) = ServiceRegistry::open_with_store(
             std::path::PathBuf::from("/virtual/services"),
             Box::new(store),
             1,
@@ -741,14 +858,14 @@ upstream = "127.0.0.1:9090"
         .expect("open registry");
         let first = registry.add_group("web", WEB).expect("first add");
         assert_eq!(first.snapshot_version, 1);
-        assert_eq!(first.notification, NotificationOutcome::Delivered);
+        assert_eq!(first.notification, NotificationOutcome::Enqueued);
         let second = registry.add_group("other", OTHER).expect("second add");
         assert_eq!(second.snapshot_version, 2);
         assert_eq!(second.notification, NotificationOutcome::QueueFull);
         assert!(registry.current_snapshot().group("other").is_some());
-        let received = receiver.try_recv().expect("queued notification");
+        let received = consumer.try_recv().expect("queued notification");
         assert_eq!(received.version(), 1);
-        drop(receiver);
+        drop(consumer);
         let third = registry
             .update_group("web", OTHER)
             .expect_err("conflict expected");

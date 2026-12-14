@@ -876,7 +876,7 @@ fn real_daemon_serves_service_registration_and_restart_recovery() {
         .service_add("web", SERVICE_WEB)
         .expect("add service through real daemon");
     assert_eq!(added.snapshot_version, 1);
-    assert_eq!(added.notification, NotificationStatus::Delivered);
+    assert_eq!(added.notification, NotificationStatus::Enqueued);
     let listed = client.service_list().expect("list after add");
     assert_eq!(listed.snapshot_version, 1);
     assert_eq!(listed.groups.len(), 1);
@@ -912,7 +912,7 @@ fn real_daemon_serves_service_registration_and_restart_recovery() {
         .service_update("web", SERVICE_WEB_UPDATED)
         .expect("update service");
     assert_eq!(updated.snapshot_version, 2);
-    assert_eq!(updated.notification, NotificationStatus::Delivered);
+    assert_eq!(updated.notification, NotificationStatus::Enqueued);
     assert_eq!(
         client.service_show("web").expect("show updated").group.name,
         "Web 2"
