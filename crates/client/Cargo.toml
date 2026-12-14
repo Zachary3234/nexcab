@@ -4,3 +4,7 @@ description = "Management client: invokes the daemon via the local admin interfa
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+
+[dependencies]
+nexcab-platform = { path = "../platform" }
+nexcab-protocol = { path = "../protocol" }

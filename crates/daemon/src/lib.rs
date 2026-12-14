@@ -1,0 +1,6 @@
+//! Daemon library: module assembly and local administration.
+//!
+//! The `nexcabd` binary is the only resident process; the library exposes local
+//! administration pieces for integration tests and later tasks.
+
+pub mod admin;

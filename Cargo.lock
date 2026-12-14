@@ -9,6 +9,10 @@ version = "0.1.0"
 [[package]]
 name = "nexcab-client"
 version = "0.1.0"
+dependencies = [
+ "nexcab-platform",
+ "nexcab-protocol",
+]
 
 [[package]]
 name = "nexcab-core"
@@ -17,6 +21,11 @@ version = "0.1.0"
 [[package]]
 name = "nexcab-daemon"
 version = "0.1.0"
+dependencies = [
+ "nexcab-client",
+ "nexcab-platform",
+ "nexcab-protocol",
+]
 
 [[package]]
 name = "nexcab-gateway"
@@ -25,6 +34,9 @@ version = "0.1.0"
 [[package]]
 name = "nexcab-platform"
 version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
 
 [[package]]
 name = "nexcab-protocol"
@@ -33,3 +45,18 @@ version = "0.1.0"
 [[package]]
 name = "nexcab-transport"
 version = "0.1.0"
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
+]

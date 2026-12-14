@@ -1,6 +1,6 @@
 # nexcab
 
-NexCab 工作区初始化（CAB-001）的构建入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0，不引入第三方 Cargo 依赖。
+NexCab 工作区构建与本地管理 IPC（CAB-002）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。除 Windows 目标使用的 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）外，不引入其他第三方 Cargo 依赖。
 
 ## 工作区
 
@@ -31,6 +31,40 @@ cargo test --workspace --locked
 cargo build --workspace --locked
 ```
 
+可用 `CARGO_TARGET_DIR` 指向新的空目录以确认无旧构建产物。
+
+Windows 交叉编译与链接（Linux 宿主机可使用带 `x86_64-w64-mingw32-gcc` 的容器）：
+
+```sh
+cargo build --workspace --locked --target x86_64-pc-windows-gnu
+cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu
+```
+
+## 本机管理 IPC（CAB-002）
+
+管理面仅本机可达：Linux 使用 Unix domain socket，Windows 使用命名管道；不创建任何 TCP/UDP 网络监听。`nexcabd` 常驻入口与 CLI 管理命令留给 CAB-006，本任务交付平台 IPC 层（`nexcab-platform`）、帧与最小消息（`nexcab-protocol`）、管理客户端（`nexcab-client`）和最小管理服务端（`nexcab-daemon::admin`）。
+
+### 端点与权限
+
+| 平台 | 默认端点 | 权限与安全约束 |
+|---|---|---|
+| Linux | `$XDG_RUNTIME_DIR/nexcab/admin.sock`（未设置时返回 `MissingRuntimeDir`，不回退到 `/tmp`） | 父目录不存在时以 `0700` 创建；已存在的父目录若 group/other 可写则拒绝（`InsecureDirectory`）；socket 文件 `0600`；绑定前不覆盖任何非 socket 文件 |
+| Windows | `\\.\pipe\nexcab-admin-<USERNAME>` | 使用 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝远程客户端；首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，同名管道已存在时返回 `EndpointInUse`；沿用进程默认安全描述符（标准令牌下为创建用户、LocalSystem、Administrators），显式按用户收紧 ACL 留待后续 |
+
+### 端点清理与重启
+
+- Linux：绑定前检查端点。活跃 socket（连接成功）返回 `EndpointInUse`；残留 socket（连接返回 `ConnectionRefused`）删除后重建；路径被非 socket 文件占用返回 `EndpointOccupied` 且不删除文件。监听器 Drop 时按绑定时记录的 `(dev, ino)` 匹配后删除 socket 文件，正常关闭后端点自动清理。
+- Windows：命名管道对象在最后一个句柄关闭后由内核销毁，不留端点文件；重启后重新 `bind` 即可。
+- 重启语义：监听器正常 Drop 或模拟崩溃遗留 socket 后，同一端点重新绑定即可继续服务。当前服务端每次 `serve_one` 处理一个连接，并发 accept 留给后续任务。
+
+### 帧与错误语义
+
+- 帧格式：4 字节大端负载长度 + 负载，单帧负载上限 64 KiB（`MAX_ADMIN_FRAME_BYTES`）。超限长度在分配负载前拒绝（`FrameTooLarge`）；帧边界前的干净 EOF 返回 `Ok(None)`，头部或负载中途断开返回 `Truncated`。CAB-002 只定义最小 `ping` / `pong` 消息，完整管理协议由 CAB-006 定义。
+- 客户端错误（`AdminError`）：`Ipc`（未启动为 `IpcError::NotRunning`；Windows 实例均忙且等待超时为 `IpcError::Busy`）、`Frame`、`ConnectionClosed`（未收到响应服务端关闭）、`Decode`（未知消息）、`UnexpectedMessage`。
+- 服务端错误（`ServeError`）：`Ipc`、`Frame`、`Decode`、`UnexpectedMessage`。干净断连在帧边界返回 `Ok(已响应请求数)`；截断帧、超限帧或未知消息只关闭当前连接并返回对应错误，监听器保持可用。
+
+当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。测试共 27 个：协议帧与最小消息 8 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+
 ## 运行可执行目标
 
 两个程序无参数运行时输出程序名、空格和版本号：
@@ -51,4 +85,4 @@ nexcabd 0.1.0
 
 `.github/workflows/ci.yml` 在 Linux 与 Windows 上执行格式检查、`--locked` 的 check、Clippy（警告视为错误）、test、build，并断言 `nexcab` 与 `nexcabd` 的无参数版本输出。工作流仅使用 `contents: read` 权限。`Cargo.lock` 由主会话统一生成并提交，CI 通过 `--locked` 保证依赖清单一致。
 
-当前两个入口仅输出版本并退出；常驻和通信逻辑留给后续任务。骨架暂无单元测试，cargo test 验证测试目标及文档测试可编译执行。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+
