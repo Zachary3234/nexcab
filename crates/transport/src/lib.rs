@@ -62,6 +62,8 @@ pub enum TransportError {
     Ssh(russh::Error),
     /// Node key generation or key parsing error.
     Key(russh::keys::ssh_key::Error),
+    /// The private key uses an algorithm other than Ed25519.
+    UnsupportedKeyAlgorithm,
     /// The server rejected the client node key.
     AuthenticationRejected,
     /// The connection ended before the session was authenticated.
@@ -78,6 +80,9 @@ impl std::fmt::Display for TransportError {
             Self::Io(error) => write!(f, "transport I/O error: {error}"),
             Self::Ssh(error) => write!(f, "SSH protocol error: {error}"),
             Self::Key(error) => write!(f, "SSH key error: {error}"),
+            Self::UnsupportedKeyAlgorithm => {
+                write!(f, "node identity keys must use the Ed25519 algorithm")
+            }
             Self::AuthenticationRejected => write!(f, "peer rejected node key authentication"),
             Self::HandshakeFailed => write!(f, "connection ended before authentication completed"),
             Self::HandshakeTimeout => write!(f, "peer did not complete handshake in time"),
@@ -92,7 +97,8 @@ impl std::error::Error for TransportError {
             Self::Io(error) => Some(error),
             Self::Ssh(error) => Some(error),
             Self::Key(error) => Some(error),
-            Self::AuthenticationRejected
+            Self::UnsupportedKeyAlgorithm
+            | Self::AuthenticationRejected
             | Self::HandshakeFailed
             | Self::HandshakeTimeout
             | Self::SessionClosed => None,

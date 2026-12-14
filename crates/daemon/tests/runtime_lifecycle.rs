@@ -1,0 +1,280 @@
+//! Integration tests for daemon startup, restart, and shutdown lifecycle (CAB-005).
+
+use std::path::Path;
+
+use nexcab_daemon::identity::NODE_KEY_FILE_NAME;
+use nexcab_daemon::logging::{Logger, REDACTED_PLACEHOLDER};
+use nexcab_daemon::runtime::{DaemonRuntime, INITIAL_CONFIG_CONTENT, RuntimeError};
+use nexcab_protocol::node_frame::NodeFrameDecoder;
+use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message};
+
+const SAMPLE_FRAME_HEX: &str =
+    include_str!("../../../docs/protocols/samples/directory_update.frame.hex");
+
+fn decode_hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    assert!(digits.len() % 2 == 0);
+    digits
+        .chunks(2)
+        .map(|pair| {
+            u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                .expect("valid hex digits")
+        })
+        .collect()
+}
+
+fn sample_update() -> DirectoryUpdate {
+    let frame = decode_hex(SAMPLE_FRAME_HEX);
+    let mut decoder = NodeFrameDecoder::new();
+    let mut frames = decoder.feed(&frame).expect("sample frame decodes");
+    decoder.finish().expect("sample frame is complete");
+    assert_eq!(frames.len(), 1);
+    let payload = frames.remove(0);
+    let message = decode_message(&payload).expect("sample message decodes");
+    let NodeMessage::DirectoryUpdate(update) = message else {
+        panic!("sample fixture must be a directory.update message");
+    };
+    update
+}
+
+fn read_log(home_root: &Path) -> String {
+    std::fs::read_to_string(home_root.join("logs").join("nexcabd.log")).expect("read log")
+}
+
+fn assert_log_has_no_key_material(log: &str, key_pem: &str) {
+    assert!(!log.contains("PRIVATE KEY"));
+    for line in key_pem.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("-----") {
+            continue;
+        }
+        assert!(!log.contains(trimmed), "log leaked private key body line");
+    }
+}
+
+#[test]
+fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    let mut runtime =
+        DaemonRuntime::initialize(Some(&home_path)).expect("initialize daemon runtime");
+
+    let home = runtime.home();
+    assert_eq!(home.root(), home_path.as_path());
+    assert_eq!(home.config_path(), home_path.join("config.toml"));
+    assert_eq!(runtime.schema_version(), 1);
+    assert!(home.identity_dir().is_dir());
+    assert!(home.services_dir().is_dir());
+    assert!(home.data_dir().is_dir());
+    assert!(home.logs_dir().is_dir());
+    assert!(home.cache_dir().is_dir());
+    assert!(home.database_path().is_file());
+    assert_eq!(
+        std::fs::read_to_string(home.config_path()).expect("read config"),
+        INITIAL_CONFIG_CONTENT
+    );
+
+    let node_id = runtime.node_id().to_owned();
+    assert_eq!(node_id.len(), 64);
+    assert!(node_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(runtime.identity().created());
+
+    let key_pem = std::fs::read_to_string(home.identity_dir().join(NODE_KEY_FILE_NAME))
+        .expect("read identity key");
+    let log = read_log(&home_path);
+    assert!(log.contains(&format!("node_id={node_id}")));
+    assert!(log.contains("identity created"));
+    assert!(log.contains("schema_version=1"));
+    assert_log_has_no_key_material(&log, &key_pem);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in [
+            home_path.clone(),
+            home.identity_dir(),
+            home.services_dir(),
+            home.data_dir(),
+            home.logs_dir(),
+            home.cache_dir(),
+        ] {
+            let mode = std::fs::metadata(&directory)
+                .expect("directory metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "unexpected mode for {}", directory.display());
+        }
+        let key_mode = std::fs::metadata(home.identity_dir().join(NODE_KEY_FILE_NAME))
+            .expect("key metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
+        let log_mode = std::fs::metadata(home.log_path())
+            .expect("log metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(log_mode, 0o600);
+    }
+
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn restart_restores_identity_and_directory_state() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    let update = sample_update();
+
+    let node_id = {
+        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("first initialize");
+        let node_id = runtime.node_id().to_owned();
+        runtime
+            .store_mut()
+            .expect("open store")
+            .replace_snapshot(&update)
+            .expect("store snapshot");
+        runtime.shutdown().expect("shutdown first runtime");
+        assert!(runtime.is_shutdown());
+        node_id
+    };
+
+    let key_path = home_path.join("identity").join(NODE_KEY_FILE_NAME);
+    let key_before = std::fs::read(&key_path).expect("read key before restart");
+
+    let mut restarted = DaemonRuntime::initialize(Some(&home_path)).expect("second initialize");
+    assert_eq!(restarted.node_id(), node_id);
+    assert!(!restarted.identity().created());
+    assert_eq!(restarted.schema_version(), 1);
+    assert_eq!(
+        std::fs::read(&key_path).expect("read key after restart"),
+        key_before
+    );
+    assert_eq!(
+        restarted
+            .store()
+            .expect("open store")
+            .load_snapshot(&update.node_id)
+            .expect("load snapshot"),
+        Some(update)
+    );
+
+    let log = read_log(&home_path);
+    assert!(log.contains("identity loaded"));
+    assert!(log.contains("shutdown: closing storage and log"));
+    restarted.shutdown().expect("shutdown restarted runtime");
+}
+
+#[test]
+fn repeated_initialization_preserves_identity_and_custom_config() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+
+    let first_node_id = {
+        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("first initialize");
+        let node_id = runtime.node_id().to_owned();
+        runtime.shutdown().expect("shutdown first runtime");
+        node_id
+    };
+
+    let custom_config = "# custom configuration\nsetting = 1\n";
+    std::fs::write(home_path.join("config.toml"), custom_config).expect("write custom config");
+
+    for _ in 0..2 {
+        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("repeated initialize");
+        assert_eq!(runtime.node_id(), first_node_id);
+        assert!(!runtime.identity().created());
+        assert_eq!(
+            std::fs::read_to_string(home_path.join("config.toml")).expect("read config"),
+            custom_config
+        );
+        runtime.shutdown().expect("shutdown repeated runtime");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn initialize_rejects_insecure_home_and_identity_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    std::fs::create_dir(&home_path).expect("create home");
+    std::fs::set_permissions(&home_path, std::fs::Permissions::from_mode(0o777))
+        .expect("widen home permissions");
+
+    let error = DaemonRuntime::initialize(Some(&home_path)).expect_err("insecure home rejected");
+    assert!(matches!(error, RuntimeError::Home(_)));
+    assert!(!home_path.join("identity").exists());
+    assert!(!home_path.join("data").exists());
+
+    std::fs::set_permissions(&home_path, std::fs::Permissions::from_mode(0o700))
+        .expect("restore home permissions");
+    let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize after fix");
+    runtime.shutdown().expect("shutdown runtime");
+
+    std::fs::set_permissions(
+        home_path.join("identity"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("widen identity directory permissions");
+    let error =
+        DaemonRuntime::initialize(Some(&home_path)).expect_err("insecure identity dir rejected");
+    assert!(matches!(error, RuntimeError::Home(_)));
+}
+
+#[test]
+fn shutdown_is_idempotent_and_releases_store_access() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
+
+    assert!(runtime.store().is_ok());
+    runtime.shutdown().expect("first shutdown");
+    assert!(runtime.is_shutdown());
+    runtime.shutdown().expect("second shutdown is a no-op");
+    assert!(matches!(runtime.store(), Err(RuntimeError::Shutdown)));
+    assert!(matches!(runtime.store_mut(), Err(RuntimeError::Shutdown)));
+
+    let mut restarted =
+        DaemonRuntime::initialize(Some(&home_path)).expect("restart after shutdown");
+    assert_eq!(restarted.schema_version(), 1);
+    restarted.shutdown().expect("shutdown restarted runtime");
+}
+
+#[test]
+fn logger_redacts_pem_blocks_and_collapses_newlines() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let log_path = temp.path().join("nexcabd.log");
+    let mut logger = Logger::open(&log_path).expect("open logger");
+    let key_pem = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAJgAIAxdACAM
+-----END OPENSSH PRIVATE KEY-----";
+
+    logger
+        .info(&format!("accidental key dump:\n{key_pem}\nend"))
+        .expect("write redacted record");
+    logger
+        .warn("single line -----BEGIN OPENSSH PRIVATE KEY----- secret -----END OPENSSH PRIVATE KEY----- tail")
+        .expect("write single-line redacted record");
+    logger.close().expect("close logger");
+
+    let contents = std::fs::read_to_string(&log_path).expect("read log");
+    assert!(contents.contains(REDACTED_PLACEHOLDER));
+    assert!(!contents.contains("PRIVATE KEY"));
+    assert!(!contents.contains("b3BlbnNzaC1rZXktdjE"));
+    assert!(!contents.contains("secret"));
+    assert!(contents.contains("accidental key dump:"));
+    assert!(contents.contains("tail"));
+    for line in contents.lines() {
+        assert!(line.starts_with(|character: char| character.is_ascii_digit()));
+    }
+    assert_eq!(contents.lines().count(), 2);
+}

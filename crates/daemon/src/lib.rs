@@ -4,4 +4,9 @@
 //! administration pieces for integration tests and later tasks.
 
 pub mod admin;
+mod atomic_file;
 pub mod directory_store;
+pub mod identity;
+pub mod logging;
+pub mod runtime;
+pub mod storage;

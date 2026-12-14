@@ -1,0 +1,252 @@
+//! Daemon startup and shutdown lifecycle.
+//!
+//! Startup runs one step at a time in a fixed order: resolve the home layout,
+//! prepare the private directories, ensure the static config placeholder, open
+//! the log, load or create the local identity, and finally open and migrate the
+//! SQLite database. Shutdown flushes and closes the log and closes the SQLite
+//! connection so file descriptors and locks are released before a restart.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use nexcab_platform::paths::{HomeError, HomeLayout};
+
+use crate::atomic_file::write_new_file;
+use crate::directory_store::{DirectoryStore, StoreError};
+use crate::identity::{Identity, IdentityError};
+use crate::logging::{LogError, Logger};
+
+/// Initial content of a new static configuration file.
+///
+/// Static runtime parameters are introduced by later tasks; this placeholder
+/// is created only when `config.toml` does not exist and is never overwritten.
+pub const INITIAL_CONFIG_CONTENT: &str = "\
+# NexCab static runtime configuration.
+# Created on first start. Static parameters are added by later tasks.
+";
+
+/// Failures while initializing or shutting down the daemon runtime.
+#[derive(Debug)]
+pub enum RuntimeError {
+    /// Home resolution or private directory preparation failed.
+    Home(HomeError),
+    /// Identity loading or creation failed.
+    Identity(IdentityError),
+    /// SQLite open, migration, or shutdown failed.
+    Storage(StoreError),
+    /// Log file open or write failed.
+    Log(LogError),
+    /// Filesystem operation failed.
+    Io(io::Error),
+    /// The config path exists but is not a regular file.
+    ConfigNotAFile(PathBuf),
+    /// The runtime has already shut down.
+    Shutdown,
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Home(error) => write!(formatter, "daemon home error: {error}"),
+            Self::Identity(error) => write!(formatter, "daemon identity error: {error}"),
+            Self::Storage(error) => write!(formatter, "daemon storage error: {error}"),
+            Self::Log(error) => write!(formatter, "daemon log error: {error}"),
+            Self::Io(error) => write!(formatter, "daemon runtime I/O error: {error}"),
+            Self::ConfigNotAFile(path) => write!(
+                formatter,
+                "config path is not a regular file: {}",
+                path.display()
+            ),
+            Self::Shutdown => write!(formatter, "daemon runtime has shut down"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Home(error) => Some(error),
+            Self::Identity(error) => Some(error),
+            Self::Storage(error) => Some(error),
+            Self::Log(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::ConfigNotAFile(_) | Self::Shutdown => None,
+        }
+    }
+}
+
+impl From<io::Error> for RuntimeError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<HomeError> for RuntimeError {
+    fn from(error: HomeError) -> Self {
+        Self::Home(error)
+    }
+}
+
+impl From<IdentityError> for RuntimeError {
+    fn from(error: IdentityError) -> Self {
+        Self::Identity(error)
+    }
+}
+
+impl From<StoreError> for RuntimeError {
+    fn from(error: StoreError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<LogError> for RuntimeError {
+    fn from(error: LogError) -> Self {
+        Self::Log(error)
+    }
+}
+
+/// Initialized daemon runtime state: home layout, identity, and migrated storage.
+#[derive(Debug)]
+pub struct DaemonRuntime {
+    home: HomeLayout,
+    identity: Identity,
+    store: Option<DirectoryStore>,
+    logger: Option<Logger>,
+    schema_version: u32,
+}
+
+impl DaemonRuntime {
+    /// Resolves the home directory (explicit path, `NEXCAB_HOME`, or platform
+    /// default) and initializes the runtime there.
+    pub fn initialize(explicit_home: Option<&Path>) -> Result<Self, RuntimeError> {
+        let home = HomeLayout::resolve(explicit_home)?;
+        Self::initialize_in(home)
+    }
+
+    /// Initializes the runtime inside an already resolved home layout.
+    ///
+    /// Steps run serially: layout, config, log, identity, storage.
+    pub fn initialize_in(home: HomeLayout) -> Result<Self, RuntimeError> {
+        home.prepare()?;
+        ensure_config_file(&home.config_path())?;
+
+        let mut logger = Logger::open(&home.log_path())?;
+        logger.info(&format!("startup: home {}", home.root().display()))?;
+
+        let identity = Identity::load_or_create(&home.identity_dir())?;
+        logger.info(&format!(
+            "identity {}: node_id={}",
+            if identity.created() {
+                "created"
+            } else {
+                "loaded"
+            },
+            identity.node_id()
+        ))?;
+
+        let store = DirectoryStore::open(&home.database_path())?;
+        let schema_version = store.schema_version();
+        logger.info(&format!("storage ready: schema_version={schema_version}"))?;
+        logger.flush()?;
+
+        Ok(Self {
+            home,
+            identity,
+            store: Some(store),
+            logger: Some(logger),
+            schema_version,
+        })
+    }
+
+    /// Returns the resolved home layout.
+    pub fn home(&self) -> &HomeLayout {
+        &self.home
+    }
+
+    /// Returns the local identity.
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    /// Returns the local node id.
+    pub fn node_id(&self) -> &str {
+        self.identity.node_id()
+    }
+
+    /// Returns the schema version applied to the database at startup.
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// Returns whether the runtime has shut down.
+    pub fn is_shutdown(&self) -> bool {
+        self.store.is_none()
+    }
+
+    /// Returns the open directory store.
+    pub fn store(&self) -> Result<&DirectoryStore, RuntimeError> {
+        self.store.as_ref().ok_or(RuntimeError::Shutdown)
+    }
+
+    /// Returns the open directory store for mutation.
+    pub fn store_mut(&mut self) -> Result<&mut DirectoryStore, RuntimeError> {
+        self.store.as_mut().ok_or(RuntimeError::Shutdown)
+    }
+
+    /// Flushes and closes the log and closes the SQLite connection.
+    ///
+    /// Calling shutdown again after it completed is a no-op. Dropping the
+    /// runtime performs the same best-effort cleanup when shutdown was not
+    /// called explicitly.
+    pub fn shutdown(&mut self) -> Result<(), RuntimeError> {
+        if self.store.is_none() && self.logger.is_none() {
+            return Ok(());
+        }
+
+        let log_note = match self.logger.as_mut() {
+            Some(logger) => logger
+                .info("shutdown: closing storage and log")
+                .and_then(|()| logger.flush())
+                .map_err(RuntimeError::Log),
+            None => Ok(()),
+        };
+
+        let store_close = match self.store.take() {
+            Some(store) => store.close().map_err(RuntimeError::Storage),
+            None => Ok(()),
+        };
+        let logger_close = match self.logger.take() {
+            Some(logger) => logger.close().map_err(RuntimeError::Log),
+            None => Ok(()),
+        };
+
+        log_note?;
+        store_close?;
+        logger_close?;
+        Ok(())
+    }
+}
+
+impl Drop for DaemonRuntime {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn ensure_config_file(path: &Path) -> Result<(), RuntimeError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(RuntimeError::ConfigNotAFile(path.to_path_buf()));
+        }
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(RuntimeError::Io(error)),
+    }
+    write_new_file::<RuntimeError>(path, 0o600, |file| {
+        std::io::Write::write_all(file, INITIAL_CONFIG_CONTENT.as_bytes())?;
+        Ok(())
+    })?;
+    Ok(())
+}

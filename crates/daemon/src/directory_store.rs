@@ -1,10 +1,10 @@
-//! Minimal durable directory snapshot store for the CAB-004 restart sample.
+//! Durable directory snapshot store.
 //!
 //! The baseline table stores one full shared-directory snapshot per source node
 //! as the encoded `directory.update` MessagePack message, together with the
-//! source identity and snapshot version for queries. A later task (CAB-005)
-//! provides versioned migrations and daemon lifecycle; this module only keeps
-//! the baseline schema and the durable roundtrip required by CAB-004.
+//! source identity and snapshot version for queries. Opening the store applies
+//! the versioned SQLite migrations from [`crate::storage`]; the durable
+//! roundtrip behavior is shared with the CAB-004 restart sample.
 
 use std::fmt;
 use std::path::Path;
@@ -14,19 +14,15 @@ use nexcab_protocol::node_message::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const CREATE_DIRECTORY_SNAPSHOTS_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS directory_snapshots (
-    node_id TEXT PRIMARY KEY NOT NULL,
-    node_name TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    snapshot BLOB NOT NULL
-)";
+use crate::storage::{StorageError, open_database};
 
 /// Failures while storing or loading directory snapshots.
 #[derive(Debug)]
 pub enum StoreError {
     /// SQLite operation failed.
     Sqlite(rusqlite::Error),
+    /// Opening or migrating the database failed.
+    Storage(StorageError),
     /// Snapshot message encoding or decoding failed.
     Codec(MessageError),
     /// The stored MessagePack value is not a `directory.update` message.
@@ -41,6 +37,7 @@ impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sqlite(error) => write!(formatter, "directory store SQLite error: {error}"),
+            Self::Storage(error) => write!(formatter, "directory store storage error: {error}"),
             Self::Codec(error) => write!(formatter, "directory store codec error: {error}"),
             Self::UnexpectedMessage { kind } => {
                 write!(
@@ -64,6 +61,7 @@ impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(error) => Some(error),
+            Self::Storage(error) => Some(error),
             Self::Codec(error) => Some(error),
             _ => None,
         }
@@ -82,18 +80,39 @@ impl From<MessageError> for StoreError {
     }
 }
 
+impl From<StorageError> for StoreError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
 /// Durable store for the latest directory snapshot of each source node.
 #[derive(Debug)]
 pub struct DirectoryStore {
     connection: Connection,
+    schema_version: u32,
 }
 
 impl DirectoryStore {
-    /// Opens or creates the SQLite database and ensures the baseline table exists.
+    /// Opens or creates the SQLite database and applies pending schema migrations.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let connection = Connection::open(path)?;
-        connection.execute(CREATE_DIRECTORY_SNAPSHOTS_SQL, [])?;
-        Ok(Self { connection })
+        let (connection, schema_version) = open_database(path)?;
+        Ok(Self {
+            connection,
+            schema_version,
+        })
+    }
+
+    /// Returns the schema version applied when the store was opened.
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// Closes the underlying SQLite connection and releases its resources.
+    pub fn close(self) -> Result<(), StoreError> {
+        self.connection
+            .close()
+            .map_err(|(_, error)| StoreError::Sqlite(error))
     }
 
     /// Replaces the stored snapshot for the source node identified by the update.

@@ -861,6 +861,7 @@ dependencies = [
  "nexcab-client",
  "nexcab-platform",
  "nexcab-protocol",
+ "nexcab-transport",
  "rusqlite",
  "tempfile",
 ]
@@ -873,6 +874,7 @@ version = "0.1.0"
 name = "nexcab-platform"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

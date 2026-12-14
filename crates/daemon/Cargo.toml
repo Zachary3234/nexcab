@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 nexcab-platform = { path = "../platform" }
 nexcab-protocol = { path = "../protocol" }
+nexcab-transport = { path = "../transport" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
