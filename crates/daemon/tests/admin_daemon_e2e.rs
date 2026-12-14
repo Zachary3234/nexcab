@@ -41,6 +41,23 @@ struct DaemonProcess {
 
 impl DaemonProcess {
     fn spawn(runtime_dir: &std::path::Path, home: &std::path::Path) -> Self {
+        if !home.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(home)
+                .expect("create test home");
+        }
+        let config_path = home.join("config.toml");
+        if !config_path.exists() {
+            std::fs::write(
+                &config_path,
+                "# test config: isolated ephemeral gateway endpoint\n[gateway]\nlisten = \"127.0.0.1:0\"\n",
+            )
+            .expect("write test config");
+            std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
+                .expect("set test config permissions");
+        }
         let child = Command::new(env!("CARGO_BIN_EXE_nexcabd"))
             .env("XDG_RUNTIME_DIR", runtime_dir)
             .arg("--home")

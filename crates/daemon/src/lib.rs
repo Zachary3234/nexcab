@@ -5,6 +5,7 @@
 
 pub mod admin;
 mod atomic_file;
+pub mod config;
 pub mod directory_store;
 pub mod gateway;
 pub mod identity;

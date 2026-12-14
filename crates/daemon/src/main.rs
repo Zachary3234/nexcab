@@ -9,11 +9,19 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use nexcab_daemon::admin::{AdminServer, ServeError};
+use nexcab_daemon::gateway::{
+    DAEMON_GATEWAY_THREAD_TARGET, DAEMON_SHUTDOWN_BUDGET, GATEWAY_STARTUP_TIMEOUT, GatewayService,
+    GatewayThreadExit,
+};
 use nexcab_daemon::runtime::DaemonRuntime;
 #[cfg(unix)]
 use nexcab_daemon::shutdown_stream::ShutdownAwareStream;
+use nexcab_gateway::GatewayServeOutcome;
 use nexcab_platform::{AdminEndpoint, IpcError};
 
 const EXIT_OK: u8 = 0;
@@ -32,7 +40,7 @@ Options:
 ";
 
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -143,6 +151,12 @@ fn main() -> ExitCode {
     }
 }
 
+enum ServeStop {
+    Signal,
+    AdminFailure(String),
+    GatewayThread(GatewayThreadExit),
+}
+
 fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     #[cfg(unix)]
     install_shutdown_handlers();
@@ -171,50 +185,256 @@ fn run_daemon(home: Option<PathBuf>) -> ExitCode {
                 return ExitCode::from(EXIT_FAILURE);
             }
         };
-    if let Err(error) = runtime.log_info(&format!("admin endpoint listening: {endpoint}")) {
-        eprintln!("nexcabd: {error}");
-        drop(server);
-        let _ = runtime.shutdown();
-        return ExitCode::from(EXIT_FAILURE);
+    let listen_addr = runtime.gateway_listen();
+    let gateway_wake = Arc::new(AtomicBool::new(false));
+    let mut gateway = match GatewayService::spawn(
+        listen_addr,
+        runtime.gateway_routes(),
+        Arc::clone(&gateway_wake),
+    ) {
+        Ok(gateway) => gateway,
+        Err(error) => {
+            return fail_startup(&mut runtime, Some(server), None, error);
+        }
+    };
+    let actual_addr = match gateway.wait_ready(GATEWAY_STARTUP_TIMEOUT) {
+        Ok(address) => address,
+        Err(error) => {
+            return fail_startup(&mut runtime, Some(server), Some(gateway), error);
+        }
+    };
+    let pid = std::process::id();
+    if let Err(error) = runtime.log_info_flush(&format!(
+        "gateway listening: http://{actual_addr} pid={pid}"
+    )) {
+        return fail_startup(
+            &mut runtime,
+            Some(server),
+            Some(gateway),
+            format!("failed to flush gateway startup log: {error}"),
+        );
+    }
+    if let Err(error) = runtime.log_info_flush(&format!("admin endpoint listening: {endpoint}")) {
+        return fail_startup(
+            &mut runtime,
+            Some(server),
+            Some(gateway),
+            format!("failed to flush admin startup log: {error}"),
+        );
     }
 
-    let serve_result = serve_loop(&mut runtime, &server);
+    let stop_reason = serve_loop(&mut runtime, &server, &gateway, &gateway_wake);
+    let was_signal_stop = matches!(stop_reason, ServeStop::Signal);
+    let stop_origin = Instant::now();
+    gateway.stop();
+    let mut failure: Option<String> = None;
+    let mut exit_code = EXIT_OK;
+    let mut gateway_outcome: Option<GatewayServeOutcome> = None;
+    let mut consumed_gateway_event = false;
+
+    match stop_reason {
+        ServeStop::Signal => {}
+        ServeStop::AdminFailure(message) => {
+            exit_code = EXIT_FAILURE;
+            failure = Some(message);
+        }
+        ServeStop::GatewayThread(event) => {
+            exit_code = EXIT_FAILURE;
+            consumed_gateway_event = true;
+            match event {
+                GatewayThreadExit::Stopped(outcome) => {
+                    let message = gateway_outcome_message(&outcome);
+                    let _ = runtime.log_error(&format!("gateway thread failure: {message}"));
+                    failure = Some(message);
+                    gateway_outcome = Some(outcome);
+                }
+                GatewayThreadExit::Failed(message) => {
+                    let message = format!("gateway thread failure: {message}");
+                    let _ = runtime.log_error(&message);
+                    failure = Some(message);
+                }
+            }
+        }
+    }
+
+    let join_started = Instant::now();
+    let join_result = gateway.join_thread();
+    let thread_join_elapsed = join_started.elapsed();
+    if let Err(error) = join_result {
+        if failure.is_none() {
+            failure = Some(error.clone());
+        }
+        let _ = runtime.log_error(&format!("gateway join failure: {error}"));
+        exit_code = EXIT_FAILURE;
+    }
+    if !consumed_gateway_event {
+        match gateway.take_exit() {
+            Ok(event) => match event {
+                GatewayThreadExit::Stopped(outcome) => {
+                    if let Some(error) = outcome.listener_error.as_ref() {
+                        let message = format!("gateway listener failure: {error}");
+                        let _ = runtime.log_error(&message);
+                        if failure.is_none() {
+                            failure = Some(message);
+                        }
+                        exit_code = EXIT_FAILURE;
+                    }
+                    gateway_outcome = Some(outcome);
+                }
+                GatewayThreadExit::Failed(message) => {
+                    let message = format!("gateway thread failure: {message}");
+                    let _ = runtime.log_error(&message);
+                    if failure.is_none() {
+                        failure = Some(message);
+                    }
+                    exit_code = EXIT_FAILURE;
+                }
+            },
+            Err(error) => {
+                let _ = runtime.log_error(&format!("gateway exit error: {error}"));
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+                exit_code = EXIT_FAILURE;
+            }
+        }
+    }
+
+    if let Some(outcome) = gateway_outcome.as_ref() {
+        let diagnostic = shutdown_diagnostic(outcome, thread_join_elapsed);
+        if let Some(message) = diagnostic {
+            let _ = runtime.log_error(&format!("gateway shutdown budget: {message}"));
+            if failure.is_none() {
+                failure = Some(message);
+            }
+            exit_code = EXIT_FAILURE;
+        }
+    } else if was_signal_stop {
+        let message = "gateway shutdown did not produce an exit outcome".to_owned();
+        let _ = runtime.log_error(&format!("gateway shutdown budget: {message}"));
+        if failure.is_none() {
+            failure = Some(message);
+        }
+        exit_code = EXIT_FAILURE;
+    }
+
+    let pre_shutdown_elapsed = stop_origin.elapsed();
+    if was_signal_stop && exit_code == EXIT_OK && pre_shutdown_elapsed > DAEMON_SHUTDOWN_BUDGET {
+        let message = format!(
+            "gateway shutdown exceeded total budget before release: elapsed={pre_shutdown_elapsed:?} limit={DAEMON_SHUTDOWN_BUDGET:?}"
+        );
+        let _ = runtime.log_error(&message);
+        failure = Some(message);
+        exit_code = EXIT_FAILURE;
+    }
+
     drop(server);
     let shutdown_result = runtime.shutdown();
-    match (serve_result, shutdown_result) {
-        (Some(error), _) => {
-            eprintln!("nexcabd: {error}");
-            ExitCode::from(EXIT_FAILURE)
+    let total_elapsed = stop_origin.elapsed();
+    if let Err(error) = shutdown_result {
+        if failure.is_none() {
+            failure = Some(format!("runtime shutdown failed: {error}"));
         }
-        (None, Err(error)) => {
-            eprintln!("nexcabd: {error}");
-            ExitCode::from(EXIT_FAILURE)
-        }
-        (None, Ok(())) => ExitCode::from(EXIT_OK),
+        exit_code = EXIT_FAILURE;
     }
+    if was_signal_stop && total_elapsed > DAEMON_SHUTDOWN_BUDGET && exit_code == EXIT_OK {
+        failure = Some(format!(
+            "shutdown exceeded total budget: elapsed={total_elapsed:?} limit={DAEMON_SHUTDOWN_BUDGET:?}"
+        ));
+        exit_code = EXIT_FAILURE;
+    }
+    if let Some(message) = failure {
+        eprintln!("nexcabd: {message}");
+    }
+    ExitCode::from(exit_code)
 }
 
-/// Serves management connections until a shutdown is requested.
-///
-/// Returns `Some(message)` when the listener failed and the daemon must stop.
-/// Errors confined to one client connection are logged and do not stop the
-/// daemon.
-fn serve_loop(runtime: &mut DaemonRuntime, server: &AdminServer) -> Option<String> {
+fn fail_startup(
+    runtime: &mut DaemonRuntime,
+    server: Option<AdminServer>,
+    gateway: Option<GatewayService>,
+    message: String,
+) -> ExitCode {
+    let _ = runtime.log_error(&format!("startup failure: {message}"));
+    if let Some(mut gateway) = gateway {
+        gateway.stop();
+        let _ = gateway.join_thread();
+    }
+    drop(server);
+    let _ = runtime.shutdown();
+    eprintln!("nexcabd: {message}");
+    ExitCode::from(EXIT_FAILURE)
+}
+
+fn gateway_outcome_message(outcome: &GatewayServeOutcome) -> String {
+    if let Some(error) = outcome.listener_error.as_ref() {
+        return format!("gateway listener failure: {error}");
+    }
+    format!(
+        "gateway stopped unexpectedly: drained={} aborted={} drain_timed_out={} join_timed_out={} drain_elapsed={:?} tasks_collected_elapsed={:?}",
+        outcome.drained_connections,
+        outcome.aborted_connections,
+        outcome.drain_timed_out,
+        outcome.join_timed_out,
+        outcome.drain_elapsed,
+        outcome.tasks_collected_elapsed
+    )
+}
+
+fn shutdown_diagnostic(
+    outcome: &GatewayServeOutcome,
+    thread_join_elapsed: std::time::Duration,
+) -> Option<String> {
+    let budget_exhausted = outcome.drain_timed_out
+        || outcome.aborted_connections > 0
+        || outcome.join_timed_out
+        || thread_join_elapsed > DAEMON_GATEWAY_THREAD_TARGET;
+    if !budget_exhausted {
+        return None;
+    }
+    Some(format!(
+        "drained={} aborted={} drain_timed_out={} join_timed_out={} drain_elapsed={:?} tasks_collected_elapsed={:?} thread_join_elapsed={:?} target={:?}",
+        outcome.drained_connections,
+        outcome.aborted_connections,
+        outcome.drain_timed_out,
+        outcome.join_timed_out,
+        outcome.drain_elapsed,
+        outcome.tasks_collected_elapsed,
+        thread_join_elapsed,
+        DAEMON_GATEWAY_THREAD_TARGET
+    ))
+}
+
+/// Serves management connections until a shutdown request, listener error, or
+/// dedicated gateway thread exit is observed.
+fn serve_loop(
+    runtime: &mut DaemonRuntime,
+    server: &AdminServer,
+    gateway: &GatewayService,
+    gateway_wake: &Arc<AtomicBool>,
+) -> ServeStop {
     loop {
         if shutdown_requested() {
-            return None;
+            return ServeStop::Signal;
         }
-        match accept_and_serve(server) {
+        if let Some(event) = gateway.try_take_exit() {
+            return ServeStop::GatewayThread(event);
+        }
+        match accept_and_serve(server, gateway_wake) {
             Ok(_answered) => {}
             Err(ServeError::Ipc(IpcError::Io(error)))
                 if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error @ ServeError::Ipc(_)) => {
-                let _ = runtime.log_warn(&format!("admin listener failure: {error}"));
-                return Some(format!("admin listener failure: {error}"));
+                let message = format!("admin listener failure: {error}");
+                let _ = runtime.log_warn(&message);
+                return ServeStop::AdminFailure(message);
             }
             Err(error) => {
                 if shutdown_requested() {
-                    return None;
+                    return ServeStop::Signal;
+                }
+                if let Some(event) = gateway.try_take_exit() {
+                    return ServeStop::GatewayThread(event);
                 }
                 let _ = runtime.log_warn(&format!("admin connection error: {error}"));
             }
@@ -227,16 +447,24 @@ fn serve_loop(runtime: &mut DaemonRuntime, server: &AdminServer) -> Option<Strin
 /// before every connection read and write attempt. On other platforms it
 /// blocks in the platform accept call.
 #[cfg(unix)]
-fn accept_and_serve(server: &AdminServer) -> Result<Option<usize>, ServeError> {
+fn accept_and_serve(
+    server: &AdminServer,
+    gateway_wake: &Arc<AtomicBool>,
+) -> Result<Option<usize>, ServeError> {
     let Some(stream) = server.accept_timeout(SHUTDOWN_POLL_INTERVAL)? else {
         return Ok(None);
     };
     stream.set_nonblocking(true).map_err(ServeError::Ipc)?;
-    let mut stream = ShutdownAwareStream::new(stream, shutdown_requested, SHUTDOWN_POLL_INTERVAL);
+    let wake = Arc::clone(gateway_wake);
+    let requested = move || shutdown_requested() || wake.load(Ordering::SeqCst);
+    let mut stream = ShutdownAwareStream::new(stream, requested, SHUTDOWN_POLL_INTERVAL);
     server.serve_connection(&mut stream).map(Some)
 }
 
 #[cfg(not(unix))]
-fn accept_and_serve(server: &AdminServer) -> Result<Option<usize>, ServeError> {
+fn accept_and_serve(
+    server: &AdminServer,
+    _gateway_wake: &Arc<AtomicBool>,
+) -> Result<Option<usize>, ServeError> {
     server.serve_one().map(Some)
 }

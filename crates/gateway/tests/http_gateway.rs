@@ -112,6 +112,7 @@ struct RecordedRequest {
     version: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    trailers: Vec<String>,
 }
 
 impl RecordedRequest {
@@ -345,6 +346,7 @@ async fn read_upstream_request(reader: &mut TestReader) -> io::Result<RecordedRe
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, value)| value.parse::<usize>().ok());
     let mut body = Vec::new();
+    let mut trailers = Vec::new();
     if chunked {
         loop {
             let line = reader
@@ -359,7 +361,7 @@ async fn read_upstream_request(reader: &mut TestReader) -> io::Result<RecordedRe
                     let trailer = reader.read_line().await?;
                     match trailer {
                         Some(line) if line.is_empty() => break,
-                        Some(_) => {}
+                        Some(line) => trailers.push(String::from_utf8_lossy(&line).into_owned()),
                         None => break,
                     }
                 }
@@ -381,6 +383,7 @@ async fn read_upstream_request(reader: &mut TestReader) -> io::Result<RecordedRe
         version,
         headers,
         body,
+        trailers,
     })
 }
 
@@ -2120,4 +2123,320 @@ async fn connection_buffer_budget_bounds_buffered_header_bytes_before_upstream()
     let ok = send_request(gateway.addr(), "GET", "/api/buf/x", &[], None).await;
     assert_eq!(ok.status, 200);
     assert_eq!(upstream.accepts(), 1);
+}
+
+#[tokio::test]
+async fn errors_close_connections_without_parsing_trailing_request_bytes() {
+    let upstream = TestUpstream::start(Plan::ok("ok")).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/m/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+
+    // Header error followed by valid request bytes in the same connection:
+    // only one 400 is written and the connection closes.
+    let raw = b"GET /api/m/x HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\nGET /api/m/next HTTP/1.1\r\nHost: t\r\n\r\n";
+    let response = send_raw(gateway.addr(), raw).await;
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert_eq!(parse_response(&response).status, 400);
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 1);
+    sleep(Duration::from_millis(30)).await;
+    assert_eq!(upstream.accepts(), 0);
+
+    // 404 followed by a valid request on the same connection: closes after
+    // the single error response.
+    let raw = b"GET /api/not-registered HTTP/1.1\r\nHost: t\r\nConnection: keep-alive\r\n\r\nGET /api/m/next HTTP/1.1\r\nHost: t\r\n\r\n";
+    let response = send_raw(gateway.addr(), raw).await;
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert_eq!(parse_response(&response).status, 404);
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 1);
+    sleep(Duration::from_millis(30)).await;
+    assert_eq!(upstream.accepts(), 0);
+
+    // Body parse error on a routed request: upstream sees one connection (the
+    // failed request), the trailing request line is not parsed as a second
+    // request, and the client sees only one 400.
+    let raw = b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\nZ\r\nGET /api/m/next HTTP/1.1\r\nHost: t\r\n\r\n";
+    let response = send_raw(gateway.addr(), raw).await;
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert_eq!(parse_response(&response).status, 400);
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 1);
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(upstream.accepts(), 1);
+
+    // A fresh connection works after all error paths.
+    let ok = send_request(gateway.addr(), "GET", "/api/m/next", &[], None).await;
+    assert_eq!(ok.status, 200);
+    sleep(Duration::from_millis(30)).await;
+    assert_eq!(upstream.accepts(), 2);
+}
+
+#[tokio::test]
+async fn chunked_trailers_are_forwarded_verbatim_and_trailer_header_is_hop_by_hop() {
+    let upstream = TestUpstream::start(Plan::ok("ok")).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/m/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let raw = b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nTrailer: X-Req-Trailer\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Req-Trailer: yes\r\nX-Second: two\r\n\r\n";
+    let response = send_raw(gateway.addr(), raw).await;
+    assert_eq!(parse_response(&response).status, 200);
+    let recorded = upstream.requests().last().expect("recorded").clone();
+    assert_eq!(recorded.body, b"hello");
+    assert_eq!(recorded.header("trailer"), None);
+    assert_eq!(
+        recorded.trailers,
+        vec!["X-Req-Trailer: yes".to_owned(), "X-Second: two".to_owned()]
+    );
+
+    let response_upstream = TestUpstream::start(Plan::Raw {
+        bytes: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Resp-Trailer\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\n\r\n"
+            .to_vec(),
+    })
+    .await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/r/",
+        &format!("{}/", response_upstream.base_url()),
+    ))
+    .await;
+    let raw = send_raw(gateway.addr(), &build_request("GET", "/api/r/x", &[], None)).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(!text.contains("Trailer: X-Resp-Trailer"));
+    assert!(text.ends_with("2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\n\r\n"));
+    let response = parse_response(&raw);
+    assert_eq!(response.body, b"ok");
+}
+
+#[tokio::test]
+async fn upload_failure_and_early_response_race_writes_exactly_one_response_head() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut reader = TestReader::new(stream);
+                if read_request_head_metadata(&mut reader).await.is_err() {
+                    return;
+                }
+                let mut stream = reader.stream;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nearly-response",
+                    )
+                    .await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let gateway = start_gateway(single_route(
+        "m",
+        "/race/",
+        &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+    ))
+    .await;
+
+    for iteration in 0..20 {
+        let mut client = TcpStream::connect(gateway.addr())
+            .await
+            .expect("connect gateway");
+        let head = "POST /api/race/x HTTP/1.1\r\nHost: t\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+        client.write_all(head.as_bytes()).await.expect("write head");
+        if iteration % 2 == 0 {
+            let _ = client.write_all(b"partial").await;
+        }
+        client.flush().await.expect("flush partial");
+        // Trigger an upload read failure (EOF before Content-Length) while the
+        // upstream is concurrently producing an early response.
+        client.shutdown().await.expect("shutdown write");
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+            .await
+            .expect("response timeout")
+            .expect("read response");
+        let text = String::from_utf8_lossy(&response).into_owned();
+        assert_eq!(
+            text.matches("HTTP/1.1 ").count(),
+            1,
+            "iteration {iteration}: expected exactly one response head, got {text:?}"
+        );
+        if text.starts_with("HTTP/1.1 400") {
+            assert!(text.contains("invalid request body"));
+        } else {
+            assert!(text.starts_with("HTTP/1.1 200"));
+            assert!(text.ends_with("early-response"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_public_and_listener_entries_share_connection_budget_and_release() {
+    let silent_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind silent upstream");
+    let silent_addr = silent_listener.local_addr().expect("silent addr");
+    let silent_accepts = Arc::new(AtomicUsize::new(0));
+    let silent_accepts_clone = Arc::clone(&silent_accepts);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = silent_listener.accept().await else {
+                break;
+            };
+            silent_accepts_clone.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut reader = TestReader::new(stream);
+                let _ = read_request_head_metadata(&mut reader).await;
+                let mut probe = [0u8; 1];
+                loop {
+                    match reader.stream.read(&mut probe).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+    });
+    let ok_upstream = TestUpstream::start(Plan::ok("ok")).await;
+    let silent_url = format!("http://127.0.0.1:{}/", silent_addr.port());
+    let ok_url = ok_upstream.base_url();
+    let snapshot = snapshot_with_entries(
+        1,
+        &[
+            ("silent", "/silent/", silent_url.as_str()),
+            ("ok", "/ok/", ok_url.as_str()),
+        ],
+        true,
+    );
+    let source = Arc::new(StaticSource {
+        snapshot: Arc::new(snapshot),
+    });
+    let server = Arc::new(GatewayServer::with_limits(
+        source,
+        GatewayLimits {
+            max_concurrent_connections: 2,
+            ..GatewayLimits::default()
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gateway");
+    let gateway_addr = listener.local_addr().expect("gateway addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = Arc::clone(&server);
+    let serve_handle = tokio::spawn(async move {
+        server_task
+            .serve_listener_with_policy(
+                listener,
+                shutdown_rx,
+                Duration::from_millis(100),
+                Duration::from_millis(120),
+            )
+            .await
+    });
+
+    // Two listener connections occupy both permits.
+    let mut first = TcpStream::connect(gateway_addr).await.expect("connect 1");
+    first
+        .write_all(b"GET /api/silent/1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write 1");
+    first.flush().await.expect("flush 1");
+    let mut second = TcpStream::connect(gateway_addr).await.expect("connect 2");
+    second
+        .write_all(b"GET /api/silent/2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write 2");
+    second.flush().await.expect("flush 2");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while silent_accepts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(silent_accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(server.active_connections(), 2);
+
+    // A third connection via the public single-stream entry is rejected by the
+    // same shared permit budget and never reaches upstream.
+    let pair_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pair");
+    let pair_addr = pair_listener.local_addr().expect("pair addr");
+    let client_connect =
+        tokio::spawn(async move { TcpStream::connect(pair_addr).await.expect("connect pair") });
+    let (server_stream, _) = pair_listener.accept().await.expect("accept pair");
+    let mut rejected_client = client_connect.await.expect("join connect");
+    let rejected_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server.serve_connection(server_stream).await;
+        })
+    };
+    let mut rejected_bytes = [0u8; 16];
+    let read = timeout(
+        Duration::from_secs(1),
+        rejected_client.read(&mut rejected_bytes),
+    )
+    .await
+    .expect("rejected connection closes promptly")
+    .expect("read rejected connection");
+    assert_eq!(read, 0, "public entry over budget must close immediately");
+    rejected_task.await.expect("rejected task");
+    assert_eq!(server.active_connections(), 2);
+    assert_eq!(ok_upstream.accepts(), 0);
+
+    // Cancel the listener clients; permits and upstream connections release.
+    drop(first);
+    drop(second);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.active_connections() != 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.active_connections(), 0);
+
+    // The public entry now works through the same permit budget.
+    let pair_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pair 2");
+    let pair_addr = pair_listener.local_addr().expect("pair addr 2");
+    let client_connect =
+        tokio::spawn(async move { TcpStream::connect(pair_addr).await.expect("connect pair 2") });
+    let (server_stream, _) = pair_listener.accept().await.expect("accept pair 2");
+    let mut accepted_client = client_connect.await.expect("join connect 2");
+    let served_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server.serve_connection(server_stream).await;
+        })
+    };
+    accepted_client
+        .write_all(b"GET /api/ok/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write public request");
+    accepted_client.flush().await.expect("flush public request");
+    let mut response = Vec::new();
+    timeout(
+        Duration::from_secs(2),
+        accepted_client.read_to_end(&mut response),
+    )
+    .await
+    .expect("public response timeout")
+    .expect("read public response");
+    assert_eq!(parse_response(&response).status, 200);
+    served_task.await.expect("served task");
+    assert_eq!(server.active_connections(), 0);
+    assert_eq!(ok_upstream.accepts(), 1);
+
+    let _ = shutdown_tx.send(true);
+    let outcome = timeout(Duration::from_secs(2), serve_handle)
+        .await
+        .expect("gateway stop timeout")
+        .expect("join gateway task");
+    assert!(outcome.listener_error.is_none());
+    assert!(!outcome.join_timed_out);
 }

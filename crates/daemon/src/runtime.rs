@@ -16,6 +16,7 @@ use nexcab_platform::paths::{HomeError, HomeLayout};
 use nexcab_protocol::admin::DaemonStatus;
 
 use crate::atomic_file::write_new_file;
+use crate::config::{ConfigError, DaemonConfig, load_config};
 use crate::directory_store::{DirectoryStore, StoreError};
 use crate::gateway::RegistryRouteSource;
 use crate::identity::{Identity, IdentityError};
@@ -42,6 +43,8 @@ pub enum RuntimeError {
     Storage(StoreError),
     /// Service configuration loading or validation failed.
     Services(ServiceError),
+    /// Static config.toml loading or validation failed.
+    Config(ConfigError),
     /// Log file open or write failed.
     Log(LogError),
     /// Filesystem operation failed.
@@ -59,6 +62,7 @@ impl fmt::Display for RuntimeError {
             Self::Identity(error) => write!(formatter, "daemon identity error: {error}"),
             Self::Storage(error) => write!(formatter, "daemon storage error: {error}"),
             Self::Services(error) => write!(formatter, "daemon services error: {error}"),
+            Self::Config(error) => write!(formatter, "daemon config error: {error}"),
             Self::Log(error) => write!(formatter, "daemon log error: {error}"),
             Self::Io(error) => write!(formatter, "daemon runtime I/O error: {error}"),
             Self::ConfigNotAFile(path) => write!(
@@ -78,6 +82,7 @@ impl std::error::Error for RuntimeError {
             Self::Identity(error) => Some(error),
             Self::Storage(error) => Some(error),
             Self::Services(error) => Some(error),
+            Self::Config(error) => Some(error),
             Self::Log(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::ConfigNotAFile(_) | Self::Shutdown => None,
@@ -115,6 +120,12 @@ impl From<ServiceError> for RuntimeError {
     }
 }
 
+impl From<ConfigError> for RuntimeError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
 impl From<LogError> for RuntimeError {
     fn from(error: LogError) -> Self {
         Self::Log(error)
@@ -129,6 +140,7 @@ pub struct DaemonRuntime {
     store: Option<DirectoryStore>,
     logger: Option<Logger>,
     schema_version: u32,
+    config: DaemonConfig,
     services: Arc<ServiceRegistry>,
     gateway_routes: Arc<RegistryRouteSource>,
 }
@@ -147,6 +159,7 @@ impl DaemonRuntime {
     pub fn initialize_in(home: HomeLayout) -> Result<Self, RuntimeError> {
         home.prepare()?;
         ensure_config_file(&home.config_path())?;
+        let config = load_config(&home.config_path())?;
 
         let mut logger = Logger::open(&home.log_path())?;
         logger.info(&format!("startup: home {}", home.root().display()))?;
@@ -187,6 +200,7 @@ impl DaemonRuntime {
             store: Some(store),
             logger: Some(logger),
             schema_version,
+            config,
             services,
             gateway_routes,
         })
@@ -210,6 +224,16 @@ impl DaemonRuntime {
     /// Returns the schema version applied to the database at startup.
     pub fn schema_version(&self) -> u32 {
         self.schema_version
+    }
+
+    /// Returns the validated static configuration.
+    pub fn config(&self) -> DaemonConfig {
+        self.config
+    }
+
+    /// Returns the configured loopback HTTP gateway listen address.
+    pub fn gateway_listen(&self) -> std::net::SocketAddr {
+        self.config.gateway_listen
     }
 
     /// Returns the daemon status snapshot reported by the management protocol.
@@ -240,6 +264,27 @@ impl DaemonRuntime {
     pub fn log_warn(&mut self, message: &str) -> Result<(), RuntimeError> {
         match self.logger.as_mut() {
             Some(logger) => logger.warn(message).map_err(RuntimeError::Log),
+            None => Err(RuntimeError::Shutdown),
+        }
+    }
+
+    /// Appends an error record to the daemon log.
+    ///
+    /// Returns [`RuntimeError::Shutdown`] when the runtime has shut down.
+    pub fn log_error(&mut self, message: &str) -> Result<(), RuntimeError> {
+        match self.logger.as_mut() {
+            Some(logger) => logger.error(message).map_err(RuntimeError::Log),
+            None => Err(RuntimeError::Shutdown),
+        }
+    }
+
+    /// Appends an informational record and flushes it immediately.
+    pub fn log_info_flush(&mut self, message: &str) -> Result<(), RuntimeError> {
+        match self.logger.as_mut() {
+            Some(logger) => logger
+                .info(message)
+                .and_then(|()| logger.flush())
+                .map_err(RuntimeError::Log),
             None => Err(RuntimeError::Shutdown),
         }
     }

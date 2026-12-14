@@ -18,7 +18,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
 
@@ -42,6 +42,10 @@ pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
 pub const DEFAULT_MAX_CONNECTION_BUFFER_BYTES: usize = 16 * 1024;
 /// Per-direction streaming copy buffer size.
 pub const COPY_BUFFER_BYTES: usize = 16 * 1024;
+/// Default graceful drain budget after a stop request.
+pub const DEFAULT_GATEWAY_DRAIN_BUDGET: Duration = Duration::from_millis(100);
+/// Default hard cutoff for draining/aborting active gateway tasks.
+pub const DEFAULT_GATEWAY_HARD_CUTOFF: Duration = Duration::from_millis(120);
 
 /// Resource limits enforced by a [`GatewayServer`].
 ///
@@ -74,6 +78,25 @@ impl Drop for ActiveConnection {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Result and diagnostics of one controlled listener shutdown.
+#[derive(Debug)]
+pub struct GatewayServeOutcome {
+    /// Listener accept failure that stopped the server, if any.
+    pub listener_error: Option<io::Error>,
+    /// Connections that completed during the drain window.
+    pub drained_connections: usize,
+    /// Connections still active at the drain deadline and aborted.
+    pub aborted_connections: usize,
+    /// Whether the drain budget expired with active connections.
+    pub drain_timed_out: bool,
+    /// Whether task collection missed the hard cutoff (safe join continued).
+    pub join_timed_out: bool,
+    /// Time from observing stop to the end of the drain phase.
+    pub drain_elapsed: Duration,
+    /// Time spent collecting aborted/drained tasks after the drain phase.
+    pub tasks_collected_elapsed: Duration,
 }
 
 /// Source of the current immutable route snapshot.
@@ -136,72 +159,242 @@ impl GatewayServer {
         self.active_connections.load(Ordering::SeqCst)
     }
 
+    fn try_acquire_connection(&self) -> Option<ActiveConnection> {
+        match Arc::clone(&self.connection_permits).try_acquire_owned() {
+            Ok(permit) => {
+                self.active_connections.fetch_add(1, Ordering::SeqCst);
+                Some(ActiveConnection {
+                    _permit: permit,
+                    active: Arc::clone(&self.active_connections),
+                })
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Accepts connections until `shutdown` changes to `true` (or is closed).
     ///
-    /// Each connection is served as an independent task. On shutdown the
-    /// listener is dropped and active connection tasks are aborted, closing
-    /// both client and upstream sockets.
+    /// This wrapper uses the default phased shutdown budget and reports only
+    /// listener errors; use [`Self::serve_listener_with_policy`] for the full
+    /// shutdown diagnostics.
     pub async fn serve_listener(
         self: Arc<Self>,
         listener: TcpListener,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> io::Result<()> {
+        let outcome = self
+            .serve_listener_with_policy(
+                listener,
+                shutdown,
+                DEFAULT_GATEWAY_DRAIN_BUDGET,
+                DEFAULT_GATEWAY_HARD_CUTOFF,
+            )
+            .await;
+        match outcome.listener_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Accepts connections and shuts down with an explicit drain/cutoff policy.
+    ///
+    /// Stop immediately closes the listener and signals active connections not
+    /// to start new requests. In-flight requests may finish during
+    /// `drain_budget`; remaining tasks are aborted at the drain deadline (never
+    /// later than `hard_cutoff`) and safely collected. A listener accept error
+    /// runs the same task cleanup path before returning.
+    pub async fn serve_listener_with_policy(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut shutdown: watch::Receiver<bool>,
+        drain_budget: Duration,
+        hard_cutoff: Duration,
+    ) -> GatewayServeOutcome {
+        let (connection_stop_tx, connection_stop_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
+        let mut listener_error = None;
+        let stop_observed;
+
         loop {
             if *shutdown.borrow() {
+                let _ = connection_stop_tx.send(true);
+                stop_observed = Instant::now();
                 break;
             }
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
+                        let _ = connection_stop_tx.send(true);
+                        stop_observed = Instant::now();
                         break;
                     }
                 }
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
-                            match Arc::clone(&self.connection_permits).try_acquire_owned() {
-                                Ok(permit) => {
-                                    self.active_connections.fetch_add(1, Ordering::SeqCst);
-                                    let guard = ActiveConnection {
-                                        _permit: permit,
-                                        active: Arc::clone(&self.active_connections),
-                                    };
-                                    let server = Arc::clone(&self);
-                                    tasks.spawn(async move {
-                                        let _guard = guard;
-                                        server.serve_connection(stream).await;
-                                    });
-                                }
-                                Err(_) => {
-                                    // Over the concurrent connection budget:
-                                    // close immediately without parsing or
-                                    // opening an upstream connection.
-                                    drop(stream);
-                                }
+                            if let Some(guard) = self.try_acquire_connection() {
+                                let server = Arc::clone(&self);
+                                let stop_rx = connection_stop_rx.clone();
+                                tasks.spawn(async move {
+                                    server
+                                        .serve_connection_guarded(stream, guard, stop_rx)
+                                        .await;
+                                });
+                            } else {
+                                // Over the concurrent connection budget:
+                                // close immediately without parsing or
+                                // opening an upstream connection.
+                                drop(stream);
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            listener_error = Some(error);
+                            let _ = connection_stop_tx.send(true);
+                            stop_observed = Instant::now();
+                            break;
+                        }
                     }
                     while tasks.try_join_next().is_some() {}
                 }
             }
         }
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        Ok(())
+
+        // Stop accepting immediately before draining in-flight connections.
+        drop(listener);
+        let _ = connection_stop_tx.send(true);
+
+        let initial_remaining = tasks.len();
+        let drain_deadline = stop_observed + drain_budget;
+        let hard_deadline = stop_observed + hard_cutoff;
+        let mut drain_timed_out = false;
+
+        loop {
+            while tasks.try_join_next().is_some() {}
+            if tasks.is_empty() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= drain_deadline {
+                drain_timed_out = true;
+                break;
+            }
+            let wait_until = drain_deadline.min(hard_deadline);
+            tokio::select! {
+                _ = tokio::time::sleep_until(wait_until) => {
+                    drain_timed_out = true;
+                    break;
+                }
+                joined = tasks.join_next() => {
+                    if joined.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let aborted_connections = if tasks.is_empty() {
+            0
+        } else {
+            let remaining = tasks.len();
+            tasks.abort_all();
+            remaining
+        };
+        let drain_elapsed = stop_observed.elapsed();
+
+        let collect_start = Instant::now();
+        let mut join_timed_out = false;
+        while !tasks.is_empty() {
+            let now = Instant::now();
+            let remaining = hard_deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                join_timed_out = true;
+                // Never abandon tasks that may still touch shared resources;
+                // keep collecting safely and record the budget overrun.
+                if tasks.join_next().await.is_none() {
+                    break;
+                }
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {
+                        join_timed_out = true;
+                    }
+                    joined = tasks.join_next() => {
+                        if joined.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let tasks_collected_elapsed = collect_start.elapsed();
+
+        GatewayServeOutcome {
+            listener_error,
+            drained_connections: initial_remaining.saturating_sub(aborted_connections),
+            aborted_connections,
+            drain_timed_out,
+            join_timed_out,
+            drain_elapsed,
+            tasks_collected_elapsed,
+        }
     }
 
-    /// Serves one accepted client connection until it closes or errors.
+    /// Serves one accepted client connection with the server's shared
+    /// concurrency permit and active-connection accounting.
     pub async fn serve_connection(&self, stream: TcpStream) {
+        let Some(guard) = self.try_acquire_connection() else {
+            drop(stream);
+            return;
+        };
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        self.serve_connection_guarded(stream, guard, stop_rx).await;
+    }
+
+    async fn serve_connection_guarded(
+        &self,
+        stream: TcpStream,
+        _guard: ActiveConnection,
+        mut stop: watch::Receiver<bool>,
+    ) {
         let _ = stream.set_nodelay(true);
         let (read_half, mut write_half) = stream.into_split();
         let mut reader =
             ConnReader::with_buffer_limit(read_half, self.limits.max_connection_buffer_bytes);
-        while let RequestOutcome::KeepAlive =
-            self.handle_request(&mut reader, &mut write_half).await
-        {}
+        loop {
+            let head = match read_request_head_controlled(&mut reader, &mut stop).await {
+                ControlledHead::Head(head) => head,
+                ControlledHead::CleanEof | ControlledHead::Stopped => break,
+                ControlledHead::Error(error) => {
+                    let (status, reason) = match error {
+                        HeadError::TooLarge => (431, "Request Header Fields Too Large"),
+                        HeadError::UnsupportedVersion => (505, "HTTP Version Not Supported"),
+                        HeadError::Invalid => (400, "Bad Request"),
+                        HeadError::Io(error) => {
+                            let _ = error.kind();
+                            break;
+                        }
+                    };
+                    let _ = write_simple_response(
+                        &mut write_half,
+                        status,
+                        reason,
+                        "text/plain; charset=utf-8",
+                        &[],
+                        b"bad request\n",
+                    )
+                    .await;
+                    break;
+                }
+            };
+            let outcome = self
+                .handle_request(&mut reader, &mut write_half, head)
+                .await;
+            match outcome {
+                RequestOutcome::KeepAlive if !*stop.borrow() => {}
+                _ => break,
+            }
+        }
         let _ = write_half.shutdown().await;
     }
 
@@ -209,32 +402,8 @@ impl GatewayServer {
         &self,
         reader: &mut ConnReader,
         writer: &mut OwnedWriteHalf,
+        head: RequestHead,
     ) -> RequestOutcome {
-        let head = match read_request_head(reader).await {
-            Ok(Some(head)) => head,
-            Ok(None) => return RequestOutcome::Close,
-            Err(error) => {
-                let (status, reason) = match error {
-                    HeadError::TooLarge => (431, "Request Header Fields Too Large"),
-                    HeadError::UnsupportedVersion => (505, "HTTP Version Not Supported"),
-                    HeadError::Invalid => (400, "Bad Request"),
-                    HeadError::Io(error) => {
-                        let _ = error.kind();
-                        return RequestOutcome::Close;
-                    }
-                };
-                let _ = write_simple_response(
-                    writer,
-                    status,
-                    reason,
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"bad request\n",
-                )
-                .await;
-                return RequestOutcome::Close;
-            }
-        };
         let snapshot = self.source.snapshot();
         match route_request(&snapshot, &head.method, &head.target) {
             GatewayResolution::BadRequest(_) => {
@@ -752,6 +921,39 @@ async fn wait_for_client_close(reader: &mut ConnReader) {
             Ok(0) => return,
             Ok(_) => {}
             Err(_) => return,
+        }
+    }
+}
+
+enum ControlledHead {
+    Head(RequestHead),
+    CleanEof,
+    Stopped,
+    Error(HeadError),
+}
+
+async fn read_request_head_controlled(
+    reader: &mut ConnReader,
+    stop: &mut watch::Receiver<bool>,
+) -> ControlledHead {
+    loop {
+        if *stop.borrow() {
+            return ControlledHead::Stopped;
+        }
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return ControlledHead::Stopped;
+                }
+            }
+            result = read_request_head(reader) => {
+                return match result {
+                    Ok(Some(head)) => ControlledHead::Head(head),
+                    Ok(None) => ControlledHead::CleanEof,
+                    Err(error) => ControlledHead::Error(error),
+                };
+            }
         }
     }
 }
