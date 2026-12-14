@@ -72,6 +72,40 @@ fn sample_bytes(name: &str) -> Vec<u8> {
         "reject_invalid_endpoint.frame.hex" => {
             decode_hex(sample!("reject_invalid_endpoint.frame.hex"))
         }
+        "hello_ipv6.frame.hex" => decode_hex(sample!("hello_ipv6.frame.hex")),
+        "hello_unknown_fields.frame.hex" => decode_hex(sample!("hello_unknown_fields.frame.hex")),
+        "directory_update_unknown_fields.frame.hex" => {
+            decode_hex(sample!("directory_update_unknown_fields.frame.hex"))
+        }
+        "reject_envelope_array.frame.hex" => decode_hex(sample!("reject_envelope_array.frame.hex")),
+        "reject_array_body.frame.hex" => decode_hex(sample!("reject_array_body.frame.hex")),
+        "reject_positional_protocol.frame.hex" => {
+            decode_hex(sample!("reject_positional_protocol.frame.hex"))
+        }
+        "reject_positional_service.frame.hex" => {
+            decode_hex(sample!("reject_positional_service.frame.hex"))
+        }
+        "reject_positional_entry.frame.hex" => {
+            decode_hex(sample!("reject_positional_entry.frame.hex"))
+        }
+        "reject_tcp_endpoint_nil.frame.hex" => {
+            decode_hex(sample!("reject_tcp_endpoint_nil.frame.hex"))
+        }
+        "reject_http_endpoint_nil.frame.hex" => {
+            decode_hex(sample!("reject_http_endpoint_nil.frame.hex"))
+        }
+        "reject_invalid_address_hostname.frame.hex" => {
+            decode_hex(sample!("reject_invalid_address_hostname.frame.hex"))
+        }
+        "reject_invalid_address_unbracketed_ipv6.frame.hex" => {
+            decode_hex(sample!("reject_invalid_address_unbracketed_ipv6.frame.hex"))
+        }
+        "reject_invalid_address_zero_port.frame.hex" => {
+            decode_hex(sample!("reject_invalid_address_zero_port.frame.hex"))
+        }
+        "reject_invalid_address_unspecified.frame.hex" => {
+            decode_hex(sample!("reject_invalid_address_unspecified.frame.hex"))
+        }
         other => panic!("unknown sample fixture: {other}"),
     }
 }
@@ -384,7 +418,7 @@ fn malformed_message_payloads_are_rejected() {
         decode_single_frame(&sample_bytes("reject_malformed_msgpack.frame.hex"));
     assert!(matches!(
         decode_message(&malformed_payload),
-        Err(MessageError::Decode(_))
+        Err(MessageError::Malformed(_))
     ));
 
     let unknown_type_payload = decode_single_frame(&sample_bytes("reject_unknown_type.frame.hex"));
@@ -802,4 +836,201 @@ fn directory_update_sample_never_contains_upstream() {
         !text.contains("upstream"),
         "shared directory payload must not expose upstream addresses"
     );
+}
+
+#[test]
+fn unknown_optional_fields_are_ignored_across_layers() {
+    let hello_payload = decode_single_frame(&sample_bytes("hello_unknown_fields.frame.hex"));
+    let decoded_hello =
+        decode_message(&hello_payload).expect("unknown hello fields must be ignored");
+    assert_eq!(
+        decoded_hello,
+        NodeMessage::Hello(expected_hello_v1_0()),
+        "unknown fields do not change known field values"
+    );
+    let canonical_hello_payload = decode_single_frame(&sample_bytes("hello_v1_0.frame.hex"));
+    assert_eq!(
+        encode_message(&decoded_hello).expect("re-encode hello"),
+        canonical_hello_payload,
+        "unknown hello fields are dropped on canonical re-encode"
+    );
+
+    let update_payload =
+        decode_single_frame(&sample_bytes("directory_update_unknown_fields.frame.hex"));
+    let decoded_update =
+        decode_message(&update_payload).expect("unknown directory update fields must be ignored");
+    assert_eq!(
+        decoded_update,
+        NodeMessage::DirectoryUpdate(expected_directory_update()),
+        "unknown fields do not change known directory values"
+    );
+    let canonical_update_payload = decode_single_frame(&sample_bytes("directory_update.frame.hex"));
+    let reencoded = encode_message(&decoded_update).expect("re-encode directory update");
+    assert_eq!(
+        reencoded, canonical_update_payload,
+        "unknown directory fields are dropped on canonical re-encode"
+    );
+    assert!(
+        !String::from_utf8_lossy(&reencoded).contains("upstream"),
+        "unknown upstream field from wire input must not be exposed"
+    );
+}
+
+#[test]
+fn map_shaped_structures_reject_positional_arrays() {
+    let cases = [
+        ("reject_envelope_array.frame.hex", "envelope"),
+        ("reject_array_body.frame.hex", "directory.sync.body"),
+        ("reject_positional_protocol.frame.hex", "hello.protocol"),
+        (
+            "reject_positional_service.frame.hex",
+            "directory.update.entries[].service",
+        ),
+        (
+            "reject_positional_entry.frame.hex",
+            "directory.update.entries[]",
+        ),
+    ];
+    for (name, expected_path) in cases {
+        let payload = decode_single_frame(&sample_bytes(name));
+        match decode_message(&payload) {
+            Err(MessageError::InvalidShape { path, expected }) => {
+                assert_eq!(path, expected_path, "sample {name}");
+                assert_eq!(expected, "map", "sample {name}");
+            }
+            other => panic!("sample {name} must fail with InvalidShape(map), got {other:?}"),
+        }
+    }
+
+    let mut mutated_sync = decode_single_frame(&sample_bytes("directory_sync.frame.hex"));
+    assert_eq!(mutated_sync.last(), Some(&0x80));
+    *mutated_sync.last_mut().expect("payload is non-empty") = 0x90;
+    assert_eq!(
+        mutated_sync,
+        decode_single_frame(&sample_bytes("reject_array_body.frame.hex")),
+        "empty array body regression fixture matches the review mutation"
+    );
+    assert!(matches!(
+        decode_message(&mutated_sync),
+        Err(MessageError::InvalidShape {
+            path: "directory.sync.body",
+            expected: "map"
+        })
+    ));
+}
+
+#[test]
+fn endpoint_key_presence_rejects_explicit_nil() {
+    let tcp_payload = decode_single_frame(&sample_bytes("reject_tcp_endpoint_nil.frame.hex"));
+    assert!(matches!(
+        decode_message(&tcp_payload),
+        Err(MessageError::Validate(ValidationError::UnexpectedTcpEndpoint {
+            entry_id
+        })) if entry_id == "webui-tcp"
+    ));
+    let http_payload = decode_single_frame(&sample_bytes("reject_http_endpoint_nil.frame.hex"));
+    assert!(matches!(
+        decode_message(&http_payload),
+        Err(MessageError::Validate(ValidationError::MissingHttpEndpoint {
+            entry_id
+        })) if entry_id == "ollama-http"
+    ));
+    assert_eq!(
+        decode_fixture_message("directory_update.frame.hex"),
+        NodeMessage::DirectoryUpdate(expected_directory_update()),
+        "canonical samples (TCP without endpoint key) still decode"
+    );
+}
+
+#[test]
+fn address_validation_enforces_ip_port_boundaries() {
+    let ipv6_payload = decode_single_frame(&sample_bytes("hello_ipv6.frame.hex"));
+    let ipv6 = decode_message(&ipv6_payload).expect("valid IPv4/IPv6 addresses decode");
+    assert_eq!(
+        ipv6,
+        NodeMessage::Hello(Hello {
+            node_id: SAMPLE_NODE_ID.to_string(),
+            addresses: vec![
+                "[2001:db8::1]:7040".to_string(),
+                "127.0.0.1:7040".to_string(),
+            ],
+            protocol: ProtocolVersion::new(1, 0),
+            capabilities: capabilities(&[("tcp", &[1, 2])]),
+        })
+    );
+    assert_eq!(
+        encode_message(&ipv6).expect("re-encode IPv6 hello"),
+        ipv6_payload
+    );
+
+    let valid_addresses = [
+        "192.168.1.10:7040",
+        "10.0.0.1:1",
+        "127.0.0.1:65535",
+        "[2001:db8::1]:7040",
+        "[::1]:7040",
+    ];
+    let valid_message = NodeMessage::Hello(Hello {
+        node_id: SAMPLE_NODE_ID.to_string(),
+        addresses: valid_addresses
+            .iter()
+            .map(|address| (*address).to_string())
+            .collect(),
+        protocol: ProtocolVersion::new(1, 0),
+        capabilities: CapabilityMap::new(),
+    });
+    let encoded = encode_message(&valid_message).expect("valid socket addresses encode");
+    assert_eq!(
+        decode_message(&encoded).expect("valid socket addresses decode"),
+        valid_message
+    );
+
+    for name in [
+        "reject_invalid_address_hostname.frame.hex",
+        "reject_invalid_address_unbracketed_ipv6.frame.hex",
+        "reject_invalid_address_zero_port.frame.hex",
+        "reject_invalid_address_unspecified.frame.hex",
+    ] {
+        let payload = decode_single_frame(&sample_bytes(name));
+        assert!(
+            matches!(
+                decode_message(&payload),
+                Err(MessageError::Validate(ValidationError::InvalidAddress {
+                    index: 0
+                }))
+            ),
+            "sample {name} must reject with InvalidAddress"
+        );
+    }
+
+    let invalid_addresses = [
+        "example.com:7040",
+        "192.168.1.10",
+        "192.168.1.10:0",
+        "192.168.1.10:65536",
+        "2001:db8::1:7040",
+        "[2001:db8::1]",
+        "tcp://192.168.1.10:7040",
+        "192.168.1.10:7040/path",
+        "0.0.0.0:7040",
+        "[::]:7040",
+        "",
+    ];
+    for invalid in invalid_addresses {
+        let message = NodeMessage::Hello(Hello {
+            node_id: SAMPLE_NODE_ID.to_string(),
+            addresses: vec!["127.0.0.1:7040".to_string(), invalid.to_string()],
+            protocol: ProtocolVersion::new(1, 0),
+            capabilities: CapabilityMap::new(),
+        });
+        assert!(
+            matches!(
+                encode_message(&message),
+                Err(MessageError::Validate(ValidationError::InvalidAddress {
+                    index: 1
+                }))
+            ),
+            "invalid address {invalid:?} must be rejected"
+        );
+    }
 }

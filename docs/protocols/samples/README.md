@@ -22,4 +22,18 @@ CAB-004 协议 1.0 的帧样本，每个文件保存完整帧（4 字节大端�
 | `reject_missing_field.frame.hex` | 消息拒绝 | `hello` 缺少必需字段 | `Decode` |
 | `reject_trailing_bytes.frame.hex` | 消息拒绝 | 合法 `hello` 后追加 `0x00` | `TrailingBytes { remaining: 1 }` |
 | `reject_zero_capability_version.frame.hex` | 消息拒绝 | `hello` 能力 `tcp:[0]` | `Capability(NonPositiveVersion)` |
-| `reject_invalid_endpoint.frame.hex` | 消息拒绝 | `tcp_port` 服务携带 `endpoint` | `UnexpectedTcpEndpoint` |
+| `reject_invalid_endpoint.frame.hex` | 消息拒绝 | `tcp_port` 服务携带 `endpoint` 字符串 | `UnexpectedTcpEndpoint` |
+| `hello_ipv6.frame.hex` | 正向 / 地址 | `hello`，地址 `[2001:db8::1]:7040` 与 `127.0.0.1:7040` | 解码/重编码一致 |
+| `hello_unknown_fields.frame.hex` | 兼容 | 信封、消息体与 `protocol` 含未知字段（数组/映射/nil 值） | 忽略未知字段，已知字段等于 `hello_v1_0`，重编码回到规范字节 |
+| `directory_update_unknown_fields.frame.hex` | 兼容 | 消息体、条目与 `service` 含未知字段（含 `upstream`） | 已知字段等于 `directory_update`，重编码不含 `upstream` |
+| `reject_envelope_array.frame.hex` | 形状拒绝 | 顶层信封编码为数组 `["hello", body]` | `InvalidShape { path: "envelope", expected: "map" }` |
+| `reject_array_body.frame.hex` | 形状拒绝 | `directory.sync` 消息体为空数组 `[]`（冒充空映射） | `InvalidShape { path: "directory.sync.body", expected: "map" }` |
+| `reject_positional_protocol.frame.hex` | 形状拒绝 | `hello.protocol` 编码为位置数组 `[1,0]` | `InvalidShape { path: "hello.protocol", expected: "map" }` |
+| `reject_positional_service.frame.hex` | 形状拒绝 | `directory.update` 的 `service` 编码为位置数组 | `InvalidShape { path: "directory.update.entries[].service", expected: "map" }` |
+| `reject_positional_entry.frame.hex` | 形状拒绝 | `entries` 元素编码为位置数组 | `InvalidShape { path: "directory.update.entries[]", expected: "map" }` |
+| `reject_tcp_endpoint_nil.frame.hex` | 字段拒绝 | `tcp_port` 服务带 `endpoint: nil` 键 | `UnexpectedTcpEndpoint`（出现该键即拒绝） |
+| `reject_http_endpoint_nil.frame.hex` | 字段拒绝 | `http_path` 服务带 `endpoint: nil` 键 | `MissingHttpEndpoint` |
+| `reject_invalid_address_hostname.frame.hex` | 地址拒绝 | 地址 `example.com:7040` | `InvalidAddress { index: 0 }` |
+| `reject_invalid_address_unbracketed_ipv6.frame.hex` | 地址拒绝 | 地址 `2001:db8::1:7040`（未加方括号） | `InvalidAddress { index: 0 }` |
+| `reject_invalid_address_zero_port.frame.hex` | 地址拒绝 | 地址 `192.168.1.10:0` | `InvalidAddress { index: 0 }` |
+| `reject_invalid_address_unspecified.frame.hex` | 地址拒绝 | 地址 `0.0.0.0:7040`（通配地址） | `InvalidAddress { index: 0 }` |

@@ -15,6 +15,10 @@ use rusqlite::Connection;
 
 const SAMPLE_FRAME_HEX: &str =
     include_str!("../../../docs/protocols/samples/directory_update.frame.hex");
+const TCP_ENDPOINT_NIL_FRAME_HEX: &str =
+    include_str!("../../../docs/protocols/samples/reject_tcp_endpoint_nil.frame.hex");
+const POSITIONAL_SERVICE_FRAME_HEX: &str =
+    include_str!("../../../docs/protocols/samples/reject_positional_service.frame.hex");
 const OTHER_NODE_ID: &str = "c5fa04f30123456789abcdef0123456789abcdef0123456789abcdef01234567";
 
 fn decode_hex(text: &str) -> Vec<u8> {
@@ -32,13 +36,18 @@ fn decode_hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-fn sample_update() -> DirectoryUpdate {
-    let frame = decode_hex(SAMPLE_FRAME_HEX);
+fn frame_payload(frame_hex: &str) -> Vec<u8> {
+    let frame = decode_hex(frame_hex);
     let mut decoder = NodeFrameDecoder::new();
     let mut frames = decoder.feed(&frame).expect("sample frame decodes");
     decoder.finish().expect("sample frame is complete");
     assert_eq!(frames.len(), 1);
-    let message = decode_message(&frames.remove(0)).expect("sample message decodes");
+    frames.remove(0)
+}
+
+fn sample_update() -> DirectoryUpdate {
+    let payload = frame_payload(SAMPLE_FRAME_HEX);
+    let message = decode_message(&payload).expect("sample message decodes");
     let NodeMessage::DirectoryUpdate(update) = message else {
         panic!("sample fixture must be a directory.update message");
     };
@@ -229,8 +238,66 @@ fn corrupt_stored_payload_is_rejected_on_load() {
     let reopened = open_store(&database_path);
     assert!(matches!(
         reopened.load_snapshot(&original.node_id),
-        Err(StoreError::Codec(MessageError::Decode(_)))
+        Err(StoreError::Codec(MessageError::Malformed(_)))
     ));
+}
+
+#[test]
+fn non_canonical_stored_payloads_are_rejected_on_load() {
+    let original = sample_update();
+    let directory = tempfile::tempdir().expect("temp directory");
+    let database_path = directory.path().join("non-canonical.sqlite");
+    {
+        let mut store = open_store(&database_path);
+        store.replace_snapshot(&original).expect("store original");
+    }
+    let tcp_nil_payload = frame_payload(TCP_ENDPOINT_NIL_FRAME_HEX);
+    let positional_service_payload = frame_payload(POSITIONAL_SERVICE_FRAME_HEX);
+    for (payload, label) in [
+        (tcp_nil_payload, "tcp endpoint nil"),
+        (positional_service_payload, "positional service array"),
+    ] {
+        {
+            let raw = Connection::open(&database_path).expect("open raw sqlite");
+            raw.execute(
+                "UPDATE directory_snapshots SET snapshot = ?1 WHERE node_id = ?2",
+                rusqlite::params![payload, original.node_id],
+            )
+            .expect("store non-canonical payload");
+        }
+        let reopened = open_store(&database_path);
+        let result = reopened.load_snapshot(&original.node_id);
+        match label {
+            "tcp endpoint nil" => assert!(
+                matches!(
+                    result,
+                    Err(StoreError::Codec(MessageError::Validate(
+                        ValidationError::UnexpectedTcpEndpoint { .. }
+                    )))
+                ),
+                "non-canonical TCP endpoint payload must be rejected on load"
+            ),
+            _ => assert!(
+                matches!(
+                    result,
+                    Err(StoreError::Codec(MessageError::InvalidShape { .. }))
+                ),
+                "positional service array payload must be rejected on load"
+            ),
+        }
+    }
+    {
+        let mut store = open_store(&database_path);
+        store
+            .replace_snapshot(&original)
+            .expect("canonical snapshot still stores after rejection");
+        assert_eq!(
+            store
+                .load_snapshot(&original.node_id)
+                .expect("canonical snapshot loads"),
+            Some(original)
+        );
+    }
 }
 
 #[test]

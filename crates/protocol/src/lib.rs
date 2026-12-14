@@ -11,4 +11,5 @@ pub mod admin;
 pub mod frame;
 pub mod node_frame;
 pub mod node_message;
+mod raw_value;
 pub mod version;

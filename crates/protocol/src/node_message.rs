@@ -15,9 +15,11 @@
 //! value are rejected as malformed.
 
 use std::fmt;
+use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::raw_value::{RawParseError, RawValue, parse_exact};
 use crate::version::{
     CapabilityError, CapabilityMap, ProtocolVersion, VersionError, validate_capabilities,
 };
@@ -93,7 +95,7 @@ impl Hello {
     fn validate(&self) -> Result<(), ValidationError> {
         validate_node_id("hello.node_id", &self.node_id)?;
         for (index, address) in self.addresses.iter().enumerate() {
-            if address.is_empty() || address.len() > 255 {
+            if !is_valid_socket_address(address) {
                 return Err(ValidationError::InvalidAddress { index });
             }
         }
@@ -304,6 +306,15 @@ pub enum MessageError {
     Encode(rmp_serde::encode::Error),
     /// MessagePack decoding failed.
     Decode(rmp_serde::decode::Error),
+    /// Raw MessagePack bytes are not one valid value.
+    Malformed(&'static str),
+    /// A value that must be a MessagePack map (or list) has the wrong shape.
+    InvalidShape {
+        /// Schema path of the offending value.
+        path: &'static str,
+        /// Required MessagePack shape at that path.
+        expected: &'static str,
+    },
     /// The `type` discriminator is not part of this protocol version.
     UnknownMessageType(String),
     /// Bytes remained after the single MessagePack message value.
@@ -316,6 +327,10 @@ impl fmt::Display for MessageError {
             Self::Validate(error) => write!(formatter, "node message validation failed: {error}"),
             Self::Encode(error) => write!(formatter, "node message encoding failed: {error}"),
             Self::Decode(error) => write!(formatter, "node message decoding failed: {error}"),
+            Self::Malformed(reason) => write!(formatter, "malformed MessagePack payload: {reason}"),
+            Self::InvalidShape { path, expected } => {
+                write!(formatter, "{path} must be encoded as {expected}")
+            }
             Self::UnknownMessageType(kind) => {
                 write!(formatter, "unknown node message type: {kind:?}")
             }
@@ -333,7 +348,10 @@ impl std::error::Error for MessageError {
             Self::Validate(error) => Some(error),
             Self::Encode(error) => Some(error),
             Self::Decode(error) => Some(error),
-            Self::UnknownMessageType(_) | Self::TrailingBytes { .. } => None,
+            Self::Malformed(_)
+            | Self::InvalidShape { .. }
+            | Self::UnknownMessageType(_)
+            | Self::TrailingBytes { .. } => None,
         }
     }
 }
@@ -390,9 +408,10 @@ impl fmt::Display for ValidationError {
             Self::FieldTooLong { field, max } => {
                 write!(formatter, "{field} exceeds maximum length {max}")
             }
-            Self::InvalidAddress { index } => {
-                write!(formatter, "address at index {index} is empty or too long")
-            }
+            Self::InvalidAddress { index } => write!(
+                formatter,
+                "address at index {index} must be a reachable IP:port socket address"
+            ),
             Self::InvalidServicePath => {
                 write!(
                     formatter,
@@ -440,25 +459,320 @@ pub fn encode_message(message: &NodeMessage) -> Result<Vec<u8>, MessageError> {
 
 /// Decodes exactly one node message and validates its invariants.
 ///
-/// Unknown message types are reported as [`MessageError::UnknownMessageType`];
-/// malformed MessagePack, invalid field types, and trailing bytes are rejected
-/// before any message is returned.
+/// The raw MessagePack value is parsed first so every schema-required map,
+/// including the envelope, bodies, nested structures, and service summaries,
+/// must be an actual MessagePack map rather than a positional sequence. Raw
+/// shape validation rejects arrays used as maps, malformed payloads, and
+/// trailing bytes. Unknown fields in known maps are ignored and remain
+/// compatible; explicit `endpoint: nil` is distinguished from an absent key
+/// (TCP services reject any `endpoint` key, HTTP services require a path).
+/// After shape validation the message is decoded with serde and validated
+/// again with [`NodeMessage::validate`].
+///
 pub fn decode_message(bytes: &[u8]) -> Result<NodeMessage, MessageError> {
-    let header: MessageTypeHeader = decode_exact(bytes)?;
-    match header.kind.as_str() {
-        "hello" | "directory.sync" | "directory.update" | "service.invoke" | "health.report"
-        | "unlink.notify" => {}
-        other => return Err(MessageError::UnknownMessageType(other.to_string())),
+    let raw = parse_exact(bytes).map_err(|error| match error {
+        RawParseError::Malformed(reason) => MessageError::Malformed(reason),
+        RawParseError::TrailingBytes { remaining } => MessageError::TrailingBytes { remaining },
+    })?;
+    let envelope = expect_string_map(&raw, "envelope")?;
+    let kind = envelope
+        .iter()
+        .find_map(|(key, value)| {
+            if *key == "type" {
+                match value {
+                    RawValue::Str(text) => Some(Ok(text.as_str())),
+                    _ => Some(Err(MessageError::InvalidShape {
+                        path: "envelope.type",
+                        expected: "string",
+                    })),
+                }
+            } else {
+                None
+            }
+        })
+        .ok_or(MessageError::InvalidShape {
+            path: "envelope.type",
+            expected: "string",
+        })??;
+    let known = matches!(
+        kind,
+        "hello"
+            | "directory.sync"
+            | "directory.update"
+            | "service.invoke"
+            | "health.report"
+            | "unlink.notify"
+    );
+    if !known {
+        return Err(MessageError::UnknownMessageType(kind.to_string()));
     }
+    let body = envelope
+        .iter()
+        .find_map(|(key, value)| if *key == "body" { Some(*value) } else { None })
+        .ok_or(MessageError::InvalidShape {
+            path: "envelope.body",
+            expected: "map",
+        })?;
+    validate_message_shape(kind, body)?;
     let message: NodeMessage = decode_exact(bytes)?;
     message.validate().map_err(MessageError::Validate)?;
     Ok(message)
 }
 
-#[derive(Deserialize)]
-struct MessageTypeHeader {
-    #[serde(rename = "type")]
-    kind: String,
+fn expect_string_map<'a>(
+    value: &'a RawValue,
+    path: &'static str,
+) -> Result<Vec<(&'a str, &'a RawValue)>, MessageError> {
+    let RawValue::Map(entries) = value else {
+        return Err(MessageError::InvalidShape {
+            path,
+            expected: "map",
+        });
+    };
+    let mut fields = Vec::with_capacity(entries.len());
+    for (key, field_value) in entries {
+        let RawValue::Str(key) = key else {
+            return Err(MessageError::InvalidShape {
+                path,
+                expected: "string map keys",
+            });
+        };
+        fields.push((key.as_str(), field_value));
+    }
+    Ok(fields)
+}
+
+fn validate_message_shape(kind: &str, body: &RawValue) -> Result<(), MessageError> {
+    match kind {
+        "hello" => validate_hello_shape(body),
+        "directory.sync" => {
+            expect_string_map(body, "directory.sync.body")?;
+            Ok(())
+        }
+        "directory.update" => validate_directory_update_shape(body),
+        "service.invoke" => validate_service_invoke_shape(body),
+        "health.report" => validate_health_report_shape(body),
+        "unlink.notify" => validate_unlink_notify_shape(body),
+        _ => unreachable!("unknown message kind is rejected before shape validation"),
+    }
+}
+
+fn expect_str<'a>(value: &'a RawValue, path: &'static str) -> Result<&'a str, MessageError> {
+    match value {
+        RawValue::Str(text) => Ok(text.as_str()),
+        _ => Err(MessageError::InvalidShape {
+            path,
+            expected: "string",
+        }),
+    }
+}
+
+fn expect_array<'a>(
+    value: &'a RawValue,
+    path: &'static str,
+) -> Result<&'a [RawValue], MessageError> {
+    match value {
+        RawValue::Array(items) => Ok(items),
+        _ => Err(MessageError::InvalidShape {
+            path,
+            expected: "array",
+        }),
+    }
+}
+
+fn expect_integer(value: &RawValue, path: &'static str) -> Result<(), MessageError> {
+    match value {
+        RawValue::Integer => Ok(()),
+        _ => Err(MessageError::InvalidShape {
+            path,
+            expected: "integer",
+        }),
+    }
+}
+
+fn validate_hello_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "hello.body")? {
+        match key {
+            "node_id" => {
+                expect_str(value, "hello.node_id")?;
+            }
+            "addresses" => {
+                for address in expect_array(value, "hello.addresses")? {
+                    expect_str(address, "hello.addresses[]")?;
+                }
+            }
+            "protocol" => {
+                for (protocol_key, protocol_value) in expect_string_map(value, "hello.protocol")? {
+                    match protocol_key {
+                        "major" => expect_integer(protocol_value, "hello.protocol.major")?,
+                        "minor" => expect_integer(protocol_value, "hello.protocol.minor")?,
+                        _ => {}
+                    }
+                }
+            }
+            "capabilities" => {
+                for (_capability, versions) in expect_string_map(value, "hello.capabilities")? {
+                    for version in expect_array(versions, "hello.capabilities[]")? {
+                        expect_integer(version, "hello.capabilities[]")?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_directory_update_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "directory.update.body")? {
+        match key {
+            "node_id" => {
+                expect_str(value, "directory.update.node_id")?;
+            }
+            "node_name" => {
+                expect_str(value, "directory.update.node_name")?;
+            }
+            "version" => expect_integer(value, "directory.update.version")?,
+            "entries" => {
+                for entry in expect_array(value, "directory.update.entries")? {
+                    validate_directory_entry_shape(entry)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_directory_entry_shape(entry: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(entry, "directory.update.entries[]")? {
+        match key {
+            "service" => validate_service_shape(value)?,
+            "status" => {
+                expect_str(value, "directory.update.entries[].status")?;
+            }
+            "last_updated" => expect_integer(value, "directory.update.entries[].last_updated")?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_service_shape(service: &RawValue) -> Result<(), MessageError> {
+    let fields = expect_string_map(service, "directory.update.entries[].service")?;
+    let mut entry_id: Option<&str> = None;
+    let mut endpoint_type: Option<&str> = None;
+    let mut endpoint_key_present = false;
+    let mut endpoint_is_nil = false;
+    let mut endpoint_is_string = false;
+    for (key, value) in fields {
+        match key {
+            "entry_id" => {
+                entry_id = Some(expect_str(
+                    value,
+                    "directory.update.entries[].service.entry_id",
+                )?);
+            }
+            "name" => {
+                expect_str(value, "directory.update.entries[].service.name")?;
+            }
+            "endpoint_type" => {
+                endpoint_type = Some(expect_str(
+                    value,
+                    "directory.update.entries[].service.endpoint_type",
+                )?);
+            }
+            "endpoint" => {
+                endpoint_key_present = true;
+                endpoint_is_nil = matches!(value, RawValue::Nil);
+                endpoint_is_string = matches!(value, RawValue::Str(_));
+            }
+            "group_id" => {
+                expect_str(value, "directory.update.entries[].service.group_id")?;
+            }
+            "group_name" => {
+                expect_str(value, "directory.update.entries[].service.group_name")?;
+            }
+            _ => {}
+        }
+    }
+    let Some(entry_id) = entry_id else {
+        return Ok(());
+    };
+    match endpoint_type {
+        Some("tcp_port") if endpoint_key_present => {
+            return Err(MessageError::Validate(
+                ValidationError::UnexpectedTcpEndpoint {
+                    entry_id: entry_id.to_string(),
+                },
+            ));
+        }
+        Some("http_path") if !endpoint_key_present || endpoint_is_nil => {
+            return Err(MessageError::Validate(
+                ValidationError::MissingHttpEndpoint {
+                    entry_id: entry_id.to_string(),
+                },
+            ));
+        }
+        Some("http_path") if !endpoint_is_string => {
+            return Err(MessageError::InvalidShape {
+                path: "directory.update.entries[].service.endpoint",
+                expected: "string",
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_service_invoke_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "service.invoke.body")? {
+        if key == "service_path" {
+            expect_str(value, "service.invoke.service_path")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_health_report_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "health.report.body")? {
+        match key {
+            "node_id" => {
+                expect_str(value, "health.report.node_id")?;
+            }
+            "directory_version" => {
+                expect_integer(value, "health.report.directory_version")?;
+            }
+            "services" => {
+                for service in expect_array(value, "health.report.services")? {
+                    for (service_key, service_value) in
+                        expect_string_map(service, "health.report.services[]")?
+                    {
+                        match service_key {
+                            "entry_id" => {
+                                expect_str(service_value, "health.report.services[].entry_id")?;
+                            }
+                            "status" => {
+                                expect_str(service_value, "health.report.services[].status")?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_unlink_notify_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "unlink.notify.body")? {
+        if key == "node_id" {
+            expect_str(value, "unlink.notify.node_id")?;
+        }
+    }
+    Ok(())
 }
 
 fn decode_exact<T>(bytes: &[u8]) -> Result<T, MessageError>
@@ -475,6 +789,16 @@ where
         });
     }
     Ok(value)
+}
+
+fn is_valid_socket_address(address: &str) -> bool {
+    if address.is_empty() || address.len() > 255 {
+        return false;
+    }
+    let Ok(parsed) = address.parse::<SocketAddr>() else {
+        return false;
+    };
+    parsed.port() != 0 && !parsed.ip().is_unspecified()
 }
 
 fn validate_node_id(field: &'static str, value: &str) -> Result<(), ValidationError> {
