@@ -120,7 +120,7 @@ cargo test -p nexcab-cli --locked
   - **真实 `AdminServer` 4 项**：`status_cli` 1 项（绑定 `AdminServer::bind` 并连续服务两次完整状态往返）、`service_cli` 3 项（`AdminServer::bind_with_services` + `ServiceRegistry`，覆盖 add/update/remove/enable/disable/show/list/reload 与输出、`response_too_large`/`reload_required`、超长错误回退与无副作用）；
   - **模拟协议响应 6 项**（均在 `status_cli`）：使用 `UnixListener` 伪造服务端响应，覆盖 `incompatible_version` 错误响应、响应信封 major 不符、服务端 `internal` 错误、连接关闭无响应、畸形响应帧、意外响应类型（`Pong`）；这些用例不经过真实 `AdminServer`；
   - **无服务/端点不可用 3 项**（均在 `status_cli`）：无守护进程监听、残留旧 socket 文件、缺少 `XDG_RUNTIME_DIR` 导致端点解析失败（退出码 3 或 5）；
-  - **纯参数/用法测试 2 项**：`status_cli` 1 项（`--version`/`--help`、缺参、未知命令、多余参数）与 `service_cli` 1 项（12 组缺少参数、未知子命令、非 `.toml` 扩展名）在连接前以退出码 2 结束，不访问守护进程。
+  - **纯参数/用法测试 2 项**（均在连接服务端前结束，不访问守护进程）：`status_cli` 1 项中 `--version`/`--help` 成功返回退出码 0，缺参、未知命令/选项、多余参数等用法错误返回退出码 2；`service_cli` 1 项（12 组缺少参数、未知子命令、非 `.toml` 扩展名）均为用法错误，返回退出码 2。
 - 真实进程端到端覆盖也出现在 `nexcab-daemon` 的 `gateway_daemon_e2e`（9 项，Unix），其中调用真实 `nexcab` 完成 add/update/remove/list/show/status 及 H1/H2 场景。
 - Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
 - Windows 目标：仅编译链接通过；Unix 测试在 Windows 为空测试，Windows 真机运行未验证。
