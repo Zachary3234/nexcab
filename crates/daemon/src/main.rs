@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use nexcab_daemon::admin::{AdminServer, ServeError};
 use nexcab_daemon::runtime::DaemonRuntime;
 #[cfg(unix)]
-use nexcab_platform::IpcStream;
+use nexcab_daemon::shutdown_stream::ShutdownAwareStream;
 use nexcab_platform::{AdminEndpoint, IpcError};
 
 const EXIT_OK: u8 = 0;
@@ -31,8 +31,6 @@ Options:
   --help         Print this help and exit
 ";
 
-#[cfg(unix)]
-use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
@@ -225,93 +223,19 @@ fn serve_loop(runtime: &mut DaemonRuntime, server: &AdminServer) -> Option<Strin
 
 /// Waits for one connection with a short poll interval on Unix, then serves it
 /// through an interruptible stream wrapper so a shutdown request is observed
-/// during connection reads and writes as well. On other platforms it blocks in
-/// the platform accept call.
+/// before every connection read and write attempt. On other platforms it
+/// blocks in the platform accept call.
 #[cfg(unix)]
 fn accept_and_serve(server: &AdminServer) -> Result<Option<usize>, ServeError> {
     let Some(stream) = server.accept_timeout(SHUTDOWN_POLL_INTERVAL)? else {
         return Ok(None);
     };
-    let mut stream = ShutdownAwareStream::new(stream).map_err(ServeError::Ipc)?;
+    stream.set_nonblocking(true).map_err(ServeError::Ipc)?;
+    let mut stream = ShutdownAwareStream::new(stream, shutdown_requested, SHUTDOWN_POLL_INTERVAL);
     server.serve_connection(&mut stream).map(Some)
 }
 
 #[cfg(not(unix))]
 fn accept_and_serve(server: &AdminServer) -> Result<Option<usize>, ServeError> {
     server.serve_one().map(Some)
-}
-
-/// Stream wrapper that aborts blocked reads and writes once a shutdown is
-/// requested.
-///
-/// The underlying socket is switched to non-blocking mode so each `read` or
-/// `write` that would block falls back to waiting on `poll` with a bounded
-/// re-check interval. The wrapper never fails an ordinary slow client: a poll
-/// timeout while no shutdown is requested loops and keeps waiting, and partial
-/// frames stay open until the client completes them or closes the stream.
-#[cfg(unix)]
-struct ShutdownAwareStream {
-    inner: IpcStream,
-}
-
-#[cfg(unix)]
-impl ShutdownAwareStream {
-    fn new(inner: IpcStream) -> Result<Self, IpcError> {
-        inner.set_nonblocking(true)?;
-        Ok(Self { inner })
-    }
-
-    fn check_shutdown() -> io::Result<()> {
-        if shutdown_requested() {
-            Err(io::Error::other("daemon shutdown requested"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Read for ShutdownAwareStream {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.inner.read(buffer) {
-                Ok(count) => return Ok(count),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    Self::check_shutdown()?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    Self::check_shutdown()?;
-                    self.inner
-                        .wait_readable(SHUTDOWN_POLL_INTERVAL)
-                        .map_err(io::Error::other)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Write for ShutdownAwareStream {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        loop {
-            match self.inner.write(buffer) {
-                Ok(count) => return Ok(count),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    Self::check_shutdown()?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    Self::check_shutdown()?;
-                    self.inner
-                        .wait_writable(SHUTDOWN_POLL_INTERVAL)
-                        .map_err(io::Error::other)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }

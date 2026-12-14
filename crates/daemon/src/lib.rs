@@ -9,4 +9,5 @@ pub mod directory_store;
 pub mod identity;
 pub mod logging;
 pub mod runtime;
+pub mod shutdown_stream;
 pub mod storage;

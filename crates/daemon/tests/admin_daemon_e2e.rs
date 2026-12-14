@@ -762,3 +762,68 @@ fn daemon_insecure_endpoint_directory_failure_and_restart_succeeds() {
         &endpoint,
     );
 }
+
+#[test]
+fn real_daemon_stops_within_budget_during_continuous_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let completed = AtomicUsize::new(0);
+    let request = encode_request(&AdminRequest {
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminRequestBody::Status,
+    })
+    .expect("encode status request");
+
+    let (status, elapsed) = thread::scope(|scope| {
+        let endpoint_ref = &endpoint;
+        let completed_ref = &completed;
+        let request_ref = &request;
+        let handle = scope.spawn(move || {
+            let mut stream = IpcStream::connect(endpoint_ref).expect("connect continuous client");
+            loop {
+                if write_frame(&mut stream, request_ref).is_err() {
+                    break;
+                }
+                match read_frame(&mut stream) {
+                    Ok(Some(payload)) => match decode_response(&payload) {
+                        Ok(response)
+                            if matches!(response.body, AdminResponseBody::Status { .. }) =>
+                        {
+                            completed_ref.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => break,
+                    },
+                    _ => break,
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while completed.load(Ordering::SeqCst) < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "continuous requests did not start"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let result = daemon.shutdown_with_signal(libc::SIGTERM);
+        handle.join().expect("continuous client thread panicked");
+        result
+    });
+    assert_clean_shutdown_within_budget(
+        "continuous requests (SIGTERM)",
+        status,
+        elapsed,
+        &endpoint,
+    );
+    assert!(
+        completed.load(Ordering::SeqCst) >= 5,
+        "continuous requests should have completed before shutdown"
+    );
+}
