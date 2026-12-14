@@ -112,7 +112,7 @@ Linux 实际执行 13/13 通过；Windows 目标（`x86_64-pc-windows-gnu`）编
 - 客户端错误（`AdminError`）：`Ipc`（未启动为 `IpcError::NotRunning`；Windows 实例均忙且等待超时为 `IpcError::Busy`）、`Frame`、`ConnectionClosed`（未收到响应服务端关闭）、`Decode`（未知消息）、`UnexpectedMessage`。
 - 服务端错误（`ServeError`）：`Ipc`、`Frame`、`Decode`、`UnexpectedMessage`。干净断连在帧边界返回 `Ok(已响应请求数)`；截断帧、超限帧或未知消息只关闭当前连接并返回对应错误，监听器保持可用。
 
-CAB-002 交付时两个可执行入口只输出版本并退出、服务端消息仅为最小 `ping`/`pong`；CAB-006 已接入完整管理协议、常驻 `nexcabd` 与 `nexcab status`（见『管理协议与状态命令（CAB-006）』）。CAB-004 交付时工作区测试 73 个（CAB-005 契约实现后为 129 个，CAB-006 后为 163 个）：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 18 个、嵌套分配回归 1 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 7 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+CAB-002 交付时两个可执行入口只输出版本并退出、服务端消息仅为最小 `ping`/`pong`；CAB-006 已接入完整管理协议、常驻 `nexcabd` 与 `nexcab status`（见『管理协议与状态命令（CAB-006）』）。CAB-004 交付时工作区测试 73 个（CAB-005 契约实现后为 129 个，CAB-006 初版后为 163 个；163 为初版历史统计口径，最终为 R03 返工后 177 项，见『管理协议与状态命令（CAB-006）』）：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 18 个、嵌套分配回归 1 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 7 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
 
 ## 初始化与本机身份（CAB-005）
 
@@ -147,6 +147,8 @@ Windows 目标（`x86_64-pc-windows-gnu`，容器 `nexcab-win-cross:local`，离
 Linux 验证（`Linux 7.0.0-48-generic x86_64`、`rustc/cargo 1.100.0`、离线、`CARGO_HOME=target/cab004-cargo-home`、`TMPDIR=/tmp`、全新输出目录 `target/verify-cab006-r03-linux`，R03 返工后实现提交 `5548415`）：`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo build --workspace --locked` 全部退出 0、无 warning；**177/177** 通过（R03 在 172 基础上新增 5：`nexcab-daemon` 库单元 8→12（始终就绪流成功/部分写/重试路径取消）、`admin_daemon_e2e` 13→14（连续请求下 SIGTERM）；其余：`admin_ipc` 23、`nexcab-protocol` 单元 20、`status_cli` 11、`nexcab-cli` 单元 0、`admin_ipc_local` 1、`directory_store` 7、`identity` 9、`runtime_lifecycle` 7、`shutdown_resources` 1、`storage_migrations` 26、`nexcab-platform` 单元 10、节点协议 18、分配回归 1、传输单元 4、SSH 传输 13）。`nexcab --version`/`nexcabd --version` 分别输出 `nexcab 0.1.0`/`nexcabd 0.1.0`。真实 `nexcabd` 关闭实测（信号到回收进程）：连续请求 1.08 ms、空闲连接 status 后 1.13 ms、未完成帧 SIGINT 1.11 ms、阻塞写响应 1.10 ms，均低于 200 ms 关闭预算。短 `TMPDIR=/tmp` 仍为 Unix socket 107 字节路径上限所需。
 
 Windows 目标（`x86_64-pc-windows-gnu`，容器 `nexcab-win-cross:local`，离线，全新目录 `verify-cab006-r03w`，实现提交 `5548415`）：`cargo build --workspace --locked --target x86_64-pc-windows-gnu` 与 `cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu` 均退出 0 且无警告；Windows 真机运行、命名管道 DACL 属主/非属主实测、GitHub CI 实际执行与最低 Rust 1.85 仍未验证。范围边界：不含 CAB-007 服务注册、TOML 配置解析、公网中继或传输重构。
+
+独立评审与最终 QA（记录既有结论，不改写评审/QA 原文）：评审人未参与实现，独立评审经 R01（记录（本机工作记录，不随仓库发布））、R02（记录（本机工作记录，不随仓库发布））、R03（记录（本机工作记录，不随仓库发布））逐轮返工，最终 R04 PASS（本机工作记录，不随仓库发布）（评审记录提交 `96b716c8a1e2d27b0fed35b536b2601dce79067e`）；最终 QA PASS（本机工作记录，不随仓库发布）（QA 记录提交 `d7e24eae6798f51ea69658b697fb191f8fd152ef`，即当前 main HEAD）。版本链：基准 `e479fea1505b892a80ffdaff9192bdc84f510a75` → 首轮实现 `d7b829c92150fe779ec2a5d74b6bf03c164446f6` → R02 返工 `2e09f7f544667a1b0ac1ec7d06615cbd921a33e8` → 最终实现 `55484156bf13b71d41cf41a4629b10873ddd1676`；实施证据见实施报告（本机工作记录，不随仓库发布）。验收证据已齐，issue 保持 qa，待项目负责人核对文档后推进最终状态。限制完整保留：Windows 真机 ACL 仍为上线条件（交叉编译链接不构成 ACL 运行验证，属主/非属主拒绝待真机取证）、Windows 常驻信号驱动优雅停止未实现、GitHub CI 未实际执行、最低 Rust 1.85 未验证、短 `TMPDIR`/107 字节 socket 路径限制保留。
 
 ## 运行可执行目标
 
