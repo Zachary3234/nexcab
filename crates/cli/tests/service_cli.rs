@@ -338,3 +338,101 @@ fn cli_reports_response_too_large_and_reload_required() {
         "snapshot_version: 3\nnotification: enqueued\n"
     );
 }
+
+#[test]
+fn cli_surfaces_oversized_error_fallback_and_recovers_without_side_effects() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home = tempfile::tempdir().expect("home temp dir");
+    let services_dir = home.path().join("services");
+    fs::create_dir(&services_dir).expect("create services directory");
+    fs::write(services_dir.join("g1.toml"), WEB).expect("write existing service");
+    let (registry, consumer) =
+        ServiceRegistry::open(&services_dir, 8).expect("open service registry");
+    let registry = Arc::new(registry);
+    let before_snapshot = registry.current_snapshot();
+    let before_file = fs::read_to_string(services_dir.join("g1.toml")).expect("read g1");
+    let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
+    let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::clone(&registry))
+        .expect("bind admin server");
+
+    let work = tempfile::tempdir().expect("work temp dir");
+    let bad_path = work.path().join("bad.toml");
+    let mut bad_toml = String::from("name = \"");
+    bad_toml.push_str(&"a".repeat(40000));
+    fs::write(&bad_path, bad_toml).expect("write bad toml");
+
+    let add = run_cli_with_server(
+        &server,
+        runtime.path(),
+        &["service", "add", bad_path.to_str().expect("utf8 path")],
+    );
+    assert_eq!(add.status.code(), Some(5));
+    assert_eq!(add.stdout, "");
+    assert!(
+        !add.stderr.contains("closed the connection"),
+        "unexpected stderr: {}",
+        add.stderr
+    );
+    assert!(
+        add.stderr.contains("invalid_service"),
+        "stderr: {}",
+        add.stderr
+    );
+    assert!(
+        add.stderr
+            .contains(nexcab_daemon::admin::OVERSIZED_ERROR_FALLBACK_MESSAGE),
+        "stderr: {}",
+        add.stderr
+    );
+
+    let huge_id = "\"".repeat(35000);
+    let show = run_cli_with_server(&server, runtime.path(), &["service", "show", &huge_id]);
+    assert_eq!(show.status.code(), Some(5));
+    assert_eq!(show.stdout, "");
+    assert!(
+        !show.stderr.contains("closed the connection"),
+        "unexpected stderr: {}",
+        show.stderr
+    );
+    assert!(
+        show.stderr.contains("service_not_found"),
+        "stderr: {}",
+        show.stderr
+    );
+    assert!(
+        show.stderr
+            .contains(nexcab_daemon::admin::OVERSIZED_ERROR_FALLBACK_MESSAGE),
+        "stderr: {}",
+        show.stderr
+    );
+
+    let listed = run_cli_with_server(&server, runtime.path(), &["service", "list"]);
+    assert_eq!(listed.status.code(), Some(0), "stderr: {}", listed.stderr);
+    assert!(listed.stdout.starts_with("snapshot_version: 0\n"));
+    assert!(listed.stdout.contains("group: g1 (Web)"));
+    let status = run_cli_with_server(&server, runtime.path(), &["status"]);
+    assert_eq!(status.status.code(), Some(0), "stderr: {}", status.stderr);
+    assert!(status.stdout.starts_with("daemon: running\n"));
+
+    let after_snapshot = registry.current_snapshot();
+    assert!(Arc::ptr_eq(&before_snapshot, &after_snapshot));
+    assert_eq!(after_snapshot.version(), 0);
+    assert!(after_snapshot.group("g1").is_some());
+    assert!(consumer.try_recv().is_none());
+    assert_eq!(
+        fs::read_to_string(services_dir.join("g1.toml")).expect("read g1 after"),
+        before_file
+    );
+    assert!(!services_dir.join("bad.toml").exists());
+    let names: Vec<String> = fs::read_dir(&services_dir)
+        .expect("read services dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec!["g1.toml".to_owned()]);
+}

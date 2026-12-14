@@ -19,10 +19,16 @@ use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminEncodeError, AdminErrorCode, AdminRequestBody, AdminResponse,
     AdminResponseBody, DaemonStatus, NotificationStatus, decode_request, encode_response,
 };
-use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
+use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, write_frame};
 
 use crate::services::view::{group_view, groups_views};
 use crate::services::{CommitOutcome, NotificationOutcome, ServiceError, ServiceRegistry};
+
+/// Fixed short ASCII message used when an error diagnostic would exceed the
+/// bounded management frame. The error code and protocol version are always
+/// preserved; the original message is dropped rather than truncated.
+pub const OVERSIZED_ERROR_FALLBACK_MESSAGE: &str =
+    "message omitted: exceeds management frame limit";
 
 /// Failures while accepting or serving one local administration connection.
 ///
@@ -37,6 +43,9 @@ pub enum ServeError {
     Frame(FrameError),
     /// Encoding a response failed.
     Encode(AdminEncodeError),
+    /// A non-error response exceeded the frame limit, which would violate the
+    /// pre-commit response-size invariant. No response is truncated.
+    ResponseTooLarge { length: usize },
 }
 
 impl fmt::Display for ServeError {
@@ -45,6 +54,10 @@ impl fmt::Display for ServeError {
             Self::Ipc(error) => write!(formatter, "admin server IPC error: {error}"),
             Self::Frame(error) => write!(formatter, "admin server framing error: {error}"),
             Self::Encode(error) => write!(formatter, "admin server encode error: {error}"),
+            Self::ResponseTooLarge { length } => write!(
+                formatter,
+                "admin response payload requires {length} bytes, exceeding limit {MAX_ADMIN_FRAME_BYTES}"
+            ),
         }
     }
 }
@@ -55,6 +68,7 @@ impl std::error::Error for ServeError {
             Self::Ipc(error) => Some(error),
             Self::Frame(error) => Some(error),
             Self::Encode(error) => Some(error),
+            Self::ResponseTooLarge { .. } => None,
         }
     }
 }
@@ -149,7 +163,7 @@ impl AdminServer {
                 None => return Ok(answered),
                 Some(payload) => {
                     let response = respond_to(&self.status, self.services.as_deref(), &payload);
-                    let encoded = encode_response(&response)?;
+                    let encoded = encode_bounded_response(&response)?;
                     write_frame(stream, &encoded).map_err(ServeError::Frame)?;
                     answered += 1;
                 }
@@ -280,6 +294,40 @@ fn respond_to(
     }
 }
 
+/// Encodes one management response for the bounded administration frame.
+///
+/// Every response, success or error, passes through this single outlet. The
+/// complete MessagePack envelope is encoded and measured first. If an error
+/// response exceeds 64 KiB (for example a large TOML parse diagnostic or an
+/// escaped group id), the message is replaced by the fixed ASCII fallback while
+/// preserving the protocol version and error code, and the full envelope is
+/// re-encoded and verified. No character-count truncation or UTF-8 slicing is
+/// performed.
+///
+/// Non-error responses must already have passed pre-commit candidate
+/// validation; an oversized non-error response is an invariant violation and
+/// is never truncated.
+fn encode_bounded_response(response: &AdminResponse) -> Result<Vec<u8>, ServeError> {
+    let encoded = encode_response(response)?;
+    if encoded.len() <= MAX_ADMIN_FRAME_BYTES {
+        return Ok(encoded);
+    }
+    if let AdminResponseBody::Error { code, .. } = &response.body {
+        let fallback =
+            AdminResponse::error(response.protocol, *code, OVERSIZED_ERROR_FALLBACK_MESSAGE);
+        let fallback_encoded = encode_response(&fallback)?;
+        if fallback_encoded.len() <= MAX_ADMIN_FRAME_BYTES {
+            return Ok(fallback_encoded);
+        }
+        return Err(ServeError::ResponseTooLarge {
+            length: fallback_encoded.len(),
+        });
+    }
+    Err(ServeError::ResponseTooLarge {
+        length: encoded.len(),
+    })
+}
+
 fn with_services(
     protocol: nexcab_protocol::admin::AdminProtocolVersion,
     services: Option<&ServiceRegistry>,
@@ -340,10 +388,14 @@ fn notification_status(outcome: NotificationOutcome) -> NotificationStatus {
 mod tests {
     use nexcab_protocol::admin::{
         ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest,
-        AdminRequestBody, AdminResponseBody, DaemonStatus, encode_request,
+        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, decode_response,
+        encode_request, encode_response,
     };
+    use nexcab_protocol::frame::MAX_ADMIN_FRAME_BYTES;
 
-    use super::respond_to;
+    use super::{
+        OVERSIZED_ERROR_FALLBACK_MESSAGE, ServeError, encode_bounded_response, respond_to,
+    };
 
     fn sample_status() -> DaemonStatus {
         DaemonStatus {
@@ -548,5 +600,150 @@ mod tests {
             }
             other => panic!("unexpected response body: {other:?}"),
         }
+    }
+
+    fn encoded_len(response: &AdminResponse) -> usize {
+        encode_response(response).expect("encode response").len()
+    }
+
+    fn message_for_encoded_target(code: AdminErrorCode, target: usize) -> String {
+        let mut length = target;
+        loop {
+            let message = "a".repeat(length);
+            let size = encoded_len(&AdminResponse::error(
+                ADMIN_PROTOCOL_VERSION,
+                code,
+                message.clone(),
+            ));
+            if size == target {
+                return message;
+            }
+            assert!(length > 0, "target below envelope overhead");
+            if size > target {
+                length -= size - target;
+            } else {
+                length += target - size;
+            }
+        }
+    }
+
+    #[test]
+    fn short_error_messages_preserve_control_and_multibyte_diagnostics() {
+        let message = "bad \"测试\"\n\t\u{1}\u{1f600} tail";
+        let response = AdminResponse::error(
+            ADMIN_PROTOCOL_VERSION,
+            AdminErrorCode::InvalidService,
+            message,
+        );
+        let encoded = encode_bounded_response(&response).expect("bounded encode");
+        assert!(encoded.len() <= MAX_ADMIN_FRAME_BYTES);
+        let decoded = decode_response(&encoded).expect("decode response");
+        assert_eq!(decoded.protocol, ADMIN_PROTOCOL_VERSION);
+        match decoded.body {
+            AdminResponseBody::Error {
+                code,
+                message: decoded_message,
+            } => {
+                assert_eq!(code, AdminErrorCode::InvalidService);
+                assert_eq!(decoded_message, message);
+            }
+            other => panic!("unexpected body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_error_code_falls_back_to_fixed_short_message_at_limit() {
+        let codes = [
+            AdminErrorCode::IncompatibleVersion,
+            AdminErrorCode::UnsupportedRequest,
+            AdminErrorCode::Internal,
+            AdminErrorCode::InvalidService,
+            AdminErrorCode::ServiceExists,
+            AdminErrorCode::ServiceNotFound,
+            AdminErrorCode::ServiceConflict,
+            AdminErrorCode::CommitFailed,
+            AdminErrorCode::ReloadRequired,
+            AdminErrorCode::ResponseTooLarge,
+        ];
+        let huge = format!("{}错误\n\t\u{1}", "x".repeat(70_000));
+        for code in codes {
+            let response = AdminResponse::error(ADMIN_PROTOCOL_VERSION, code, huge.clone());
+            let encoded = encode_bounded_response(&response).expect("fallback encode");
+            assert!(encoded.len() <= MAX_ADMIN_FRAME_BYTES);
+            let decoded = decode_response(&encoded).expect("decode fallback");
+            assert_eq!(decoded.protocol, ADMIN_PROTOCOL_VERSION);
+            match decoded.body {
+                AdminResponseBody::Error {
+                    code: decoded_code,
+                    message,
+                } => {
+                    assert_eq!(decoded_code, code);
+                    assert_eq!(message, OVERSIZED_ERROR_FALLBACK_MESSAGE);
+                }
+                other => panic!("unexpected body: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn error_envelope_boundary_preserves_message_at_limit_and_falls_back_over_limit() {
+        let at_limit_message =
+            message_for_encoded_target(AdminErrorCode::InvalidService, MAX_ADMIN_FRAME_BYTES);
+        let at_limit = AdminResponse::error(
+            ADMIN_PROTOCOL_VERSION,
+            AdminErrorCode::InvalidService,
+            at_limit_message.clone(),
+        );
+        assert_eq!(encoded_len(&at_limit), MAX_ADMIN_FRAME_BYTES);
+        let encoded = encode_bounded_response(&at_limit).expect("at-limit encode");
+        assert_eq!(encoded.len(), MAX_ADMIN_FRAME_BYTES);
+        let decoded = decode_response(&encoded).expect("decode at-limit response");
+        match decoded.body {
+            AdminResponseBody::Error { code, message } => {
+                assert_eq!(code, AdminErrorCode::InvalidService);
+                assert_eq!(message, at_limit_message);
+            }
+            other => panic!("unexpected body: {other:?}"),
+        }
+
+        let over_limit_message = format!("{at_limit_message}b");
+        let over_limit = AdminResponse::error(
+            ADMIN_PROTOCOL_VERSION,
+            AdminErrorCode::InvalidService,
+            over_limit_message,
+        );
+        assert_eq!(encoded_len(&over_limit), MAX_ADMIN_FRAME_BYTES + 1);
+        let encoded = encode_bounded_response(&over_limit).expect("over-limit fallback");
+        assert!(encoded.len() <= MAX_ADMIN_FRAME_BYTES);
+        let decoded = decode_response(&encoded).expect("decode fallback response");
+        match decoded.body {
+            AdminResponseBody::Error { code, message } => {
+                assert_eq!(code, AdminErrorCode::InvalidService);
+                assert_eq!(message, OVERSIZED_ERROR_FALLBACK_MESSAGE);
+            }
+            other => panic!("unexpected body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_non_error_response_is_rejected_not_truncated() {
+        let long_name = "x".repeat(70_000);
+        let response = AdminResponse {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminResponseBody::ServiceShow {
+                snapshot_version: 1,
+                group: nexcab_protocol::admin::ServiceGroupView {
+                    group_id: "g".to_owned(),
+                    name: long_name,
+                    visibility: nexcab_protocol::admin::ServiceVisibility::Local,
+                    enabled: true,
+                    health_check: None,
+                    entries: Vec::new(),
+                },
+            },
+        };
+        let error = encode_bounded_response(&response)
+            .expect_err("oversized success must not be truncated or emitted");
+        assert!(matches!(error, ServeError::ResponseTooLarge { .. }));
     }
 }

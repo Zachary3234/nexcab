@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 
 use nexcab_client::{AdminClient, AdminError};
-use nexcab_daemon::admin::AdminServer;
+use nexcab_daemon::admin::{AdminServer, OVERSIZED_ERROR_FALLBACK_MESSAGE};
 use nexcab_daemon::services::{RouteChangeConsumer, ServiceRegistry};
 use nexcab_platform::{AdminEndpoint, IpcStream};
 use nexcab_protocol::admin::{
@@ -407,4 +407,174 @@ fn oversized_and_unloaded_edit_errors_are_structured_over_admin() {
         drop(client);
         6
     });
+}
+
+#[test]
+fn oversized_error_diagnostics_keep_connection_and_state_intact() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let services_dir = temp.path().join("services");
+    fs::create_dir(&services_dir).expect("create services directory");
+    fs::write(services_dir.join("g1.toml"), WEB).expect("write existing service");
+    let (registry, consumer) =
+        ServiceRegistry::open(&services_dir, 8).expect("open service registry");
+    let registry = Arc::new(registry);
+    let before_snapshot = registry.current_snapshot();
+    let before_file = fs::read_to_string(services_dir.join("g1.toml")).expect("read g1");
+
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
+    let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::clone(&registry))
+        .expect("bind admin server");
+
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            server
+                .serve_one()
+                .expect("serve oversized-error connection")
+        });
+        let mut stream = IpcStream::connect(&endpoint).expect("connect raw admin stream");
+
+        let send_request = |stream: &mut IpcStream, request: &AdminRequest| {
+            let payload = encode_request(request).expect("encode request");
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &payload).expect("frame request");
+            stream.write_all(&frame).expect("write request");
+            let payload = read_frame(stream)
+                .expect("read response frame")
+                .expect("response frame present");
+            assert!(payload.len() <= 64 * 1024);
+            decode_response(&payload).expect("decode response")
+        };
+
+        // R02 case 1: unclosed TOML string with 40000 'a' characters.
+        let mut bad_toml = String::from("name = \"");
+        bad_toml.push_str(&"a".repeat(40000));
+        let response = send_request(
+            &mut stream,
+            &AdminRequest {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminRequestBody::ServiceAdd {
+                    group_id: "bad".to_owned(),
+                    toml: bad_toml,
+                },
+            },
+        );
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        match response.body {
+            AdminResponseBody::Error { code, message } => {
+                assert_eq!(code, AdminErrorCode::InvalidService);
+                assert_eq!(message, OVERSIZED_ERROR_FALLBACK_MESSAGE);
+            }
+            other => panic!("unexpected bad add response: {other:?}"),
+        }
+
+        // R02 case 2: show id containing 35000 double quotes (debug escaping
+        // would otherwise exceed the frame).
+        let huge_group_id = "\"".repeat(35000);
+        let response = send_request(
+            &mut stream,
+            &AdminRequest {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminRequestBody::ServiceShow {
+                    group_id: huge_group_id,
+                },
+            },
+        );
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        match response.body {
+            AdminResponseBody::Error { code, message } => {
+                assert_eq!(code, AdminErrorCode::ServiceNotFound);
+                assert_eq!(message, OVERSIZED_ERROR_FALLBACK_MESSAGE);
+            }
+            other => panic!("unexpected huge show response: {other:?}"),
+        }
+
+        // Other error outlets share the same bounded encoder and preserve
+        // short diagnostic messages.
+        let mut raw_frame = Vec::new();
+        write_frame(&mut raw_frame, b"nope").expect("frame malformed request");
+        stream
+            .write_all(&raw_frame)
+            .expect("write malformed request");
+        let payload = read_frame(&mut stream)
+            .expect("read malformed response")
+            .expect("malformed response present");
+        let response = decode_response(&payload).expect("decode malformed response");
+        match response.body {
+            AdminResponseBody::Error { code, message } => {
+                assert_eq!(code, AdminErrorCode::UnsupportedRequest);
+                assert!(message.contains("invalid management request"));
+                assert_ne!(message, OVERSIZED_ERROR_FALLBACK_MESSAGE);
+            }
+            other => panic!("unexpected malformed response: {other:?}"),
+        }
+
+        let response = send_request(
+            &mut stream,
+            &AdminRequest {
+                protocol: AdminProtocolVersion::new(2, 0),
+                body: AdminRequestBody::Status,
+            },
+        );
+        match response.body {
+            AdminResponseBody::Error { code, message } => {
+                assert_eq!(code, AdminErrorCode::IncompatibleVersion);
+                assert!(message.contains("daemon 1.1"));
+            }
+            other => panic!("unexpected incompatible response: {other:?}"),
+        }
+
+        // Same connection remains usable for normal queries and status.
+        let response = send_request(
+            &mut stream,
+            &AdminRequest {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminRequestBody::ServiceList,
+            },
+        );
+        match response.body {
+            AdminResponseBody::ServiceList {
+                snapshot_version,
+                groups,
+            } => {
+                assert_eq!(snapshot_version, 0);
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].group_id, "g1");
+            }
+            other => panic!("unexpected list response: {other:?}"),
+        }
+
+        let response = send_request(
+            &mut stream,
+            &AdminRequest {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminRequestBody::Status,
+            },
+        );
+        assert!(matches!(response.body, AdminResponseBody::Status { .. }));
+
+        drop(stream);
+        assert_eq!(handle.join().expect("server thread"), 6);
+    });
+
+    let after_snapshot = registry.current_snapshot();
+    assert!(Arc::ptr_eq(&before_snapshot, &after_snapshot));
+    assert_eq!(after_snapshot.version(), 0);
+    assert!(after_snapshot.group("g1").is_some());
+    assert!(consumer.try_recv().is_none());
+    assert_eq!(
+        fs::read_to_string(services_dir.join("g1.toml")).expect("read g1 after"),
+        before_file
+    );
+    let names: Vec<String> = fs::read_dir(&services_dir)
+        .expect("read services dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec!["g1.toml".to_owned()]);
 }

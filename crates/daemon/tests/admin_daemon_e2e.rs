@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nexcab_client::{AdminClient, AdminError};
+use nexcab_daemon::admin::OVERSIZED_ERROR_FALLBACK_MESSAGE;
 use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody,
@@ -944,5 +945,77 @@ fn real_daemon_serves_service_registration_and_restart_recovery() {
     );
     drop(client);
     let exit = restarted.shutdown();
+    assert_eq!(exit.code(), Some(0));
+}
+
+#[test]
+fn real_daemon_same_connection_recovers_from_oversized_error_diagnostics() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let mut client = AdminClient::connect(&endpoint).expect("connect to real daemon");
+    let added = client
+        .service_add("g1", SERVICE_WEB)
+        .expect("add existing service");
+    assert_eq!(added.snapshot_version, 1);
+    let g1_path = home_path.join("services").join("g1.toml");
+    let before_file = std::fs::read_to_string(&g1_path).expect("read g1");
+
+    let mut bad_toml = String::from("name = \"");
+    bad_toml.push_str(&"a".repeat(40000));
+    match client.service_add("bad", &bad_toml).expect_err("bad toml") {
+        AdminError::ServerError { code, message } => {
+            assert_eq!(code, AdminErrorCode::InvalidService);
+            assert_eq!(message, OVERSIZED_ERROR_FALLBACK_MESSAGE);
+        }
+        other => panic!("unexpected bad toml result: {other:?}"),
+    }
+
+    let huge_group_id = "\"".repeat(35000);
+    match client
+        .service_show(&huge_group_id)
+        .expect_err("huge show id")
+    {
+        AdminError::ServerError { code, message } => {
+            assert_eq!(code, AdminErrorCode::ServiceNotFound);
+            assert_eq!(message, OVERSIZED_ERROR_FALLBACK_MESSAGE);
+        }
+        other => panic!("unexpected huge show result: {other:?}"),
+    }
+
+    let listed = client
+        .service_list()
+        .expect("list on same connection after error responses");
+    assert_eq!(listed.snapshot_version, 1);
+    assert_eq!(listed.groups.len(), 1);
+    assert_eq!(listed.groups[0].group_id, "g1");
+    let status = client
+        .status()
+        .expect("status on same connection after error responses");
+    assert_eq!(status.schema_version, 1);
+    drop(client);
+
+    assert_eq!(
+        std::fs::read_to_string(&g1_path).expect("read g1 after"),
+        before_file
+    );
+    assert!(!home_path.join("services").join("bad.toml").exists());
+    let names: Vec<String> = std::fs::read_dir(home_path.join("services"))
+        .expect("read services dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec!["g1.toml".to_owned()]);
+
+    let exit = daemon.shutdown();
     assert_eq!(exit.code(), Some(0));
 }
