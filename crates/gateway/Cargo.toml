@@ -4,3 +4,10 @@ description = "Gateway: HTTP mapping, streaming proxy, and TCP listen-and-forwar
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+
+[dependencies]
+nexcab-core = { path = "../core" }
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

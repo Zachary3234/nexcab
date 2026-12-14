@@ -1,0 +1,1141 @@
+//! Streaming HTTP/1.1 gateway server.
+//!
+//! The server reads immutable snapshots through [`SnapshotProvider`], forwards
+//! matched requests to plain-HTTP upstreams without buffering complete
+//! bodies, streams responses back, and closes upstream connections on client
+//! cancellation or framing errors.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use nexcab_core::RouteSnapshot;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
+
+/// Maximum bytes accepted for one request line plus request headers.
+pub const MAX_REQUEST_HEAD_BYTES: usize = 32 * 1024;
+/// Maximum bytes accepted for one header or request line.
+pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// Maximum number of request or response headers.
+pub const MAX_HEADER_COUNT: usize = 128;
+/// Maximum bytes accepted for one chunk-size line.
+pub const MAX_CHUNK_LINE_BYTES: usize = 1024;
+/// Maximum bytes accepted for chunked trailers.
+pub const MAX_CHUNK_TRAILER_BYTES: usize = 8 * 1024;
+/// Maximum bytes accepted for upstream response head.
+pub const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
+/// Timeout for resolving and connecting to an upstream.
+pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const COPY_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Source of the current immutable route snapshot.
+///
+/// Implementations must not query SQLite or service files on the forwarding
+/// path; the daemon adapter reads only the published in-memory snapshot and
+/// follows the `RouteChangeConsumer` recovery contract.
+pub trait SnapshotProvider: Send + Sync {
+    /// Returns the current published snapshot.
+    fn snapshot(&self) -> Arc<RouteSnapshot>;
+}
+
+impl<T: SnapshotProvider + ?Sized> SnapshotProvider for Arc<T> {
+    fn snapshot(&self) -> Arc<RouteSnapshot> {
+        (**self).snapshot()
+    }
+}
+
+/// Async HTTP gateway server.
+pub struct GatewayServer {
+    source: Arc<dyn SnapshotProvider>,
+}
+
+impl GatewayServer {
+    /// Creates a gateway server reading snapshots from `source`.
+    pub fn new(source: Arc<dyn SnapshotProvider>) -> Self {
+        Self { source }
+    }
+
+    /// Returns the snapshot source used by this server.
+    pub fn source(&self) -> &Arc<dyn SnapshotProvider> {
+        &self.source
+    }
+
+    /// Accepts connections until `shutdown` changes to `true` (or is closed).
+    ///
+    /// Each connection is served as an independent task. On shutdown the
+    /// listener is dropped and active connection tasks are aborted, closing
+    /// both client and upstream sockets.
+    pub async fn serve_listener(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        let mut tasks = JoinSet::new();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let server = Arc::clone(&self);
+                            tasks.spawn(async move {
+                                server.serve_connection(stream).await;
+                            });
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
+                    }
+                    while tasks.try_join_next().is_some() {}
+                }
+            }
+        }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    /// Serves one accepted client connection until it closes or errors.
+    pub async fn serve_connection(&self, stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = ConnReader::new(read_half);
+        while let RequestOutcome::KeepAlive =
+            self.handle_request(&mut reader, &mut write_half).await
+        {}
+        let _ = write_half.shutdown().await;
+    }
+
+    async fn handle_request(
+        &self,
+        reader: &mut ConnReader,
+        writer: &mut OwnedWriteHalf,
+    ) -> RequestOutcome {
+        let head = match read_request_head(reader).await {
+            Ok(Some(head)) => head,
+            Ok(None) => return RequestOutcome::Close,
+            Err(error) => {
+                let (status, reason) = match error {
+                    HeadError::TooLarge => (431, "Request Header Fields Too Large"),
+                    HeadError::UnsupportedVersion => (505, "HTTP Version Not Supported"),
+                    HeadError::Invalid => (400, "Bad Request"),
+                    HeadError::Io(error) => {
+                        let _ = error.kind();
+                        return RequestOutcome::Close;
+                    }
+                };
+                let _ = write_simple_response(
+                    writer,
+                    status,
+                    reason,
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"bad request\n",
+                )
+                .await;
+                return RequestOutcome::Close;
+            }
+        };
+        let snapshot = self.source.snapshot();
+        match route_request(&snapshot, &head.method, &head.target) {
+            GatewayResolution::BadRequest(_) => {
+                let _ = write_simple_response(
+                    writer,
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"invalid request target\n",
+                )
+                .await;
+                RequestOutcome::Close
+            }
+            GatewayResolution::NotFound => {
+                let _ = write_simple_response(
+                    writer,
+                    404,
+                    "Not Found",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"not found\n",
+                )
+                .await;
+                RequestOutcome::Close
+            }
+            GatewayResolution::NodeReserved => {
+                let _ = write_simple_response(
+                    writer,
+                    501,
+                    "Not Implemented",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"cross-node routing is not implemented\n",
+                )
+                .await;
+                RequestOutcome::Close
+            }
+            GatewayResolution::DirectoryNotFound => {
+                let _ = write_simple_response(
+                    writer,
+                    404,
+                    "Not Found",
+                    "application/json",
+                    &[],
+                    b"{\"error\":\"not_found\"}\n",
+                )
+                .await;
+                RequestOutcome::Close
+            }
+            GatewayResolution::MethodNotAllowed => {
+                let _ = write_simple_response(
+                    writer,
+                    405,
+                    "Method Not Allowed",
+                    "application/json",
+                    &[("Allow", "GET")],
+                    b"{\"error\":\"method_not_allowed\"}\n",
+                )
+                .await;
+                RequestOutcome::Close
+            }
+            GatewayResolution::LocalDirectory { json } => {
+                match write_json_response(writer, 200, "OK", json.as_bytes(), head.keep_alive, &[])
+                    .await
+                {
+                    Ok(()) if head.keep_alive => RequestOutcome::KeepAlive,
+                    _ => RequestOutcome::Close,
+                }
+            }
+            GatewayResolution::Service(route) => {
+                self.proxy_service(reader, writer, &head, &route).await
+            }
+        }
+    }
+
+    async fn proxy_service(
+        &self,
+        client_reader: &mut ConnReader,
+        client_writer: &mut OwnedWriteHalf,
+        head: &RequestHead,
+        route: &ServiceRoute,
+    ) -> RequestOutcome {
+        let upstream = match connect_upstream(&route.host, route.port).await {
+            Ok(stream) => stream,
+            Err(_) => {
+                let _ = write_simple_response(
+                    client_writer,
+                    502,
+                    "Bad Gateway",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"bad gateway\n",
+                )
+                .await;
+                return RequestOutcome::Close;
+            }
+        };
+        let _ = upstream.set_nodelay(true);
+        let (upstream_read, mut upstream_write) = upstream.into_split();
+
+        if write_upstream_request(&mut upstream_write, head, route)
+            .await
+            .is_err()
+        {
+            let _ = write_simple_response(
+                client_writer,
+                502,
+                "Bad Gateway",
+                "text/plain; charset=utf-8",
+                &[],
+                b"bad gateway\n",
+            )
+            .await;
+            return RequestOutcome::Close;
+        }
+
+        if head.expect_continue
+            && (client_writer
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .is_err()
+                || client_writer.flush().await.is_err())
+        {
+            return RequestOutcome::Close;
+        }
+
+        match head.framing {
+            BodyFraming::None => {}
+            BodyFraming::ContentLength(length) => {
+                if copy_exact_to(client_reader, &mut upstream_write, length, true)
+                    .await
+                    .is_err()
+                {
+                    let _ = write_simple_response(
+                        client_writer,
+                        400,
+                        "Bad Request",
+                        "text/plain; charset=utf-8",
+                        &[],
+                        b"invalid request body\n",
+                    )
+                    .await;
+                    return RequestOutcome::Close;
+                }
+            }
+            BodyFraming::Chunked => {
+                if relay_chunked(client_reader, &mut upstream_write)
+                    .await
+                    .is_err()
+                {
+                    let _ = write_simple_response(
+                        client_writer,
+                        400,
+                        "Bad Request",
+                        "text/plain; charset=utf-8",
+                        &[],
+                        b"invalid chunked request body\n",
+                    )
+                    .await;
+                    return RequestOutcome::Close;
+                }
+            }
+        }
+        if upstream_write.flush().await.is_err() {
+            let _ = write_simple_response(
+                client_writer,
+                502,
+                "Bad Gateway",
+                "text/plain; charset=utf-8",
+                &[],
+                b"bad gateway\n",
+            )
+            .await;
+            return RequestOutcome::Close;
+        }
+
+        let mut upstream_reader = ConnReader::new(upstream_read);
+        let response = match read_response_head(&mut upstream_reader).await {
+            Ok(response) => response,
+            Err(_) => {
+                let _ = write_simple_response(
+                    client_writer,
+                    502,
+                    "Bad Gateway",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"bad upstream response\n",
+                )
+                .await;
+                return RequestOutcome::Close;
+            }
+        };
+        let bodyless = head.method == "HEAD"
+            || response.code == 204
+            || response.code == 304
+            || (100..200).contains(&response.code);
+        let header_frame = if response.code == 204 {
+            ResponseFrame::None
+        } else if bodyless {
+            match response.frame {
+                ResponseFrame::ContentLength(length) => ResponseFrame::ContentLength(length),
+                _ => ResponseFrame::None,
+            }
+        } else {
+            response.frame
+        };
+        let keep_alive = head.keep_alive && !matches!(header_frame, ResponseFrame::UntilEof);
+        if write_client_response_head(client_writer, &response, header_frame, keep_alive)
+            .await
+            .is_err()
+        {
+            return RequestOutcome::Close;
+        }
+
+        if !bodyless {
+            match response.frame {
+                ResponseFrame::None => {}
+                ResponseFrame::ContentLength(length) => {
+                    if copy_exact_to(&mut upstream_reader, client_writer, length, true)
+                        .await
+                        .is_err()
+                    {
+                        return RequestOutcome::Close;
+                    }
+                }
+                ResponseFrame::Chunked => {
+                    if relay_chunked(&mut upstream_reader, client_writer)
+                        .await
+                        .is_err()
+                    {
+                        return RequestOutcome::Close;
+                    }
+                }
+                ResponseFrame::UntilEof => {
+                    let _ = relay_until_eof(&mut upstream_reader, client_writer).await;
+                    let _ = client_writer.flush().await;
+                    return RequestOutcome::Close;
+                }
+            }
+        }
+        drop(upstream_write);
+        if keep_alive {
+            RequestOutcome::KeepAlive
+        } else {
+            RequestOutcome::Close
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestOutcome {
+    KeepAlive,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseFrame {
+    None,
+    ContentLength(u64),
+    Chunked,
+    UntilEof,
+}
+
+struct RequestHead {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    framing: BodyFraming,
+    keep_alive: bool,
+    expect_continue: bool,
+}
+
+struct ResponseHead {
+    code: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+    frame: ResponseFrame,
+}
+
+enum HeadError {
+    Invalid,
+    TooLarge,
+    UnsupportedVersion,
+    Io(io::Error),
+}
+
+enum StreamError {
+    Io(io::Error),
+    Truncated,
+    LineTooLong,
+    InvalidFormat,
+}
+
+impl From<io::Error> for StreamError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Buffered reader that preserves leftover bytes across sequential requests.
+struct ConnReader {
+    stream: OwnedReadHalf,
+    buffer: Vec<u8>,
+    pos: usize,
+}
+
+impl ConnReader {
+    fn new(stream: OwnedReadHalf) -> Self {
+        Self {
+            stream,
+            buffer: Vec::with_capacity(8192),
+            pos: 0,
+        }
+    }
+
+    fn available_len(&self) -> usize {
+        self.buffer.len() - self.pos
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.pos += count;
+        if self.pos == self.buffer.len() {
+            self.buffer.clear();
+            self.pos = 0;
+        } else if self.pos > 4096 {
+            self.buffer.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    async fn fill(&mut self) -> io::Result<usize> {
+        if self.pos == self.buffer.len() {
+            self.buffer.clear();
+            self.pos = 0;
+        }
+        let mut chunk = [0u8; 8192];
+        let read = self.stream.read(&mut chunk).await?;
+        self.buffer.extend_from_slice(&chunk[..read]);
+        Ok(read)
+    }
+
+    async fn read_line(&mut self, limit: usize) -> Result<Option<Vec<u8>>, StreamError> {
+        loop {
+            let available_len = self.available_len();
+            let newline = {
+                let slice = &self.buffer[self.pos..];
+                slice.iter().position(|byte| *byte == b'\n')
+            };
+            if let Some(index) = newline {
+                let total = index + 1;
+                if total > limit {
+                    return Err(StreamError::LineTooLong);
+                }
+                let slice = &self.buffer[self.pos..self.pos + total];
+                if index == 0 || slice[index - 1] != b'\r' {
+                    return Err(StreamError::InvalidFormat);
+                }
+                let line = slice[..index - 1].to_vec();
+                self.consume(total);
+                return Ok(Some(line));
+            }
+            if available_len >= limit {
+                return Err(StreamError::LineTooLong);
+            }
+            match self.fill().await {
+                Ok(0) => {
+                    if self.available_len() == 0 {
+                        return Ok(None);
+                    }
+                    return Err(StreamError::Truncated);
+                }
+                Ok(_) => {}
+                Err(error) => return Err(StreamError::Io(error)),
+            }
+        }
+    }
+
+    async fn read_exact_bytes(&mut self, count: usize) -> Result<Vec<u8>, StreamError> {
+        let mut output = vec![0u8; count];
+        let mut filled = 0usize;
+        while filled < count {
+            let available_len = self.available_len();
+            if available_len == 0 {
+                match self.fill().await {
+                    Ok(0) => return Err(StreamError::Truncated),
+                    Ok(_) => continue,
+                    Err(error) => return Err(StreamError::Io(error)),
+                }
+            }
+            let take = (count - filled).min(available_len);
+            output[filled..filled + take].copy_from_slice(&self.buffer[self.pos..self.pos + take]);
+            self.consume(take);
+            filled += take;
+        }
+        Ok(output)
+    }
+}
+
+async fn read_request_head(reader: &mut ConnReader) -> Result<Option<RequestHead>, HeadError> {
+    let first = match reader.read_line(MAX_HEADER_LINE_BYTES).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(None),
+        Err(StreamError::LineTooLong) => return Err(HeadError::TooLarge),
+        Err(StreamError::Io(error)) => return Err(HeadError::Io(error)),
+        Err(_) => return Err(HeadError::Invalid),
+    };
+    let mut total = first.len() + 2;
+    if total > MAX_REQUEST_HEAD_BYTES {
+        return Err(HeadError::TooLarge);
+    }
+    let request_line = std::str::from_utf8(&first).map_err(|_| HeadError::Invalid)?;
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || method.is_empty()
+        || target.is_empty()
+        || !method.bytes().all(is_token_byte)
+    {
+        return Err(HeadError::Invalid);
+    }
+    let http_1_1 = match version {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => false,
+        _ => return Err(HeadError::UnsupportedVersion),
+    };
+    let mut headers = Vec::new();
+    loop {
+        let line = match reader.read_line(MAX_HEADER_LINE_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return Err(HeadError::Invalid),
+            Err(StreamError::LineTooLong) => return Err(HeadError::TooLarge),
+            Err(StreamError::Io(error)) => return Err(HeadError::Io(error)),
+            Err(_) => return Err(HeadError::Invalid),
+        };
+        total += line.len() + 2;
+        if total > MAX_REQUEST_HEAD_BYTES {
+            return Err(HeadError::TooLarge);
+        }
+        if line.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADER_COUNT {
+            return Err(HeadError::TooLarge);
+        }
+        headers.push(parse_header_line(&line).map_err(|_| HeadError::Invalid)?);
+    }
+    let analysis = analyze_request_headers(&headers, http_1_1).map_err(|_| HeadError::Invalid)?;
+    Ok(Some(RequestHead {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        headers,
+        framing: analysis.framing,
+        keep_alive: analysis.keep_alive,
+        expect_continue: analysis.expect_continue,
+    }))
+}
+
+struct RequestHeaderAnalysis {
+    framing: BodyFraming,
+    keep_alive: bool,
+    expect_continue: bool,
+}
+
+fn analyze_request_headers(
+    headers: &[(String, String)],
+    http_1_1: bool,
+) -> Result<RequestHeaderAnalysis, ()> {
+    let connection_tokens = connection_tokens(headers);
+    let mut content_length: Option<u64> = None;
+    let mut transfer_chunked = false;
+    let mut transfer_seen = false;
+    let mut expect_continue = false;
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err(());
+                }
+                content_length = Some(parse_content_length(value).ok_or(())?);
+            }
+            "transfer-encoding" => {
+                if transfer_seen {
+                    return Err(());
+                }
+                transfer_seen = true;
+                if !value.eq_ignore_ascii_case("chunked") {
+                    return Err(());
+                }
+                transfer_chunked = true;
+            }
+            "expect" if value.eq_ignore_ascii_case("100-continue") => {
+                expect_continue = true;
+            }
+            _ => {}
+        }
+    }
+    let framing = if transfer_chunked {
+        if content_length.is_some() {
+            return Err(());
+        }
+        BodyFraming::Chunked
+    } else if let Some(length) = content_length {
+        BodyFraming::ContentLength(length)
+    } else {
+        BodyFraming::None
+    };
+    let keep_alive = if http_1_1 {
+        !connection_tokens.contains("close")
+    } else {
+        connection_tokens.contains("keep-alive")
+    };
+    Ok(RequestHeaderAnalysis {
+        framing,
+        keep_alive,
+        expect_continue,
+    })
+}
+
+fn analyze_response_headers(headers: &[(String, String)]) -> Result<ResponseFrame, ()> {
+    let mut content_length: Option<u64> = None;
+    let mut transfer_seen = false;
+    let mut transfer_chunked = false;
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err(());
+                }
+                content_length = Some(parse_content_length(value).ok_or(())?);
+            }
+            "transfer-encoding" => {
+                if transfer_seen {
+                    return Err(());
+                }
+                transfer_seen = true;
+                if !value.eq_ignore_ascii_case("chunked") {
+                    return Err(());
+                }
+                transfer_chunked = true;
+            }
+            _ => {}
+        }
+    }
+    if transfer_chunked {
+        Ok(ResponseFrame::Chunked)
+    } else if let Some(length) = content_length {
+        Ok(ResponseFrame::ContentLength(length))
+    } else {
+        Ok(ResponseFrame::UntilEof)
+    }
+}
+
+fn parse_content_length(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+fn parse_header_line(line: &[u8]) -> Result<(String, String), ()> {
+    let text = std::str::from_utf8(line).map_err(|_| ())?;
+    if text.starts_with(' ') || text.starts_with('\t') {
+        return Err(());
+    }
+    let (name, value) = text.split_once(':').ok_or(())?;
+    if name.is_empty() || !name.bytes().all(is_token_byte) {
+        return Err(());
+    }
+    let value = value.trim_matches([' ', '\t']);
+    if value
+        .chars()
+        .any(|character| character.is_control() && character != '\t')
+    {
+        return Err(());
+    }
+    Ok((name.to_owned(), value.to_owned()))
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+fn connection_tokens(headers: &[(String, String)]) -> BTreeSet<String> {
+    let mut tokens = BTreeSet::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let token = token.trim().to_ascii_lowercase();
+                if !token.is_empty() {
+                    tokens.insert(token);
+                }
+            }
+        }
+    }
+    tokens
+}
+
+fn is_hop_by_hop(name_lower: &str, connection_tokens: &BTreeSet<String>) -> bool {
+    matches!(
+        name_lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    ) || connection_tokens.contains(name_lower)
+}
+
+async fn write_upstream_request(
+    writer: &mut OwnedWriteHalf,
+    head: &RequestHead,
+    route: &ServiceRoute,
+) -> io::Result<()> {
+    let connection_tokens = connection_tokens(&head.headers);
+    let mut output = format!("{} {} HTTP/1.1\r\n", head.method, route.target);
+    output.push_str(&format!("Host: {}\r\n", route.authority));
+    for (name, value) in &head.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "host"
+            || lower == "content-length"
+            || lower == "expect"
+            || is_hop_by_hop(&lower, &connection_tokens)
+        {
+            continue;
+        }
+        output.push_str(name);
+        output.push_str(": ");
+        output.push_str(value);
+        output.push_str("\r\n");
+    }
+    match head.framing {
+        BodyFraming::None => {}
+        BodyFraming::ContentLength(length) => {
+            output.push_str(&format!("Content-Length: {length}\r\n"));
+        }
+        BodyFraming::Chunked => output.push_str("Transfer-Encoding: chunked\r\n"),
+    }
+    output.push_str("Connection: close\r\n\r\n");
+    writer.write_all(output.as_bytes()).await?;
+    writer.flush().await
+}
+
+async fn read_response_head(reader: &mut ConnReader) -> Result<ResponseHead, StreamError> {
+    for _ in 0..4 {
+        let line = reader
+            .read_line(MAX_HEADER_LINE_BYTES)
+            .await?
+            .ok_or(StreamError::Truncated)?;
+        let text = std::str::from_utf8(&line).map_err(|_| StreamError::InvalidFormat)?;
+        let (version, rest) = text.split_once(' ').ok_or(StreamError::InvalidFormat)?;
+        if version != "HTTP/1.1" && version != "HTTP/1.0" {
+            return Err(StreamError::InvalidFormat);
+        }
+        let (code_text, reason) = match rest.split_once(' ') {
+            Some((code, reason)) => (code, reason),
+            None => (rest, ""),
+        };
+        if code_text.len() != 3 || !code_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(StreamError::InvalidFormat);
+        }
+        let code: u16 = code_text.parse().map_err(|_| StreamError::InvalidFormat)?;
+        if !(100..=599).contains(&code) {
+            return Err(StreamError::InvalidFormat);
+        }
+        if reason.chars().any(char::is_control) {
+            return Err(StreamError::InvalidFormat);
+        }
+        let mut total = line.len() + 2;
+        let mut headers = Vec::new();
+        loop {
+            let header_line = reader
+                .read_line(MAX_HEADER_LINE_BYTES)
+                .await?
+                .ok_or(StreamError::Truncated)?;
+            total += header_line.len() + 2;
+            if total > MAX_RESPONSE_HEAD_BYTES {
+                return Err(StreamError::LineTooLong);
+            }
+            if header_line.is_empty() {
+                break;
+            }
+            if headers.len() >= MAX_HEADER_COUNT {
+                return Err(StreamError::LineTooLong);
+            }
+            headers.push(parse_header_line(&header_line).map_err(|_| StreamError::InvalidFormat)?);
+        }
+        if code == 101 {
+            return Err(StreamError::InvalidFormat);
+        }
+        if (100..200).contains(&code) {
+            continue;
+        }
+        let frame = analyze_response_headers(&headers).map_err(|_| StreamError::InvalidFormat)?;
+        return Ok(ResponseHead {
+            code,
+            reason: reason.to_owned(),
+            headers,
+            frame,
+        });
+    }
+    Err(StreamError::InvalidFormat)
+}
+
+async fn write_client_response_head(
+    writer: &mut OwnedWriteHalf,
+    response: &ResponseHead,
+    frame: ResponseFrame,
+    keep_alive: bool,
+) -> io::Result<()> {
+    let connection_tokens = connection_tokens(&response.headers);
+    let mut output = format!("HTTP/1.1 {} {}\r\n", response.code, response.reason);
+    output.push_str("Server: nexcab-gateway\r\n");
+    for (name, value) in &response.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "content-length"
+            || lower == "transfer-encoding"
+            || lower == "connection"
+            || is_hop_by_hop(&lower, &connection_tokens)
+        {
+            continue;
+        }
+        output.push_str(name);
+        output.push_str(": ");
+        output.push_str(value);
+        output.push_str("\r\n");
+    }
+    match frame {
+        ResponseFrame::None | ResponseFrame::UntilEof => {}
+        ResponseFrame::ContentLength(length) => {
+            output.push_str(&format!("Content-Length: {length}\r\n"));
+        }
+        ResponseFrame::Chunked => output.push_str("Transfer-Encoding: chunked\r\n"),
+    }
+    if keep_alive {
+        output.push_str("Connection: keep-alive\r\n");
+    } else {
+        output.push_str("Connection: close\r\n");
+    }
+    output.push_str("\r\n");
+    writer.write_all(output.as_bytes()).await?;
+    writer.flush().await
+}
+
+async fn write_simple_response(
+    writer: &mut OwnedWriteHalf,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> io::Result<()> {
+    let mut output = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        output.push_str(name);
+        output.push_str(": ");
+        output.push_str(value);
+        output.push_str("\r\n");
+    }
+    output.push_str("\r\n");
+    writer.write_all(output.as_bytes()).await?;
+    if !body.is_empty() {
+        writer.write_all(body).await?;
+    }
+    writer.flush().await
+}
+
+async fn write_json_response(
+    writer: &mut OwnedWriteHalf,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    keep_alive: bool,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<()> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let mut output = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        output.push_str(name);
+        output.push_str(": ");
+        output.push_str(value);
+        output.push_str("\r\n");
+    }
+    output.push_str("\r\n");
+    writer.write_all(output.as_bytes()).await?;
+    if !body.is_empty() {
+        writer.write_all(body).await?;
+    }
+    writer.flush().await
+}
+
+async fn copy_exact_to<W: AsyncWriteExt + Unpin>(
+    reader: &mut ConnReader,
+    writer: &mut W,
+    mut remaining: u64,
+    flush_each: bool,
+) -> Result<(), StreamError> {
+    let mut temp = [0u8; COPY_CHUNK_BYTES];
+    while remaining > 0 {
+        let available_len = reader.available_len();
+        if available_len > 0 {
+            let take = usize::try_from(remaining.min(available_len as u64)).unwrap_or(usize::MAX);
+            let start = reader.pos;
+            let end = start + take;
+            writer
+                .write_all(&reader.buffer[start..end])
+                .await
+                .map_err(StreamError::Io)?;
+            reader.consume(take);
+            remaining -= take as u64;
+            if flush_each {
+                writer.flush().await.map_err(StreamError::Io)?;
+            }
+            continue;
+        }
+        let take = usize::try_from(remaining.min(temp.len() as u64)).unwrap_or(temp.len());
+        let read = reader
+            .stream
+            .read(&mut temp[..take])
+            .await
+            .map_err(StreamError::Io)?;
+        if read == 0 {
+            return Err(StreamError::Truncated);
+        }
+        writer
+            .write_all(&temp[..read])
+            .await
+            .map_err(StreamError::Io)?;
+        remaining -= read as u64;
+        if flush_each {
+            writer.flush().await.map_err(StreamError::Io)?;
+        }
+    }
+    Ok(())
+}
+
+async fn relay_chunked<W: AsyncWriteExt + Unpin>(
+    reader: &mut ConnReader,
+    writer: &mut W,
+) -> Result<(), StreamError> {
+    loop {
+        let line = reader
+            .read_line(MAX_CHUNK_LINE_BYTES)
+            .await?
+            .ok_or(StreamError::Truncated)?;
+        let text = std::str::from_utf8(&line).map_err(|_| StreamError::InvalidFormat)?;
+        let size_text = text.split(';').next().unwrap_or("");
+        if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(StreamError::InvalidFormat);
+        }
+        let size = u64::from_str_radix(size_text, 16).map_err(|_| StreamError::InvalidFormat)?;
+        writer.write_all(&line).await.map_err(StreamError::Io)?;
+        writer.write_all(b"\r\n").await.map_err(StreamError::Io)?;
+        if size == 0 {
+            let mut trailer_budget = MAX_CHUNK_TRAILER_BYTES;
+            loop {
+                let trailer = reader
+                    .read_line(MAX_HEADER_LINE_BYTES)
+                    .await?
+                    .ok_or(StreamError::Truncated)?;
+                trailer_budget = trailer_budget
+                    .checked_sub(trailer.len() + 2)
+                    .ok_or(StreamError::LineTooLong)?;
+                if trailer.is_empty() {
+                    writer.write_all(b"\r\n").await.map_err(StreamError::Io)?;
+                    break;
+                }
+                parse_header_line(&trailer).map_err(|_| StreamError::InvalidFormat)?;
+                writer.write_all(&trailer).await.map_err(StreamError::Io)?;
+                writer.write_all(b"\r\n").await.map_err(StreamError::Io)?;
+            }
+            writer.flush().await.map_err(StreamError::Io)?;
+            return Ok(());
+        }
+        copy_exact_to(reader, writer, size, true).await?;
+        let crlf = reader.read_exact_bytes(2).await?;
+        if crlf != b"\r\n" {
+            return Err(StreamError::InvalidFormat);
+        }
+        writer.write_all(b"\r\n").await.map_err(StreamError::Io)?;
+        writer.flush().await.map_err(StreamError::Io)?;
+    }
+}
+
+async fn relay_until_eof<W: AsyncWriteExt + Unpin>(
+    reader: &mut ConnReader,
+    writer: &mut W,
+) -> Result<(), StreamError> {
+    loop {
+        if reader.available_len() > 0 {
+            let start = reader.pos;
+            let end = reader.buffer.len();
+            writer
+                .write_all(&reader.buffer[start..end])
+                .await
+                .map_err(StreamError::Io)?;
+            let count = end - start;
+            reader.consume(count);
+            writer.flush().await.map_err(StreamError::Io)?;
+            continue;
+        }
+        let mut temp = [0u8; COPY_CHUNK_BYTES];
+        let read = reader
+            .stream
+            .read(&mut temp)
+            .await
+            .map_err(StreamError::Io)?;
+        if read == 0 {
+            return Ok(());
+        }
+        writer
+            .write_all(&temp[..read])
+            .await
+            .map_err(StreamError::Io)?;
+        writer.flush().await.map_err(StreamError::Io)?;
+    }
+}
+
+async fn connect_upstream(host: &str, port: u16) -> io::Result<TcpStream> {
+    let connect = async {
+        if let Ok(address) = host.parse::<IpAddr>() {
+            return TcpStream::connect(SocketAddr::new(address, port)).await;
+        }
+        let mut addresses = tokio::net::lookup_host((host, port)).await?;
+        let mut last_error = None;
+        let mut attempted = false;
+        for address in addresses.by_ref() {
+            attempted = true;
+            match TcpStream::connect(address).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if !attempted {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "upstream host resolved to no addresses",
+            ));
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("upstream connection failed")))
+    };
+    match timeout(UPSTREAM_CONNECT_TIMEOUT, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "upstream connection timed out",
+        )),
+    }
+}

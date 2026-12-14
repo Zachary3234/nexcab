@@ -17,11 +17,10 @@ use nexcab_protocol::admin::DaemonStatus;
 
 use crate::atomic_file::write_new_file;
 use crate::directory_store::{DirectoryStore, StoreError};
+use crate::gateway::RegistryRouteSource;
 use crate::identity::{Identity, IdentityError};
 use crate::logging::{LogError, Logger};
-use crate::services::{
-    ROUTE_NOTIFICATION_QUEUE_CAPACITY, RouteChangeConsumer, ServiceError, ServiceRegistry,
-};
+use crate::services::{ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceRegistry};
 
 /// Initial content of a new static configuration file.
 ///
@@ -131,7 +130,7 @@ pub struct DaemonRuntime {
     logger: Option<Logger>,
     schema_version: u32,
     services: Arc<ServiceRegistry>,
-    route_changes: RouteChangeConsumer,
+    gateway_routes: Arc<RegistryRouteSource>,
 }
 
 impl DaemonRuntime {
@@ -176,6 +175,11 @@ impl DaemonRuntime {
             snapshot.version()
         ))?;
         logger.flush()?;
+        let services = Arc::new(services);
+        let gateway_routes = Arc::new(RegistryRouteSource::new(
+            Arc::clone(&services),
+            Some(route_changes),
+        ));
 
         Ok(Self {
             home,
@@ -183,8 +187,8 @@ impl DaemonRuntime {
             store: Some(store),
             logger: Some(logger),
             schema_version,
-            services: Arc::new(services),
-            route_changes,
+            services,
+            gateway_routes,
         })
     }
 
@@ -264,14 +268,14 @@ impl DaemonRuntime {
         Arc::clone(&self.services)
     }
 
-    /// Returns the consumer end of the bounded route-change hint queue.
+    /// Returns the gateway route source connected to the registry and the
+    /// bounded route-change hint queue.
     ///
-    /// The runtime deliberately does not drain this queue automatically; a
-    /// module using it must follow the consumer contract on
-    /// [`RouteChangeConsumer`] (first read and overflow recovery via
-    /// `sync_latest`).
-    pub fn route_change_consumer(&self) -> &RouteChangeConsumer {
-        &self.route_changes
+    /// The source follows the consumer contract (first read and overflow
+    /// recovery via `sync_latest`) and falls back to the registry's published
+    /// snapshot when hints are lost or the receiver is unavailable.
+    pub fn gateway_routes(&self) -> Arc<RegistryRouteSource> {
+        Arc::clone(&self.gateway_routes)
     }
 
     /// Flushes and closes the log and closes the SQLite connection.

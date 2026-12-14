@@ -355,7 +355,14 @@ fn validate_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_path(path: &str) -> Result<(), String> {
+/// Validates the shared HTTP path syntax used by service endpoints, upstream
+/// URI paths, health-check paths, and gateway request paths.
+///
+/// Paths are kept raw (no percent decoding or normalization) but must be
+/// unambiguous: an absolute path without query/fragment, whitespace, control
+/// characters, backslashes or dot segments, and every `%` must introduce a
+/// two-digit ASCII hexadecimal escape.
+pub fn validate_http_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err("path must not be empty".to_owned());
     }
@@ -374,7 +381,35 @@ fn validate_path(path: &str) -> Result<(), String> {
     {
         return Err("path must not contain whitespace or control characters".to_owned());
     }
+    if path.contains('\\') {
+        return Err("path must not contain a backslash".to_owned());
+    }
+    if path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err("path must not contain dot segments".to_owned());
+    }
+    let bytes = path.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let valid = index + 2 < bytes.len()
+                && bytes[index + 1].is_ascii_hexdigit()
+                && bytes[index + 2].is_ascii_hexdigit();
+            if !valid {
+                return Err("path contains a malformed percent escape".to_owned());
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
     Ok(())
+}
+
+fn validate_path(path: &str) -> Result<(), String> {
+    validate_http_path(path)
 }
 
 /// Windows reserved device names rejected case-insensitively as the first
@@ -882,7 +917,7 @@ impl RouteSnapshot {
 mod tests {
     use super::{
         EndpointType, HealthCheck, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream, Visibility,
-        http_endpoints_overlap, validate_group_id,
+        http_endpoints_overlap, validate_group_id, validate_http_path,
     };
 
     fn group_with_id(group_id: &str) -> ServiceGroup {
@@ -1100,6 +1135,45 @@ mod tests {
             payload: Some("SSH-2.0-test\r\n".to_owned()),
         });
         assert!(entry.validate().is_ok());
+    }
+
+    #[test]
+    fn http_path_validation_enforces_raw_encoding_and_no_dot_segments() {
+        for valid in [
+            "/",
+            "/v1",
+            "/ollama/v1/models",
+            "/v1%2Fmodels",
+            "/v1%2fmodels",
+            "/caf%C3%A9/",
+            "/a//b/",
+            "/a.b/",
+        ] {
+            assert!(
+                validate_http_path(valid).is_ok(),
+                "expected {valid:?} valid"
+            );
+        }
+        for invalid in [
+            "",
+            "v1/",
+            "/bad path",
+            "/bad?query",
+            "/bad#frag",
+            "/bad\\path",
+            "/bad%",
+            "/bad%2",
+            "/bad%GG",
+            "/a/./b",
+            "/a/../b",
+            "/..",
+            "/.",
+        ] {
+            assert!(
+                validate_http_path(invalid).is_err(),
+                "expected {invalid:?} rejected"
+            );
+        }
     }
 
     #[test]

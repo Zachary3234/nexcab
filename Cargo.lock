@@ -890,17 +890,23 @@ dependencies = [
  "libc",
  "nexcab-client",
  "nexcab-core",
+ "nexcab-gateway",
  "nexcab-platform",
  "nexcab-protocol",
  "nexcab-transport",
  "rusqlite",
  "tempfile",
+ "tokio",
  "toml_edit",
 ]
 
 [[package]]
 name = "nexcab-gateway"
 version = "0.1.0"
+dependencies = [
+ "nexcab-core",
+ "tokio",
+]
 
 [[package]]
 name = "nexcab-platform"
