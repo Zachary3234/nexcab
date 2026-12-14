@@ -9,6 +9,9 @@ rust-version.workspace = true
 name = "nexcabd"
 path = "src/main.rs"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dependencies]
 nexcab-platform = { path = "../platform" }
 nexcab-protocol = { path = "../protocol" }

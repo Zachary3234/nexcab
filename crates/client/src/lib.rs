@@ -1,12 +1,18 @@
 //! Management client.
 //!
-//! Invokes the daemon via the local admin interface,
-//! reusable by the CLI and other clients.
+//! Invokes the daemon over the local administration interface using the
+//! versioned management protocol. The client distinguishes a daemon that is
+//! not running, an incompatible management protocol version, and any other
+//! request failure so the CLI can report them under separate exit codes.
 
 use std::fmt;
 
 use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
-use nexcab_protocol::admin::{AdminDecodeError, AdminMessage};
+use nexcab_protocol::admin::{
+    ADMIN_PROTOCOL_VERSION, AdminDecodeError, AdminEncodeError, AdminErrorCode,
+    AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponse, AdminResponseBody,
+    DaemonStatus, decode_response, encode_request,
+};
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
 /// Errors returned by the local administration client.
@@ -18,10 +24,26 @@ pub enum AdminError {
     Frame(FrameError),
     /// The server closed the connection before sending a response.
     ConnectionClosed,
-    /// The server sent a payload that is not a known administration message.
+    /// The server sent a payload that is not a valid management response.
     Decode(AdminDecodeError),
-    /// The server sent an unexpected response message.
-    UnexpectedMessage(AdminMessage),
+    /// The request could not be encoded.
+    Encode(AdminEncodeError),
+    /// The daemon speaks an incompatible management protocol major version.
+    IncompatibleVersion {
+        /// Management protocol version used by this client.
+        client: AdminProtocolVersion,
+        /// Management protocol version reported by the daemon.
+        daemon: AdminProtocolVersion,
+    },
+    /// The daemon answered with an error response.
+    ServerError {
+        /// Stable error code returned by the daemon.
+        code: AdminErrorCode,
+        /// Human-readable explanation returned by the daemon.
+        message: String,
+    },
+    /// The daemon answered with a response type that does not match the request.
+    UnexpectedResponse,
 }
 
 impl fmt::Display for AdminError {
@@ -36,11 +58,16 @@ impl fmt::Display for AdminError {
                 )
             }
             Self::Decode(error) => write!(formatter, "admin client decode error: {error}"),
-            Self::UnexpectedMessage(message) => {
-                write!(
-                    formatter,
-                    "admin server sent unexpected message: {message:?}"
-                )
+            Self::Encode(error) => write!(formatter, "admin client encode error: {error}"),
+            Self::IncompatibleVersion { client, daemon } => write!(
+                formatter,
+                "incompatible management protocol version: client {client}, daemon {daemon}"
+            ),
+            Self::ServerError { code, message } => {
+                write!(formatter, "admin server returned error {code}: {message}")
+            }
+            Self::UnexpectedResponse => {
+                write!(formatter, "admin server sent an unexpected response")
             }
         }
     }
@@ -52,8 +79,15 @@ impl std::error::Error for AdminError {
             Self::Ipc(error) => Some(error),
             Self::Frame(error) => Some(error),
             Self::Decode(error) => Some(error),
+            Self::Encode(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<IpcError> for AdminError {
+    fn from(error: IpcError) -> Self {
+        Self::Ipc(error)
     }
 }
 
@@ -67,26 +101,70 @@ impl AdminClient {
     /// Connects to the local administration endpoint.
     ///
     /// Returns [`AdminError::Ipc`] with [`IpcError::NotRunning`] when no server
-    /// is listening at the endpoint.
+    /// is listening at the endpoint, and [`IpcError::AccessDenied`] when the
+    /// endpoint belongs to another user or denies the current user.
     pub fn connect(endpoint: &AdminEndpoint) -> Result<Self, AdminError> {
         let stream = IpcStream::connect(endpoint).map_err(AdminError::Ipc)?;
         Ok(Self { stream })
     }
 
-    /// Sends one message and returns the server response.
-    pub fn exchange(&mut self, request: AdminMessage) -> Result<AdminMessage, AdminError> {
-        write_frame(&mut self.stream, request.encode()).map_err(AdminError::Frame)?;
+    /// Sends one management request and returns the response body.
+    ///
+    /// Error responses from the daemon are converted into
+    /// [`AdminError::ServerError`] or [`AdminError::IncompatibleVersion`].
+    pub fn request(&mut self, body: AdminRequestBody) -> Result<AdminResponseBody, AdminError> {
+        let request = AdminRequest {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body,
+        };
+        let payload = encode_request(&request).map_err(AdminError::Encode)?;
+        write_frame(&mut self.stream, &payload).map_err(AdminError::Frame)?;
         let payload = read_frame(&mut self.stream)
             .map_err(AdminError::Frame)?
             .ok_or(AdminError::ConnectionClosed)?;
-        AdminMessage::decode(&payload).map_err(AdminError::Decode)
+        let response = decode_response(&payload).map_err(AdminError::Decode)?;
+        self.interpret(response)
+    }
+
+    fn interpret(&self, response: AdminResponse) -> Result<AdminResponseBody, AdminError> {
+        let client = ADMIN_PROTOCOL_VERSION;
+        if response.protocol.validate().is_err() {
+            return Err(AdminError::Decode(AdminDecodeError::InvalidMessage));
+        }
+        if response.protocol.major != client.major {
+            return Err(AdminError::IncompatibleVersion {
+                client,
+                daemon: response.protocol,
+            });
+        }
+        match response.body {
+            AdminResponseBody::Error {
+                code: AdminErrorCode::IncompatibleVersion,
+                ..
+            } => Err(AdminError::IncompatibleVersion {
+                client,
+                daemon: response.protocol,
+            }),
+            AdminResponseBody::Error { code, message } => {
+                Err(AdminError::ServerError { code, message })
+            }
+            body => Ok(body),
+        }
     }
 
     /// Sends a ping and requires a pong response.
     pub fn ping(&mut self) -> Result<(), AdminError> {
-        match self.exchange(AdminMessage::Ping)? {
-            AdminMessage::Pong => Ok(()),
-            other => Err(AdminError::UnexpectedMessage(other)),
+        match self.request(AdminRequestBody::Ping)? {
+            AdminResponseBody::Pong => Ok(()),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Requests the daemon status snapshot.
+    pub fn status(&mut self) -> Result<DaemonStatus, AdminError> {
+        match self.request(AdminRequestBody::Status)? {
+            AdminResponseBody::Status { status } => Ok(status),
+            _ => Err(AdminError::UnexpectedResponse),
         }
     }
 }

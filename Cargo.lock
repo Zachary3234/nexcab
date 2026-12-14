@@ -841,6 +841,13 @@ dependencies = [
 [[package]]
 name = "nexcab-cli"
 version = "0.1.0"
+dependencies = [
+ "nexcab-client",
+ "nexcab-daemon",
+ "nexcab-platform",
+ "nexcab-protocol",
+ "tempfile",
+]
 
 [[package]]
 name = "nexcab-client"
@@ -858,6 +865,7 @@ version = "0.1.0"
 name = "nexcab-daemon"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nexcab-client",
  "nexcab-platform",
  "nexcab-protocol",
@@ -874,6 +882,7 @@ version = "0.1.0"
 name = "nexcab-platform"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tempfile",
  "windows-sys 0.61.2",
 ]

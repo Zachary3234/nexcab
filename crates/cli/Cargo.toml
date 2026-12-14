@@ -8,3 +8,12 @@ rust-version.workspace = true
 [[bin]]
 name = "nexcab"
 path = "src/main.rs"
+
+[dependencies]
+nexcab-client = { path = "../client" }
+nexcab-platform = { path = "../platform" }
+nexcab-protocol = { path = "../protocol" }
+
+[dev-dependencies]
+nexcab-daemon = { path = "../daemon" }
+tempfile = "3.27"

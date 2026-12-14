@@ -3,9 +3,10 @@
 //! Security properties:
 //! - the pipe is created with `PIPE_REJECT_REMOTE_CLIENTS`, so remote clients
 //!   are rejected by the kernel and the administration plane stays local;
-//! - the pipe uses the default security descriptor of the creating process,
-//!   which on a standard Windows token grants access to the creating user,
-//!   LocalSystem, and Administrators;
+//! - the pipe is created with an explicit protected DACL that grants access
+//!   only to the current user's SID (`D:P(A;;GA;;;<current user SID>)`), so
+//!   other users on the same machine are denied instead of depending on the
+//!   default token security descriptor;
 //! - the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so an
 //!   already existing pipe of the same name is reported as `EndpointInUse`
 //!   instead of silently sharing another server's endpoint;
@@ -19,7 +20,14 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA,
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, OPEN_EXISTING,
@@ -30,6 +38,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     WaitNamedPipeW,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{AdminEndpoint, IpcError};
 
@@ -147,6 +156,7 @@ impl IpcStream {
             let error = io::Error::last_os_error();
             match last_error_code(&error) {
                 Some(ERROR_FILE_NOT_FOUND) => return Err(IpcError::NotRunning),
+                Some(ERROR_ACCESS_DENIED) => return Err(IpcError::AccessDenied),
                 Some(ERROR_PIPE_BUSY) if !waited_for_instance => {
                     waited_for_instance = true;
                     let waited = unsafe { WaitNamedPipeW(name.as_ptr(), PIPE_BUSY_WAIT_MS) };
@@ -263,6 +273,13 @@ fn create_pipe_instance(name: &[u16], first_instance: bool) -> io::Result<OwnedH
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
     let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    let descriptor = current_user_security_descriptor()?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
+            .expect("SECURITY_ATTRIBUTES size fits in u32"),
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
@@ -272,13 +289,114 @@ fn create_pipe_instance(name: &[u16], first_instance: bool) -> io::Result<OwnedH
             PIPE_BUFFER_BYTES,
             PIPE_BUFFER_BYTES,
             0,
-            ptr::null(),
+            &attributes,
         )
     };
     if handle == INVALID_HANDLE_VALUE {
         Err(io::Error::last_os_error())
     } else {
         Ok(OwnedHandle(handle))
+    }
+}
+
+/// Owned self-relative security descriptor allocated by the Windows API.
+struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor was allocated by ConvertStringSecurityDescriptor...
+        // and is released exactly once here.
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
+/// Builds a security descriptor whose protected DACL grants the current user full access.
+///
+/// The descriptor grants access only to the effective user of the daemon
+/// process and does not inherit entries from the default token descriptor.
+fn current_user_security_descriptor() -> io::Result<OwnedSecurityDescriptor> {
+    let sid_string = current_user_sid_string()?;
+    let mut sddl: Vec<u16> = "D:P(A;;GA;;;".encode_utf16().collect();
+    sddl.extend(sid_string);
+    sddl.push(u16::from(b')'));
+    sddl.push(0);
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OwnedSecurityDescriptor(descriptor))
+}
+
+/// Returns the current process token user SID as an owned UTF-16 string.
+fn current_user_sid_string() -> io::Result<Vec<u16>> {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo handle and the token pointer is valid for writing.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle(token);
+
+    let mut needed: u32 = 0;
+    // SAFETY: a null buffer with length zero asks for the required buffer size.
+    let sized = unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        if sized == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Err(io::Error::other("token user information size is zero"));
+    }
+    // Allocate pointer-sized words so the buffer is aligned for TOKEN_USER.
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buffer = vec![0usize; words];
+    // SAFETY: the buffer is `needed` bytes long and aligned for TOKEN_USER.
+    let filled = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if filled == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the token user structure starts at the beginning of the aligned buffer.
+    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    let mut raw_sid_string: *mut u16 = ptr::null_mut();
+    // SAFETY: `token_user.User.Sid` points inside the buffer and `raw_sid_string` is writable.
+    let converted = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut raw_sid_string) };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sid_string = read_wide_string(raw_sid_string);
+    // SAFETY: the string was allocated by ConvertSidToStringSidW and is freed once.
+    unsafe {
+        LocalFree(raw_sid_string.cast());
+    }
+    Ok(sid_string)
+}
+
+/// Copies a NUL-terminated wide string allocation into an owned vector without the terminator.
+fn read_wide_string(pointer: *const u16) -> Vec<u16> {
+    let mut length = 0usize;
+    // SAFETY: the caller guarantees `pointer` is a valid NUL-terminated UTF-16 string.
+    unsafe {
+        while *pointer.add(length) != 0 {
+            length += 1;
+        }
+        std::slice::from_raw_parts(pointer, length).to_vec()
     }
 }
 

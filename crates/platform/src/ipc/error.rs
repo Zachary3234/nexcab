@@ -11,6 +11,8 @@ pub enum IpcError {
     NotRunning,
     /// Another live server already owns the endpoint.
     EndpointInUse,
+    /// The current user is not allowed to use the administration endpoint.
+    AccessDenied,
     /// A non-socket object already exists at the socket path.
     EndpointOccupied(PathBuf),
     /// The socket path exceeds the platform `sun_path` limit.
@@ -32,6 +34,7 @@ impl fmt::Display for IpcError {
         match self {
             Self::NotRunning => write!(formatter, "admin server is not running"),
             Self::EndpointInUse => write!(formatter, "admin endpoint is already in use"),
+            Self::AccessDenied => write!(formatter, "access to the admin endpoint was denied"),
             Self::EndpointOccupied(path) => {
                 write!(
                     formatter,

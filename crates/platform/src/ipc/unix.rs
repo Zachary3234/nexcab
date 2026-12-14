@@ -1,9 +1,13 @@
 //! Unix domain socket implementation of the local administration IPC.
 //!
 //! Security properties:
-//! - the socket file is created with mode `0600`;
+//! - the socket file is created with mode `0600` and is usable only by the
+//!   effective user that owns it;
 //! - a parent directory created by this module uses mode `0700`;
-//! - an existing parent directory must not be group- or world-writable;
+//! - an existing parent directory must be owned by the current effective user
+//!   and must not be group- or world-writable;
+//! - clients refuse to connect to a socket that is not owned by the current
+//!   effective user, and on Linux verify the connected peer credentials;
 //! - a live endpoint is never replaced; a stale socket file left by a crashed
 //!   process is replaced on bind;
 //! - the socket file is removed when the listener is dropped, guarded by the
@@ -15,6 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::time::Duration;
 
 use super::{AdminEndpoint, IpcError};
 
@@ -67,6 +72,42 @@ impl IpcListener {
         let (stream, _address) = self.inner.accept().map_err(IpcError::Io)?;
         Ok(IpcStream { inner: stream })
     }
+
+    /// Waits up to `timeout` for one local client connection.
+    ///
+    /// Returns `Ok(None)` when no client connected within the timeout or when
+    /// the wait was interrupted by a signal, so callers can re-check shutdown
+    /// state without blocking forever in `accept`.
+    pub fn accept_timeout(&self, timeout: Duration) -> Result<Option<IpcStream>, IpcError> {
+        use std::os::fd::AsRawFd;
+
+        let timeout_millis = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd: self.inner.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the pollfd describes a valid descriptor owned by this listener.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_millis) };
+        if ready == 0 {
+            return Ok(None);
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(IpcError::Io(error));
+        }
+        if descriptor.revents & libc::POLLIN == 0 {
+            return Err(IpcError::Io(io::Error::other(format!(
+                "unexpected admin listener poll events: {}",
+                descriptor.revents
+            ))));
+        }
+        let (stream, _address) = self.inner.accept().map_err(IpcError::Io)?;
+        Ok(Some(IpcStream { inner: stream }))
+    }
 }
 
 impl Drop for IpcListener {
@@ -91,6 +132,10 @@ pub struct IpcStream {
 
 impl IpcStream {
     /// Connects to a local administration endpoint.
+    ///
+    /// The socket must be owned by the current effective user. A socket owned
+    /// by a different user or with insufficient permissions is reported as
+    /// [`IpcError::AccessDenied`] instead of being connected.
     pub fn connect(endpoint: &AdminEndpoint) -> Result<Self, IpcError> {
         let path = endpoint.as_path();
         validate_socket_path(path)?;
@@ -102,12 +147,22 @@ impl IpcStream {
             Ok(metadata) if !metadata.file_type().is_socket() => {
                 return Err(IpcError::EndpointOccupied(path.to_path_buf()));
             }
-            Ok(_) => {}
+            Ok(metadata) => {
+                if metadata.uid() != current_euid() {
+                    return Err(IpcError::AccessDenied);
+                }
+            }
         }
         match UnixStream::connect(path) {
-            Ok(inner) => Ok(Self { inner }),
+            Ok(inner) => {
+                verify_peer_user(&inner)?;
+                Ok(Self { inner })
+            }
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 Err(IpcError::NotRunning)
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Err(IpcError::AccessDenied)
             }
             Err(error) => Err(IpcError::Io(error)),
         }
@@ -128,6 +183,48 @@ impl Write for IpcStream {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// Returns the effective user id of the current process.
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Confirms that the connected server runs under the same effective user.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn verify_peer_user(stream: &UnixStream) -> Result<(), IpcError> {
+    use std::os::fd::AsRawFd;
+
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the buffer and length describe an initialized `ucred` value.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(IpcError::Io(io::Error::last_os_error()));
+    }
+    if credentials.uid != current_euid() {
+        return Err(IpcError::AccessDenied);
+    }
+    Ok(())
+}
+
+/// Peer credential checks are not available on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn verify_peer_user(_stream: &UnixStream) -> Result<(), IpcError> {
+    Ok(())
 }
 
 fn validate_socket_path(path: &Path) -> Result<(), IpcError> {
@@ -156,6 +253,9 @@ fn prepare_parent_directory(path: &Path) -> Result<(), IpcError> {
     match fs::symlink_metadata(parent) {
         Ok(metadata) => {
             if !metadata.file_type().is_dir() {
+                return Err(IpcError::InsecureDirectory(parent.to_path_buf()));
+            }
+            if metadata.uid() != current_euid() {
                 return Err(IpcError::InsecureDirectory(parent.to_path_buf()));
             }
             let mode = metadata.permissions().mode();

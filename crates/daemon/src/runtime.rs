@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use nexcab_platform::paths::{HomeError, HomeLayout};
+use nexcab_protocol::admin::DaemonStatus;
 
 use crate::atomic_file::write_new_file;
 use crate::directory_store::{DirectoryStore, StoreError};
@@ -178,6 +179,38 @@ impl DaemonRuntime {
     /// Returns the schema version applied to the database at startup.
     pub fn schema_version(&self) -> u32 {
         self.schema_version
+    }
+
+    /// Returns the daemon status snapshot reported by the management protocol.
+    ///
+    /// The fields are fixed for the lifetime of this runtime: the software
+    /// version, the stable local node id, and the applied schema version.
+    pub fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            software_version: env!("CARGO_PKG_VERSION").to_owned(),
+            node_id: self.identity.node_id().to_owned(),
+            schema_version: self.schema_version,
+        }
+    }
+
+    /// Appends an informational record to the daemon log.
+    ///
+    /// Returns [`RuntimeError::Shutdown`] when the runtime has shut down.
+    pub fn log_info(&mut self, message: &str) -> Result<(), RuntimeError> {
+        match self.logger.as_mut() {
+            Some(logger) => logger.info(message).map_err(RuntimeError::Log),
+            None => Err(RuntimeError::Shutdown),
+        }
+    }
+
+    /// Appends a warning record to the daemon log.
+    ///
+    /// Returns [`RuntimeError::Shutdown`] when the runtime has shut down.
+    pub fn log_warn(&mut self, message: &str) -> Result<(), RuntimeError> {
+        match self.logger.as_mut() {
+            Some(logger) => logger.warn(message).map_err(RuntimeError::Log),
+            None => Err(RuntimeError::Shutdown),
+        }
     }
 
     /// Returns whether the runtime has shut down.
