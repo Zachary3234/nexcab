@@ -1029,10 +1029,56 @@ fn log_has_budget_diagnostic_before_shutdown(log: &str) -> bool {
     let Some(diag) = log.find("gateway shutdown budget:") else {
         return false;
     };
+    let Some(admin_release) = log.find("shutdown: admin endpoint released") else {
+        return false;
+    };
     let Some(shutdown) = log.find("shutdown: closing storage and log") else {
         return false;
     };
-    diag < shutdown
+    diag < admin_release && admin_release < shutdown
+}
+
+fn assert_shutdown_event_order(log: &str, expect_budget_diagnostic: bool) {
+    let Some(sequence) = log.find("gateway shutdown sequence:") else {
+        panic!("missing shutdown sequence event: {log}");
+    };
+    let Some(admin_release) = log.find("shutdown: admin endpoint released") else {
+        panic!("missing admin endpoint release event: {log}");
+    };
+    let Some(shutdown) = log.find("shutdown: closing storage and log") else {
+        panic!("missing storage/log close event: {log}");
+    };
+    assert!(
+        sequence < admin_release,
+        "sequence must precede admin release"
+    );
+    assert!(
+        admin_release < shutdown,
+        "admin release must precede storage/log close"
+    );
+    let end = log[sequence..]
+        .find('\n')
+        .map_or(log.len(), |offset| sequence + offset);
+    let line = &log[sequence..end];
+    assert!(line.contains("task_count_after_join=0"), "{line}");
+    assert!(line.contains("runtime_dropped_at_t0=Some("), "{line}");
+    assert!(line.contains("t0_to_join_returned="), "{line}");
+    assert!(line.contains("listener_closed=Some("), "{line}");
+    assert!(line.contains("tasks_collected=Some("), "{line}");
+    if expect_budget_diagnostic {
+        let diag = log
+            .find("gateway shutdown budget:")
+            .expect("budget diagnostic present");
+        assert!(
+            diag < admin_release,
+            "diagnostic must precede admin release"
+        );
+        let line_end = log[diag..]
+            .find('\n')
+            .map_or(log.len(), |offset| diag + offset);
+        let diag_line = &log[diag..line_end];
+        assert!(diag_line.contains("first_cause="), "{diag_line}");
+    }
 }
 
 #[test]
@@ -1084,6 +1130,7 @@ fn shutdown_long_stream_and_slow_upload_are_bounded_and_diagnosed() {
         "missing ordered budget diagnostic: {log}"
     );
     assert!(log.contains("gateway shutdown budget:"));
+    assert_shutdown_event_order(&log, true);
     assert_endpoint_released(&admin_socket(runtime.path()));
     assert_port_bindable(gateway_addr);
 
@@ -1102,7 +1149,7 @@ fn shutdown_long_stream_and_slow_upload_are_bounded_and_diagnosed() {
         .recv_timeout(Duration::from_secs(2))
         .expect("slow upload upstream accepted");
     let started = Instant::now();
-    let sent = unsafe { libc::kill(daemon.pid as i32, libc::SIGTERM) };
+    let sent = unsafe { libc::kill(daemon.pid as i32, libc::SIGINT) };
     assert_eq!(sent, 0);
     let mut client_buf = [0u8; 64];
     let _ = client.read(&mut client_buf);
@@ -1120,6 +1167,7 @@ fn shutdown_long_stream_and_slow_upload_are_bounded_and_diagnosed() {
     );
     let log = std::fs::read_to_string(home.join("logs").join("nexcabd.log")).expect("log");
     assert!(log_has_budget_diagnostic_before_shutdown(&log), "{log}");
+    assert_shutdown_event_order(&log, true);
     assert_endpoint_released(&admin_socket(runtime.path()));
     assert_port_bindable(gateway_addr);
 }
@@ -1161,6 +1209,7 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
     );
     let log = std::fs::read_to_string(home.join("logs").join("nexcabd.log")).expect("log");
     assert!(log_has_budget_diagnostic_before_shutdown(&log), "{log}");
+    assert_shutdown_event_order(&log, true);
     assert_endpoint_released(&admin_socket(runtime.path()));
     assert_port_bindable(gateway_addr);
 
@@ -1178,7 +1227,7 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
     let daemon = TestDaemon::spawn_and_wait(runtime.path(), &home);
     let gateway_addr = daemon.gateway_addr;
     let mut clients = Vec::new();
-    for index in 0..8 {
+    for index in 0..64 {
         clients.push(thread::spawn(move || {
             let mut client = TcpStream::connect(gateway_addr).expect("connect concurrent");
             client
@@ -1193,7 +1242,7 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
         }));
     }
     let mut accepted_ids = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..64 {
         accepted_ids.push(
             upstream
                 .accepted
@@ -1215,7 +1264,7 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
         "concurrent shutdown took {elapsed:?}"
     );
     let mut closed_ids = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..64 {
         closed_ids.push(
             upstream
                 .closed
@@ -1228,6 +1277,7 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
     assert_eq!(accepted_ids, closed_ids);
     let log = std::fs::read_to_string(home.join("logs").join("nexcabd.log")).expect("log");
     assert!(log_has_budget_diagnostic_before_shutdown(&log), "{log}");
+    assert_shutdown_event_order(&log, true);
     assert_endpoint_released(&admin_socket(runtime.path()));
     assert_port_bindable(gateway_addr);
 }

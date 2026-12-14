@@ -278,6 +278,17 @@ impl DaemonRuntime {
         }
     }
 
+    /// Appends an error record and flushes it immediately.
+    pub fn log_error_flush(&mut self, message: &str) -> Result<(), RuntimeError> {
+        match self.logger.as_mut() {
+            Some(logger) => logger
+                .error(message)
+                .and_then(|()| logger.flush())
+                .map_err(RuntimeError::Log),
+            None => Err(RuntimeError::Shutdown),
+        }
+    }
+
     /// Appends an informational record and flushes it immediately.
     pub fn log_info_flush(&mut self, message: &str) -> Result<(), RuntimeError> {
         match self.logger.as_mut() {

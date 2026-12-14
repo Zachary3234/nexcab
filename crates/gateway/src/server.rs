@@ -10,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nexcab_core::RouteSnapshot;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,8 +18,13 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 
+use crate::lifecycle::{
+    FAILURE_DRAIN_TIMEOUT, FAILURE_TASK_COLLECT_TIMEOUT, FAILURE_TASK_PANIC, FAILURE_TASKS_ABORTED,
+    FAILURE_TASKS_REMAIN, StopCause, StopCoordinator, drain_deadline_for,
+    task_collection_deadline_for,
+};
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
 
 /// Maximum bytes accepted for one request line plus request headers.
@@ -97,6 +102,16 @@ pub struct GatewayServeOutcome {
     pub drain_elapsed: Duration,
     /// Time spent collecting aborted/drained tasks after the drain phase.
     pub tasks_collected_elapsed: Duration,
+    /// Gateway stop observation time relative to the shared stop origin T0.
+    pub gateway_observed_at: Option<Duration>,
+    /// Listener close time relative to T0.
+    pub listener_closed_at: Option<Duration>,
+    /// Task collection completion time relative to T0.
+    pub tasks_collected_at: Option<Duration>,
+    /// Whether the controlled service loop unwound and skipped natural drain.
+    pub panicked: bool,
+    /// Active task count observed after collection.
+    pub active_tasks_after: usize,
 }
 
 /// Source of the current immutable route snapshot.
@@ -281,7 +296,7 @@ impl GatewayServer {
             }
             let wait_until = drain_deadline.min(hard_deadline);
             tokio::select! {
-                _ = tokio::time::sleep_until(wait_until) => {
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wait_until)) => {
                     drain_timed_out = true;
                     break;
                 }
@@ -337,6 +352,11 @@ impl GatewayServer {
             join_timed_out,
             drain_elapsed,
             tasks_collected_elapsed,
+            gateway_observed_at: None,
+            listener_closed_at: None,
+            tasks_collected_at: None,
+            panicked: false,
+            active_tasks_after: self.active_connections(),
         }
     }
 
@@ -575,6 +595,302 @@ impl GatewayServer {
                 }
                 RequestOutcome::Close
             }
+        }
+    }
+}
+
+struct CoordinatorTaskGuard(Arc<StopCoordinator>);
+
+impl CoordinatorTaskGuard {
+    fn new(coordinator: Arc<StopCoordinator>) -> Self {
+        coordinator.note_task_started();
+        Self(coordinator)
+    }
+}
+
+impl Drop for CoordinatorTaskGuard {
+    fn drop(&mut self) {
+        self.0.note_task_finished();
+    }
+}
+
+/// Supervised gateway listener whose connection task set lives outside the
+/// accept loop unwind boundary. Daemon threads can catch unwinds around
+/// [`GatewayListener::run`] and still call [`GatewayListener::finish`] to
+/// cancel and collect every connection task.
+pub struct GatewayListener {
+    server: Arc<GatewayServer>,
+    coordinator: Arc<StopCoordinator>,
+    listener: Option<TcpListener>,
+    tasks: JoinSet<()>,
+    connection_stop_tx: watch::Sender<bool>,
+    connection_stop_rx: watch::Receiver<bool>,
+    stop_observed: Option<Instant>,
+    listener_error: Option<io::Error>,
+    listener_closed_at: Option<Instant>,
+}
+
+impl GatewayListener {
+    /// Creates a listener supervisor for one bound listener.
+    pub fn new(
+        server: Arc<GatewayServer>,
+        listener: TcpListener,
+        coordinator: Arc<StopCoordinator>,
+    ) -> Self {
+        let (connection_stop_tx, connection_stop_rx) = watch::channel(false);
+        Self {
+            server,
+            coordinator,
+            listener: Some(listener),
+            tasks: JoinSet::new(),
+            connection_stop_tx,
+            connection_stop_rx,
+            stop_observed: None,
+            listener_error: None,
+            listener_closed_at: None,
+        }
+    }
+
+    /// Returns the actual bound address.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener
+            .as_ref()
+            .ok_or_else(|| io::Error::other("gateway listener is closed"))?
+            .local_addr()
+    }
+
+    fn observe_gateway_stop(&mut self) {
+        if self.stop_observed.is_none() {
+            self.stop_observed = Some(Instant::now());
+        }
+    }
+
+    fn close_listener(&mut self) {
+        if self.listener.take().is_some() {
+            self.listener_closed_at = Some(Instant::now());
+        }
+        let _ = self.connection_stop_tx.send(true);
+    }
+
+    fn reap_finished(&mut self, after_abort: bool) {
+        let mut task_panic = false;
+        while let Some(result) = self.tasks.try_join_next() {
+            if let Err(error) = result {
+                if error.is_cancelled() {
+                    if !after_abort {
+                        task_panic = true;
+                    }
+                } else {
+                    task_panic = true;
+                }
+            }
+        }
+        if task_panic {
+            self.coordinator.mark_failure(FAILURE_TASK_PANIC);
+        }
+    }
+
+    fn record_listener_error(&mut self, error: io::Error) {
+        self.listener_error = Some(error);
+        self.coordinator
+            .request_stop(StopCause::GatewayListenerError);
+        self.observe_gateway_stop();
+    }
+
+    /// Runs the accept loop until stop is published, an accept error occurs,
+    /// or a connection task panics. It never swallows unpushed panics itself;
+    /// daemon threads install the unwind boundary around this future.
+    pub async fn run(&mut self) {
+        loop {
+            if self.coordinator.observe_stop(StopCause::GatewayFailed)
+                || self.coordinator.thread_exited()
+            {
+                self.observe_gateway_stop();
+                break;
+            }
+            let Some(listener) = self.listener.as_ref() else {
+                self.observe_gateway_stop();
+                break;
+            };
+            let accepted =
+                match tokio::time::timeout(Duration::from_millis(10), listener.accept()).await {
+                    Err(_) => continue,
+                    Ok(result) => result,
+                };
+            match accepted {
+                Ok((stream, _peer)) => {
+                    // Stop branch has priority after accept and before dispatch.
+                    if self.coordinator.observe_stop(StopCause::GatewayFailed)
+                        || self.coordinator.thread_exited()
+                    {
+                        drop(stream);
+                        self.observe_gateway_stop();
+                        break;
+                    }
+                    if let Some(connection_guard) = self.server.try_acquire_connection() {
+                        let coordinator_guard =
+                            CoordinatorTaskGuard::new(Arc::clone(&self.coordinator));
+                        let server = Arc::clone(&self.server);
+                        let stop_rx = self.connection_stop_rx.clone();
+                        self.tasks.spawn(async move {
+                            let _coordinator_guard = coordinator_guard;
+                            server
+                                .serve_connection_guarded(stream, connection_guard, stop_rx)
+                                .await;
+                        });
+                    } else {
+                        drop(stream);
+                    }
+                    self.reap_finished(false);
+                    if self.coordinator.has_failure() {
+                        self.coordinator.request_stop(StopCause::TaskPanic);
+                        self.observe_gateway_stop();
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    // Re-check stop at the top of the loop before retrying.
+                }
+                Err(error) => {
+                    self.record_listener_error(error);
+                    break;
+                }
+            }
+        }
+        self.close_listener();
+    }
+
+    /// Cancels/collects all connection tasks using shared absolute deadlines
+    /// and returns the shutdown report. Calling with `panicked = true` skips
+    /// natural draining and aborts immediately.
+    pub async fn finish(mut self, panicked: bool) -> GatewayServeOutcome {
+        if panicked {
+            self.coordinator.mark_failure_cause(StopCause::GatewayPanic);
+            if !self.coordinator.is_stopped() {
+                self.coordinator.request_stop(StopCause::GatewayPanic);
+            }
+        } else if !self.coordinator.is_stopped() {
+            self.coordinator.request_stop(StopCause::GatewayFailed);
+        }
+        self.close_listener();
+        self.reap_finished(false);
+        let t0 = self
+            .coordinator
+            .origin()
+            .unwrap_or_else(|| self.coordinator.request_stop(StopCause::GatewayFailed));
+        let gateway_observed = self
+            .stop_observed
+            .map(|observed| if observed < t0 { t0 } else { observed })
+            .unwrap_or(t0);
+        let drain_deadline = drain_deadline_for(t0, gateway_observed);
+        let collect_deadline = task_collection_deadline_for(t0);
+        let initial_remaining = self.tasks.len();
+        let mut drain_timed_out = false;
+        let mut join_timed_out = false;
+        let drain_started = Instant::now();
+
+        if panicked {
+            if !self.tasks.is_empty() {
+                self.coordinator.mark_failure(FAILURE_TASKS_ABORTED);
+                self.tasks.abort_all();
+            }
+        } else {
+            loop {
+                self.reap_finished(false);
+                if self.tasks.is_empty() {
+                    break;
+                }
+                let now = Instant::now();
+                if now > drain_deadline {
+                    drain_timed_out = true;
+                    self.coordinator.mark_failure(FAILURE_DRAIN_TIMEOUT);
+                    break;
+                }
+                let remaining = drain_deadline.saturating_duration_since(now);
+                let wait = if remaining.is_zero() {
+                    Duration::from_millis(1)
+                } else {
+                    remaining
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    joined = self.tasks.join_next() => {
+                        if joined.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !self.tasks.is_empty() {
+                self.coordinator.mark_failure(FAILURE_TASKS_ABORTED);
+                self.tasks.abort_all();
+            }
+        }
+
+        let aborted_connections = if self.tasks.is_empty() {
+            0
+        } else {
+            self.tasks.len()
+        };
+        let drain_elapsed = drain_started.elapsed();
+        let collect_started = Instant::now();
+        loop {
+            self.reap_finished(true);
+            if self.tasks.is_empty() {
+                break;
+            }
+            let now = Instant::now();
+            if !join_timed_out && now > collect_deadline {
+                join_timed_out = true;
+                self.coordinator.mark_failure(FAILURE_TASK_COLLECT_TIMEOUT);
+            }
+            if join_timed_out {
+                if self.tasks.join_next().await.is_none() {
+                    break;
+                }
+            } else {
+                let remaining = collect_deadline.saturating_duration_since(now);
+                let wait = if remaining.is_zero() {
+                    Duration::from_millis(1)
+                } else {
+                    remaining
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    joined = self.tasks.join_next() => {
+                        if joined.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.reap_finished(true);
+        let tasks_collected_elapsed = collect_started.elapsed();
+        let tasks_collected_at = Some(Instant::now().saturating_duration_since(t0));
+        let active_tasks_after = self.coordinator.active_tasks();
+        if active_tasks_after != 0 {
+            self.coordinator.mark_failure(FAILURE_TASKS_REMAIN);
+        }
+        GatewayServeOutcome {
+            listener_error: self.listener_error.take(),
+            drained_connections: if drain_timed_out || panicked {
+                initial_remaining.saturating_sub(aborted_connections)
+            } else {
+                initial_remaining
+            },
+            aborted_connections,
+            drain_timed_out,
+            join_timed_out,
+            drain_elapsed,
+            tasks_collected_elapsed,
+            gateway_observed_at: Some(gateway_observed.saturating_duration_since(t0)),
+            listener_closed_at: self
+                .listener_closed_at
+                .map(|closed| closed.saturating_duration_since(t0)),
+            tasks_collected_at,
+            panicked,
+            active_tasks_after,
         }
     }
 }
@@ -1562,5 +1878,84 @@ async fn connect_upstream(host: &str, port: u16) -> io::Result<TcpStream> {
             io::ErrorKind::TimedOut,
             "upstream connection timed out",
         )),
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::lifecycle::{
+        FAILURE_DRAIN_TIMEOUT, FAILURE_LISTENER, FAILURE_PANIC, FAILURE_TASKS_ABORTED,
+    };
+
+    struct EmptySource;
+
+    impl SnapshotProvider for EmptySource {
+        fn snapshot(&self) -> Arc<RouteSnapshot> {
+            Arc::new(RouteSnapshot::build(1, Vec::new()).expect("empty snapshot"))
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_error_path_closes_listener_and_reaps_tasks() {
+        let server = Arc::new(GatewayServer::new(Arc::new(EmptySource)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let coordinator = Arc::new(StopCoordinator::new());
+        let mut supervised =
+            GatewayListener::new(Arc::clone(&server), listener, Arc::clone(&coordinator));
+        let task_guard = CoordinatorTaskGuard::new(Arc::clone(&coordinator));
+        supervised.tasks.spawn(async move {
+            let _task_guard = task_guard;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert_eq!(coordinator.active_tasks(), 1);
+        supervised.record_listener_error(io::Error::other("injected accept error"));
+        assert_eq!(
+            coordinator.first_cause(),
+            Some(StopCause::GatewayListenerError)
+        );
+        let outcome = supervised.finish(false).await;
+        assert!(
+            outcome
+                .listener_error
+                .as_ref()
+                .is_some_and(|error| error.to_string().contains("injected accept error"))
+        );
+        assert!(outcome.drain_timed_out);
+        assert_eq!(outcome.aborted_connections, 1);
+        assert_eq!(outcome.active_tasks_after, 0);
+        assert_eq!(coordinator.active_tasks(), 0);
+        assert!(outcome.listener_closed_at.is_some());
+        assert!(coordinator.failures() & FAILURE_LISTENER != 0);
+        assert!(coordinator.failures() & FAILURE_DRAIN_TIMEOUT != 0);
+        assert!(coordinator.failures() & FAILURE_TASKS_ABORTED != 0);
+        // The old listener address is immediately bindable again.
+        let rebound = TcpListener::bind(addr)
+            .await
+            .expect("rebind old gateway port");
+        drop(rebound);
+    }
+
+    #[tokio::test]
+    async fn panic_finish_skips_drain_and_collects_tasks() {
+        let server = Arc::new(GatewayServer::new(Arc::new(EmptySource)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let coordinator = Arc::new(StopCoordinator::new());
+        let mut supervised =
+            GatewayListener::new(Arc::clone(&server), listener, Arc::clone(&coordinator));
+        let task_guard = CoordinatorTaskGuard::new(Arc::clone(&coordinator));
+        supervised.tasks.spawn(async move {
+            let _task_guard = task_guard;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        coordinator.request_stop(StopCause::GatewayPanic);
+        let outcome = supervised.finish(true).await;
+        assert!(outcome.panicked);
+        assert!(!outcome.drain_timed_out);
+        assert_eq!(outcome.aborted_connections, 1);
+        assert_eq!(outcome.active_tasks_after, 0);
+        assert!(coordinator.failures() & FAILURE_PANIC != 0);
+        assert!(coordinator.failures() & FAILURE_TASKS_ABORTED != 0);
     }
 }

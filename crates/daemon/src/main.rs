@@ -10,18 +10,20 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nexcab_daemon::admin::{AdminServer, ServeError};
-use nexcab_daemon::gateway::{
-    DAEMON_GATEWAY_THREAD_TARGET, DAEMON_SHUTDOWN_BUDGET, GATEWAY_STARTUP_TIMEOUT, GatewayService,
-    GatewayThreadExit,
-};
+use nexcab_daemon::gateway::{GATEWAY_STARTUP_TIMEOUT, GatewayService};
 use nexcab_daemon::runtime::DaemonRuntime;
 #[cfg(unix)]
 use nexcab_daemon::shutdown_stream::ShutdownAwareStream;
-use nexcab_gateway::GatewayServeOutcome;
+use nexcab_gateway::{
+    FAILURE_CLEANUP, FAILURE_DRAIN_TIMEOUT, FAILURE_LOG_FLUSH, FAILURE_TASK_COLLECT_TIMEOUT,
+    FAILURE_TASKS_ABORTED, FAILURE_TASKS_REMAIN, FAILURE_THREAD_TARGET, FAILURE_TOTAL_BUDGET,
+    GatewayServeOutcome, SignalCheck, StopCause, StopCoordinator, TOTAL_SHUTDOWN_BUDGET,
+    deadline_exceeded, elapsed_since, task_collection_deadline_for, thread_target_for,
+    total_deadline_for,
+};
 use nexcab_platform::{AdminEndpoint, IpcError};
 
 const EXIT_OK: u8 = 0;
@@ -40,9 +42,7 @@ Options:
 ";
 
 #[cfg(unix)]
-use std::sync::atomic::Ordering;
-#[cfg(unix)]
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Interval between shutdown checks while waiting on connections or I/O.
 ///
@@ -51,7 +51,7 @@ use std::time::Duration;
 /// requested the wait simply continues, so slow legitimate requests are not
 /// truncated by this interval.
 #[cfg(unix)]
-const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[cfg(unix)]
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -83,11 +83,6 @@ fn install_shutdown_handlers() {
 #[cfg(unix)]
 fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
-}
-
-#[cfg(not(unix))]
-fn shutdown_requested() -> bool {
-    false
 }
 
 enum Command {
@@ -151,290 +146,150 @@ fn main() -> ExitCode {
     }
 }
 
-enum ServeStop {
-    Signal,
-    AdminFailure(String),
-    GatewayThread(GatewayThreadExit),
-}
-
 fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     #[cfg(unix)]
     install_shutdown_handlers();
+    #[cfg(unix)]
+    let signal_check: SignalCheck = Arc::new(shutdown_requested);
+    #[cfg(not(unix))]
+    let signal_check: SignalCheck = Arc::new(|| false);
+    let coordinator = Arc::new(StopCoordinator::with_signal(signal_check));
 
     let mut runtime = match DaemonRuntime::initialize(home.as_deref()) {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("nexcabd: {error}");
-            return ExitCode::from(EXIT_FAILURE);
+            return finalize_daemon(coordinator, None, None, None, Some(error.to_string()));
         }
     };
     let endpoint = match AdminEndpoint::default_for_user() {
         Ok(endpoint) => endpoint,
         Err(error) => {
-            eprintln!("nexcabd: {error}");
-            let _ = runtime.shutdown();
-            return ExitCode::from(EXIT_FAILURE);
+            return finalize_daemon(
+                coordinator,
+                Some(runtime),
+                None,
+                None,
+                Some(error.to_string()),
+            );
         }
     };
     let server =
         match AdminServer::bind_with_services(&endpoint, runtime.status(), runtime.services()) {
             Ok(server) => server,
             Err(error) => {
-                eprintln!("nexcabd: {error}");
-                let _ = runtime.shutdown();
-                return ExitCode::from(EXIT_FAILURE);
+                return finalize_daemon(
+                    coordinator,
+                    Some(runtime),
+                    None,
+                    None,
+                    Some(error.to_string()),
+                );
             }
         };
     let listen_addr = runtime.gateway_listen();
-    let gateway_wake = Arc::new(AtomicBool::new(false));
-    let mut gateway = match GatewayService::spawn(
+    let gateway = match GatewayService::spawn(
         listen_addr,
         runtime.gateway_routes(),
-        Arc::clone(&gateway_wake),
+        Arc::clone(&coordinator),
     ) {
         Ok(gateway) => gateway,
         Err(error) => {
-            return fail_startup(&mut runtime, Some(server), None, error);
+            coordinator.request_stop(StopCause::StartupFailure);
+            return finalize_daemon(coordinator, Some(runtime), Some(server), None, Some(error));
         }
     };
     let actual_addr = match gateway.wait_ready(GATEWAY_STARTUP_TIMEOUT) {
         Ok(address) => address,
         Err(error) => {
-            return fail_startup(&mut runtime, Some(server), Some(gateway), error);
+            coordinator.request_stop(StopCause::StartupFailure);
+            return finalize_daemon(
+                coordinator,
+                Some(runtime),
+                Some(server),
+                Some(gateway),
+                Some(error),
+            );
         }
     };
+    // Never accept a late ready success after stop was already observed.
+    if coordinator.observe_stop(StopCause::StartupFailure) || coordinator.thread_exited() {
+        coordinator.request_stop(StopCause::StartupFailure);
+        return finalize_daemon(
+            coordinator,
+            Some(runtime),
+            Some(server),
+            Some(gateway),
+            Some("gateway stopped before startup completed".to_owned()),
+        );
+    }
     let pid = std::process::id();
     if let Err(error) = runtime.log_info_flush(&format!(
         "gateway listening: http://{actual_addr} pid={pid}"
     )) {
-        return fail_startup(
-            &mut runtime,
+        coordinator.mark_failure(FAILURE_LOG_FLUSH);
+        coordinator.request_stop(StopCause::StartupFailure);
+        return finalize_daemon(
+            coordinator,
+            Some(runtime),
             Some(server),
             Some(gateway),
-            format!("failed to flush gateway startup log: {error}"),
+            Some(format!("failed to flush gateway startup log: {error}")),
         );
     }
     if let Err(error) = runtime.log_info_flush(&format!("admin endpoint listening: {endpoint}")) {
-        return fail_startup(
-            &mut runtime,
+        coordinator.mark_failure(FAILURE_LOG_FLUSH);
+        coordinator.request_stop(StopCause::StartupFailure);
+        return finalize_daemon(
+            coordinator,
+            Some(runtime),
             Some(server),
             Some(gateway),
-            format!("failed to flush admin startup log: {error}"),
+            Some(format!("failed to flush admin startup log: {error}")),
         );
     }
 
-    let stop_reason = serve_loop(&mut runtime, &server, &gateway, &gateway_wake);
-    let was_signal_stop = matches!(stop_reason, ServeStop::Signal);
-    let stop_origin = Instant::now();
-    gateway.stop();
-    let mut failure: Option<String> = None;
-    let mut exit_code = EXIT_OK;
-    let mut gateway_outcome: Option<GatewayServeOutcome> = None;
-    let mut consumed_gateway_event = false;
-
-    match stop_reason {
-        ServeStop::Signal => {}
-        ServeStop::AdminFailure(message) => {
-            exit_code = EXIT_FAILURE;
-            failure = Some(message);
-        }
-        ServeStop::GatewayThread(event) => {
-            exit_code = EXIT_FAILURE;
-            consumed_gateway_event = true;
-            match event {
-                GatewayThreadExit::Stopped(outcome) => {
-                    let message = gateway_outcome_message(&outcome);
-                    let _ = runtime.log_error(&format!("gateway thread failure: {message}"));
-                    failure = Some(message);
-                    gateway_outcome = Some(outcome);
-                }
-                GatewayThreadExit::Failed(message) => {
-                    let message = format!("gateway thread failure: {message}");
-                    let _ = runtime.log_error(&message);
-                    failure = Some(message);
-                }
-            }
-        }
+    // Do not accept a late success after stop was already observed.
+    if !coordinator.observe_stop(StopCause::GatewayFailed) {
+        serve_loop(&mut runtime, &server, &gateway, &coordinator);
     }
-
-    let join_started = Instant::now();
-    let join_result = gateway.join_thread();
-    let thread_join_elapsed = join_started.elapsed();
-    if let Err(error) = join_result {
-        if failure.is_none() {
-            failure = Some(error.clone());
-        }
-        let _ = runtime.log_error(&format!("gateway join failure: {error}"));
-        exit_code = EXIT_FAILURE;
-    }
-    if !consumed_gateway_event {
-        match gateway.take_exit() {
-            Ok(event) => match event {
-                GatewayThreadExit::Stopped(outcome) => {
-                    if let Some(error) = outcome.listener_error.as_ref() {
-                        let message = format!("gateway listener failure: {error}");
-                        let _ = runtime.log_error(&message);
-                        if failure.is_none() {
-                            failure = Some(message);
-                        }
-                        exit_code = EXIT_FAILURE;
-                    }
-                    gateway_outcome = Some(outcome);
-                }
-                GatewayThreadExit::Failed(message) => {
-                    let message = format!("gateway thread failure: {message}");
-                    let _ = runtime.log_error(&message);
-                    if failure.is_none() {
-                        failure = Some(message);
-                    }
-                    exit_code = EXIT_FAILURE;
-                }
-            },
-            Err(error) => {
-                let _ = runtime.log_error(&format!("gateway exit error: {error}"));
-                if failure.is_none() {
-                    failure = Some(error);
-                }
-                exit_code = EXIT_FAILURE;
-            }
-        }
-    }
-
-    if let Some(outcome) = gateway_outcome.as_ref() {
-        let diagnostic = shutdown_diagnostic(outcome, thread_join_elapsed);
-        if let Some(message) = diagnostic {
-            let _ = runtime.log_error(&format!("gateway shutdown budget: {message}"));
-            if failure.is_none() {
-                failure = Some(message);
-            }
-            exit_code = EXIT_FAILURE;
-        }
-    } else if was_signal_stop {
-        let message = "gateway shutdown did not produce an exit outcome".to_owned();
-        let _ = runtime.log_error(&format!("gateway shutdown budget: {message}"));
-        if failure.is_none() {
-            failure = Some(message);
-        }
-        exit_code = EXIT_FAILURE;
-    }
-
-    let pre_shutdown_elapsed = stop_origin.elapsed();
-    if was_signal_stop && exit_code == EXIT_OK && pre_shutdown_elapsed > DAEMON_SHUTDOWN_BUDGET {
-        let message = format!(
-            "gateway shutdown exceeded total budget before release: elapsed={pre_shutdown_elapsed:?} limit={DAEMON_SHUTDOWN_BUDGET:?}"
-        );
-        let _ = runtime.log_error(&message);
-        failure = Some(message);
-        exit_code = EXIT_FAILURE;
-    }
-
-    drop(server);
-    let shutdown_result = runtime.shutdown();
-    let total_elapsed = stop_origin.elapsed();
-    if let Err(error) = shutdown_result {
-        if failure.is_none() {
-            failure = Some(format!("runtime shutdown failed: {error}"));
-        }
-        exit_code = EXIT_FAILURE;
-    }
-    if was_signal_stop && total_elapsed > DAEMON_SHUTDOWN_BUDGET && exit_code == EXIT_OK {
-        failure = Some(format!(
-            "shutdown exceeded total budget: elapsed={total_elapsed:?} limit={DAEMON_SHUTDOWN_BUDGET:?}"
-        ));
-        exit_code = EXIT_FAILURE;
-    }
-    if let Some(message) = failure {
-        eprintln!("nexcabd: {message}");
-    }
-    ExitCode::from(exit_code)
-}
-
-fn fail_startup(
-    runtime: &mut DaemonRuntime,
-    server: Option<AdminServer>,
-    gateway: Option<GatewayService>,
-    message: String,
-) -> ExitCode {
-    let _ = runtime.log_error(&format!("startup failure: {message}"));
-    if let Some(mut gateway) = gateway {
-        gateway.stop();
-        let _ = gateway.join_thread();
-    }
-    drop(server);
-    let _ = runtime.shutdown();
-    eprintln!("nexcabd: {message}");
-    ExitCode::from(EXIT_FAILURE)
-}
-
-fn gateway_outcome_message(outcome: &GatewayServeOutcome) -> String {
-    if let Some(error) = outcome.listener_error.as_ref() {
-        return format!("gateway listener failure: {error}");
-    }
-    format!(
-        "gateway stopped unexpectedly: drained={} aborted={} drain_timed_out={} join_timed_out={} drain_elapsed={:?} tasks_collected_elapsed={:?}",
-        outcome.drained_connections,
-        outcome.aborted_connections,
-        outcome.drain_timed_out,
-        outcome.join_timed_out,
-        outcome.drain_elapsed,
-        outcome.tasks_collected_elapsed
+    finalize_daemon(
+        coordinator,
+        Some(runtime),
+        Some(server),
+        Some(gateway),
+        None,
     )
 }
 
-fn shutdown_diagnostic(
-    outcome: &GatewayServeOutcome,
-    thread_join_elapsed: std::time::Duration,
-) -> Option<String> {
-    let budget_exhausted = outcome.drain_timed_out
-        || outcome.aborted_connections > 0
-        || outcome.join_timed_out
-        || thread_join_elapsed > DAEMON_GATEWAY_THREAD_TARGET;
-    if !budget_exhausted {
-        return None;
-    }
-    Some(format!(
-        "drained={} aborted={} drain_timed_out={} join_timed_out={} drain_elapsed={:?} tasks_collected_elapsed={:?} thread_join_elapsed={:?} target={:?}",
-        outcome.drained_connections,
-        outcome.aborted_connections,
-        outcome.drain_timed_out,
-        outcome.join_timed_out,
-        outcome.drain_elapsed,
-        outcome.tasks_collected_elapsed,
-        thread_join_elapsed,
-        DAEMON_GATEWAY_THREAD_TARGET
-    ))
-}
-
-/// Serves management connections until a shutdown request, listener error, or
-/// dedicated gateway thread exit is observed.
 fn serve_loop(
     runtime: &mut DaemonRuntime,
     server: &AdminServer,
     gateway: &GatewayService,
-    gateway_wake: &Arc<AtomicBool>,
-) -> ServeStop {
+    coordinator: &Arc<StopCoordinator>,
+) {
     loop {
-        if shutdown_requested() {
-            return ServeStop::Signal;
+        if coordinator.observe_stop(StopCause::GatewayFailed)
+            || coordinator.thread_exited()
+            || gateway.is_finished()
+        {
+            return;
         }
-        if let Some(event) = gateway.try_take_exit() {
-            return ServeStop::GatewayThread(event);
-        }
-        match accept_and_serve(server, gateway_wake) {
+        match accept_and_serve(server, coordinator, gateway) {
             Ok(_answered) => {}
             Err(ServeError::Ipc(IpcError::Io(error)))
                 if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error @ ServeError::Ipc(_)) => {
+                coordinator.request_stop(StopCause::AdminFailure);
                 let message = format!("admin listener failure: {error}");
                 let _ = runtime.log_warn(&message);
-                return ServeStop::AdminFailure(message);
+                return;
             }
             Err(error) => {
-                if shutdown_requested() {
-                    return ServeStop::Signal;
-                }
-                if let Some(event) = gateway.try_take_exit() {
-                    return ServeStop::GatewayThread(event);
+                if coordinator.observe_stop(StopCause::GatewayFailed)
+                    || coordinator.thread_exited()
+                    || gateway.is_finished()
+                {
+                    return;
                 }
                 let _ = runtime.log_warn(&format!("admin connection error: {error}"));
             }
@@ -442,21 +297,239 @@ fn serve_loop(
     }
 }
 
+/// Unified resource release path for startup failures and normal/failure stops.
+/// Resources are options so uncreated pieces are skipped, the gateway thread is
+/// joined exactly once before releasing the admin endpoint and storage/log,
+/// and all failure causes/bits are preserved in diagnostics and exit status.
+fn finalize_daemon(
+    coordinator: Arc<StopCoordinator>,
+    mut runtime: Option<DaemonRuntime>,
+    mut server: Option<AdminServer>,
+    mut gateway: Option<GatewayService>,
+    startup_failure: Option<String>,
+) -> ExitCode {
+    if startup_failure.is_some() {
+        coordinator.request_stop(StopCause::StartupFailure);
+    }
+    if !coordinator.is_stopped() {
+        coordinator.request_stop(StopCause::GatewayFailed);
+    }
+    let t0 = coordinator
+        .origin()
+        .unwrap_or_else(|| coordinator.request_stop(StopCause::GatewayFailed));
+    let mut failure_messages: Vec<String> = Vec::new();
+    if let Some(message) = startup_failure.as_ref() {
+        failure_messages.push(format!("startup failure: {message}"));
+    }
+
+    let mut gateway_outcome: Option<GatewayServeOutcome> = None;
+    let mut runtime_dropped_at: Option<Duration> = None;
+    let mut joined_gateway = false;
+    let mut join_returned_at = Instant::now();
+    if let Some(mut gateway_service) = gateway.take() {
+        joined_gateway = true;
+        let join_result = gateway_service.join_thread();
+        join_returned_at = Instant::now();
+        match join_result {
+            Ok(result) => {
+                gateway_outcome = result.outcome;
+                runtime_dropped_at = result.runtime_dropped_at;
+                if result.panicked {
+                    coordinator.mark_failure_cause(StopCause::GatewayPanic);
+                }
+                if let Some(error) = result.startup_error {
+                    if startup_failure.is_none() {
+                        failure_messages.push(format!("gateway startup error: {error}"));
+                    }
+                    coordinator.request_stop(StopCause::StartupFailure);
+                }
+            }
+            Err(error) => {
+                coordinator.mark_failure_cause(StopCause::GatewayPanic);
+                failure_messages.push(format!("gateway join failure: {error}"));
+            }
+        }
+    }
+
+    let active_tasks_after_join = coordinator.active_tasks();
+    if active_tasks_after_join != 0 {
+        coordinator.mark_failure(FAILURE_TASKS_REMAIN);
+        failure_messages.push(format!(
+            "gateway tasks still active after join: {active_tasks_after_join}"
+        ));
+    }
+    if let Some(outcome) = gateway_outcome.as_ref() {
+        if let Some(error) = outcome.listener_error.as_ref() {
+            coordinator.mark_failure_cause(StopCause::GatewayListenerError);
+            failure_messages.push(format!("gateway listener failure: {error}"));
+        }
+        if outcome.drain_timed_out {
+            coordinator.mark_failure(FAILURE_DRAIN_TIMEOUT);
+        }
+        if outcome.aborted_connections > 0 {
+            coordinator.mark_failure(FAILURE_TASKS_ABORTED);
+        }
+        if outcome.join_timed_out {
+            coordinator.mark_failure(FAILURE_TASK_COLLECT_TIMEOUT);
+        }
+        if outcome.panicked {
+            coordinator.mark_failure_cause(StopCause::GatewayPanic);
+        }
+        if outcome.active_tasks_after != 0 {
+            coordinator.mark_failure(FAILURE_TASKS_REMAIN);
+        }
+    }
+    if joined_gateway && deadline_exceeded(join_returned_at, thread_target_for(t0)) {
+        coordinator.mark_failure(FAILURE_THREAD_TARGET);
+    }
+
+    let join_returned_elapsed = elapsed_since(t0, join_returned_at);
+    let task_collect_deadline = task_collection_deadline_for(t0);
+    let thread_target = thread_target_for(t0);
+    let total_deadline = total_deadline_for(t0);
+    let failure_summary = format!(
+        "first_cause={} failures={} t0_to_join_returned={:?} thread_target={:?} task_collect_deadline={:?} total_deadline={:?} task_count_after_join={} runtime_dropped_at_t0={:?}",
+        coordinator
+            .first_cause()
+            .map(StopCause::as_str)
+            .unwrap_or("none"),
+        coordinator.failure_names(),
+        join_returned_elapsed,
+        thread_target.saturating_duration_since(t0),
+        task_collect_deadline.saturating_duration_since(t0),
+        total_deadline.saturating_duration_since(t0),
+        active_tasks_after_join,
+        runtime_dropped_at,
+    );
+
+    let has_failure = coordinator.has_failure();
+    if let Some(diagnostics) = runtime.as_mut() {
+        if let Some(message) = startup_failure.as_ref() {
+            if diagnostics
+                .log_error_flush(&format!("startup failure: {message}"))
+                .is_err()
+            {
+                coordinator.mark_failure(FAILURE_LOG_FLUSH);
+            }
+        }
+        if has_failure {
+            let outcome_fields = match gateway_outcome.as_ref() {
+                Some(outcome) => format!(
+                    "drained={} aborted={} drain_timed_out={} join_timed_out={} drain_elapsed={:?} tasks_collected_elapsed={:?} gateway_observed_at={:?} listener_closed_at={:?} tasks_collected_at={:?} panicked={}",
+                    outcome.drained_connections,
+                    outcome.aborted_connections,
+                    outcome.drain_timed_out,
+                    outcome.join_timed_out,
+                    outcome.drain_elapsed,
+                    outcome.tasks_collected_elapsed,
+                    outcome.gateway_observed_at,
+                    outcome.listener_closed_at,
+                    outcome.tasks_collected_at,
+                    outcome.panicked,
+                ),
+                None => "gateway_thread=not_started".to_owned(),
+            };
+            if diagnostics
+                .log_error_flush(&format!(
+                    "gateway shutdown budget: {outcome_fields} {failure_summary}"
+                ))
+                .is_err()
+            {
+                coordinator.mark_failure(FAILURE_LOG_FLUSH);
+            }
+        }
+        let _ = diagnostics.log_info_flush(&format!(
+            "gateway shutdown sequence: {failure_summary} listener_closed={:?} tasks_collected={:?}",
+            gateway_outcome
+                .as_ref()
+                .and_then(|outcome| outcome.listener_closed_at),
+            gateway_outcome
+                .as_ref()
+                .and_then(|outcome| outcome.tasks_collected_at),
+        ));
+    }
+
+    // Release only this process's admin listener/endpoint, then storage and log.
+    let had_admin_server = server.is_some();
+    drop(server.take());
+    let admin_released_at = Instant::now();
+    if had_admin_server {
+        if let Some(diagnostics) = runtime.as_mut() {
+            let _ = diagnostics.log_info_flush("shutdown: admin endpoint released");
+        }
+    }
+    let mut shutdown_error = None;
+    if let Some(mut runtime) = runtime.take() {
+        if let Err(error) = runtime.shutdown() {
+            coordinator.mark_failure(FAILURE_CLEANUP);
+            shutdown_error = Some(format!("runtime shutdown failed: {error}"));
+        }
+    }
+    let released_at = Instant::now();
+    let total_overrun = if joined_gateway {
+        deadline_exceeded(released_at, total_deadline)
+    } else {
+        false
+    };
+    if total_overrun {
+        coordinator.mark_failure(FAILURE_TOTAL_BUDGET);
+    }
+    let exit_ok = !coordinator.has_failure()
+        && coordinator.first_cause() == Some(StopCause::Signal)
+        && !total_overrun;
+    for message in failure_messages {
+        eprintln!("nexcabd: {message}");
+    }
+    if coordinator.has_failure() && startup_failure.is_none() {
+        eprintln!(
+            "nexcabd: gateway shutdown budget: {failure_summary} admin_released_at_t0={:?} released_at_t0={:?}",
+            elapsed_since(t0, admin_released_at),
+            elapsed_since(t0, released_at)
+        );
+    }
+    if total_overrun {
+        eprintln!(
+            "nexcabd: shutdown exceeded total budget: t0_to_release={:?} limit={TOTAL_SHUTDOWN_BUDGET:?}",
+            elapsed_since(t0, released_at)
+        );
+    }
+    if let Some(error) = shutdown_error {
+        eprintln!("nexcabd: {error}");
+    }
+    if exit_ok {
+        ExitCode::from(EXIT_OK)
+    } else {
+        ExitCode::from(EXIT_FAILURE)
+    }
+}
+
 /// Waits for one connection with a short poll interval on Unix, then serves it
-/// through an interruptible stream wrapper so a shutdown request is observed
-/// before every connection read and write attempt. On other platforms it
-/// blocks in the platform accept call.
+/// through an interruptible stream wrapper whose predicate checks the shared
+/// stop record, signal, failure bits, thread exit and join completion.
 #[cfg(unix)]
 fn accept_and_serve(
     server: &AdminServer,
-    gateway_wake: &Arc<AtomicBool>,
+    coordinator: &Arc<StopCoordinator>,
+    gateway: &GatewayService,
 ) -> Result<Option<usize>, ServeError> {
     let Some(stream) = server.accept_timeout(SHUTDOWN_POLL_INTERVAL)? else {
         return Ok(None);
     };
+    if coordinator.observe_stop(StopCause::GatewayFailed)
+        || coordinator.thread_exited()
+        || gateway.is_finished()
+    {
+        return Ok(None);
+    }
     stream.set_nonblocking(true).map_err(ServeError::Ipc)?;
-    let wake = Arc::clone(gateway_wake);
-    let requested = move || shutdown_requested() || wake.load(Ordering::SeqCst);
+    let coordinator = Arc::clone(coordinator);
+    let requested = move || {
+        coordinator.observe_stop(StopCause::GatewayFailed)
+            || coordinator.thread_exited()
+            || coordinator.has_failure()
+            || coordinator.is_stopped()
+            || gateway.is_finished()
+    };
     let mut stream = ShutdownAwareStream::new(stream, requested, SHUTDOWN_POLL_INTERVAL);
     server.serve_connection(&mut stream).map(Some)
 }
@@ -464,7 +537,8 @@ fn accept_and_serve(
 #[cfg(not(unix))]
 fn accept_and_serve(
     server: &AdminServer,
-    _gateway_wake: &Arc<AtomicBool>,
+    _coordinator: &Arc<StopCoordinator>,
+    _gateway: &GatewayService,
 ) -> Result<Option<usize>, ServeError> {
     server.serve_one().map(Some)
 }

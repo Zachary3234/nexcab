@@ -349,4 +349,65 @@ mod tests {
             assert_eq!(wrapper.inner.write_waits.get(), expected_waits);
         }
     }
+    /// Stream whose reads always block (WouldBlock) and whose readiness wait
+    /// gives the test thread a bounded chance to observe external state.
+    struct BlockingWaitStream;
+
+    impl Read for BlockingWaitStream {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+    }
+
+    impl Write for BlockingWaitStream {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl WaitableStream for BlockingWaitStream {
+        fn wait_until_readable(&self, _timeout: Duration) -> io::Result<()> {
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(())
+        }
+
+        fn wait_until_writable(&self, _timeout: Duration) -> io::Result<()> {
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocked_residual_frame_read_wakes_without_management_traffic() {
+        use nexcab_gateway::{StopCause, StopCoordinator};
+        use std::time::Instant;
+
+        let coordinator = Arc::new(StopCoordinator::new());
+        let predicate_coordinator = Arc::clone(&coordinator);
+        let requested = move || {
+            predicate_coordinator.observe_stop(StopCause::GatewayFailed)
+                || predicate_coordinator.thread_exited()
+                || predicate_coordinator.has_failure()
+        };
+        let mut wrapper =
+            ShutdownAwareStream::new(BlockingWaitStream, requested, Duration::from_millis(2));
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let mut byte = [0u8; 1];
+            let result = wrapper.read(&mut byte);
+            result.is_err()
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        coordinator.mark_failure_cause(StopCause::ThreadExitedUnexpected);
+        coordinator.mark_thread_exited();
+        assert!(handle.join().expect("reader thread"));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "blocked residual-frame read must wake after thread exit"
+        );
+    }
 }

@@ -10,9 +10,19 @@
 //! SQLite or service files. TCP listen-and-forward belongs to CAB-016 and is
 //! not part of this crate yet.
 
+pub mod lifecycle;
 pub mod mapping;
 pub mod server;
 
+pub use lifecycle::{
+    DRAIN_HARD_DEADLINE, FAILURE_ADMIN, FAILURE_CLEANUP, FAILURE_CONTROL_LOST,
+    FAILURE_DRAIN_TIMEOUT, FAILURE_LISTENER, FAILURE_LOG_FLUSH, FAILURE_PANIC, FAILURE_STARTUP,
+    FAILURE_TASK_COLLECT_TIMEOUT, FAILURE_TASK_PANIC, FAILURE_TASKS_ABORTED, FAILURE_TASKS_REMAIN,
+    FAILURE_THREAD_EXIT, FAILURE_THREAD_TARGET, FAILURE_TOTAL_BUDGET, GATEWAY_DRAIN_BUDGET,
+    SignalCheck, StopCause, StopCoordinator, StopRecord, THREAD_TARGET, TOTAL_SHUTDOWN_BUDGET,
+    TimelineOverruns, assess_completion_times, deadline_exceeded, drain_deadline_for,
+    elapsed_since, task_collection_deadline_for, thread_target_for, total_deadline_for,
+};
 pub use mapping::{
     GATEWAY_PREFIX, GatewayResolution, ServiceRoute, classify_public_path, map_service_route,
     parse_request_target, render_directory_json, route_request, upstream_authority,
@@ -20,7 +30,7 @@ pub use mapping::{
 pub use server::{
     COPY_BUFFER_BYTES, DEFAULT_GATEWAY_DRAIN_BUDGET, DEFAULT_GATEWAY_HARD_CUTOFF,
     DEFAULT_MAX_CONCURRENT_CONNECTIONS, DEFAULT_MAX_CONNECTION_BUFFER_BYTES, GatewayLimits,
-    GatewayServeOutcome, GatewayServer, MAX_CHUNK_LINE_BYTES, MAX_CHUNK_TRAILER_BYTES,
-    MAX_HEADER_COUNT, MAX_HEADER_LINE_BYTES, MAX_REQUEST_HEAD_BYTES, MAX_RESPONSE_HEAD_BYTES,
-    SnapshotProvider, UPSTREAM_CONNECT_TIMEOUT,
+    GatewayListener, GatewayServeOutcome, GatewayServer, MAX_CHUNK_LINE_BYTES,
+    MAX_CHUNK_TRAILER_BYTES, MAX_HEADER_COUNT, MAX_HEADER_LINE_BYTES, MAX_REQUEST_HEAD_BYTES,
+    MAX_RESPONSE_HEAD_BYTES, SnapshotProvider, UPSTREAM_CONNECT_TIMEOUT,
 };

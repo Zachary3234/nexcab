@@ -142,189 +142,404 @@ impl SnapshotProvider for RegistryRouteSource {
 }
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nexcab_gateway::{GatewayServeOutcome, GatewayServer};
-use tokio::sync::watch;
+use nexcab_gateway::{
+    GatewayListener, GatewayServeOutcome, GatewayServer, StopCause, StopCoordinator,
+};
 
-/// Drain budget for daemon gateway shutdown (part of the 200 ms total budget).
-pub const DAEMON_GATEWAY_DRAIN_BUDGET: Duration = Duration::from_millis(100);
-/// Hard cutoff for aborting/collecting gateway connection tasks.
-pub const DAEMON_GATEWAY_HARD_CUTOFF: Duration = Duration::from_millis(120);
-/// Target deadline for collecting gateway tasks/thread from stop origin.
-pub const DAEMON_GATEWAY_THREAD_TARGET: Duration = Duration::from_millis(160);
-/// Linux clean-shutdown acceptance budget from signal to process exit.
-pub const DAEMON_SHUTDOWN_BUDGET: Duration = Duration::from_millis(200);
 /// Startup timeout for the dedicated gateway runtime thread handshake.
 pub const GATEWAY_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Event reported when the dedicated gateway thread exits.
-#[derive(Debug)]
-pub enum GatewayThreadExit {
-    /// The gateway listener stopped through its controlled shutdown path.
-    Stopped(GatewayServeOutcome),
-    /// The gateway thread failed before producing a listener outcome.
-    Failed(String),
+#[derive(Clone, Copy)]
+enum ServiceFault {
+    None,
+    #[cfg(test)]
+    PanicAfterReady,
 }
 
-/// Handle to the dedicated gateway runtime thread and its startup handshake.
-pub struct GatewayService {
-    ready_rx: Receiver<Result<SocketAddr, String>>,
-    exit_rx: Receiver<GatewayThreadExit>,
-    stop_tx: watch::Sender<bool>,
-    join: Option<JoinHandle<()>>,
+/// Structured result returned by the gateway thread and consumed once by the
+/// single main-thread join.
+pub struct GatewayThreadResult {
+    /// Serve outcome if the listener reached the serving phase.
+    pub outcome: Option<GatewayServeOutcome>,
+    /// Startup error reported before serving (duplicate of ready error).
+    pub startup_error: Option<String>,
+    /// Whether the controlled service loop unwound and was caught.
+    pub panicked: bool,
+    /// Time when the runtime was dropped, relative to shared T0.
+    pub runtime_dropped_at: Option<Duration>,
+}
+
+struct ThreadExitGuard {
+    coordinator: Arc<StopCoordinator>,
+    handled: bool,
+}
+
+impl ThreadExitGuard {
+    fn new(coordinator: Arc<StopCoordinator>) -> Self {
+        Self {
+            coordinator,
+            handled: false,
+        }
+    }
+
+    fn mark_handled(&mut self) {
+        self.handled = true;
+    }
+}
+
+impl Drop for ThreadExitGuard {
+    fn drop(&mut self) {
+        if !self.handled {
+            self.coordinator
+                .mark_failure_cause(StopCause::ThreadExitedUnexpected);
+        }
+        self.coordinator.mark_thread_exited();
+    }
 }
 
 fn run_gateway_thread(
     listen_addr: SocketAddr,
     routes: Arc<RegistryRouteSource>,
-    stop_rx: watch::Receiver<bool>,
     ready_tx: SyncSender<Result<SocketAddr, String>>,
-    exit_tx: Sender<GatewayThreadExit>,
-    wake: Arc<AtomicBool>,
-) {
+    coordinator: Arc<StopCoordinator>,
+    fault: ServiceFault,
+) -> GatewayThreadResult {
+    let mut guard = ThreadExitGuard::new(Arc::clone(&coordinator));
+    let result = run_gateway_thread_inner(listen_addr, routes, &ready_tx, &coordinator, fault);
+    guard.mark_handled();
+    result
+}
+
+fn run_gateway_thread_inner(
+    listen_addr: SocketAddr,
+    routes: Arc<RegistryRouteSource>,
+    ready_tx: &SyncSender<Result<SocketAddr, String>>,
+    coordinator: &Arc<StopCoordinator>,
+    fault: ServiceFault,
+) -> GatewayThreadResult {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            let _ = ready_tx.send(Err(format!("gateway runtime creation failed: {error}")));
-            wake.store(true, Ordering::SeqCst);
-            let _ = exit_tx.send(GatewayThreadExit::Failed(format!(
-                "gateway runtime creation failed: {error}"
-            )));
-            return;
+            let message = format!("gateway runtime creation failed: {error}");
+            coordinator.request_stop(StopCause::StartupFailure);
+            let _ = ready_tx.send(Err(message.clone()));
+            return GatewayThreadResult {
+                outcome: None,
+                startup_error: Some(message),
+                panicked: false,
+                runtime_dropped_at: None,
+            };
         }
     };
-    let outcome = runtime.block_on(async move {
-        let listener = match tokio::net::TcpListener::bind(listen_addr).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                let _ = ready_tx.send(Err(format!(
-                    "gateway listen failed: {listen_addr}: {error}"
-                )));
-                return None;
-            }
-        };
-        let local_addr = match listener.local_addr() {
-            Ok(address) => address,
-            Err(error) => {
-                let _ = ready_tx.send(Err(format!("gateway local address query failed: {error}")));
-                return None;
-            }
-        };
-        let server = Arc::new(GatewayServer::new(routes));
-        if ready_tx.send(Ok(local_addr)).is_err() {
-            return None;
+
+    let listener_result =
+        runtime.block_on(async { tokio::net::TcpListener::bind(listen_addr).await });
+    let listener = match listener_result {
+        Ok(listener) => listener,
+        Err(error) => {
+            let message = format!("gateway listen failed: {listen_addr}: {error}");
+            coordinator.request_stop(StopCause::StartupFailure);
+            let _ = ready_tx.send(Err(message.clone()));
+            drop(runtime);
+            return GatewayThreadResult {
+                outcome: None,
+                startup_error: Some(message),
+                panicked: false,
+                runtime_dropped_at: coordinator
+                    .origin()
+                    .map(|t0| Instant::now().saturating_duration_since(t0)),
+            };
         }
-        Some(
-            server
-                .serve_listener_with_policy(
-                    listener,
-                    stop_rx,
-                    DAEMON_GATEWAY_DRAIN_BUDGET,
-                    DAEMON_GATEWAY_HARD_CUTOFF,
-                )
-                .await,
-        )
-    });
-    let event = match outcome {
-        Some(outcome) => GatewayThreadExit::Stopped(outcome),
-        None => GatewayThreadExit::Failed("gateway did not start serving".to_owned()),
     };
-    wake.store(true, Ordering::SeqCst);
-    let _ = exit_tx.send(event);
+    let local_addr = match listener.local_addr() {
+        Ok(address) => address,
+        Err(error) => {
+            let message = format!("gateway local address query failed: {error}");
+            coordinator.request_stop(StopCause::StartupFailure);
+            let _ = ready_tx.send(Err(message.clone()));
+            drop(listener);
+            drop(runtime);
+            return GatewayThreadResult {
+                outcome: None,
+                startup_error: Some(message),
+                panicked: false,
+                runtime_dropped_at: coordinator
+                    .origin()
+                    .map(|t0| Instant::now().saturating_duration_since(t0)),
+            };
+        }
+    };
+
+    let server = Arc::new(GatewayServer::new(routes));
+    let mut gateway_listener = GatewayListener::new(server, listener, Arc::clone(coordinator));
+
+    if coordinator.observe_stop(StopCause::StartupFailure) || coordinator.thread_exited() {
+        let message = "gateway stopped before ready".to_owned();
+        let _ = ready_tx.send(Err(message.clone()));
+        let outcome = runtime.block_on(gateway_listener.finish(false));
+        drop(runtime);
+        let runtime_dropped_at = coordinator
+            .origin()
+            .map(|t0| Instant::now().saturating_duration_since(t0));
+        return GatewayThreadResult {
+            outcome: Some(outcome),
+            startup_error: Some(message),
+            panicked: false,
+            runtime_dropped_at,
+        };
+    }
+    if ready_tx.send(Ok(local_addr)).is_err() {
+        let message = "gateway ready receiver closed".to_owned();
+        coordinator.request_stop(StopCause::ControlLost);
+        let outcome = runtime.block_on(gateway_listener.finish(false));
+        drop(runtime);
+        let runtime_dropped_at = coordinator
+            .origin()
+            .map(|t0| Instant::now().saturating_duration_since(t0));
+        return GatewayThreadResult {
+            outcome: Some(outcome),
+            startup_error: Some(message),
+            panicked: false,
+            runtime_dropped_at,
+        };
+    }
+
+    // Controlled unwind boundary around the serving loop only. The task set and
+    // listener live in `gateway_listener` outside this closure so finish can
+    // always cancel and collect every task before the runtime is destroyed.
+    let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(async {
+            match fault {
+                ServiceFault::None => gateway_listener.run().await,
+                #[cfg(test)]
+                ServiceFault::PanicAfterReady => panic!("injected gateway panic after ready"),
+            }
+        })
+    }));
+    let panicked = run_result.is_err();
+    if panicked {
+        coordinator.request_stop(StopCause::GatewayPanic);
+    }
+    let outcome = runtime.block_on(gateway_listener.finish(panicked));
+    drop(runtime);
+    let runtime_dropped_at = coordinator
+        .origin()
+        .map(|t0| Instant::now().saturating_duration_since(t0));
+    GatewayThreadResult {
+        outcome: Some(outcome),
+        startup_error: None,
+        panicked,
+        runtime_dropped_at,
+    }
+}
+
+/// Handle to the dedicated gateway runtime thread and its startup handshake.
+pub struct GatewayService {
+    ready_rx: Receiver<Result<SocketAddr, String>>,
+    join: Option<JoinHandle<GatewayThreadResult>>,
+    coordinator: Arc<StopCoordinator>,
 }
 
 impl GatewayService {
-    /// Spawns the dedicated gateway runtime thread and binds the configured
-    /// loopback address inside it.
+    /// Spawns the dedicated gateway runtime thread using the shared process
+    /// stop coordinator.
     pub fn spawn(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
-        wake: Arc<AtomicBool>,
+        coordinator: Arc<StopCoordinator>,
+    ) -> Result<Self, String> {
+        Self::spawn_with_fault(listen_addr, routes, coordinator, ServiceFault::None)
+    }
+
+    fn spawn_with_fault(
+        listen_addr: SocketAddr,
+        routes: Arc<RegistryRouteSource>,
+        coordinator: Arc<StopCoordinator>,
+        fault: ServiceFault,
     ) -> Result<Self, String> {
         let (ready_tx, ready_rx) = sync_channel(1);
-        let (exit_tx, exit_rx) = channel();
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let coordinator_clone = Arc::clone(&coordinator);
         let join = thread::Builder::new()
             .name("nexcab-gateway".to_owned())
             .spawn(move || {
-                run_gateway_thread(listen_addr, routes, stop_rx, ready_tx, exit_tx, wake);
+                run_gateway_thread(listen_addr, routes, ready_tx, coordinator_clone, fault)
             })
             .map_err(|error| format!("gateway thread spawn failed: {error}"))?;
         Ok(Self {
             ready_rx,
-            exit_rx,
-            stop_tx,
             join: Some(join),
+            coordinator,
         })
     }
 
-    /// Waits for the gateway thread's startup handshake (runtime created and
-    /// listener bound) and returns the actual local address.
+    #[cfg(test)]
+    fn spawn_test_panic(
+        listen_addr: SocketAddr,
+        routes: Arc<RegistryRouteSource>,
+        coordinator: Arc<StopCoordinator>,
+    ) -> Result<Self, String> {
+        Self::spawn_with_fault(
+            listen_addr,
+            routes,
+            coordinator,
+            ServiceFault::PanicAfterReady,
+        )
+    }
+
+    /// Returns the shared stop coordinator.
+    pub fn coordinator(&self) -> &Arc<StopCoordinator> {
+        &self.coordinator
+    }
+
+    /// Whether the gateway thread has already finished.
+    pub fn is_finished(&self) -> bool {
+        self.join
+            .as_ref()
+            .map(|handle| handle.is_finished())
+            .unwrap_or(true)
+    }
+
+    /// Waits for the gateway startup handshake in small slices so a stop
+    /// signal is observed promptly while still sharing the startup deadline.
     pub fn wait_ready(&self, timeout: Duration) -> Result<SocketAddr, String> {
-        match self.ready_rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                Err("gateway startup handshake timed out".to_owned())
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.coordinator.observe_stop(StopCause::StartupFailure)
+                || self.coordinator.thread_exited()
+            {
+                return Err("gateway stopped during startup".to_owned());
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err("gateway thread exited before startup handshake".to_owned())
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("gateway startup handshake timed out".to_owned());
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            match self.ready_rx.recv_timeout(slice) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("gateway thread exited before startup handshake".to_owned());
+                }
             }
         }
     }
 
-    /// Requests gateway stop; active requests get the configured drain window.
-    pub fn stop(&self) {
-        let _ = self.stop_tx.send(true);
-    }
-
-    /// Consumes an exit event if the gateway thread already finished.
-    pub fn try_take_exit(&self) -> Option<GatewayThreadExit> {
-        match self.exit_rx.try_recv() {
-            Ok(event) => Some(event),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(GatewayThreadExit::Failed(
-                "gateway thread ended without reporting status".to_owned(),
-            )),
-        }
-    }
-
-    /// Blocks until the gateway thread has joined without consuming its exit
-    /// event (use [`Self::take_exit`] afterwards).
-    pub fn join_thread(&mut self) -> Result<(), String> {
+    /// Joins the gateway thread exactly once and returns its structured result.
+    pub fn join_thread(&mut self) -> Result<GatewayThreadResult, String> {
         let Some(handle) = self.join.take() else {
-            return Ok(());
+            return Err("gateway thread join was already consumed".to_owned());
         };
         handle
             .join()
             .map_err(|_| "gateway thread panicked".to_owned())
     }
-
-    /// Takes the exit event reported by the gateway thread.
-    pub fn take_exit(&self) -> Result<GatewayThreadExit, String> {
-        match self.exit_rx.try_recv() {
-            Ok(event) => Ok(event),
-            Err(TryRecvError::Empty) => {
-                Err("gateway thread joined without an exit event".to_owned())
-            }
-            Err(TryRecvError::Disconnected) => {
-                Err("gateway thread exit event channel closed".to_owned())
-            }
-        }
-    }
 }
 
 impl Drop for GatewayService {
     fn drop(&mut self) {
-        self.stop();
         if let Some(handle) = self.join.take() {
+            if !self.coordinator.is_stopped() {
+                self.coordinator.request_stop(StopCause::ControlLost);
+            }
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexcab_gateway::{FAILURE_THREAD_EXIT, StopCause, StopCoordinator};
+
+    #[test]
+    fn thread_exit_guard_marks_unwind_and_normal_exit() {
+        let coordinator = Arc::new(StopCoordinator::new());
+        let shared = Arc::clone(&coordinator);
+        let joined = std::thread::spawn(move || {
+            let _guard = ThreadExitGuard::new(shared);
+            panic!("injected thread panic");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(coordinator.thread_exited());
+        assert_eq!(
+            coordinator.failures() & FAILURE_THREAD_EXIT,
+            FAILURE_THREAD_EXIT
+        );
+
+        let coordinator = Arc::new(StopCoordinator::new());
+        let shared = Arc::clone(&coordinator);
+        std::thread::spawn(move || {
+            let mut guard = ThreadExitGuard::new(shared);
+            guard.mark_handled();
+        })
+        .join()
+        .expect("handled thread exits normally");
+        assert!(coordinator.thread_exited());
+        assert!(!coordinator.has_failure());
+    }
+
+    #[test]
+    fn gateway_thread_panic_after_ready_is_caught_and_cleaned() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let services_dir = temp.path().join("services");
+        std::fs::create_dir(&services_dir).expect("services dir");
+        let (registry, consumer) = ServiceRegistry::open(&services_dir, 8).expect("registry open");
+        let routes = Arc::new(RegistryRouteSource::new(Arc::new(registry), Some(consumer)));
+        let coordinator = Arc::new(StopCoordinator::new());
+        let mut service = GatewayService::spawn_test_panic(
+            "127.0.0.1:0".parse().expect("addr"),
+            routes,
+            Arc::clone(&coordinator),
+        )
+        .expect("spawn test gateway");
+        let address = service
+            .wait_ready(Duration::from_secs(2))
+            .expect("ready before injected panic");
+        assert_ne!(address.port(), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !coordinator.is_stopped() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.first_cause(), Some(StopCause::GatewayPanic));
+        assert!(coordinator.thread_exited());
+        let result = service.join_thread().expect("join after panic");
+        assert!(result.panicked);
+        let outcome = result.outcome.expect("controlled finish outcome");
+        assert!(outcome.panicked);
+        assert_eq!(outcome.active_tasks_after, 0);
+        assert_eq!(coordinator.active_tasks(), 0);
+        assert!(coordinator.failures() & nexcab_gateway::FAILURE_PANIC != 0);
+        assert!(result.runtime_dropped_at.is_some());
+    }
+    #[test]
+    fn ready_receiver_closed_cleans_up_via_control_lost() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let services_dir = temp.path().join("services");
+        std::fs::create_dir(&services_dir).expect("services dir");
+        let (registry, consumer) = ServiceRegistry::open(&services_dir, 8).expect("registry");
+        let routes = Arc::new(RegistryRouteSource::new(Arc::new(registry), Some(consumer)));
+        let coordinator = Arc::new(StopCoordinator::new());
+        let service = GatewayService::spawn(
+            "127.0.0.1:0".parse().expect("addr"),
+            routes,
+            Arc::clone(&coordinator),
+        )
+        .expect("spawn");
+        drop(service);
+        assert!(coordinator.is_stopped());
+        assert_eq!(coordinator.first_cause(), Some(StopCause::ControlLost));
+        assert!(coordinator.thread_exited());
+        assert_eq!(coordinator.active_tasks(), 0);
+        assert!(coordinator.failures() & nexcab_gateway::FAILURE_CONTROL_LOST != 0);
     }
 }
