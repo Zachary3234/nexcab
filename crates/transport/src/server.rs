@@ -14,6 +14,7 @@ use russh::{Channel, MethodKind, MethodSet};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::connection::split_shutdown_handle;
 use crate::session::{SessionHandle, TransportSession, TransportStream};
 use crate::{AUTH_USER, INCOMING_STREAM_QUEUE, TransportError};
 
@@ -86,6 +87,10 @@ impl TransportListener {
     pub async fn accept(&self) -> Result<TransportSession, TransportError> {
         let (connection, _peer) = self.listener.accept().await?;
         connection.set_nodelay(true)?;
+        // `closer` closes the TCP connection when this call returns an error,
+        // times out, or the accept future is dropped, so background session
+        // tasks cannot keep an abandoned connection alive.
+        let (connection, mut closer) = split_shutdown_handle(connection)?;
         self.accepted_connections.fetch_add(1, Ordering::SeqCst);
         let deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
 
@@ -105,7 +110,6 @@ impl TransportListener {
         )
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
-        let session_handle = running.handle();
         tokio::spawn(async move {
             let _ = running.await;
             let _ = closed_tx.send(true);
@@ -116,18 +120,10 @@ impl TransportListener {
                 SessionHandle::Server(handle),
                 incoming_rx,
                 Some(closed_rx),
+                closer.take(),
             )),
             Ok(Err(_)) => Err(TransportError::HandshakeFailed),
-            Err(_) => {
-                let _ = session_handle
-                    .disconnect(
-                        russh::Disconnect::ByApplication,
-                        "handshake timeout".to_owned(),
-                        "en".to_owned(),
-                    )
-                    .await;
-                Err(TransportError::HandshakeTimeout)
-            }
+            Err(_) => Err(TransportError::HandshakeTimeout),
         }
     }
 }
@@ -183,10 +179,16 @@ impl ServerHandler for ServerHandlerImpl {
         channel: Channel<ServerMsg>,
         _session: &mut ServerSession,
     ) -> Result<bool, Self::Error> {
-        Ok(self
+        // Never await on the bounded queue inside the SSH callback: a full
+        // queue would stall the session event loop and all existing streams.
+        // Reject the excess channel instead so the opener gets
+        // CHANNEL_OPEN_FAILURE and the session keeps running.
+        match self
             .incoming
-            .send(TransportStream::from_server(channel))
-            .await
-            .is_ok())
+            .try_send(TransportStream::from_server(channel))
+        {
+            Ok(()) => Ok(true),
+            Err(_) => Ok(false),
+        }
     }
 }

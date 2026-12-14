@@ -20,12 +20,20 @@
 //! 4. Data flows in both directions on every stream; closing or dropping one
 //!    stream closes only that channel and leaves the session and other streams
 //!    usable.
+//! 5. When the pending incoming stream queue is full, excess channels are
+//!    rejected or closed instead of waiting inside the SSH callback, so the
+//!    session keeps serving existing streams; once the queue drains, new
+//!    channels are accepted again.
+//! 6. Handshake timeouts, cancelled [`dial`]/[`TransportListener::accept`]
+//!    futures, and dropped [`TransportSession`] values shut down the
+//!    underlying TCP connection so the peer observes EOF in bounded time.
 //!
 //! Service invocation metadata carried inside a business channel, the `hello`
 //! handshake, capability negotiation, and the control channel message format
 //! belong to CAB-004 and CAB-010 and are not part of this prototype.
 
 mod client;
+mod connection;
 mod keys;
 mod server;
 mod session;
@@ -38,8 +46,12 @@ pub use session::{TransportSession, TransportStream};
 /// SSH user name used by the prototype for public-key authentication.
 pub(crate) const AUTH_USER: &str = "nexcab";
 
-/// Maximum number of peer-opened streams queued before the peer is backpressured.
-pub(crate) const INCOMING_STREAM_QUEUE: usize = 64;
+/// Maximum number of peer-opened streams queued for `accept_stream`.
+///
+/// When the queue is full, channels opened by the peer are rejected on the
+/// passive side (`CHANNEL_OPEN_FAILURE`) or closed immediately on the active
+/// side, without blocking the SSH session event loop or existing streams.
+pub const INCOMING_STREAM_QUEUE: usize = 64;
 
 /// Errors returned by the transport prototype.
 #[derive(Debug)]

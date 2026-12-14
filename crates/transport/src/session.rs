@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::TransportError;
 use crate::client::ClientHandler;
+use crate::connection::ConnectionCloser;
 
 /// One bidirectional business stream backed by a single SSH session channel.
 ///
@@ -86,10 +87,20 @@ pub(crate) enum SessionHandle {
 }
 
 /// An authenticated SSH session that carries on-demand streams in both directions.
+///
+/// Dropping the session shuts down the underlying TCP connection so the peer
+/// observes EOF and the SSH session task exits.
 pub struct TransportSession {
     handle: SessionHandle,
     incoming: mpsc::Receiver<TransportStream>,
     server_closed: Option<watch::Receiver<bool>>,
+    closer: ConnectionCloser,
+}
+
+impl Drop for TransportSession {
+    fn drop(&mut self) {
+        self.closer.shutdown();
+    }
 }
 
 impl TransportSession {
@@ -97,11 +108,13 @@ impl TransportSession {
         handle: SessionHandle,
         incoming: mpsc::Receiver<TransportStream>,
         server_closed: Option<watch::Receiver<bool>>,
+        closer: ConnectionCloser,
     ) -> Self {
         Self {
             handle,
             incoming,
             server_closed,
+            closer,
         }
     }
 

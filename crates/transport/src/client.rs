@@ -14,6 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout_at;
 
+use crate::connection::split_shutdown_handle;
 use crate::server::DEFAULT_HANDSHAKE_TIMEOUT;
 use crate::session::{SessionHandle, TransportSession, TransportStream};
 use crate::{AUTH_USER, INCOMING_STREAM_QUEUE, TransportError};
@@ -62,6 +63,9 @@ pub async fn dial(
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
     connection.set_nodelay(true)?;
+    // `closer` closes the TCP connection on every error, timeout, or when the
+    // dial future is cancelled, including after russh spawned its session task.
+    let (connection, mut closer) = split_shutdown_handle(connection)?;
     let mut handle = timeout_at(
         deadline,
         russh::client::connect_stream(ssh_config, connection, handler),
@@ -70,7 +74,7 @@ pub async fn dial(
     .map_err(|_| TransportError::HandshakeTimeout)??;
 
     let key = PrivateKeyWithHashAlg::new(Arc::new(config.client_key), None);
-    let result = tokio::time::timeout_at(deadline, handle.authenticate_publickey(AUTH_USER, key))
+    let result = timeout_at(deadline, handle.authenticate_publickey(AUTH_USER, key))
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
     if !result.success() {
@@ -81,6 +85,7 @@ pub async fn dial(
         SessionHandle::Client(handle),
         incoming_rx,
         None,
+        closer.take(),
     ))
 }
 
@@ -104,10 +109,14 @@ impl ClientHandlerTrait for ClientHandler {
         channel: Channel<ClientMsg>,
         _session: &mut ClientSession,
     ) -> Result<(), Self::Error> {
+        // russh confirms a server-initiated channel before invoking this
+        // callback, so a full queue is handled by closing the excess channel
+        // immediately instead of awaiting capacity in the session event loop.
+        // On `Err`, the rejected stream is dropped here and sends
+        // CHANNEL_CLOSE for this channel only.
         let _ = self
             .incoming
-            .send(TransportStream::from_client(channel))
-            .await;
+            .try_send(TransportStream::from_client(channel));
         Ok(())
     }
 }

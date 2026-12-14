@@ -54,13 +54,18 @@ cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu
 
 认证只接受 `publickey` 方法（固定用户名 `nexcab`），服务端只接受配置的授权公钥列表，客户端通过 `check_server_key` 校验固定的对端 host key；握手与认证共享一个截止时间，超时返回 `HandshakeTimeout`。业务流使用按需开通的 `session` 通道，不依赖端口转发；通道内 `service.invoke` 等元数据与 `hello` 协商属于 CAB-004/CAB-010。
 
-集成测试位于 `crates/transport/tests/ssh_transport.rs`，共 7 项：单连接双向并发流、单流关闭后其余流与新建流仍可用、通道时序、超过初始窗口的大负载传输、未授权客户端密钥拒绝、未固定 host key 拒绝、握手超时。运行：
+连接与队列边界：
+
+- `dial()`、`accept()` 以及 `TransportSession` 持有底层 TCP 连接的关闭句柄。握手超时、调用方取消（丢弃 future）或释放会话对象都会关闭底层连接，使对端在有界时间内观察到 TCP EOF，不依赖 russh 后台任务自行退出。
+- 待接收流队列固定为 `INCOMING_STREAM_QUEUE`（64 条）。队列满时回调不再等待：被动端拒绝超额通道（对端 `open_stream()` 收到 `CHANNEL_OPEN_FAILURE`，`AdministrativelyProhibited`）；主动端因 russh 在回调前已确认服务端发起的通道，只能立即关闭超额通道（对端读到 EOF）。两种情况都不阻塞会话事件循环，既有流可继续读写和关闭；队列排空后新通道恢复可用。
+
+集成测试位于 `crates/transport/tests/ssh_transport.rs`，共 13 项：单连接双向并发流、单流关闭后其余流与新建流仍可用、通道时序、超过初始窗口的大负载传输、未授权客户端密钥拒绝、未固定 host key 拒绝、握手超时与对端观察 EOF、版本交换后拨号超时释放连接、调用方取消拨号释放连接、调用方取消接受释放连接、释放会话使对端观察到关闭、重复失败拨号不积累描述符（Linux）、双向满队列隔离超额通道且既有流可用并恢复。运行：
 
 ```sh
 cargo test -p nexcab-transport --locked
 ```
 
-Linux 实际执行 7/7 通过；Windows 目标（`x86_64-pc-windows-gnu`）编译链接通过，Windows 真机运行未验证。
+Linux 实际执行 13/13 通过；Windows 目标（`x86_64-pc-windows-gnu`）编译链接通过，Windows 真机运行未验证。
 
 ## 本机管理 IPC（CAB-002）
 
@@ -85,7 +90,7 @@ Linux 实际执行 7/7 通过；Windows 目标（`x86_64-pc-windows-gnu`）编�
 - 客户端错误（`AdminError`）：`Ipc`（未启动为 `IpcError::NotRunning`；Windows 实例均忙且等待超时为 `IpcError::Busy`）、`Frame`、`ConnectionClosed`（未收到响应服务端关闭）、`Decode`（未知消息）、`UnexpectedMessage`。
 - 服务端错误（`ServeError`）：`Ipc`、`Frame`、`Decode`、`UnexpectedMessage`。干净断连在帧边界返回 `Ok(已响应请求数)`；截断帧、超限帧或未知消息只关闭当前连接并返回对应错误，监听器保持可用。
 
-当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。工作区测试共 34 个：协议帧与最小消息 8 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SSH 传输原型 7 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。工作区测试共 40 个：协议帧与最小消息 8 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
 
 ## 运行可执行目标
 
