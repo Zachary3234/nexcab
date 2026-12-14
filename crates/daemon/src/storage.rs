@@ -217,10 +217,23 @@ pub fn migrate(connection: &mut Connection, migrations: &[Migration]) -> Result<
 
 /// Validates the table structure needed by directory snapshot reads and writes.
 ///
-/// Required structure: exactly the four snapshot columns with their declared
-/// types and NOT NULL constraints, plus a single-column, non-partial unique
-/// constraint (including a primary key) on `node_id` for the upsert conflict
-/// target.
+/// Supported structure boundary for `directory_snapshots`:
+/// - a real table (not a view or virtual table shadow);
+/// - exactly the four snapshot columns with their declared types, NOT NULL
+///   constraints, and no generated or hidden columns (`PRAGMA table_xinfo`);
+/// - no `CHECK` constraints in the table definition;
+/// - every UNIQUE/PRIMARY KEY index must be a single-column BINARY-collated
+///   constraint on `node_id` (so distinct nodes can always be written
+///   independently, including with the same snapshot version); at least one
+///   non-partial unique constraint on `node_id` must exist as the upsert
+///   conflict target.
+///
+/// The validator intentionally inspects schema metadata only. Triggers,
+/// non-unique indexes, column defaults (the writer supplies all four columns),
+/// foreign-key enforcement (disabled on this connection), and column collation
+/// on non-key columns are outside the supported structure boundary; runtime
+/// write failures from such objects are handled by transaction rollback rather
+/// than schema rejection.
 fn validate_required_schema(connection: &Connection) -> Result<(), StorageError> {
     let table_type: Option<String> = connection
         .query_row(
@@ -237,16 +250,43 @@ fn validate_required_schema(connection: &Connection) -> Result<(), StorageError>
         None => return Err(incompatible("table is missing")),
     }
 
-    let mut statement = connection.prepare("PRAGMA table_info(directory_snapshots)")?;
+    let table_sql: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [DIRECTORY_SNAPSHOTS_TABLE],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(table_sql) = table_sql else {
+        return Err(incompatible("table definition is missing"));
+    };
+    if ddl_contains_check_constraint(&table_sql) {
+        return Err(incompatible("table has CHECK constraints"));
+    }
+
+    // table_xinfo reports every column including hidden/generated columns that
+    // table_info omits; hidden is 0 for normal columns, 1 for hidden columns,
+    // 2 for virtual generated columns, and 3 for stored generated columns.
+    let mut statement = connection.prepare("PRAGMA table_xinfo(directory_snapshots)")?;
     let existing_columns = statement
         .query_map([], |row| {
             Ok(ExistingColumn {
                 name: row.get(1)?,
                 declared_type: row.get(2)?,
                 not_null: row.get::<_, i64>(3)? != 0,
+                hidden: row.get::<_, i64>(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+
+    for column in &existing_columns {
+        if column.hidden != 0 {
+            return Err(incompatible(format!(
+                "column {} is generated or hidden (hidden={})",
+                column.name, column.hidden
+            )));
+        }
+    }
 
     for (expected_name, expected_type) in DIRECTORY_SNAPSHOTS_COLUMNS {
         let Some(column) = existing_columns
@@ -289,22 +329,126 @@ fn validate_required_schema(connection: &Connection) -> Result<(), StorageError>
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut has_conflict_target = false;
     for index in indexes {
-        if !index.unique || index.partial {
+        if !index.unique {
+            // Non-unique indexes do not restrict independent snapshot writes.
             continue;
         }
-        let mut columns_statement =
-            connection.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+        let mut columns_statement = connection.prepare(
+            "SELECT name, coll FROM pragma_index_xinfo(?1) WHERE \"key\" = 1 ORDER BY seqno",
+        )?;
         let columns = columns_statement
-            .query_map([&index.name], |row| row.get::<_, Option<String>>(0))?
+            .query_map([&index.name], |row| {
+                Ok(IndexColumn {
+                    name: row.get::<_, Option<String>>(0)?,
+                    collation: row.get::<_, Option<String>>(1)?,
+                })
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        if columns.len() == 1 && columns[0].as_deref() == Some("node_id") {
-            return Ok(());
+
+        let single_node_id = columns.len() == 1 && columns[0].name.as_deref() == Some("node_id");
+        if !single_node_id {
+            let description = if columns.is_empty() {
+                "(unknown columns)".to_owned()
+            } else {
+                columns
+                    .iter()
+                    .map(|column| {
+                        column
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| "(expression)".to_owned())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(incompatible(format!(
+                "unsupported unique constraint {} on {}; only a single-column unique constraint on node_id is supported",
+                index.name, description
+            )));
+        }
+        let binary_collation = columns[0]
+            .collation
+            .as_deref()
+            .is_some_and(|collation| collation.eq_ignore_ascii_case("BINARY"));
+        if !binary_collation {
+            return Err(incompatible(format!(
+                "unique constraint {} on node_id must use BINARY collation (found {:?})",
+                index.name, columns[0].collation
+            )));
+        }
+        if !index.partial {
+            has_conflict_target = true;
         }
     }
-    Err(incompatible(
-        "missing single-column unique constraint on node_id",
-    ))
+    if !has_conflict_target {
+        return Err(incompatible(
+            "missing single-column unique constraint on node_id",
+        ));
+    }
+    Ok(())
+}
+
+/// Scans SQLite DDL tokens for a top-level CHECK constraint keyword, skipping
+/// quoted strings/identifiers and comments.
+fn ddl_contains_check_constraint(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == quote {
+                        if index + 1 < bytes.len() && bytes[index + 1] == quote {
+                            index += 2;
+                            continue;
+                        }
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            b'[' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b']' {
+                    index += 1;
+                }
+                if index < bytes.len() {
+                    index += 1;
+                }
+            }
+            b'-' if index + 1 < bytes.len() && bytes[index + 1] == b'-' => {
+                index += 2;
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if index + 1 < bytes.len() && bytes[index + 1] == b'*' => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                if sql[start..index].eq_ignore_ascii_case("check") {
+                    return true;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    false
 }
 
 fn incompatible(reason: impl Into<String>) -> StorageError {
@@ -319,6 +463,7 @@ struct ExistingColumn {
     name: String,
     declared_type: String,
     not_null: bool,
+    hidden: i64,
 }
 
 #[derive(Debug)]
@@ -326,4 +471,10 @@ struct ExistingIndex {
     name: String,
     unique: bool,
     partial: bool,
+}
+
+#[derive(Debug)]
+struct IndexColumn {
+    name: Option<String>,
+    collation: Option<String>,
 }

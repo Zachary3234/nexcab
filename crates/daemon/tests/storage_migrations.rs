@@ -698,3 +698,357 @@ fn compatible_versioned_database_is_validated_and_remains_usable() {
         .expect("keep version 1");
     assert_snapshot_table_loadable(&path, 1);
 }
+
+fn schema_dump(path: &Path) -> Vec<(String, String, Option<String>)> {
+    let connection = Connection::open(path).expect("open database for schema dump");
+    let mut statement = connection
+        .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+        .expect("prepare schema dump");
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query schema dump")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect schema dump")
+}
+
+fn table_xinfo_columns(connection: &Connection) -> Vec<(String, i64)> {
+    let mut statement = connection
+        .prepare("PRAGMA table_xinfo(directory_snapshots)")
+        .expect("prepare table_xinfo");
+    statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(6)?))
+        })
+        .expect("query table_xinfo")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect table_xinfo columns")
+}
+
+fn update_for_other_node(base: &DirectoryUpdate) -> DirectoryUpdate {
+    let mut other = base.clone();
+    let first = other.node_id.as_bytes()[0] as char;
+    let replacement = if first == 'a' { 'b' } else { 'a' };
+    other.node_id.replace_range(0..1, &replacement.to_string());
+    other
+}
+
+#[test]
+fn r02_generated_column_variants_are_rejected_without_changes() {
+    let cases = [
+        (
+            "generated_not_null",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                extra TEXT GENERATED ALWAYS AS (NULL) VIRTUAL NOT NULL
+             );",
+            None,
+        ),
+        (
+            "generated_virtual_with_row",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                extra TEXT GENERATED ALWAYS AS ('fixed') VIRTUAL NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+            Some(2),
+        ),
+        (
+            "generated_stored_with_row",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                extra TEXT GENERATED ALWAYS AS (NULL) STORED
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+            Some(3),
+        ),
+    ];
+
+    for version in [0u32, 1] {
+        for (name, sql, expected_hidden) in cases {
+            let temp = tempfile::tempdir().expect("temp directory");
+            let path = temp.path().join(format!("{name}-v{version}.sqlite"));
+            create_database(&path, sql, i64::from(version));
+            let schema_before = schema_dump(&path);
+
+            let error =
+                DirectoryStore::open(&path).expect_err("generated column table must be rejected");
+            let StoreError::Storage(StorageError::IncompatibleSchema { table, reason }) = error
+            else {
+                panic!("expected incompatible schema error for {name} v{version}, got {error:?}");
+            };
+            assert_eq!(table, "directory_snapshots");
+            assert!(
+                reason.contains("generated") || reason.contains("hidden"),
+                "case {name} v{version}: unexpected reason {reason}"
+            );
+
+            let connection = Connection::open(&path).expect("reopen database");
+            assert_eq!(schema_version(&connection).expect("read version"), version);
+            assert_eq!(schema_dump(&path), schema_before);
+            let columns = table_xinfo_columns(&connection);
+            assert!(
+                columns
+                    .iter()
+                    .any(|(name, hidden)| name == "extra" && *hidden > 0)
+            );
+            if let Some(hidden) = expected_hidden {
+                assert!(columns.contains(&("extra".to_owned(), hidden)));
+                assert_snapshot_row_intact(&connection);
+            }
+        }
+    }
+}
+
+#[test]
+fn r02_extra_unique_constraint_variants_are_rejected_without_changes() {
+    let cases = [
+        (
+            "unique_version",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                UNIQUE(version)
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+        (
+            "unique_snapshot",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                UNIQUE(snapshot)
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+        (
+            "unique_node_name",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL UNIQUE,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+        (
+            "composite_unique",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                UNIQUE(node_id, version)
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+        (
+            "partial_unique_version",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             CREATE UNIQUE INDEX partial_version
+             ON directory_snapshots (version) WHERE snapshot IS NOT NULL;
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+        (
+            "expression_unique_index",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             CREATE UNIQUE INDEX expression_name
+             ON directory_snapshots (lower(node_name));
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+    ];
+
+    for version in [0u32, 1] {
+        for (name, sql) in cases {
+            let temp = tempfile::tempdir().expect("temp directory");
+            let path = temp.path().join(format!("{name}-v{version}.sqlite"));
+            create_database(&path, sql, i64::from(version));
+            let schema_before = schema_dump(&path);
+
+            let error = DirectoryStore::open(&path)
+                .expect_err("extra unique constraint table must be rejected");
+            let StoreError::Storage(StorageError::IncompatibleSchema { table, reason }) = error
+            else {
+                panic!("expected incompatible schema error for {name} v{version}, got {error:?}");
+            };
+            assert_eq!(table, "directory_snapshots");
+            assert!(
+                reason.contains("unsupported unique constraint"),
+                "case {name} v{version}: unexpected reason {reason}"
+            );
+
+            let connection = Connection::open(&path).expect("reopen database");
+            assert_eq!(schema_version(&connection).expect("read version"), version);
+            assert_eq!(schema_dump(&path), schema_before);
+            assert_snapshot_row_intact(&connection);
+        }
+    }
+}
+
+#[test]
+fn check_constraint_or_non_binary_node_id_collation_is_rejected_without_changes() {
+    let cases = [
+        (
+            "check_constraint",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT PRIMARY KEY NOT NULL,
+                node_name TEXT NOT NULL CHECK (node_name <> 'bad'),
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+            "CHECK",
+        ),
+        (
+            "node_id_nocase_collation",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT COLLATE NOCASE NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+            "collation",
+        ),
+    ];
+
+    for version in [0u32, 1] {
+        for (name, sql, expected_reason) in cases {
+            let temp = tempfile::tempdir().expect("temp directory");
+            let path = temp.path().join(format!("{name}-v{version}.sqlite"));
+            create_database(&path, sql, i64::from(version));
+            let schema_before = schema_dump(&path);
+
+            let error = DirectoryStore::open(&path)
+                .expect_err("unsupported table constraint must be rejected");
+            let StoreError::Storage(StorageError::IncompatibleSchema { table, reason }) = error
+            else {
+                panic!("expected incompatible schema error for {name} v{version}, got {error:?}");
+            };
+            assert_eq!(table, "directory_snapshots");
+            assert!(
+                reason.contains(expected_reason),
+                "case {name} v{version}: unexpected reason {reason}"
+            );
+
+            let connection = Connection::open(&path).expect("reopen database");
+            assert_eq!(schema_version(&connection).expect("read version"), version);
+            assert_eq!(schema_dump(&path), schema_before);
+            assert_snapshot_row_intact(&connection);
+        }
+    }
+}
+
+#[test]
+fn standard_and_unique_node_id_tables_allow_independent_same_version_writes() {
+    let schemas = [
+        (
+            "standard_primary_key",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT PRIMARY KEY NOT NULL,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+            );",
+        ),
+        (
+            "pure_unique_node_id",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL UNIQUE,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+            );",
+        ),
+    ];
+    let base = sample_update();
+    let other = update_for_other_node(&base);
+    assert_ne!(base.node_id, other.node_id);
+    assert_eq!(base.version, other.version);
+    let mut other_updated = other.clone();
+    other_updated.version = other.version + 1;
+    other_updated.node_name = "node-b-updated".to_owned();
+    other_updated
+        .entries
+        .retain(|entry| entry.service.entry_id == "webui-tcp");
+
+    for version in [0u32, 1] {
+        for (name, sql) in schemas {
+            let temp = tempfile::tempdir().expect("temp directory");
+            let path = temp.path().join(format!("{name}-v{version}.sqlite"));
+            create_database(&path, sql, i64::from(version));
+
+            let mut store = DirectoryStore::open(&path).expect("open compatible table");
+            assert_eq!(store.schema_version(), 1);
+            store
+                .replace_snapshot(&base)
+                .expect("write first node snapshot");
+            store
+                .replace_snapshot(&other)
+                .expect("write second node snapshot with the same version");
+            store
+                .replace_snapshot(&other_updated)
+                .expect("update second node snapshot");
+            close_checked(store);
+
+            let reopened = DirectoryStore::open(&path).expect("restart compatible table");
+            assert_eq!(reopened.schema_version(), 1);
+            assert_eq!(
+                reopened
+                    .load_snapshot(&base.node_id)
+                    .expect("load first node snapshot"),
+                Some(base.clone())
+            );
+            assert_eq!(
+                reopened
+                    .load_snapshot(&other.node_id)
+                    .expect("load second node snapshot"),
+                Some(other_updated.clone())
+            );
+            let mut expected = vec![base.clone(), other_updated.clone()];
+            expected.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+            assert_eq!(
+                reopened
+                    .load_all()
+                    .expect("load all snapshots after restart"),
+                expected
+            );
+        }
+    }
+}
+
+fn close_checked(store: DirectoryStore) {
+    store.close().expect("close store");
+}
