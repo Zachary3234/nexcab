@@ -14,7 +14,10 @@ use nexcab_protocol::node_message::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::storage::{StorageError, open_database};
+use crate::storage::{
+    DELETE_SNAPSHOT_SQL, SELECT_ALL_SNAPSHOTS_SQL, SELECT_SNAPSHOT_SQL, StorageError,
+    UPSERT_SNAPSHOT_SQL, open_database,
+};
 
 /// Failures while storing or loading directory snapshots.
 #[derive(Debug)]
@@ -126,12 +129,7 @@ impl DirectoryStore {
         })?;
         let transaction = self.connection.transaction()?;
         transaction.execute(
-            "INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(node_id) DO UPDATE SET
-                 node_name = excluded.node_name,
-                 version = excluded.version,
-                 snapshot = excluded.snapshot",
+            UPSERT_SNAPSHOT_SQL,
             params![update.node_id, update.node_name, version, encoded],
         )?;
         transaction.commit()?;
@@ -142,29 +140,21 @@ impl DirectoryStore {
     pub fn load_snapshot(&self, node_id: &str) -> Result<Option<DirectoryUpdate>, StoreError> {
         let row = self
             .connection
-            .query_row(
-                "SELECT node_id, node_name, version, snapshot
-                 FROM directory_snapshots WHERE node_id = ?1",
-                params![node_id],
-                |row| {
-                    Ok(SnapshotRow {
-                        node_id: row.get(0)?,
-                        node_name: row.get(1)?,
-                        version: row.get(2)?,
-                        snapshot: row.get(3)?,
-                    })
-                },
-            )
+            .query_row(SELECT_SNAPSHOT_SQL, params![node_id], |row| {
+                Ok(SnapshotRow {
+                    node_id: row.get(0)?,
+                    node_name: row.get(1)?,
+                    version: row.get(2)?,
+                    snapshot: row.get(3)?,
+                })
+            })
             .optional()?;
         row.map(decode_row).transpose()
     }
 
     /// Loads every stored snapshot ordered by source node id.
     pub fn load_all(&self) -> Result<Vec<DirectoryUpdate>, StoreError> {
-        let mut statement = self.connection.prepare(
-            "SELECT node_id, node_name, version, snapshot
-             FROM directory_snapshots ORDER BY node_id",
-        )?;
+        let mut statement = self.connection.prepare(SELECT_ALL_SNAPSHOTS_SQL)?;
         let rows = statement.query_map([], |row| {
             Ok(SnapshotRow {
                 node_id: row.get(0)?,
@@ -182,10 +172,9 @@ impl DirectoryStore {
 
     /// Removes one source node's stored snapshot; returns whether a row existed.
     pub fn remove_snapshot(&mut self, node_id: &str) -> Result<bool, StoreError> {
-        let deleted = self.connection.execute(
-            "DELETE FROM directory_snapshots WHERE node_id = ?1",
-            params![node_id],
-        )?;
+        let deleted = self
+            .connection
+            .execute(DELETE_SNAPSHOT_SQL, params![node_id])?;
         Ok(deleted > 0)
     }
 }
