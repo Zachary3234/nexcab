@@ -3,8 +3,8 @@
 //! The only resident process: initializes the local runtime (home layout,
 //! identity, storage, log), binds the per-user local administration endpoint,
 //! and serves management protocol requests until shutdown. On Unix, SIGINT and
-//! SIGTERM request a clean shutdown that stops accepting connections, removes
-//! the endpoint, and flushes storage and log.
+//! SIGTERM request a clean shutdown that interrupts both the accept wait and
+//! connection reads/writes, removes the endpoint, and flushes storage and log.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -12,6 +12,8 @@ use std::process::ExitCode;
 
 use nexcab_daemon::admin::{AdminServer, ServeError};
 use nexcab_daemon::runtime::DaemonRuntime;
+#[cfg(unix)]
+use nexcab_platform::IpcStream;
 use nexcab_platform::{AdminEndpoint, IpcError};
 
 const EXIT_OK: u8 = 0;
@@ -30,7 +32,20 @@ Options:
 ";
 
 #[cfg(unix)]
+use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::time::Duration;
+
+/// Interval between shutdown checks while waiting on connections or I/O.
+///
+/// Signals interrupt the blocking wait immediately; this bound only limits the
+/// delay of a check that races with a signal arrival. While no shutdown is
+/// requested the wait simply continues, so slow legitimate requests are not
+/// truncated by this interval.
+#[cfg(unix)]
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(unix)]
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -42,8 +57,9 @@ extern "C" fn request_shutdown(_signal: libc::c_int) {
 
 /// Installs SIGINT and SIGTERM handlers that request a clean shutdown.
 ///
-/// `SA_RESTART` is intentionally not set so a blocking `accept` returns
-/// `EINTR` and the serve loop can observe the shutdown request.
+/// `SA_RESTART` is intentionally not set so blocked `poll` and socket calls
+/// return `EINTR` and the accept wait and connection I/O observe the shutdown
+/// request promptly.
 #[cfg(unix)]
 fn install_shutdown_handlers() {
     // SAFETY: the handler only stores into an `AtomicBool`, which is
@@ -198,21 +214,104 @@ fn serve_loop(runtime: &mut DaemonRuntime, server: &AdminServer) -> Option<Strin
                 return Some(format!("admin listener failure: {error}"));
             }
             Err(error) => {
+                if shutdown_requested() {
+                    return None;
+                }
                 let _ = runtime.log_warn(&format!("admin connection error: {error}"));
             }
         }
     }
 }
 
-/// Waits for one connection with a short poll interval on Unix so a signal
-/// shutdown request is observed promptly; on other platforms it blocks in the
-/// platform accept call.
+/// Waits for one connection with a short poll interval on Unix, then serves it
+/// through an interruptible stream wrapper so a shutdown request is observed
+/// during connection reads and writes as well. On other platforms it blocks in
+/// the platform accept call.
 #[cfg(unix)]
 fn accept_and_serve(server: &AdminServer) -> Result<Option<usize>, ServeError> {
-    server.serve_one_timeout(std::time::Duration::from_millis(200))
+    let Some(stream) = server.accept_timeout(SHUTDOWN_POLL_INTERVAL)? else {
+        return Ok(None);
+    };
+    let mut stream = ShutdownAwareStream::new(stream).map_err(ServeError::Ipc)?;
+    server.serve_connection(&mut stream).map(Some)
 }
 
 #[cfg(not(unix))]
 fn accept_and_serve(server: &AdminServer) -> Result<Option<usize>, ServeError> {
     server.serve_one().map(Some)
+}
+
+/// Stream wrapper that aborts blocked reads and writes once a shutdown is
+/// requested.
+///
+/// The underlying socket is switched to non-blocking mode so each `read` or
+/// `write` that would block falls back to waiting on `poll` with a bounded
+/// re-check interval. The wrapper never fails an ordinary slow client: a poll
+/// timeout while no shutdown is requested loops and keeps waiting, and partial
+/// frames stay open until the client completes them or closes the stream.
+#[cfg(unix)]
+struct ShutdownAwareStream {
+    inner: IpcStream,
+}
+
+#[cfg(unix)]
+impl ShutdownAwareStream {
+    fn new(inner: IpcStream) -> Result<Self, IpcError> {
+        inner.set_nonblocking(true)?;
+        Ok(Self { inner })
+    }
+
+    fn check_shutdown() -> io::Result<()> {
+        if shutdown_requested() {
+            Err(io::Error::other("daemon shutdown requested"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Read for ShutdownAwareStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.inner.read(buffer) {
+                Ok(count) => return Ok(count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    Self::check_shutdown()?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Self::check_shutdown()?;
+                    self.inner
+                        .wait_readable(SHUTDOWN_POLL_INTERVAL)
+                        .map_err(io::Error::other)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Write for ShutdownAwareStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.inner.write(buffer) {
+                Ok(count) => return Ok(count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    Self::check_shutdown()?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Self::check_shutdown()?;
+                    self.inner
+                        .wait_writable(SHUTDOWN_POLL_INTERVAL)
+                        .map_err(io::Error::other)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }

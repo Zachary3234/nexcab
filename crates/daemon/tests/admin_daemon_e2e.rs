@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
-use std::io::Read;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,9 +17,20 @@ use nexcab_protocol::frame::{read_frame, write_frame};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Documented clean-shutdown budget after SIGINT/SIGTERM.
+const SHUTDOWN_BUDGET: Duration = Duration::from_millis(200);
 
 fn endpoint_for(runtime_dir: &std::path::Path) -> AdminEndpoint {
     AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
+}
+
+fn create_private_endpoint_directory(endpoint: &AdminEndpoint) {
+    let parent = endpoint.as_path().parent().expect("endpoint parent");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .expect("create private endpoint directory");
 }
 
 /// Runs the real `nexcabd` binary and guarantees it is terminated on drop.
@@ -74,12 +87,27 @@ impl DaemonProcess {
         text
     }
 
-    fn shutdown(mut self) -> ExitStatus {
+    fn is_running(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .expect("daemon process running")
+            .try_wait()
+            .expect("poll daemon process")
+            .is_none()
+    }
+
+    fn shutdown(self) -> ExitStatus {
+        self.shutdown_with_signal(libc::SIGTERM).0
+    }
+
+    fn shutdown_with_signal(mut self, signal: libc::c_int) -> (ExitStatus, Duration) {
         let child = self.child.as_mut().expect("daemon process running");
-        // SAFETY: `child.id()` is the exact spawned daemon process and SIGTERM asks for clean shutdown.
-        let sent = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-        assert_eq!(sent, 0, "send SIGTERM to nexcabd");
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let started = Instant::now();
+        // SAFETY: `child.id()` is the exact spawned daemon process and the
+        // signal asks for clean shutdown.
+        let sent = unsafe { libc::kill(child.id() as i32, signal) };
+        assert_eq!(sent, 0, "send signal {signal} to nexcabd");
+        let deadline = started + SHUTDOWN_TIMEOUT;
         loop {
             match self
                 .child
@@ -89,14 +117,17 @@ impl DaemonProcess {
                 .expect("poll daemon process")
             {
                 Some(status) => {
+                    let elapsed = started.elapsed();
                     self.child = None;
-                    return status;
+                    return (status, elapsed);
                 }
                 None if Instant::now() >= deadline => {
                     let stderr = self.take_stderr();
-                    panic!("nexcabd did not exit after SIGTERM within the timeout; {stderr}");
+                    panic!(
+                        "nexcabd did not exit after signal {signal} within the timeout; {stderr}"
+                    );
                 }
-                None => thread::sleep(Duration::from_millis(10)),
+                None => thread::sleep(Duration::from_millis(1)),
             }
         }
     }
@@ -109,6 +140,24 @@ impl Drop for DaemonProcess {
             let _ = child.wait();
         }
     }
+}
+
+fn assert_clean_shutdown_within_budget(
+    label: &str,
+    status: ExitStatus,
+    elapsed: Duration,
+    endpoint: &AdminEndpoint,
+) {
+    eprintln!("{label}: clean shutdown elapsed {elapsed:?}");
+    assert_eq!(status.code(), Some(0), "{label}: clean shutdown exit code");
+    assert!(
+        elapsed <= SHUTDOWN_BUDGET,
+        "{label}: shutdown took {elapsed:?}, budget is {SHUTDOWN_BUDGET:?}"
+    );
+    assert!(
+        !endpoint.as_path().exists(),
+        "{label}: clean shutdown must remove the admin socket"
+    );
 }
 
 fn wait_with_timeout(child: &mut Child, timeout: Duration) -> ExitStatus {
@@ -321,5 +370,395 @@ fn daemon_reports_version_and_usage_exit_codes() {
         String::from_utf8(unknown.stderr)
             .expect("utf8 stderr")
             .contains("unknown argument")
+    );
+}
+
+#[test]
+fn real_daemon_stops_within_budget_with_idle_connection_after_status_response() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let mut client = AdminClient::connect(&endpoint).expect("connect to real daemon");
+    let before = client.status().expect("query daemon status");
+
+    // The client keeps the connection open after reading a complete response.
+    let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget(
+        "idle connection after status response (SIGTERM)",
+        status,
+        elapsed,
+        &endpoint,
+    );
+    drop(client);
+
+    // The same home restarts cleanly and keeps the identity.
+    let mut restarted = DaemonProcess::spawn(runtime.path(), &home_path);
+    restarted.wait_for_socket(&endpoint);
+    let mut client = AdminClient::connect(&endpoint).expect("connect to restarted daemon");
+    let after = client.status().expect("query restarted daemon status");
+    assert_eq!(after.node_id, before.node_id);
+    drop(client);
+    let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget(
+        "restarted idle connection (SIGTERM)",
+        status,
+        elapsed,
+        &endpoint,
+    );
+}
+
+#[test]
+fn real_daemon_stops_within_budget_with_incomplete_frame_on_sigint() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let payload = encode_request(&AdminRequest {
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminRequestBody::Status,
+    })
+    .expect("encode status request");
+    let header = u32::try_from(payload.len())
+        .expect("payload length")
+        .to_be_bytes();
+    let mut stream = IpcStream::connect(&endpoint).expect("connect raw client");
+    stream.write_all(&header).expect("write frame header");
+    stream
+        .write_all(&payload[..1])
+        .expect("write partial payload");
+    // The daemon is now blocked reading the rest of the frame.
+    let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGINT);
+    assert_clean_shutdown_within_budget("incomplete frame (SIGINT)", status, elapsed, &endpoint);
+    drop(stream);
+
+    let mut restarted = DaemonProcess::spawn(runtime.path(), &home_path);
+    restarted.wait_for_socket(&endpoint);
+    let mut client = AdminClient::connect(&endpoint).expect("connect to restarted daemon");
+    assert_eq!(
+        client
+            .status()
+            .expect("status after restart")
+            .schema_version,
+        1
+    );
+    drop(client);
+    let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget(
+        "restart after incomplete frame (SIGTERM)",
+        status,
+        elapsed,
+        &endpoint,
+    );
+}
+
+#[test]
+fn real_daemon_stops_within_budget_while_response_write_is_blocked() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    // A client that never reads responses fills the socket buffers. Once the
+    // client cannot write more requests, the daemon is blocked writing a
+    // response and not consuming new requests.
+    let mut stream = UnixStream::connect(endpoint.as_path()).expect("connect raw client");
+    stream
+        .set_nonblocking(true)
+        .expect("set client nonblocking");
+    let ping = encode_request(&AdminRequest {
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminRequestBody::Ping,
+    })
+    .expect("encode ping");
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &ping).expect("frame ping");
+    let flood_deadline = Instant::now() + Duration::from_secs(5);
+    let mut write_blocked = false;
+    while Instant::now() < flood_deadline {
+        match stream.write(&frame) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                write_blocked = true;
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => panic!("write ping requests: {error}"),
+        }
+    }
+    assert!(write_blocked, "client request buffer should fill");
+    thread::sleep(Duration::from_millis(100));
+    assert!(daemon.is_running(), "daemon should still be running");
+
+    let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget(
+        "blocked response write (SIGTERM)",
+        status,
+        elapsed,
+        &endpoint,
+    );
+    drop(stream);
+}
+
+#[test]
+fn real_daemon_serves_slow_request_without_poll_truncation() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let mut stream = IpcStream::connect(&endpoint).expect("connect raw client");
+    let request = AdminRequest {
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminRequestBody::Status,
+    };
+    let payload = encode_request(&request).expect("encode status request");
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &payload).expect("frame status request");
+
+    // Half a frame, then a pause longer than the shutdown poll interval and the
+    // documented shutdown budget, then the rest of the request.
+    stream
+        .write_all(&frame[..2])
+        .expect("write partial frame header");
+    thread::sleep(Duration::from_millis(400));
+    stream
+        .write_all(&frame[2..])
+        .expect("complete slow request");
+    let response = read_frame(&mut stream)
+        .expect("read slow response")
+        .expect("slow response present");
+    let response = decode_response(&response).expect("decode slow response");
+    match response.body {
+        AdminResponseBody::Status { status } => {
+            assert_eq!(status.software_version, "0.1.0");
+            assert_eq!(status.schema_version, 1);
+        }
+        other => panic!("unexpected slow response body: {other:?}"),
+    }
+
+    // The same connection remains usable after another pause.
+    thread::sleep(Duration::from_millis(250));
+    write_frame(&mut stream, &payload).expect("write second status request");
+    let response = read_frame(&mut stream)
+        .expect("read second response")
+        .expect("second response present");
+    let response = decode_response(&response).expect("decode second response");
+    assert!(matches!(response.body, AdminResponseBody::Status { .. }));
+    drop(stream);
+
+    let mut client = AdminClient::connect(&endpoint).expect("connect after slow client");
+    assert_eq!(
+        client
+            .status()
+            .expect("status after slow client")
+            .schema_version,
+        1
+    );
+    drop(client);
+    let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget("after slow request (SIGTERM)", status, elapsed, &endpoint);
+}
+
+#[test]
+fn real_daemon_recovers_after_unknown_request_on_same_connection() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let mut stream = IpcStream::connect(&endpoint).expect("connect raw client");
+    write_frame(&mut stream, b"nope").expect("write unknown request");
+    let payload = read_frame(&mut stream)
+        .expect("read error response")
+        .expect("error response present");
+    let response = decode_response(&payload).expect("decode error response");
+    assert!(matches!(
+        response.body,
+        AdminResponseBody::Error {
+            code: AdminErrorCode::UnsupportedRequest,
+            ..
+        }
+    ));
+
+    // The same connection recovers for a valid following request.
+    let status_payload = encode_request(&AdminRequest {
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminRequestBody::Status,
+    })
+    .expect("encode status request");
+    write_frame(&mut stream, &status_payload).expect("write status request");
+    let payload = read_frame(&mut stream)
+        .expect("read status response")
+        .expect("status response present");
+    let response = decode_response(&payload).expect("decode status response");
+    match response.body {
+        AdminResponseBody::Status { status } => {
+            assert_eq!(status.software_version, "0.1.0");
+            assert_eq!(status.schema_version, 1);
+        }
+        other => panic!("unexpected recovered response body: {other:?}"),
+    }
+    drop(stream);
+
+    let mut client = AdminClient::connect(&endpoint).expect("connect after recovery");
+    assert_eq!(
+        client
+            .status()
+            .expect("status after recovery")
+            .schema_version,
+        1
+    );
+    drop(client);
+    let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget("after unknown request", status, elapsed, &endpoint);
+}
+
+#[test]
+fn real_daemon_survives_truncated_frame_eof_and_keeps_serving() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let mut stream = IpcStream::connect(&endpoint).expect("connect raw client");
+    stream
+        .write_all(&[0u8, 0u8, 0u8])
+        .expect("write partial frame header");
+    drop(stream);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match AdminClient::connect(&endpoint) {
+            Ok(mut client) => match client.status() {
+                Ok(status) => {
+                    assert_eq!(status.schema_version, 1);
+                    break;
+                }
+                Err(error) if Instant::now() < deadline => {
+                    let _ = error;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("status after truncated EOF failed: {error:?}"),
+            },
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("connect after truncated EOF failed: {error:?}"),
+        }
+    }
+
+    let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget("after truncated EOF", status, elapsed, &endpoint);
+}
+
+#[test]
+fn daemon_occupied_endpoint_failure_preserves_file_and_restart_succeeds() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    create_private_endpoint_directory(&endpoint);
+    std::fs::write(endpoint.as_path(), b"keep me").expect("write occupying file");
+
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    let exit = wait_with_timeout(
+        daemon.child.as_mut().expect("daemon process running"),
+        STARTUP_TIMEOUT,
+    );
+    assert_eq!(exit.code(), Some(1));
+    let stderr = daemon.take_stderr();
+    assert!(
+        stderr.contains("not a socket"),
+        "unexpected stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(endpoint.as_path()).expect("read occupying file"),
+        b"keep me"
+    );
+    let log = std::fs::read_to_string(home_path.join("logs").join("nexcabd.log"))
+        .expect("read daemon log");
+    assert!(log.contains("shutdown: closing storage and log"));
+    assert!(!log.contains("admin endpoint listening"));
+
+    std::fs::remove_file(endpoint.as_path()).expect("remove occupying file");
+    let mut restarted = DaemonProcess::spawn(runtime.path(), &home_path);
+    restarted.wait_for_socket(&endpoint);
+    let mut client = AdminClient::connect(&endpoint).expect("connect restarted daemon");
+    assert_eq!(
+        client
+            .status()
+            .expect("status restarted daemon")
+            .schema_version,
+        1
+    );
+    drop(client);
+    let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget(
+        "restart after occupied endpoint",
+        status,
+        elapsed,
+        &endpoint,
+    );
+}
+
+#[test]
+fn daemon_insecure_endpoint_directory_failure_and_restart_succeeds() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    create_private_endpoint_directory(&endpoint);
+    let parent = endpoint.as_path().parent().expect("endpoint parent");
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o777))
+        .expect("make endpoint directory insecure");
+
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    let exit = wait_with_timeout(
+        daemon.child.as_mut().expect("daemon process running"),
+        STARTUP_TIMEOUT,
+    );
+    assert_eq!(exit.code(), Some(1));
+    let stderr = daemon.take_stderr();
+    assert!(stderr.contains("not safe"), "unexpected stderr: {stderr}");
+    let log = std::fs::read_to_string(home_path.join("logs").join("nexcabd.log"))
+        .expect("read daemon log");
+    assert!(log.contains("shutdown: closing storage and log"));
+    assert!(!log.contains("admin endpoint listening"));
+
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+        .expect("restore endpoint directory permissions");
+    let mut restarted = DaemonProcess::spawn(runtime.path(), &home_path);
+    restarted.wait_for_socket(&endpoint);
+    let mut client = AdminClient::connect(&endpoint).expect("connect restarted daemon");
+    assert_eq!(
+        client
+            .status()
+            .expect("status restarted daemon")
+            .schema_version,
+        1
+    );
+    drop(client);
+    let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
+    assert_clean_shutdown_within_budget(
+        "restart after insecure endpoint directory",
+        status,
+        elapsed,
+        &endpoint,
     );
 }

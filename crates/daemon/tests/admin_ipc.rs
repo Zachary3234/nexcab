@@ -239,6 +239,25 @@ fn reports_access_denied_for_socket_without_permissions() {
 }
 
 #[test]
+fn reports_access_denied_when_endpoint_metadata_is_unreadable() {
+    let dir = TestDir::new("metadata-denied");
+    let hidden = dir.path.join("hidden");
+    fs::create_dir(&hidden).expect("create hidden directory");
+    let endpoint = AdminEndpoint::from_path(hidden.join("admin.sock"));
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000))
+        .expect("make hidden directory unsearchable");
+
+    let outcome = AdminClient::connect(&endpoint);
+
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700))
+        .expect("restore hidden directory");
+    assert!(
+        matches!(outcome, Err(AdminError::Ipc(IpcError::AccessDenied))),
+        "unexpected connect outcome: {outcome:?}"
+    );
+}
+
+#[test]
 fn rejects_socket_path_longer_than_platform_limit() {
     let dir = TestDir::new("too-long");
     let long_name = format!("{}.sock", "a".repeat(120));

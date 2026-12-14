@@ -143,6 +143,9 @@ impl IpcStream {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(IpcError::NotRunning);
             }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(IpcError::AccessDenied);
+            }
             Err(error) => return Err(IpcError::Io(error)),
             Ok(metadata) if !metadata.file_type().is_socket() => {
                 return Err(IpcError::EndpointOccupied(path.to_path_buf()));
@@ -166,6 +169,55 @@ impl IpcStream {
             }
             Err(error) => Err(IpcError::Io(error)),
         }
+    }
+}
+
+impl IpcStream {
+    /// Enables or disables non-blocking mode on the underlying socket.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IpcError> {
+        self.inner
+            .set_nonblocking(nonblocking)
+            .map_err(IpcError::Io)
+    }
+
+    /// Waits until the stream is readable or `timeout` expires.
+    ///
+    /// Returns `Ok(true)` when the stream is ready and `Ok(false)` when the
+    /// timeout expires or the wait is interrupted by a signal.
+    pub fn wait_readable(&self, timeout: Duration) -> Result<bool, IpcError> {
+        self.wait(libc::POLLIN, timeout)
+    }
+
+    /// Waits until the stream is writable or `timeout` expires.
+    ///
+    /// Returns `Ok(true)` when the stream is ready and `Ok(false)` when the
+    /// timeout expires or the wait is interrupted by a signal.
+    pub fn wait_writable(&self, timeout: Duration) -> Result<bool, IpcError> {
+        self.wait(libc::POLLOUT, timeout)
+    }
+
+    fn wait(&self, events: libc::c_short, timeout: Duration) -> Result<bool, IpcError> {
+        use std::os::fd::AsRawFd;
+
+        let timeout_millis = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd: self.inner.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: the pollfd describes a valid descriptor owned by this stream.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_millis) };
+        if ready == 0 {
+            return Ok(false);
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(IpcError::Io(error));
+        }
+        Ok(true)
     }
 }
 

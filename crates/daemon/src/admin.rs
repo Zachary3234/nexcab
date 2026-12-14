@@ -8,8 +8,11 @@
 //! daemon keeps serving subsequent connections.
 
 use std::fmt;
+use std::io::{Read, Write};
 
-use nexcab_platform::{AdminEndpoint, IpcError, IpcListener, IpcStream};
+#[cfg(unix)]
+use nexcab_platform::IpcStream;
+use nexcab_platform::{AdminEndpoint, IpcError, IpcListener};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminEncodeError, AdminErrorCode, AdminRequestBody, AdminResponse,
     AdminResponseBody, DaemonStatus, decode_request, encode_response,
@@ -94,29 +97,29 @@ impl AdminServer {
     /// connection; the listener remains bound for the next call.
     pub fn serve_one(&self) -> Result<usize, ServeError> {
         let mut stream = self.listener.accept().map_err(ServeError::Ipc)?;
-        self.serve_stream(&mut stream)
+        self.serve_connection(&mut stream)
     }
 
-    /// Waits up to `timeout` for one local connection and serves it.
+    /// Waits up to `timeout` for one local connection without serving it.
     ///
     /// Returns `Ok(None)` when no client connected within the timeout. Unix
     /// only: the Windows named pipe listener blocks until a client connects.
     #[cfg(unix)]
-    pub fn serve_one_timeout(
+    pub fn accept_timeout(
         &self,
         timeout: std::time::Duration,
-    ) -> Result<Option<usize>, ServeError> {
-        match self
-            .listener
+    ) -> Result<Option<IpcStream>, ServeError> {
+        self.listener
             .accept_timeout(timeout)
-            .map_err(ServeError::Ipc)?
-        {
-            None => Ok(None),
-            Some(mut stream) => self.serve_stream(&mut stream).map(Some),
-        }
+            .map_err(ServeError::Ipc)
     }
 
-    fn serve_stream(&self, stream: &mut IpcStream) -> Result<usize, ServeError> {
+    /// Serves management requests on one accepted stream until the client
+    /// disconnects or a frame error occurs.
+    ///
+    /// The stream is generic so callers can supply an interruptible wrapper
+    /// around the platform stream without changing the protocol handling.
+    pub fn serve_connection<S: Read + Write>(&self, stream: &mut S) -> Result<usize, ServeError> {
         let mut answered = 0usize;
         loop {
             match read_frame(stream).map_err(ServeError::Frame)? {
