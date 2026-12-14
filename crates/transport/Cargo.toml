@@ -4,3 +4,10 @@ description = "Transport layer: SSH sessions, control channel, and on-demand bid
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+
+[dependencies]
+russh = "0.52.1"
+tokio = { version = "1.54", features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

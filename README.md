@@ -1,6 +1,6 @@
 # nexcab
 
-NexCab 工作区构建与本地管理 IPC（CAB-002）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。除 Windows 目标使用的 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）外，不引入其他第三方 Cargo 依赖。
+NexCab 工作区构建、本机管理 IPC（CAB-002）与 SSH 传输原型（CAB-003）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。第三方依赖按任务验证后锁定于 `Cargo.lock`：`nexcab-platform` 的 Windows 目标使用 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）；`nexcab-transport` 使用 `russh 0.52.1` 与 `tokio 1.54.2`（传递依赖含 `windows-sys 0.59.0`，由 `home 0.5.11` 在 Windows 目标使用）。其余包暂无第三方依赖。
 
 ## 工作区
 
@@ -40,6 +40,28 @@ cargo build --workspace --locked --target x86_64-pc-windows-gnu
 cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu
 ```
 
+## SSH 传输原型（CAB-003）
+
+`nexcab-transport` 提供节点间 SSH 会话与按需业务流原型：主动端 `dial()` 以一条 TCP 连接建立 SSH 会话，双方以 Ed25519 节点密钥做 SSH `publickey` 认证；认证完成后任一端都可调用 `open_stream()` 在会话内开通新的 `session` 通道作为业务流，对端通过 `accept_stream()` 取得对应流。服务端直接开流经实测可行，无需控制通道协调对端开流。库选型与通道时序记录见[决策记录](.agents/notes/decisions/2026-12-14-传输库选型与通道时序.md)。
+
+| 类型 | 说明 |
+|---|---|
+| `NodeKeypair` | 生成 Ed25519 节点密钥，提供公钥、SHA-256 指纹与私钥引用 |
+| `ServerConfig` / `TransportListener` | 被动端配置（host key、授权对端公钥列表、握手超时默认 10 秒）与监听器；`accept()` 返回已认证的 `TransportSession` |
+| `ClientConfig` / `dial` | 主动端配置（节点密钥、固定的对端 host key、握手超时）与拨号入口 |
+| `TransportSession` | `open_stream()`、`accept_stream()`、`is_closed()`、`close()`；单会话可并发承载多条流 |
+| `TransportStream` | 实现 `AsyncRead + AsyncWrite`；EOF/关闭只影响对应通道 |
+
+认证只接受 `publickey` 方法（固定用户名 `nexcab`），服务端只接受配置的授权公钥列表，客户端通过 `check_server_key` 校验固定的对端 host key；握手与认证共享一个截止时间，超时返回 `HandshakeTimeout`。业务流使用按需开通的 `session` 通道，不依赖端口转发；通道内 `service.invoke` 等元数据与 `hello` 协商属于 CAB-004/CAB-010。
+
+集成测试位于 `crates/transport/tests/ssh_transport.rs`，共 7 项：单连接双向并发流、单流关闭后其余流与新建流仍可用、通道时序、超过初始窗口的大负载传输、未授权客户端密钥拒绝、未固定 host key 拒绝、握手超时。运行：
+
+```sh
+cargo test -p nexcab-transport --locked
+```
+
+Linux 实际执行 7/7 通过；Windows 目标（`x86_64-pc-windows-gnu`）编译链接通过，Windows 真机运行未验证。
+
 ## 本机管理 IPC（CAB-002）
 
 管理面仅本机可达：Linux 使用 Unix domain socket，Windows 使用命名管道；不创建任何 TCP/UDP 网络监听。`nexcabd` 常驻入口与 CLI 管理命令留给 CAB-006，本任务交付平台 IPC 层（`nexcab-platform`）、帧与最小消息（`nexcab-protocol`）、管理客户端（`nexcab-client`）和最小管理服务端（`nexcab-daemon::admin`）。
@@ -63,7 +85,7 @@ cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu
 - 客户端错误（`AdminError`）：`Ipc`（未启动为 `IpcError::NotRunning`；Windows 实例均忙且等待超时为 `IpcError::Busy`）、`Frame`、`ConnectionClosed`（未收到响应服务端关闭）、`Decode`（未知消息）、`UnexpectedMessage`。
 - 服务端错误（`ServeError`）：`Ipc`、`Frame`、`Decode`、`UnexpectedMessage`。干净断连在帧边界返回 `Ok(已响应请求数)`；截断帧、超限帧或未知消息只关闭当前连接并返回对应错误，监听器保持可用。
 
-当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。测试共 27 个：协议帧与最小消息 8 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。工作区测试共 34 个：协议帧与最小消息 8 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SSH 传输原型 7 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
 
 ## 运行可执行目标
 

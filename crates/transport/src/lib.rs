@@ -1,4 +1,107 @@
-//! Transport layer.
+//! Transport layer prototype (CAB-003).
 //!
-//! SSH sessions, control channel, and on-demand bidirectional data streams,
-//! reusing existing authentication, encryption, channel multiplexing, and tunneling.
+//! The prototype establishes one SSH session over a single TCP connection using
+//! `russh`, authenticates both node keys with SSH public-key authentication, and
+//! opens on-demand bidirectional business streams as SSH session channels.
+//! Either side of an authenticated session can open a stream independently:
+//! after one side dials, the passive side opens channels directly with the SSH
+//! server handle (no control-channel coordination is required).
+//!
+//! Channel timing:
+//!
+//! 1. The active side opens one TCP connection and both sides exchange SSH
+//!    identification strings, perform key exchange, and verify the pinned host
+//!    key (`check_server_key`).
+//! 2. The active side authenticates with its node key; the passive side accepts
+//!    only public keys in its authorized peer list.
+//! 3. After authentication, either side calls [`TransportSession::open_stream`]
+//!    to open one `session` channel on demand; the peer receives the matching
+//!    [`TransportStream`] from [`TransportSession::accept_stream`].
+//! 4. Data flows in both directions on every stream; closing or dropping one
+//!    stream closes only that channel and leaves the session and other streams
+//!    usable.
+//!
+//! Service invocation metadata carried inside a business channel, the `hello`
+//! handshake, capability negotiation, and the control channel message format
+//! belong to CAB-004 and CAB-010 and are not part of this prototype.
+
+mod client;
+mod keys;
+mod server;
+mod session;
+
+pub use client::{ClientConfig, dial};
+pub use keys::NodeKeypair;
+pub use server::{ServerConfig, TransportListener};
+pub use session::{TransportSession, TransportStream};
+
+/// SSH user name used by the prototype for public-key authentication.
+pub(crate) const AUTH_USER: &str = "nexcab";
+
+/// Maximum number of peer-opened streams queued before the peer is backpressured.
+pub(crate) const INCOMING_STREAM_QUEUE: usize = 64;
+
+/// Errors returned by the transport prototype.
+#[derive(Debug)]
+pub enum TransportError {
+    /// TCP listener or connection error.
+    Io(std::io::Error),
+    /// SSH protocol error reported by russh.
+    Ssh(russh::Error),
+    /// Node key generation or key parsing error.
+    Key(russh::keys::ssh_key::Error),
+    /// The server rejected the client node key.
+    AuthenticationRejected,
+    /// The connection ended before the session was authenticated.
+    HandshakeFailed,
+    /// The peer did not complete a handshake phase within the configured timeout.
+    HandshakeTimeout,
+    /// The session is no longer able to carry streams.
+    SessionClosed,
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "transport I/O error: {error}"),
+            Self::Ssh(error) => write!(f, "SSH protocol error: {error}"),
+            Self::Key(error) => write!(f, "SSH key error: {error}"),
+            Self::AuthenticationRejected => write!(f, "peer rejected node key authentication"),
+            Self::HandshakeFailed => write!(f, "connection ended before authentication completed"),
+            Self::HandshakeTimeout => write!(f, "peer did not complete handshake in time"),
+            Self::SessionClosed => write!(f, "transport session is closed"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Ssh(error) => Some(error),
+            Self::Key(error) => Some(error),
+            Self::AuthenticationRejected
+            | Self::HandshakeFailed
+            | Self::HandshakeTimeout
+            | Self::SessionClosed => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for TransportError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<russh::Error> for TransportError {
+    fn from(error: russh::Error) -> Self {
+        Self::Ssh(error)
+    }
+}
+
+impl From<russh::keys::ssh_key::Error> for TransportError {
+    fn from(error: russh::keys::ssh_key::Error) -> Self {
+        Self::Key(error)
+    }
+}
