@@ -7,7 +7,7 @@ use nexcab_daemon::storage::{
     MIGRATIONS, Migration, StorageError, migrate, open_database, schema_version,
 };
 use nexcab_protocol::node_frame::NodeFrameDecoder;
-use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message};
+use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message, encode_message};
 use rusqlite::Connection;
 
 const SAMPLE_FRAME_HEX: &str =
@@ -88,9 +88,12 @@ fn directory_store_open_applies_migrations_and_is_idempotent() {
 }
 
 #[test]
-fn legacy_cab004_database_is_adopted_without_data_loss() {
+fn legacy_cab004_database_is_adopted_and_roundtrips_snapshots_across_restart() {
     let temp = tempfile::tempdir().expect("temp directory");
     let path = temp.path().join("legacy.sqlite");
+    let original = sample_update();
+    let encoded = encode_message(&NodeMessage::DirectoryUpdate(original.clone()))
+        .expect("encode legacy snapshot");
     {
         let connection = Connection::open(&path).expect("open legacy database");
         connection
@@ -100,25 +103,51 @@ fn legacy_cab004_database_is_adopted_without_data_loss() {
                     node_name TEXT NOT NULL,
                     version INTEGER NOT NULL,
                     snapshot BLOB NOT NULL
-                );
-                INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
-                VALUES ('legacy-node', 'legacy', 3, X'00');",
+                );",
             )
             .expect("create legacy schema");
+        connection
+            .execute(
+                "INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    original.node_id,
+                    original.node_name,
+                    original.version as i64,
+                    encoded
+                ],
+            )
+            .expect("insert legacy row");
         assert_eq!(schema_version(&connection).expect("read version"), 0);
     }
 
-    let (connection, version) = open_database(&path).expect("migrate legacy database");
-    assert_eq!(version, 1);
-    let (name, snapshot_version): (String, i64) = connection
-        .query_row(
-            "SELECT node_name, version FROM directory_snapshots WHERE node_id = 'legacy-node'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("legacy row survives migration");
-    assert_eq!(name, "legacy");
-    assert_eq!(snapshot_version, 3);
+    let mut replacement = original.clone();
+    replacement.version = 42;
+    replacement.node_name = "renamed".to_owned();
+
+    {
+        let mut store = DirectoryStore::open(&path).expect("adopt legacy database");
+        assert_eq!(store.schema_version(), 1);
+        assert_eq!(
+            store
+                .load_snapshot(&original.node_id)
+                .expect("load legacy snapshot"),
+            Some(original.clone())
+        );
+        store
+            .replace_snapshot(&replacement)
+            .expect("write adopted snapshot");
+        store.close().expect("close adopted store");
+    }
+
+    let reopened = DirectoryStore::open(&path).expect("reopen adopted database");
+    assert_eq!(reopened.schema_version(), 1);
+    assert_eq!(
+        reopened
+            .load_snapshot(&original.node_id)
+            .expect("load replacement snapshot after restart"),
+        Some(replacement)
+    );
 }
 
 #[test]
@@ -130,7 +159,13 @@ fn failed_migration_rolls_back_all_of_its_statements() {
     const MIGRATION_ONE: Migration = Migration {
         version: 1,
         name: "first",
-        sql: "CREATE TABLE first_table (id INTEGER);",
+        sql: "CREATE TABLE first_table (id INTEGER);
+              CREATE TABLE directory_snapshots (
+                  node_id TEXT PRIMARY KEY NOT NULL,
+                  node_name TEXT NOT NULL,
+                  version INTEGER NOT NULL,
+                  snapshot BLOB NOT NULL
+              );",
     };
     const FAILING_SECOND: Migration = Migration {
         version: 2,
@@ -148,6 +183,7 @@ fn failed_migration_rolls_back_all_of_its_statements() {
 
     assert_eq!(schema_version(&connection).expect("read version"), 1);
     assert!(table_exists(&connection, "first_table"));
+    assert!(table_exists(&connection, "directory_snapshots"));
     assert!(!table_exists(&connection, "partial_table"));
     assert!(!table_exists(&connection, "broken_table"));
 
@@ -318,4 +354,347 @@ fn remove_abort_trigger(path: &Path) {
     connection
         .execute_batch("DROP TRIGGER abort_snapshot_write;")
         .expect("drop abort trigger");
+}
+
+fn create_database(path: &Path, sql: &str, user_version: i64) {
+    let connection = Connection::open(path).expect("create fixture database");
+    connection.execute_batch(sql).expect("apply fixture schema");
+    connection
+        .execute_batch(&format!("PRAGMA user_version = {user_version};"))
+        .expect("set fixture user_version");
+}
+
+fn column_names(connection: &Connection) -> Vec<String> {
+    let mut statement = connection
+        .prepare("PRAGMA table_info(directory_snapshots)")
+        .expect("prepare table_info");
+    statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query table_info")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect columns")
+}
+
+fn assert_snapshot_row_intact(connection: &Connection) {
+    let row: (String, String, String, Vec<u8>) = connection
+        .query_row(
+            "SELECT node_id, node_name, CAST(version AS TEXT), snapshot
+             FROM directory_snapshots WHERE node_id = 'node-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("existing row remains readable");
+    assert_eq!(
+        row,
+        (
+            "node-1".to_owned(),
+            "name".to_owned(),
+            "1".to_owned(),
+            vec![1, 2]
+        )
+    );
+}
+
+fn assert_snapshot_table_loadable(path: &Path, expected_version: u32) {
+    let connection = Connection::open(path).expect("reopen database");
+    assert_eq!(
+        schema_version(&connection).expect("read schema version"),
+        expected_version
+    );
+    let store = DirectoryStore::open(path).expect("reopen directory store");
+    store.load_all().expect("snapshot table stays readable");
+    store.close().expect("close reopened store");
+}
+
+#[test]
+fn r01_minimal_named_table_is_rejected_without_changes() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("r01.sqlite");
+    create_database(
+        &path,
+        "CREATE TABLE directory_snapshots (x TEXT);
+         INSERT INTO directory_snapshots (x) VALUES ('keep');",
+        0,
+    );
+
+    let error = DirectoryStore::open(&path).expect_err("incompatible table must be rejected");
+    let StoreError::Storage(StorageError::IncompatibleSchema { table, reason }) = error else {
+        panic!("expected incompatible schema error, got {error:?}");
+    };
+    assert_eq!(table, "directory_snapshots");
+    assert!(reason.contains("node_id"), "unexpected reason: {reason}");
+
+    let connection = Connection::open(&path).expect("reopen database");
+    assert_eq!(schema_version(&connection).expect("read version"), 0);
+    assert_eq!(column_names(&connection), vec!["x".to_owned()]);
+    let kept: String = connection
+        .query_row("SELECT x FROM directory_snapshots", [], |row| row.get(0))
+        .expect("original row remains readable");
+    assert_eq!(kept, "keep");
+}
+
+#[test]
+fn missing_columns_wrong_type_or_nullable_columns_are_rejected_without_changes() {
+    let cases = [
+        (
+            "missing_column",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT PRIMARY KEY NOT NULL,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version)
+             VALUES ('node-1', 'name', 1);",
+            "snapshot",
+        ),
+        (
+            "nullable_column",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT PRIMARY KEY NOT NULL,
+                node_name TEXT,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+            "node_name",
+        ),
+        (
+            "wrong_declared_type",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT PRIMARY KEY NOT NULL,
+                node_name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', '1', X'0102');",
+            "version",
+        ),
+        (
+            "unexpected_extra_column",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT PRIMARY KEY NOT NULL,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                extra TEXT
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot, extra)
+             VALUES ('node-1', 'name', 1, X'0102', 'extra');",
+            "extra",
+        ),
+    ];
+
+    for (name, sql, expected_reason) in cases {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let path = temp.path().join(format!("{name}.sqlite"));
+        create_database(&path, sql, 0);
+
+        let error = DirectoryStore::open(&path).expect_err("incompatible table must be rejected");
+        let StoreError::Storage(StorageError::IncompatibleSchema { table, reason }) = error else {
+            panic!("expected incompatible schema error for {name}, got {error:?}");
+        };
+        assert_eq!(table, "directory_snapshots");
+        assert!(
+            reason.contains(expected_reason),
+            "case {name}: unexpected reason {reason}"
+        );
+
+        let connection = Connection::open(&path).expect("reopen database");
+        assert_eq!(schema_version(&connection).expect("read version"), 0);
+        assert_eq!(
+            column_names(&connection),
+            if name == "missing_column" {
+                vec!["node_id", "node_name", "version"]
+            } else if name == "unexpected_extra_column" {
+                vec!["node_id", "node_name", "version", "snapshot", "extra"]
+            } else {
+                vec!["node_id", "node_name", "version", "snapshot"]
+            }
+        );
+        if name == "missing_column" {
+            let count: i64 = connection
+                .query_row("SELECT COUNT(*) FROM directory_snapshots", [], |row| {
+                    row.get(0)
+                })
+                .expect("count rows");
+            assert_eq!(count, 1);
+        } else {
+            assert_snapshot_row_intact(&connection);
+        }
+    }
+}
+
+#[test]
+fn missing_or_incompatible_unique_constraint_is_rejected_without_changes() {
+    let cases = [
+        (
+            "no_unique_constraint",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+        (
+            "unique_on_wrong_column",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL,
+                node_name TEXT PRIMARY KEY NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+        (
+            "composite_primary_key",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                PRIMARY KEY (node_id, node_name)
+             );
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+        (
+            "partial_unique_index",
+            "CREATE TABLE directory_snapshots (
+                node_id TEXT NOT NULL,
+                node_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+             );
+             CREATE UNIQUE INDEX partial_node_id
+             ON directory_snapshots (node_id) WHERE snapshot IS NOT NULL;
+             INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+             VALUES ('node-1', 'name', 1, X'0102');",
+        ),
+    ];
+
+    for (name, sql) in cases {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let path = temp.path().join(format!("{name}.sqlite"));
+        create_database(&path, sql, 0);
+
+        let error = DirectoryStore::open(&path).expect_err("missing unique must be rejected");
+        let StoreError::Storage(StorageError::IncompatibleSchema { table, reason }) = error else {
+            panic!("expected incompatible schema error for {name}, got {error:?}");
+        };
+        assert_eq!(table, "directory_snapshots");
+        assert!(
+            reason.contains("unique constraint on node_id"),
+            "case {name}: unexpected reason {reason}"
+        );
+
+        let connection = Connection::open(&path).expect("reopen database");
+        assert_eq!(schema_version(&connection).expect("read version"), 0);
+        assert_eq!(
+            column_names(&connection),
+            vec!["node_id", "node_name", "version", "snapshot"]
+        );
+        assert_snapshot_row_intact(&connection);
+    }
+}
+
+#[test]
+fn versioned_incompatible_schema_is_rejected_without_changes() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let r01_path = temp.path().join("versioned-r01.sqlite");
+    create_database(
+        &r01_path,
+        "CREATE TABLE directory_snapshots (x TEXT);
+         INSERT INTO directory_snapshots (x) VALUES ('keep');",
+        1,
+    );
+
+    let error = DirectoryStore::open(&r01_path).expect_err("versioned r01 table must be rejected");
+    assert!(matches!(
+        error,
+        StoreError::Storage(StorageError::IncompatibleSchema { .. })
+    ));
+    let connection = Connection::open(&r01_path).expect("reopen versioned r01 database");
+    assert_eq!(schema_version(&connection).expect("read version"), 1);
+    assert_eq!(column_names(&connection), vec!["x".to_owned()]);
+    let kept: String = connection
+        .query_row("SELECT x FROM directory_snapshots", [], |row| row.get(0))
+        .expect("original row remains readable");
+    assert_eq!(kept, "keep");
+
+    let no_unique = temp.path().join("versioned-no-unique.sqlite");
+    create_database(
+        &no_unique,
+        "CREATE TABLE directory_snapshots (
+            node_id TEXT NOT NULL,
+            node_name TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            snapshot BLOB NOT NULL
+         );
+         INSERT INTO directory_snapshots (node_id, node_name, version, snapshot)
+         VALUES ('node-1', 'name', 1, X'0102');",
+        1,
+    );
+    let error =
+        DirectoryStore::open(&no_unique).expect_err("versioned table without unique must fail");
+    assert!(matches!(
+        error,
+        StoreError::Storage(StorageError::IncompatibleSchema { .. })
+    ));
+    let connection = Connection::open(&no_unique).expect("reopen no-unique database");
+    assert_eq!(schema_version(&connection).expect("read version"), 1);
+    assert_snapshot_row_intact(&connection);
+}
+
+#[test]
+fn unique_index_on_node_id_without_primary_key_is_accepted_and_roundtrips() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("unique-index.sqlite");
+    create_database(
+        &path,
+        "CREATE TABLE directory_snapshots (
+            node_id TEXT NOT NULL UNIQUE,
+            node_name TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            snapshot BLOB NOT NULL
+         );",
+        0,
+    );
+    let update = sample_update();
+    let mut store = DirectoryStore::open(&path).expect("adopt unique-index table");
+    assert_eq!(store.schema_version(), 1);
+    store.replace_snapshot(&update).expect("write snapshot");
+    store.close().expect("close store");
+
+    let reopened = DirectoryStore::open(&path).expect("reopen store");
+    assert_eq!(
+        schema_version(&Connection::open(&path).expect("reopen")).expect("version"),
+        1
+    );
+    assert_eq!(
+        reopened
+            .load_snapshot(&update.node_id)
+            .expect("load snapshot"),
+        Some(update)
+    );
+}
+
+#[test]
+fn compatible_versioned_database_is_validated_and_remains_usable() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("valid-versioned.sqlite");
+    {
+        let store = DirectoryStore::open(&path).expect("create versioned database");
+        store.close().expect("close store");
+    }
+    let connection = Connection::open(&path).expect("reopen database");
+    connection
+        .execute_batch("PRAGMA user_version = 1;")
+        .expect("keep version 1");
+    assert_snapshot_table_loadable(&path, 1);
 }

@@ -2,11 +2,14 @@
 
 use std::path::Path;
 
+use nexcab_daemon::directory_store::StoreError;
 use nexcab_daemon::identity::NODE_KEY_FILE_NAME;
 use nexcab_daemon::logging::{Logger, REDACTED_PLACEHOLDER};
 use nexcab_daemon::runtime::{DaemonRuntime, INITIAL_CONFIG_CONTENT, RuntimeError};
+use nexcab_daemon::storage::StorageError;
 use nexcab_protocol::node_frame::NodeFrameDecoder;
 use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message};
+use rusqlite::Connection;
 
 const SAMPLE_FRAME_HEX: &str =
     include_str!("../../../docs/protocols/samples/directory_update.frame.hex");
@@ -277,4 +280,85 @@ QyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAJgAIAxdACAM
         assert!(line.starts_with(|character: char| character.is_ascii_digit()));
     }
     assert_eq!(contents.lines().count(), 2);
+}
+
+#[test]
+fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    let node_id = {
+        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
+        let node_id = runtime.node_id().to_owned();
+        runtime.shutdown().expect("shutdown runtime");
+        node_id
+    };
+    let database_path = home_path.join("data").join("nexcab.sqlite");
+    {
+        let connection = Connection::open(&database_path).expect("open database");
+        connection
+            .execute_batch(
+                "DROP TABLE directory_snapshots;
+                 CREATE TABLE directory_snapshots (x TEXT);
+                 INSERT INTO directory_snapshots (x) VALUES ('keep');
+                 PRAGMA user_version = 0;",
+            )
+            .expect("replace snapshot table with incompatible schema");
+    }
+
+    let error = DaemonRuntime::initialize(Some(&home_path))
+        .expect_err("incompatible database must be rejected");
+    assert!(matches!(
+        error,
+        RuntimeError::Storage(StoreError::Storage(StorageError::IncompatibleSchema {
+            table: "directory_snapshots",
+            ..
+        }))
+    ));
+
+    {
+        let connection = Connection::open(&database_path).expect("reopen database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read user_version");
+        assert_eq!(version, 0);
+        let columns: Vec<String> = connection
+            .prepare("PRAGMA table_info(directory_snapshots)")
+            .expect("prepare table_info")
+            .query_map([], |row| row.get(1))
+            .expect("query table_info")
+            .collect::<Result<_, _>>()
+            .expect("collect columns");
+        assert_eq!(columns, vec!["x".to_owned()]);
+        let kept: String = connection
+            .query_row("SELECT x FROM directory_snapshots", [], |row| row.get(0))
+            .expect("read original row");
+        assert_eq!(kept, "keep");
+    }
+
+    {
+        let connection = Connection::open(&database_path).expect("open database to repair");
+        connection
+            .execute_batch(
+                "DROP TABLE directory_snapshots;
+                 CREATE TABLE directory_snapshots (
+                     node_id TEXT PRIMARY KEY NOT NULL,
+                     node_name TEXT NOT NULL,
+                     version INTEGER NOT NULL,
+                     snapshot BLOB NOT NULL
+                 );
+                 PRAGMA user_version = 0;",
+            )
+            .expect("restore compatible schema");
+    }
+
+    let mut recovered =
+        DaemonRuntime::initialize(Some(&home_path)).expect("initialize after schema repair");
+    assert_eq!(recovered.node_id(), node_id);
+    assert_eq!(recovered.schema_version(), 1);
+    recovered
+        .store()
+        .expect("open store after repair")
+        .load_all()
+        .expect("load snapshots after repair");
+    recovered.shutdown().expect("shutdown recovered runtime");
 }

@@ -8,10 +8,21 @@
 use std::fmt;
 use std::path::Path;
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 /// Schema version this build expects after running all migrations.
 pub const SCHEMA_VERSION: u32 = 1;
+
+const DIRECTORY_SNAPSHOTS_TABLE: &str = "directory_snapshots";
+
+/// Columns required for reading and writing directory snapshots, with their
+/// declared types and NOT NULL requirement.
+const DIRECTORY_SNAPSHOTS_COLUMNS: [(&str, &str); 4] = [
+    ("node_id", "TEXT"),
+    ("node_name", "TEXT"),
+    ("version", "INTEGER"),
+    ("snapshot", "BLOB"),
+];
 
 /// One versioned migration step.
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +84,13 @@ pub enum StorageError {
         /// Raw value read from `PRAGMA user_version`.
         value: i64,
     },
+    /// An existing table does not match the structure required by this build.
+    IncompatibleSchema {
+        /// Table whose structure failed validation.
+        table: &'static str,
+        /// Specific structural difference that was found.
+        reason: String,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -98,6 +116,10 @@ impl fmt::Display for StorageError {
             Self::InvalidSchemaVersion { value } => {
                 write!(formatter, "database schema version is invalid: {value}")
             }
+            Self::IncompatibleSchema { table, reason } => write!(
+                formatter,
+                "table {table} has an incompatible schema: {reason}"
+            ),
         }
     }
 }
@@ -171,6 +193,10 @@ pub fn migrate(connection: &mut Connection, migrations: &[Migration]) -> Result<
                 source,
             }
         })?;
+        // Validate the required read/write structure before committing the
+        // version bump; an incompatible pre-existing table rolls back here and
+        // keeps its data, structure, and previous user_version untouched.
+        validate_required_schema(&transaction)?;
         transaction
             .execute_batch(&format!("PRAGMA user_version = {};", migration.version))
             .map_err(|source| StorageError::MigrationFailed {
@@ -181,5 +207,123 @@ pub fn migrate(connection: &mut Connection, migrations: &[Migration]) -> Result<
         transaction.commit()?;
         applied = migration.version;
     }
+    if applied >= 1 {
+        // Already-versioned databases skip the migration loop, so validate the
+        // required structure on every open instead of trusting user_version.
+        validate_required_schema(connection)?;
+    }
     Ok(applied)
+}
+
+/// Validates the table structure needed by directory snapshot reads and writes.
+///
+/// Required structure: exactly the four snapshot columns with their declared
+/// types and NOT NULL constraints, plus a single-column, non-partial unique
+/// constraint (including a primary key) on `node_id` for the upsert conflict
+/// target.
+fn validate_required_schema(connection: &Connection) -> Result<(), StorageError> {
+    let table_type: Option<String> = connection
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = ?1",
+            [DIRECTORY_SNAPSHOTS_TABLE],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match table_type.as_deref() {
+        Some("table") => {}
+        Some(other) => {
+            return Err(incompatible(format!("expected a table, found {other}")));
+        }
+        None => return Err(incompatible("table is missing")),
+    }
+
+    let mut statement = connection.prepare("PRAGMA table_info(directory_snapshots)")?;
+    let existing_columns = statement
+        .query_map([], |row| {
+            Ok(ExistingColumn {
+                name: row.get(1)?,
+                declared_type: row.get(2)?,
+                not_null: row.get::<_, i64>(3)? != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (expected_name, expected_type) in DIRECTORY_SNAPSHOTS_COLUMNS {
+        let Some(column) = existing_columns
+            .iter()
+            .find(|column| column.name == expected_name)
+        else {
+            return Err(incompatible(format!("missing column {expected_name}")));
+        };
+        let declared_type = column.declared_type.trim().to_ascii_uppercase();
+        if declared_type != expected_type {
+            return Err(incompatible(format!(
+                "column {expected_name} has declared type {:?}, expected {expected_type}",
+                column.declared_type
+            )));
+        }
+        if !column.not_null {
+            return Err(incompatible(format!(
+                "column {expected_name} must be NOT NULL"
+            )));
+        }
+    }
+    for column in &existing_columns {
+        if !DIRECTORY_SNAPSHOTS_COLUMNS
+            .iter()
+            .any(|(name, _)| *name == column.name)
+        {
+            return Err(incompatible(format!("unexpected column {}", column.name)));
+        }
+    }
+
+    let mut index_statement =
+        connection.prepare("SELECT name, \"unique\", partial FROM pragma_index_list(?1)")?;
+    let indexes = index_statement
+        .query_map([DIRECTORY_SNAPSHOTS_TABLE], |row| {
+            Ok(ExistingIndex {
+                name: row.get(0)?,
+                unique: row.get::<_, i64>(1)? != 0,
+                partial: row.get::<_, i64>(2)? != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for index in indexes {
+        if !index.unique || index.partial {
+            continue;
+        }
+        let mut columns_statement =
+            connection.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+        let columns = columns_statement
+            .query_map([&index.name], |row| row.get::<_, Option<String>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if columns.len() == 1 && columns[0].as_deref() == Some("node_id") {
+            return Ok(());
+        }
+    }
+    Err(incompatible(
+        "missing single-column unique constraint on node_id",
+    ))
+}
+
+fn incompatible(reason: impl Into<String>) -> StorageError {
+    StorageError::IncompatibleSchema {
+        table: DIRECTORY_SNAPSHOTS_TABLE,
+        reason: reason.into(),
+    }
+}
+
+#[derive(Debug)]
+struct ExistingColumn {
+    name: String,
+    declared_type: String,
+    not_null: bool,
+}
+
+#[derive(Debug)]
+struct ExistingIndex {
+    name: String,
+    unique: bool,
+    partial: bool,
 }
