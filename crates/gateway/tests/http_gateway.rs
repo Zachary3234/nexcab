@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexcab_core::{EndpointType, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream, Visibility};
-use nexcab_gateway::{GatewayServer, SnapshotProvider};
+use nexcab_gateway::{GatewayLimits, GatewayServer, SnapshotProvider};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -27,11 +27,16 @@ impl SnapshotProvider for StaticSource {
 struct GatewayGuard {
     addr: SocketAddr,
     shutdown: watch::Sender<bool>,
+    server: Arc<GatewayServer>,
 }
 
 impl GatewayGuard {
     fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    fn active_connections(&self) -> usize {
+        self.server.active_connections()
     }
 }
 
@@ -42,19 +47,28 @@ impl Drop for GatewayGuard {
 }
 
 async fn start_gateway(snapshot: RouteSnapshot) -> GatewayGuard {
+    start_gateway_with_limits(snapshot, GatewayLimits::default()).await
+}
+
+async fn start_gateway_with_limits(snapshot: RouteSnapshot, limits: GatewayLimits) -> GatewayGuard {
     let source = Arc::new(StaticSource {
         snapshot: Arc::new(snapshot),
     });
-    let server = Arc::new(GatewayServer::new(source));
+    let server = Arc::new(GatewayServer::with_limits(source, limits));
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind gateway");
     let addr = listener.local_addr().expect("gateway addr");
     let (shutdown, shutdown_rx) = watch::channel(false);
+    let server_handle = Arc::clone(&server);
     tokio::spawn(async move {
         let _ = server.serve_listener(listener, shutdown_rx).await;
     });
-    GatewayGuard { addr, shutdown }
+    GatewayGuard {
+        addr,
+        shutdown,
+        server: server_handle,
+    }
 }
 
 fn snapshot_with_entries(
@@ -128,6 +142,9 @@ enum Plan {
         content_length: usize,
         partial: Vec<u8>,
     },
+    Raw {
+        bytes: Vec<u8>,
+    },
 }
 
 impl Plan {
@@ -144,6 +161,7 @@ impl Plan {
 struct TestUpstream {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    accepts: Arc<AtomicUsize>,
 }
 
 impl TestUpstream {
@@ -154,11 +172,14 @@ impl TestUpstream {
         let addr = listener.local_addr().expect("upstream addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let requests_clone = Arc::clone(&requests);
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&accepts);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _peer)) = listener.accept().await else {
                     break;
                 };
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
                 let plan = plan.clone();
                 let requests = Arc::clone(&requests_clone);
                 tokio::spawn(async move {
@@ -166,7 +187,15 @@ impl TestUpstream {
                 });
             }
         });
-        Self { addr, requests }
+        Self {
+            addr,
+            requests,
+            accepts,
+        }
+    }
+
+    fn accepts(&self) -> usize {
+        self.accepts.load(Ordering::SeqCst)
     }
 
     fn base_url(&self) -> String {
@@ -251,6 +280,37 @@ impl TestReader {
         }
         Ok(output)
     }
+}
+
+async fn read_request_head_metadata(
+    reader: &mut TestReader,
+) -> io::Result<(String, Option<usize>, Vec<(String, String)>)> {
+    let request_line = reader
+        .read_line()
+        .await?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing request line"))?;
+    let text = String::from_utf8_lossy(&request_line).into_owned();
+    let target = text.split(' ').nth(1).unwrap_or("").to_owned();
+    let mut headers = Vec::new();
+    let mut content_length = None;
+    loop {
+        let line = reader
+            .read_line()
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing headers"))?;
+        if line.is_empty() {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line).into_owned();
+        if let Some((name, value)) = text.split_once(':') {
+            let value = value.trim().to_owned();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse::<usize>().ok();
+            }
+            headers.push((name.to_owned(), value));
+        }
+    }
+    Ok((target, content_length, headers))
 }
 
 async fn read_upstream_request(reader: &mut TestReader) -> io::Result<RecordedRequest> {
@@ -403,6 +463,10 @@ async fn handle_upstream(
             let _ = stream.write_all(&partial).await;
             let _ = stream.flush().await;
         }
+        Plan::Raw { bytes } => {
+            let _ = stream.write_all(&bytes).await;
+            let _ = stream.flush().await;
+        }
     }
     let _ = stream.shutdown().await;
 }
@@ -411,6 +475,19 @@ async fn send_raw(addr: SocketAddr, raw: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(addr).await.expect("connect gateway");
     stream.write_all(raw).await.expect("write request");
     stream.flush().await.expect("flush request");
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("response timeout")
+        .expect("read response");
+    response
+}
+
+async fn send_raw_then_shutdown_write(addr: SocketAddr, raw: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(addr).await.expect("connect gateway");
+    stream.write_all(raw).await.expect("write request");
+    stream.flush().await.expect("flush request");
+    stream.shutdown().await.expect("shutdown write side");
     let mut response = Vec::new();
     timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
         .await
@@ -1256,4 +1333,791 @@ async fn disabled_groups_return_not_found() {
     let response = send_request(gateway.addr(), "GET", "/api/off/x", &[], None).await;
     assert_eq!(response.status, 404);
     assert!(upstream.requests().is_empty());
+}
+
+#[tokio::test]
+async fn invalid_paths_are_rejected_before_any_upstream_tcp_accept() {
+    let upstream = TestUpstream::start(Plan::ok("ok")).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/ollama/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+
+    let invalid_requests = [
+        "GET /api/ollama/bad%2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        "GET /api/ollama/%ZZ HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        "GET /api/ollama/../secret HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        "GET /api/ollama/a\\b HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        "GET /api/ollama/a#frag HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    ];
+    for raw in invalid_requests {
+        let response = send_raw(gateway.addr(), raw.as_bytes()).await;
+        assert_eq!(
+            parse_response(&response).status,
+            400,
+            "expected 400 for {raw:?}"
+        );
+    }
+    // Reserved directory requests are served locally and never touch upstream.
+    let directory = send_request(gateway.addr(), "GET", "/api/directory", &[], None).await;
+    assert_eq!(directory.status, 200);
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        upstream.accepts(),
+        0,
+        "invalid or reserved requests must not open upstream TCP connections"
+    );
+
+    let ok = send_request(gateway.addr(), "GET", "/api/ollama/x", &[], None).await;
+    assert_eq!(ok.status, 200);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(upstream.accepts(), 1);
+}
+
+#[tokio::test]
+async fn request_message_boundaries_reject_ambiguous_framing_before_upstream() {
+    let upstream = TestUpstream::start(Plan::ok("ok")).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/m/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+
+    let invalid_requests: Vec<Vec<u8>> = vec![
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nbody\r\n0\r\n\r\n".to_vec(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody".to_vec(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbody".to_vec(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nContent-Length: 4, 4\r\nConnection: close\r\n\r\nbody".to_vec(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nContent-Length: +4\r\nConnection: close\r\n\r\nbody".to_vec(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n".to_vec(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".to_vec(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked, identity\r\nConnection: close\r\n\r\n0\r\n\r\n".to_vec(),
+        b"GET /api/m/x HTTP/1.1\r\nHost: t\r\nX-Test: a\r\n folded\r\nConnection: close\r\n\r\n".to_vec(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nContent-Length : 4\r\nConnection: close\r\n\r\nbody".to_vec(),
+        b"GET /api/m/x HTTP/1.1\r\nHost: t\r\nX-Nul: a\0b\r\nConnection: close\r\n\r\n".to_vec(),
+        b"GET /api/m/x HTTP/1.1\r\nHost: t\r\nBad Header: value\r\nConnection: close\r\n\r\n".to_vec(),
+    ];
+    for raw in invalid_requests {
+        let response = send_raw(gateway.addr(), &raw).await;
+        assert_eq!(
+            parse_response(&response).status,
+            400,
+            "expected 400 for {:?}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(upstream.accepts(), 0);
+
+    let version = send_raw(
+        gateway.addr(),
+        b"GET /api/m/x HTTP/2.0\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(parse_response(&version).status, 505);
+    assert_eq!(upstream.accepts(), 0);
+
+    let ok = send_request(gateway.addr(), "GET", "/api/m/x", &[], None).await;
+    assert_eq!(ok.status, 200);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(upstream.accepts(), 1);
+}
+
+#[tokio::test]
+async fn request_chunked_and_early_eof_boundaries_are_controlled() {
+    let upstream = TestUpstream::start(Plan::ok("ok")).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/m/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+
+    // Invalid chunk size.
+    let bad_size = send_raw(
+        gateway.addr(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZ\r\nabc\r\n",
+    )
+    .await;
+    assert_eq!(parse_response(&bad_size).status, 400);
+
+    // Bad CRLF after a chunk.
+    let bad_crlf = send_raw(
+        gateway.addr(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabcXX",
+    )
+    .await;
+    assert_eq!(parse_response(&bad_crlf).status, 400);
+
+    // Oversized chunk-size line.
+    let mut long_chunk = b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+    long_chunk.extend(vec![b'0'; 1100]);
+    long_chunk.extend_from_slice(b"\r\n\r\n");
+    let long_chunk = send_raw(gateway.addr(), &long_chunk).await;
+    assert_eq!(parse_response(&long_chunk).status, 400);
+
+    // Malformed chunk trailer.
+    let bad_trailer = send_raw(
+        gateway.addr(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\nbad-trailer\r\n\r\n",
+    )
+    .await;
+    assert_eq!(parse_response(&bad_trailer).status, 400);
+
+    // Oversized trailers.
+    let mut huge_trailers = b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n".to_vec();
+    for index in 0..20 {
+        huge_trailers.extend_from_slice(format!("X-T{index}: {}\r\n", "a".repeat(500)).as_bytes());
+    }
+    huge_trailers.extend_from_slice(b"\r\n");
+    let huge_trailers = send_raw(gateway.addr(), &huge_trailers).await;
+    assert_eq!(parse_response(&huge_trailers).status, 400);
+
+    // Early EOF for Content-Length body.
+    let early_cl = send_raw_then_shutdown_write(
+        gateway.addr(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc",
+    )
+    .await;
+    assert_eq!(parse_response(&early_cl).status, 400);
+
+    // Early EOF inside a chunked body without the terminal chunk.
+    let early_chunked = send_raw_then_shutdown_write(
+        gateway.addr(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n",
+    )
+    .await;
+    assert_eq!(parse_response(&early_chunked).status, 400);
+
+    // A well-formed chunked request with a valid trailer still works.
+    let valid = send_raw(
+        gateway.addr(),
+        b"POST /api/m/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: yes\r\n\r\n",
+    )
+    .await;
+    let valid = parse_response(&valid);
+    assert_eq!(valid.status, 200);
+    assert_eq!(upstream.requests().last().expect("recorded").body, b"hello");
+}
+
+#[tokio::test]
+async fn response_message_boundaries_reject_invalid_framing_and_expose_truncation() {
+    let invalid_responses: Vec<Vec<u8>> = vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\nConnection: close\r\n\r\nhello".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\nhello".to_vec(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nBadHeader\r\nConnection: close\r\n\r\n".to_vec(),
+        {
+            let mut raw = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+            raw.extend(vec![b'a'; 9000]);
+            raw.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+            raw
+        },
+    ];
+    for raw in invalid_responses {
+        let upstream = TestUpstream::start(Plan::Raw { bytes: raw }).await;
+        let gateway = start_gateway(single_route(
+            "m",
+            "/r/",
+            &format!("{}/", upstream.base_url()),
+        ))
+        .await;
+        let response = send_request(gateway.addr(), "GET", "/api/r/x", &[], None).await;
+        assert_eq!(
+            response.status, 502,
+            "invalid upstream framing must map to 502"
+        );
+    }
+
+    // Upstream chunked response truncated before the terminal chunk: client
+    // sees the partial stream and connection close, never a fabricated finish.
+    let truncated = TestUpstream::start(Plan::Raw {
+        bytes: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n"
+            .to_vec(),
+    })
+    .await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/r/",
+        &format!("{}/", truncated.base_url()),
+    ))
+    .await;
+    let raw = send_raw(gateway.addr(), &build_request("GET", "/api/r/x", &[], None)).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.contains("5\r\nhello\r\n"));
+    assert!(!text.contains("0\r\n\r\n"));
+
+    // Upstream sends an invalid chunk size after headers: client connection
+    // closes without accepting a complete chunked body.
+    let bad_chunk = TestUpstream::start(Plan::Raw {
+        bytes: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZ\r\nabc\r\n"
+            .to_vec(),
+    })
+    .await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/r/",
+        &format!("{}/", bad_chunk.base_url()),
+    ))
+    .await;
+    let raw = send_raw(gateway.addr(), &build_request("GET", "/api/r/x", &[], None)).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(
+        text.ends_with("\r\n\r\n"),
+        "invalid chunk must not be forwarded"
+    );
+
+    // Upstream chunk has bad trailing CRLF: connection closes mid-stream
+    // instead of treating the chunk as complete.
+    let bad_crlf = TestUpstream::start(Plan::Raw {
+        bytes:
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabcXX"
+                .to_vec(),
+    })
+    .await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/r/",
+        &format!("{}/", bad_crlf.base_url()),
+    ))
+    .await;
+    let raw = send_raw(gateway.addr(), &build_request("GET", "/api/r/x", &[], None)).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(!text.contains("0\r\n\r\n"));
+}
+
+#[tokio::test]
+async fn full_duplex_forwards_early_upstream_response_while_upload_is_in_progress() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let (head_tx, mut head_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept upstream");
+        let mut reader = TestReader::new(stream);
+        let (target, _, _) = read_request_head_metadata(&mut reader)
+            .await
+            .expect("read request head");
+        let _ = head_tx.send(target);
+        let mut stream = reader.stream;
+        let body = b"early-response";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        let _ = stream.flush().await;
+        // Hold the connection open briefly so the gateway must cancel the
+        // upload rather than wait for request-body completion.
+        sleep(Duration::from_millis(200)).await;
+        let _ = stream.shutdown().await;
+    });
+    let gateway = start_gateway(single_route(
+        "m",
+        "/up/",
+        &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+    ))
+    .await;
+
+    let mut client = TcpStream::connect(gateway.addr()).await.expect("connect");
+    let head = "POST /api/up/x HTTP/1.1\r\nHost: t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\npartial";
+    client.write_all(head.as_bytes()).await.expect("write head");
+    client.flush().await.expect("flush head");
+    assert!(
+        timeout(Duration::from_secs(2), head_rx.recv())
+            .await
+            .expect("upstream head timeout")
+            .is_some()
+    );
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+        .await
+        .expect("early response timeout")
+        .expect("read early response");
+    let response = parse_response(&response);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"early-response");
+}
+
+#[tokio::test]
+async fn slow_client_response_consumer_applies_backpressure_without_unbounded_buffering() {
+    const TOTAL: usize = 32 * 1024 * 1024;
+    const CHUNK: usize = 32 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sent_clone = Arc::clone(&sent);
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept upstream");
+        let mut reader = TestReader::new(stream);
+        let _ = read_request_head_metadata(&mut reader).await;
+        let mut stream = reader.stream;
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = stream.flush().await;
+        let chunk = vec![b'x'; CHUNK];
+        let mut remaining = TOTAL;
+        while remaining > 0 {
+            let take = remaining.min(CHUNK);
+            if stream.write_all(&chunk[..take]).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            sent_clone.fetch_add(take, Ordering::SeqCst);
+            remaining -= take;
+            tokio::task::yield_now().await;
+        }
+        let _ = stream.shutdown().await;
+    });
+    let gateway = start_gateway(single_route(
+        "m",
+        "/bp/",
+        &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+    ))
+    .await;
+
+    let mut client = TcpStream::connect(gateway.addr()).await.expect("connect");
+    client
+        .write_all(b"GET /api/bp/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    client.flush().await.expect("flush request");
+    let mut received = Vec::new();
+    let mut temp = [0u8; 8192];
+    let mut header_end = None;
+    while header_end.is_none() {
+        let read = timeout(Duration::from_secs(2), client.read(&mut temp))
+            .await
+            .expect("header timeout")
+            .expect("read header");
+        assert!(read > 0, "unexpected EOF before headers");
+        received.extend_from_slice(&temp[..read]);
+        header_end = received.windows(4).position(|window| window == b"\r\n\r\n");
+    }
+    let header_end = header_end.expect("header terminator") + 4;
+    sleep(Duration::from_millis(300)).await;
+    let sent_while_paused = sent.load(Ordering::SeqCst);
+    assert!(
+        sent_while_paused < TOTAL / 2,
+        "upstream was not backpressured while client paused: sent {sent_while_paused} of {TOTAL}"
+    );
+    loop {
+        let read = timeout(Duration::from_secs(10), client.read(&mut temp))
+            .await
+            .expect("body timeout")
+            .expect("read body");
+        if read == 0 {
+            break;
+        }
+        received.extend_from_slice(&temp[..read]);
+    }
+    assert_eq!(received.len() - header_end, TOTAL);
+    assert!(received[header_end..].iter().all(|byte| *byte == b'x'));
+    assert_eq!(sent.load(Ordering::SeqCst), TOTAL);
+}
+
+#[tokio::test]
+async fn slow_upstream_request_consumer_applies_backpressure_without_unbounded_buffering() {
+    const TOTAL: usize = 32 * 1024 * 1024;
+    const CHUNK: usize = 64 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let (release_tx, mut release_rx) = mpsc::unbounded_channel::<()>();
+    let (result_tx, mut result_rx) = mpsc::unbounded_channel::<(usize, u64)>();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept upstream");
+        let mut reader = TestReader::new(stream);
+        let (_, content_length, _) = read_request_head_metadata(&mut reader)
+            .await
+            .expect("read request head");
+        let expected = content_length.expect("content length");
+        let _ = release_rx.recv().await;
+        let mut received = 0usize;
+        let mut checksum = 0u64;
+        while received < expected {
+            let available = reader.buffer.len() - reader.pos;
+            if available > 0 {
+                let take = (expected - received).min(available);
+                let slice = &reader.buffer[reader.pos..reader.pos + take];
+                checksum += slice.iter().map(|byte| u64::from(*byte)).sum::<u64>();
+                reader.pos += take;
+                received += take;
+                continue;
+            }
+            reader.fill().await.expect("upstream read");
+            if reader.buffer.len() == reader.pos {
+                break;
+            }
+        }
+        let mut stream = reader.stream;
+        let _ = result_tx.send((received, checksum));
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    });
+    let gateway = start_gateway(single_route(
+        "m",
+        "/upbp/",
+        &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+    ))
+    .await;
+
+    let written = Arc::new(AtomicUsize::new(0));
+    let written_client = Arc::clone(&written);
+    let gateway_addr = gateway.addr();
+    let client_task = tokio::spawn(async move {
+        let mut stream = TcpStream::connect(gateway_addr).await.expect("connect");
+        let head = format!(
+            "POST /api/upbp/x HTTP/1.1\r\nHost: t\r\nContent-Length: {TOTAL}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.expect("write head");
+        stream.flush().await.expect("flush head");
+        let chunk = vec![b'y'; CHUNK];
+        let mut written_now = 0usize;
+        while written_now < TOTAL {
+            let take = (TOTAL - written_now).min(CHUNK);
+            stream
+                .write_all(&chunk[..take])
+                .await
+                .expect("write body chunk");
+            stream.flush().await.expect("flush body chunk");
+            written_now += take;
+            written_client.store(written_now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        }
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        (written_now, response)
+    });
+
+    sleep(Duration::from_millis(300)).await;
+    let written_while_blocked = written.load(Ordering::SeqCst);
+    assert!(
+        written_while_blocked < TOTAL / 2,
+        "client upload was not backpressured: wrote {written_while_blocked} of {TOTAL}"
+    );
+    let _ = release_tx.send(());
+    let (written_total, response) = timeout(Duration::from_secs(10), client_task)
+        .await
+        .expect("client timeout")
+        .expect("client task");
+    assert_eq!(written_total, TOTAL);
+    let response = parse_response(&response);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+    let (received, checksum) = timeout(Duration::from_secs(2), result_rx.recv())
+        .await
+        .expect("upstream result timeout")
+        .expect("upstream result");
+    assert_eq!(received, TOTAL);
+    assert_eq!(checksum, TOTAL as u64 * u64::from(b'y'));
+}
+
+#[tokio::test]
+async fn client_cancel_while_upstream_is_silent_releases_upstream_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind silent upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel::<()>();
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<()>();
+    let accepted_clone = accepted_tx.clone();
+    let closed_clone = closed_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let accepted = accepted_clone.clone();
+            let closed = closed_clone.clone();
+            tokio::spawn(async move {
+                let mut reader = TestReader::new(stream);
+                let Ok((_, content_length, _)) = read_request_head_metadata(&mut reader).await
+                else {
+                    let _ = closed.send(());
+                    return;
+                };
+                if let Some(length) = content_length {
+                    if length > 0 && reader.read_exact(length).await.is_err() {
+                        let _ = closed.send(());
+                        return;
+                    }
+                }
+                let _ = accepted.send(());
+                let mut probe = [0u8; 1];
+                loop {
+                    match reader.stream.read(&mut probe).await {
+                        Ok(0) | Err(_) => {
+                            let _ = closed.send(());
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+    });
+    let gateway = start_gateway(single_route(
+        "m",
+        "/silent/",
+        &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+    ))
+    .await;
+
+    let mut get_client = TcpStream::connect(gateway.addr()).await.expect("connect");
+    get_client
+        .write_all(b"GET /api/silent/a HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write GET");
+    get_client.flush().await.expect("flush GET");
+    timeout(Duration::from_secs(2), accepted_rx.recv())
+        .await
+        .expect("upstream accept timeout")
+        .expect("accepted");
+    drop(get_client);
+    timeout(Duration::from_secs(2), closed_rx.recv())
+        .await
+        .expect("GET cancel did not release upstream in time")
+        .expect("closed");
+
+    let mut post_client = TcpStream::connect(gateway.addr()).await.expect("connect");
+    post_client
+        .write_all(b"POST /api/silent/b HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+        .await
+        .expect("write POST");
+    post_client.flush().await.expect("flush POST");
+    timeout(Duration::from_secs(2), accepted_rx.recv())
+        .await
+        .expect("second upstream accept timeout")
+        .expect("accepted");
+    drop(post_client);
+    timeout(Duration::from_secs(2), closed_rx.recv())
+        .await
+        .expect("POST cancel did not release upstream in time")
+        .expect("closed");
+
+    let directory = send_request(gateway.addr(), "GET", "/api/directory", &[], None).await;
+    assert_eq!(directory.status, 200);
+}
+
+#[tokio::test]
+async fn same_gateway_instance_recovers_after_upstream_interruption() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind flaky upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let connection_index = Arc::new(AtomicUsize::new(0));
+    let index_clone = Arc::clone(&connection_index);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let index = index_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::spawn(async move {
+                let mut reader = TestReader::new(stream);
+                if read_request_head_metadata(&mut reader).await.is_err() {
+                    return;
+                }
+                let mut stream = reader.stream;
+                match index {
+                    1 => {
+                        // Close before any response bytes.
+                    }
+                    2 => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered")
+                            .await;
+                    }
+                    3 => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc")
+                            .await;
+                    }
+                    _ => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok2")
+                            .await;
+                    }
+                }
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let gateway = start_gateway(single_route(
+        "m",
+        "/flaky/",
+        &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+    ))
+    .await;
+
+    let first = send_request(gateway.addr(), "GET", "/api/flaky/1", &[], None).await;
+    assert_eq!(first.status, 502);
+    let second = send_request(gateway.addr(), "GET", "/api/flaky/2", &[], None).await;
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body, b"recovered");
+    let third_raw = send_raw(
+        gateway.addr(),
+        &build_request("GET", "/api/flaky/3", &[], None),
+    )
+    .await;
+    let third = parse_response(&third_raw);
+    assert_eq!(third.status, 200);
+    assert_eq!(third.header("content-length"), Some("10"));
+    assert_eq!(third.raw_body, b"abc");
+    let fourth = send_request(gateway.addr(), "GET", "/api/flaky/4", &[], None).await;
+    assert_eq!(fourth.status, 200);
+    assert_eq!(fourth.body, b"ok2");
+    assert!(connection_index.load(Ordering::SeqCst) >= 4);
+}
+
+#[tokio::test]
+async fn connection_budget_limits_concurrency_and_releases_after_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_clone = Arc::clone(&accepts);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_clone.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut reader = TestReader::new(stream);
+                let _ = read_request_head_metadata(&mut reader).await;
+                sleep(Duration::from_millis(250)).await;
+                let mut stream = reader.stream;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let gateway = start_gateway_with_limits(
+        single_route(
+            "m",
+            "/slow/",
+            &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+        ),
+        GatewayLimits {
+            max_concurrent_connections: 2,
+            ..GatewayLimits::default()
+        },
+    )
+    .await;
+    assert_eq!(gateway.server.limits().max_concurrent_connections, 2);
+
+    let gateway_addr = gateway.addr();
+    let first =
+        tokio::spawn(
+            async move { send_request(gateway_addr, "GET", "/api/slow/1", &[], None).await },
+        );
+    let second =
+        tokio::spawn(
+            async move { send_request(gateway_addr, "GET", "/api/slow/2", &[], None).await },
+        );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while accepts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    let mut overloaded = TcpStream::connect(gateway.addr()).await.expect("connect");
+    overloaded
+        .write_all(b"GET /api/slow/3 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write overloaded");
+    overloaded.flush().await.expect("flush overloaded");
+    let mut overloaded_response = Vec::new();
+    let _ = timeout(
+        Duration::from_secs(1),
+        overloaded.read_to_end(&mut overloaded_response),
+    )
+    .await
+    .expect("overloaded connection must close promptly");
+    assert!(
+        overloaded_response.is_empty(),
+        "overloaded connection must not receive a response"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    let first_response = first.await.expect("first task");
+    let second_response = second.await.expect("second task");
+    assert_eq!(first_response.status, 200);
+    assert_eq!(second_response.status, 200);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while gateway.active_connections() != 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(gateway.active_connections(), 0);
+
+    let fourth = send_request(gateway.addr(), "GET", "/api/slow/4", &[], None).await;
+    assert_eq!(fourth.status, 200);
+    assert_eq!(accepts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn connection_buffer_budget_bounds_buffered_header_bytes_before_upstream() {
+    let upstream = TestUpstream::start(Plan::ok("ok")).await;
+    let gateway = start_gateway_with_limits(
+        single_route("m", "/buf/", &format!("{}/", upstream.base_url())),
+        GatewayLimits {
+            max_concurrent_connections: 8,
+            max_connection_buffer_bytes: 2048,
+        },
+    )
+    .await;
+
+    let mut raw = b"GET /api/buf/x HTTP/1.1\r\nHost: t\r\nX-Big: ".to_vec();
+    raw.extend(vec![b'a'; 3000]);
+    raw.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    let response = send_raw(gateway.addr(), &raw).await;
+    assert_eq!(parse_response(&response).status, 431);
+    sleep(Duration::from_millis(30)).await;
+    assert_eq!(upstream.accepts(), 0);
+
+    let mut many_headers = b"GET /api/buf/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n".to_vec();
+    for index in 0..140 {
+        many_headers.extend_from_slice(format!("X-H{index}: v\r\n").as_bytes());
+    }
+    many_headers.extend_from_slice(b"\r\n");
+    let response = send_raw(gateway.addr(), &many_headers).await;
+    assert_eq!(parse_response(&response).status, 431);
+    assert_eq!(upstream.accepts(), 0);
+
+    let ok = send_request(gateway.addr(), "GET", "/api/buf/x", &[], None).await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(upstream.accepts(), 1);
 }

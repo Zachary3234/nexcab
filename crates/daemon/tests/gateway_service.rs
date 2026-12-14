@@ -284,6 +284,89 @@ async fn h2_registration_order_rejects_only_the_second_overlap_and_allows_disjoi
     );
     let missing = get(gateway.addr(), "/api/v1/models/sub").await;
     assert_eq!(missing.status, 404);
+
+    // Order C: prefix /v1/ first, then overlapping exact /v1/models fails.
+    let (_temp, registry, consumer) = open_registry("services-d", 8);
+    let routes = Arc::new(RegistryRouteSource::new(
+        Arc::clone(&registry),
+        Some(consumer),
+    ));
+    let gateway = GatewayGuard::start(Arc::clone(&routes)).await;
+    let first = registry
+        .add_group("v1", &group_toml("/v1/", &upstream.url("/"), "v1-api"))
+        .expect("add prefix");
+    assert_eq!(first.snapshot_version, 1);
+    let conflict = registry
+        .add_group(
+            "models",
+            &group_toml("/v1/models", &upstream.url("/models-target"), "models-api"),
+        )
+        .expect_err("exact endpoint overlapping prefix must fail");
+    assert!(matches!(conflict, ServiceError::Conflict { .. }));
+    assert_eq!(registry.snapshot_version(), 1);
+    assert!(!registry.services_dir().join("models.toml").exists());
+    let via_prefix = get(gateway.addr(), "/api/v1/models").await;
+    assert_eq!(via_prefix.status, 200);
+    assert_eq!(
+        upstream
+            .targets
+            .lock()
+            .expect("targets")
+            .last()
+            .map(String::as_str),
+        Some("/models")
+    );
+    let other = get(gateway.addr(), "/api/v1/other").await;
+    assert_eq!(other.status, 200);
+    assert_eq!(
+        upstream
+            .targets
+            .lock()
+            .expect("targets")
+            .last()
+            .map(String::as_str),
+        Some("/other")
+    );
+    let directory = get(gateway.addr(), "/api/directory").await;
+    assert!(directory.body.contains("\"snapshot_version\":1"));
+    assert!(!directory.body.contains("models-api"));
+
+    // Order D: exact /v1/models first, then overlapping prefix /v1/ fails.
+    let (_temp, registry, consumer) = open_registry("services-e", 8);
+    let routes = Arc::new(RegistryRouteSource::new(
+        Arc::clone(&registry),
+        Some(consumer),
+    ));
+    let gateway = GatewayGuard::start(Arc::clone(&routes)).await;
+    let first = registry
+        .add_group(
+            "models",
+            &group_toml("/v1/models", &upstream.url("/models-target"), "models-api"),
+        )
+        .expect("add exact");
+    assert_eq!(first.snapshot_version, 1);
+    let conflict = registry
+        .add_group("v1", &group_toml("/v1/", &upstream.url("/"), "v1-api"))
+        .expect_err("prefix overlapping exact endpoint must fail");
+    assert!(matches!(conflict, ServiceError::Conflict { .. }));
+    assert_eq!(registry.snapshot_version(), 1);
+    assert!(!registry.services_dir().join("v1.toml").exists());
+    let exact = get(gateway.addr(), "/api/v1/models").await;
+    assert_eq!(exact.status, 200);
+    assert_eq!(
+        upstream
+            .targets
+            .lock()
+            .expect("targets")
+            .last()
+            .map(String::as_str),
+        Some("/models-target")
+    );
+    let missing = get(gateway.addr(), "/api/v1/other").await;
+    assert_eq!(missing.status, 404);
+    let directory = get(gateway.addr(), "/api/directory").await;
+    assert!(directory.body.contains("\"snapshot_version\":1"));
+    assert!(!directory.body.contains("v1-api"));
 }
 
 #[tokio::test]

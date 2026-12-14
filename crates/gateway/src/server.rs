@@ -9,13 +9,14 @@ use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nexcab_core::RouteSnapshot;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -35,7 +36,45 @@ pub const MAX_CHUNK_TRAILER_BYTES: usize = 8 * 1024;
 pub const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
 /// Timeout for resolving and connecting to an upstream.
 pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const COPY_CHUNK_BYTES: usize = 16 * 1024;
+/// Default per-server concurrent connection budget.
+pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Default maximum buffered bytes held by one connection reader.
+pub const DEFAULT_MAX_CONNECTION_BUFFER_BYTES: usize = 16 * 1024;
+/// Per-direction streaming copy buffer size.
+pub const COPY_BUFFER_BYTES: usize = 16 * 1024;
+
+/// Resource limits enforced by a [`GatewayServer`].
+///
+/// All limits are fixed for the lifetime of a server. Connections beyond
+/// `max_concurrent_connections` are accepted and closed immediately without
+/// parsing or opening an upstream connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayLimits {
+    /// Maximum simultaneously served client connections across the server.
+    pub max_concurrent_connections: usize,
+    /// Maximum bytes buffered by one connection's line/heading reader.
+    pub max_connection_buffer_bytes: usize,
+}
+
+impl Default for GatewayLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            max_connection_buffer_bytes: DEFAULT_MAX_CONNECTION_BUFFER_BYTES,
+        }
+    }
+}
+
+struct ActiveConnection {
+    _permit: OwnedSemaphorePermit,
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Source of the current immutable route snapshot.
 ///
@@ -56,17 +95,45 @@ impl<T: SnapshotProvider + ?Sized> SnapshotProvider for Arc<T> {
 /// Async HTTP gateway server.
 pub struct GatewayServer {
     source: Arc<dyn SnapshotProvider>,
+    limits: GatewayLimits,
+    connection_permits: Arc<Semaphore>,
+    active_connections: Arc<AtomicUsize>,
 }
 
 impl GatewayServer {
-    /// Creates a gateway server reading snapshots from `source`.
+    /// Creates a gateway server reading snapshots from `source` with default
+    /// resource limits.
     pub fn new(source: Arc<dyn SnapshotProvider>) -> Self {
-        Self { source }
+        Self::with_limits(source, GatewayLimits::default())
+    }
+
+    /// Creates a gateway server with explicit resource limits.
+    pub fn with_limits(source: Arc<dyn SnapshotProvider>, limits: GatewayLimits) -> Self {
+        let limits = GatewayLimits {
+            max_concurrent_connections: limits.max_concurrent_connections.max(1),
+            max_connection_buffer_bytes: limits.max_connection_buffer_bytes.max(1024),
+        };
+        Self {
+            source,
+            limits,
+            connection_permits: Arc::new(Semaphore::new(limits.max_concurrent_connections)),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// Returns the snapshot source used by this server.
     pub fn source(&self) -> &Arc<dyn SnapshotProvider> {
         &self.source
+    }
+
+    /// Returns the configured resource limits.
+    pub fn limits(&self) -> GatewayLimits {
+        self.limits
+    }
+
+    /// Returns the current number of active client connections.
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::SeqCst)
     }
 
     /// Accepts connections until `shutdown` changes to `true` (or is closed).
@@ -93,10 +160,26 @@ impl GatewayServer {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
-                            let server = Arc::clone(&self);
-                            tasks.spawn(async move {
-                                server.serve_connection(stream).await;
-                            });
+                            match Arc::clone(&self.connection_permits).try_acquire_owned() {
+                                Ok(permit) => {
+                                    self.active_connections.fetch_add(1, Ordering::SeqCst);
+                                    let guard = ActiveConnection {
+                                        _permit: permit,
+                                        active: Arc::clone(&self.active_connections),
+                                    };
+                                    let server = Arc::clone(&self);
+                                    tasks.spawn(async move {
+                                        let _guard = guard;
+                                        server.serve_connection(stream).await;
+                                    });
+                                }
+                                Err(_) => {
+                                    // Over the concurrent connection budget:
+                                    // close immediately without parsing or
+                                    // opening an upstream connection.
+                                    drop(stream);
+                                }
+                            }
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(error) => return Err(error),
@@ -114,7 +197,8 @@ impl GatewayServer {
     pub async fn serve_connection(&self, stream: TcpStream) {
         let _ = stream.set_nodelay(true);
         let (read_half, mut write_half) = stream.into_split();
-        let mut reader = ConnReader::new(read_half);
+        let mut reader =
+            ConnReader::with_buffer_limit(read_half, self.limits.max_connection_buffer_bytes);
         while let RequestOutcome::KeepAlive =
             self.handle_request(&mut reader, &mut write_half).await
         {}
@@ -278,125 +362,50 @@ impl GatewayServer {
             return RequestOutcome::Close;
         }
 
-        match head.framing {
-            BodyFraming::None => {}
-            BodyFraming::ContentLength(length) => {
-                if copy_exact_to(client_reader, &mut upstream_write, length, true)
-                    .await
-                    .is_err()
-                {
-                    let _ = write_simple_response(
-                        client_writer,
-                        400,
-                        "Bad Request",
-                        "text/plain; charset=utf-8",
-                        &[],
-                        b"invalid request body\n",
-                    )
-                    .await;
-                    return RequestOutcome::Close;
-                }
-            }
-            BodyFraming::Chunked => {
-                if relay_chunked(client_reader, &mut upstream_write)
-                    .await
-                    .is_err()
-                {
-                    let _ = write_simple_response(
-                        client_writer,
-                        400,
-                        "Bad Request",
-                        "text/plain; charset=utf-8",
-                        &[],
-                        b"invalid chunked request body\n",
-                    )
-                    .await;
-                    return RequestOutcome::Close;
-                }
-            }
-        }
-        if upstream_write.flush().await.is_err() {
-            let _ = write_simple_response(
-                client_writer,
-                502,
-                "Bad Gateway",
-                "text/plain; charset=utf-8",
-                &[],
-                b"bad gateway\n",
-            )
-            .await;
-            return RequestOutcome::Close;
-        }
-
-        let mut upstream_reader = ConnReader::new(upstream_read);
-        let response = match read_response_head(&mut upstream_reader).await {
-            Ok(response) => response,
-            Err(_) => {
-                let _ = write_simple_response(
-                    client_writer,
-                    502,
-                    "Bad Gateway",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"bad upstream response\n",
-                )
-                .await;
-                return RequestOutcome::Close;
-            }
-        };
-        let bodyless = head.method == "HEAD"
-            || response.code == 204
-            || response.code == 304
-            || (100..200).contains(&response.code);
-        let header_frame = if response.code == 204 {
-            ResponseFrame::None
-        } else if bodyless {
-            match response.frame {
-                ResponseFrame::ContentLength(length) => ResponseFrame::ContentLength(length),
-                _ => ResponseFrame::None,
-            }
-        } else {
-            response.frame
-        };
-        let keep_alive = head.keep_alive && !matches!(header_frame, ResponseFrame::UntilEof);
-        if write_client_response_head(client_writer, &response, header_frame, keep_alive)
-            .await
-            .is_err()
-        {
-            return RequestOutcome::Close;
-        }
-
-        if !bodyless {
-            match response.frame {
-                ResponseFrame::None => {}
-                ResponseFrame::ContentLength(length) => {
-                    if copy_exact_to(&mut upstream_reader, client_writer, length, true)
-                        .await
-                        .is_err()
-                    {
-                        return RequestOutcome::Close;
+        let mut upstream_reader =
+            ConnReader::with_buffer_limit(upstream_read, self.limits.max_connection_buffer_bytes);
+        let response_started = AtomicBool::new(false);
+        let outcome = run_upload_and_response(
+            client_reader,
+            client_writer,
+            &mut upstream_reader,
+            &mut upstream_write,
+            head,
+            &response_started,
+        )
+        .await;
+        match outcome {
+            DuplexOutcome::Response(outcome) => outcome,
+            DuplexOutcome::ClientClosed => RequestOutcome::Close,
+            DuplexOutcome::UploadFailed(error, started) => {
+                if !started && !response_started.swap(true, Ordering::SeqCst) {
+                    match error {
+                        CopyError::Read => {
+                            let _ = write_simple_response(
+                                client_writer,
+                                400,
+                                "Bad Request",
+                                "text/plain; charset=utf-8",
+                                &[],
+                                b"invalid request body\n",
+                            )
+                            .await;
+                        }
+                        CopyError::Write => {
+                            let _ = write_simple_response(
+                                client_writer,
+                                502,
+                                "Bad Gateway",
+                                "text/plain; charset=utf-8",
+                                &[],
+                                b"bad gateway\n",
+                            )
+                            .await;
+                        }
                     }
                 }
-                ResponseFrame::Chunked => {
-                    if relay_chunked(&mut upstream_reader, client_writer)
-                        .await
-                        .is_err()
-                    {
-                        return RequestOutcome::Close;
-                    }
-                }
-                ResponseFrame::UntilEof => {
-                    let _ = relay_until_eof(&mut upstream_reader, client_writer).await;
-                    let _ = client_writer.flush().await;
-                    return RequestOutcome::Close;
-                }
+                RequestOutcome::Close
             }
-        }
-        drop(upstream_write);
-        if keep_alive {
-            RequestOutcome::KeepAlive
-        } else {
-            RequestOutcome::Close
         }
     }
 }
@@ -458,19 +467,32 @@ impl From<io::Error> for StreamError {
     }
 }
 
+enum CopyError {
+    Read,
+    Write,
+}
+
+impl From<StreamError> for CopyError {
+    fn from(_error: StreamError) -> Self {
+        Self::Read
+    }
+}
+
 /// Buffered reader that preserves leftover bytes across sequential requests.
 struct ConnReader {
     stream: OwnedReadHalf,
     buffer: Vec<u8>,
     pos: usize,
+    max_buffer_bytes: usize,
 }
 
 impl ConnReader {
-    fn new(stream: OwnedReadHalf) -> Self {
+    fn with_buffer_limit(stream: OwnedReadHalf, max_buffer_bytes: usize) -> Self {
         Self {
             stream,
-            buffer: Vec::with_capacity(8192),
+            buffer: Vec::with_capacity(8192.min(max_buffer_bytes)),
             pos: 0,
+            max_buffer_bytes,
         }
     }
 
@@ -489,13 +511,24 @@ impl ConnReader {
         }
     }
 
-    async fn fill(&mut self) -> io::Result<usize> {
+    async fn fill(&mut self) -> Result<usize, StreamError> {
         if self.pos == self.buffer.len() {
             self.buffer.clear();
             self.pos = 0;
+        } else if self.pos > 0 {
+            self.buffer.drain(..self.pos);
+            self.pos = 0;
         }
+        if self.buffer.len() >= self.max_buffer_bytes {
+            return Err(StreamError::LineTooLong);
+        }
+        let capacity = (self.max_buffer_bytes - self.buffer.len()).min(8192);
         let mut chunk = [0u8; 8192];
-        let read = self.stream.read(&mut chunk).await?;
+        let read = self
+            .stream
+            .read(&mut chunk[..capacity])
+            .await
+            .map_err(StreamError::Io)?;
         self.buffer.extend_from_slice(&chunk[..read]);
         Ok(read)
     }
@@ -531,7 +564,7 @@ impl ConnReader {
                     return Err(StreamError::Truncated);
                 }
                 Ok(_) => {}
-                Err(error) => return Err(StreamError::Io(error)),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -545,7 +578,7 @@ impl ConnReader {
                 match self.fill().await {
                     Ok(0) => return Err(StreamError::Truncated),
                     Ok(_) => continue,
-                    Err(error) => return Err(StreamError::Io(error)),
+                    Err(error) => return Err(error),
                 }
             }
             let take = (count - filled).min(available_len);
@@ -554,6 +587,172 @@ impl ConnReader {
             filled += take;
         }
         Ok(output)
+    }
+}
+
+enum DuplexOutcome {
+    Response(RequestOutcome),
+    ClientClosed,
+    UploadFailed(CopyError, bool),
+}
+
+async fn run_upload_and_response(
+    client_reader: &mut ConnReader,
+    client_writer: &mut OwnedWriteHalf,
+    upstream_reader: &mut ConnReader,
+    upstream_write: &mut OwnedWriteHalf,
+    head: &RequestHead,
+    response_started: &AtomicBool,
+) -> DuplexOutcome {
+    let mut response_future = Some(Box::pin(proxy_upstream_response(
+        upstream_reader,
+        client_writer,
+        head,
+        response_started,
+    )));
+    let mut upload_error: Option<CopyError> = None;
+
+    if head.framing != BodyFraming::None {
+        let mut upload_future = Box::pin(stream_request_body(
+            client_reader,
+            upstream_write,
+            head.framing,
+        ));
+        let response_ref = response_future.as_mut().expect("response future active");
+        let upload_result = tokio::select! {
+            result = upload_future.as_mut() => result,
+            result = response_ref.as_mut() => {
+                let _ = result;
+                return DuplexOutcome::Response(RequestOutcome::Close);
+            }
+        };
+        if let Err(error) = upload_result {
+            upload_error = Some(error);
+        }
+    }
+
+    if let Some(error) = upload_error {
+        let started = response_started.load(Ordering::SeqCst);
+        return DuplexOutcome::UploadFailed(error, started);
+    }
+
+    let response_ref = response_future.as_mut().expect("response future active");
+    let phase = {
+        tokio::select! {
+            result = response_ref.as_mut() => ResponsePhase::Response(result),
+            _ = wait_for_client_close(client_reader) => ResponsePhase::ClientClosed,
+        }
+    };
+    match phase {
+        ResponsePhase::Response(outcome) => DuplexOutcome::Response(outcome),
+        ResponsePhase::ClientClosed => DuplexOutcome::ClientClosed,
+    }
+}
+
+enum ResponsePhase {
+    Response(RequestOutcome),
+    ClientClosed,
+}
+
+async fn proxy_upstream_response(
+    upstream_reader: &mut ConnReader,
+    client_writer: &mut OwnedWriteHalf,
+    head: &RequestHead,
+    response_started: &AtomicBool,
+) -> RequestOutcome {
+    let response = match read_response_head(upstream_reader).await {
+        Ok(response) => response,
+        Err(_) => {
+            if !response_started.swap(true, Ordering::SeqCst) {
+                let _ = write_simple_response(
+                    client_writer,
+                    502,
+                    "Bad Gateway",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"bad upstream response\n",
+                )
+                .await;
+            }
+            return RequestOutcome::Close;
+        }
+    };
+    let bodyless = head.method == "HEAD"
+        || response.code == 204
+        || response.code == 304
+        || (100..200).contains(&response.code);
+    let header_frame = if response.code == 204 {
+        ResponseFrame::None
+    } else if bodyless {
+        match response.frame {
+            ResponseFrame::ContentLength(length) => ResponseFrame::ContentLength(length),
+            _ => ResponseFrame::None,
+        }
+    } else {
+        response.frame
+    };
+    let keep_alive = head.keep_alive && !matches!(header_frame, ResponseFrame::UntilEof);
+    response_started.store(true, Ordering::SeqCst);
+    if write_client_response_head(client_writer, &response, header_frame, keep_alive)
+        .await
+        .is_err()
+    {
+        return RequestOutcome::Close;
+    }
+
+    if !bodyless {
+        match response.frame {
+            ResponseFrame::None => {}
+            ResponseFrame::ContentLength(length) => {
+                if copy_exact_to(upstream_reader, client_writer, length, true)
+                    .await
+                    .is_err()
+                {
+                    return RequestOutcome::Close;
+                }
+            }
+            ResponseFrame::Chunked => {
+                if relay_chunked(upstream_reader, client_writer).await.is_err() {
+                    return RequestOutcome::Close;
+                }
+            }
+            ResponseFrame::UntilEof => {
+                let _ = relay_until_eof(upstream_reader, client_writer).await;
+                let _ = client_writer.flush().await;
+                return RequestOutcome::Close;
+            }
+        }
+    }
+    if keep_alive {
+        RequestOutcome::KeepAlive
+    } else {
+        RequestOutcome::Close
+    }
+}
+
+async fn stream_request_body(
+    reader: &mut ConnReader,
+    writer: &mut OwnedWriteHalf,
+    framing: BodyFraming,
+) -> Result<(), CopyError> {
+    match framing {
+        BodyFraming::None => {}
+        BodyFraming::ContentLength(length) => copy_exact_to(reader, writer, length, true).await?,
+        BodyFraming::Chunked => relay_chunked(reader, writer).await?,
+    }
+    writer.flush().await.map_err(|_| CopyError::Write)
+}
+
+async fn wait_for_client_close(reader: &mut ConnReader) {
+    // Buffer any bytes the client sends early so sequential/pipelined
+    // requests are not lost, and stop when the peer closes or exceeds the
+    // bounded connection buffer budget.
+    loop {
+        match reader.fill().await {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(_) => return,
+        }
     }
 }
 
@@ -707,6 +906,9 @@ fn analyze_response_headers(headers: &[(String, String)]) -> Result<ResponseFram
         }
     }
     if transfer_chunked {
+        if content_length.is_some() {
+            return Err(());
+        }
         Ok(ResponseFrame::Chunked)
     } else if let Some(length) = content_length {
         Ok(ResponseFrame::ContentLength(length))
@@ -986,8 +1188,8 @@ async fn copy_exact_to<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     mut remaining: u64,
     flush_each: bool,
-) -> Result<(), StreamError> {
-    let mut temp = [0u8; COPY_CHUNK_BYTES];
+) -> Result<(), CopyError> {
+    let mut temp = [0u8; COPY_BUFFER_BYTES];
     while remaining > 0 {
         let available_len = reader.available_len();
         if available_len > 0 {
@@ -997,11 +1199,11 @@ async fn copy_exact_to<W: AsyncWriteExt + Unpin>(
             writer
                 .write_all(&reader.buffer[start..end])
                 .await
-                .map_err(StreamError::Io)?;
+                .map_err(|_error| CopyError::Write)?;
             reader.consume(take);
             remaining -= take as u64;
             if flush_each {
-                writer.flush().await.map_err(StreamError::Io)?;
+                writer.flush().await.map_err(|_error| CopyError::Write)?;
             }
             continue;
         }
@@ -1010,17 +1212,17 @@ async fn copy_exact_to<W: AsyncWriteExt + Unpin>(
             .stream
             .read(&mut temp[..take])
             .await
-            .map_err(StreamError::Io)?;
+            .map_err(|_error| CopyError::Read)?;
         if read == 0 {
-            return Err(StreamError::Truncated);
+            return Err(CopyError::Read);
         }
         writer
             .write_all(&temp[..read])
             .await
-            .map_err(StreamError::Io)?;
+            .map_err(|_error| CopyError::Write)?;
         remaining -= read as u64;
         if flush_each {
-            writer.flush().await.map_err(StreamError::Io)?;
+            writer.flush().await.map_err(|_error| CopyError::Write)?;
         }
     }
     Ok(())
@@ -1029,20 +1231,29 @@ async fn copy_exact_to<W: AsyncWriteExt + Unpin>(
 async fn relay_chunked<W: AsyncWriteExt + Unpin>(
     reader: &mut ConnReader,
     writer: &mut W,
-) -> Result<(), StreamError> {
+) -> Result<(), CopyError> {
     loop {
         let line = reader
             .read_line(MAX_CHUNK_LINE_BYTES)
             .await?
             .ok_or(StreamError::Truncated)?;
-        let text = std::str::from_utf8(&line).map_err(|_| StreamError::InvalidFormat)?;
+        if line.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+            return Err(CopyError::Read);
+        }
+        let text = std::str::from_utf8(&line).map_err(|_| CopyError::Read)?;
         let size_text = text.split(';').next().unwrap_or("");
         if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(StreamError::InvalidFormat);
+            return Err(CopyError::Read);
         }
-        let size = u64::from_str_radix(size_text, 16).map_err(|_| StreamError::InvalidFormat)?;
-        writer.write_all(&line).await.map_err(StreamError::Io)?;
-        writer.write_all(b"\r\n").await.map_err(StreamError::Io)?;
+        let size = u64::from_str_radix(size_text, 16).map_err(|_| CopyError::Read)?;
+        writer
+            .write_all(&line)
+            .await
+            .map_err(|_error| CopyError::Write)?;
+        writer
+            .write_all(b"\r\n")
+            .await
+            .map_err(|_error| CopyError::Write)?;
         if size == 0 {
             let mut trailer_budget = MAX_CHUNK_TRAILER_BYTES;
             loop {
@@ -1054,30 +1265,42 @@ async fn relay_chunked<W: AsyncWriteExt + Unpin>(
                     .checked_sub(trailer.len() + 2)
                     .ok_or(StreamError::LineTooLong)?;
                 if trailer.is_empty() {
-                    writer.write_all(b"\r\n").await.map_err(StreamError::Io)?;
+                    writer
+                        .write_all(b"\r\n")
+                        .await
+                        .map_err(|_error| CopyError::Write)?;
                     break;
                 }
-                parse_header_line(&trailer).map_err(|_| StreamError::InvalidFormat)?;
-                writer.write_all(&trailer).await.map_err(StreamError::Io)?;
-                writer.write_all(b"\r\n").await.map_err(StreamError::Io)?;
+                parse_header_line(&trailer).map_err(|_| CopyError::Read)?;
+                writer
+                    .write_all(&trailer)
+                    .await
+                    .map_err(|_error| CopyError::Write)?;
+                writer
+                    .write_all(b"\r\n")
+                    .await
+                    .map_err(|_error| CopyError::Write)?;
             }
-            writer.flush().await.map_err(StreamError::Io)?;
+            writer.flush().await.map_err(|_error| CopyError::Write)?;
             return Ok(());
         }
         copy_exact_to(reader, writer, size, true).await?;
         let crlf = reader.read_exact_bytes(2).await?;
         if crlf != b"\r\n" {
-            return Err(StreamError::InvalidFormat);
+            return Err(CopyError::Read);
         }
-        writer.write_all(b"\r\n").await.map_err(StreamError::Io)?;
-        writer.flush().await.map_err(StreamError::Io)?;
+        writer
+            .write_all(b"\r\n")
+            .await
+            .map_err(|_error| CopyError::Write)?;
+        writer.flush().await.map_err(|_error| CopyError::Write)?;
     }
 }
 
 async fn relay_until_eof<W: AsyncWriteExt + Unpin>(
     reader: &mut ConnReader,
     writer: &mut W,
-) -> Result<(), StreamError> {
+) -> Result<(), CopyError> {
     loop {
         if reader.available_len() > 0 {
             let start = reader.pos;
@@ -1085,26 +1308,26 @@ async fn relay_until_eof<W: AsyncWriteExt + Unpin>(
             writer
                 .write_all(&reader.buffer[start..end])
                 .await
-                .map_err(StreamError::Io)?;
+                .map_err(|_error| CopyError::Write)?;
             let count = end - start;
             reader.consume(count);
-            writer.flush().await.map_err(StreamError::Io)?;
+            writer.flush().await.map_err(|_error| CopyError::Write)?;
             continue;
         }
-        let mut temp = [0u8; COPY_CHUNK_BYTES];
+        let mut temp = [0u8; COPY_BUFFER_BYTES];
         let read = reader
             .stream
             .read(&mut temp)
             .await
-            .map_err(StreamError::Io)?;
+            .map_err(|_error| CopyError::Read)?;
         if read == 0 {
             return Ok(());
         }
         writer
             .write_all(&temp[..read])
             .await
-            .map_err(StreamError::Io)?;
-        writer.flush().await.map_err(StreamError::Io)?;
+            .map_err(|_error| CopyError::Write)?;
+        writer.flush().await.map_err(|_error| CopyError::Write)?;
     }
 }
 
