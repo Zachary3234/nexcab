@@ -1,0 +1,165 @@
+# nexcab-protocol
+
+> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`，文档整理时 main HEAD `9a34deccf0b3ba54e59c94aeb289e0f670c613c4`（2026-12-14）。Linux 实际测试通过；Windows 目标仅编译链接，真机运行未验证。
+
+## 职责与边界
+
+`nexcab-protocol` 定义 NexCab 的两套消息协议及其编码、版本与错误类型：
+
+- **节点协议基线（CAB-004，协议版本 1.0）**：4 字节大端长度前缀 + MessagePack 负载的有界节点帧、六类节点消息（`hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`）、协议版本协商与能力协商。
+- **本机管理协议（CAB-006 基线 1.0、CAB-007 扩展到 1.1）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status` 与 `service_*`/`reload` 请求、服务视图、错误码和版本协商。
+
+边界之外：本 crate 只做消息模型与编解码，不实现会话握手流程、连接管理、服务注册表、网关转发或 CLI 呈现；这些分别由 `nexcab-transport`、`nexcab-daemon`、`nexcab-gateway`、`nexcab-cli` 承担。节点协议消息样本与规范位于 `docs/protocols/`；节点协议版本（1.0）与管理协议版本（1.1）独立于软件版本 0.1.0。
+
+## 适用场景与调用方式
+
+- `nexcab-daemon` 用本 crate 的管理协议服务端分派请求、用节点消息在 SQLite 中持久化目录快照；
+- `nexcab-client` 和 `nexcab-cli` 使用 `admin` 模块编码请求、解码响应并分类错误；
+- 协议样本测试（`tests/node_protocol.rs`）直接加载 `docs/protocols/samples/` 下的十六进制完整帧，校验解码、重编码与拒绝路径。
+
+```rust
+use nexcab_protocol::node_frame::{NodeFrameDecoder, encode_frame};
+use nexcab_protocol::node_message::{DirectorySync, NodeMessage, decode_message, encode_message};
+
+// Node frames use a 4-byte big-endian length plus a non-empty MessagePack payload (max 1 MiB).
+let payload = encode_message(&NodeMessage::DirectorySync(DirectorySync {})).expect("encode message");
+let frame = encode_frame(&payload).expect("encode node frame");
+
+// The incremental decoder accepts arbitrary chunk boundaries.
+let mut decoder = NodeFrameDecoder::new();
+let frames = decoder.feed(&frame).expect("feed frame");
+assert_eq!(frames.len(), 1);
+decoder.finish().expect("clean frame boundary");
+assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::DirectorySync(DirectorySync {}));
+```
+
+管理帧（`frame` 模块）用于本机管理协议，负载上限为 64 KiB（`MAX_ADMIN_FRAME_BYTES = 65536`），不是节点帧。
+
+## 主要公开接口
+
+### `frame`（本机管理帧）
+
+| 接口 | 说明 |
+|---|---|
+| `MAX_ADMIN_FRAME_BYTES` | 65536 字节 |
+| `FrameError` | `Io`、`Truncated`、`FrameTooLarge { length }` |
+| `write_frame` / `read_frame` | 4 字节大端长度 + 负载；超限在分配负载前拒绝；帧边界干净 EOF 返回 `Ok(None)`；部分帧返回 `Truncated`；重试 `Interrupted` |
+
+### `node_frame`（节点帧）
+
+| 接口 | 说明 |
+|---|---|
+| `MAX_NODE_FRAME_BYTES` / `NODE_FRAME_HEADER_BYTES` | 1 MiB 负载上限；4 字节大端长度头 |
+| `NodeFrameError` | `Io`、`Truncated`、`FrameTooLarge { length }`、`EmptyPayload` |
+| `encode_frame` / `write_frame` / `read_frame` | 有界节点帧编解码；零长度负载拒绝 |
+| `NodeFrameDecoder` | `new`、`feed(&mut self, chunk) -> Result<Vec<Vec<u8>>, NodeFrameError>`、`finish()`；容忍任意分片与连续多帧，头部完成即校验长度，出错后毒化，必须关闭流 |
+
+### `node_message`（节点消息）
+
+| 接口 | 说明 |
+|---|---|
+| `NodeMessage` 枚举 | `Hello`、`DirectorySync`、`DirectoryUpdate`、`ServiceInvoke`、`HealthReport`、`UnlinkNotify`；`kind()` 返回线上类型名，`validate()` 校验消息不变量 |
+| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync {}`、`DirectoryUpdate { node_id, node_name, version, entries }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path }`、`HealthReport { node_id, directory_version, services }`、`ServiceHealth`、`UnlinkNotify { node_id }` |
+| `encode_message` / `decode_message` | 命名映射（`rmp_serde::to_vec_named`）编码；解码前先用私有 `raw_value` 解析原始 MessagePack，验证信封与各层结构均为映射、拒绝已知结构重复键、拒绝未知类型/缺失字段/尾随字节，再经 serde 解码并校验 |
+| `MessageError` / `ValidationError` | 编解码、形状、重复键、未知类型、尾随字节与字段校验失败 |
+| `NODE_ID_HEX_LEN` | 节点 ID 为 64 位 ASCII 十六进制字符 |
+
+### `version`（节点协议版本与能力）
+
+| 接口 | 说明 |
+|---|---|
+| `ProtocolVersion { major, minor }` | `new`、`validate`（拒绝 major 0）、`negotiate(peer)`（major 不同拒绝，同 major 取较小 minor） |
+| `PROTOCOL_VERSION` | 节点协议基线 `1.0` |
+| `CapabilityMap` / `NegotiatedCapabilities` | 能力名到显式正整数版本列表的映射及协商结果 |
+| `validate_capabilities` / `negotiate_capabilities` | 校验名称（≤64 字节小写 ASCII 字母数字及 `.-_`）、版本为正且不重复；逐项选最高共同版本，无共同版本则禁用，能力结果不授予服务权限 |
+| `VersionError` / `CapabilityError` | 版本与能力错误 |
+
+### `admin`（本机管理协议）
+
+| 接口 | 说明 |
+|---|---|
+| `ADMIN_PROTOCOL_VERSION` | `1.1`（CAB-007 扩展；1.0 基线仅 `ping`/`status`） |
+| `AdminProtocolVersion` | 同 major 协商较小 minor；major 不同或 major 0 拒绝 |
+| `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`；`min_minor()` 标明请求所需 minor |
+| `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
+| `AdminErrorCode` | `incompatible_version`、`unsupported_request`、`internal`、`invalid_service`、`service_exists`、`service_not_found`、`service_conflict`、`commit_failed`、`reload_required`、`response_too_large` |
+| 服务视图 | `ServiceGroupView`、`ServiceEntryView`、`ServiceHealthCheck`、`ServiceEndpointType`、`ServiceVisibility`、`NotificationStatus`、`ServiceChange`、`ServiceListResult`、`ServiceShowResult` |
+| `encode_request` / `decode_request` / `encode_response` / `decode_response` | 命名 MessagePack 映射编解码；`AdminDecodeError`、`AdminEncodeError` 报告失败 |
+
+管理协议的字段级线格式、错误码语义与 64 KiB 响应出口保证见[本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)；节点协议帧格式与样本见[节点协议帧规范](../../docs/protocols/2026-12-14-NexCab节点协议帧规范.md)和[协议版本兼容表](../../docs/protocols/2026-12-14-协议版本兼容表.md)。
+
+## 内部实现与源码地图
+
+| 文件 | 职责 |
+|---|---|
+| [`src/lib.rs`](src/lib.rs) | 模块导出 |
+| [`src/frame.rs`](src/frame.rs) | 本机管理帧有界编解码与 6 项单元测试 |
+| [`src/node_frame.rs`](src/node_frame.rs) | 节点帧有界编解码与增量 `NodeFrameDecoder` |
+| [`src/node_message.rs`](src/node_message.rs) | 节点消息结构、命名映射编码/解码、原始形状校验入口与 4 项单元测试 |
+| [`src/raw_value.rs`](src/raw_value.rs) | 私有原始 MessagePack 解析器，保留 map/array 区别并限制嵌套深度 64 |
+| [`src/version.rs`](src/version.rs) | 节点协议版本、能力校验与协商及 3 项单元测试 |
+| [`src/admin.rs`](src/admin.rs) | 管理协议版本、请求/响应/视图/错误码与 8 项单元测试 |
+| [`tests/node_protocol.rs`](tests/node_protocol.rs) | 18 项协议集成测试：样本解码/重编码、分片与连续帧、超限/空帧/截断、畸形消息、版本表、能力矩阵、字段校验、`upstream` 不发布、未知可选字段、位置数组拒绝、显式 `nil` 拒绝、地址边界、重复键拒绝 |
+| [`tests/raw_allocation.rs`](tests/raw_allocation.rs) | 1 项分配回归测试：声明超限长度时在分配负载前拒绝 |
+| [`Cargo.toml`](Cargo.toml) | 依赖 `rmp 0.8`、`rmp-serde 1.3.1`、`serde 1.0`（`derive`） |
+
+关键实现细节：
+
+- 节点消息编码为 `{"type": ..., "body": {...}}` 两键命名映射；嵌套结构同样要求映射而非位置数组。已知映射中的未知字段被忽略以保持同 major 兼容，但已知结构重复键在 serde 转换前以 `DuplicateKey` 拒绝。
+- `endpoint` 缺键与显式 `nil` 被区分：`tcp_port` 服务出现该键即拒绝，`http_path` 服务必须有有效路径；目录消息不携带 `upstream`。
+- `hello` 地址要求可达 IPv4 或带方括号 IPv6 的 `IP:port`，拒绝未指定地址与零端口。
+- 管理协议请求与响应均带 `protocol` 字段；1.0 客户端可继续 `ping`/`status`，发送 minor ≥1 的请求在协商 minor 不足时得到 `unsupported_request`。
+- 管理协议和节点协议的帧上限不同：管理帧 64 KiB，节点帧 1 MiB 且禁止空负载。
+
+## 上下游依赖关系
+
+- **依赖**：`rmp 0.8`、`rmp-serde 1.3.1`、`serde 1.0`（derive）。不依赖任何工作区 crate。
+- **上游调用方**：`nexcab-client`（管理协议编解码）、`nexcab-daemon`（管理协议服务端、节点目录快照持久化）、`nexcab-cli`（状态/服务视图类型与协议常量）、`nexcab-platform` 不依赖本 crate。
+- **设计关系**：`nexcab-core` 与服务路由快照不依赖本 crate；协议层对服务字段有独立的线格式校验规则，避免把本机内部模型直接暴露到节点协议。
+
+## 已实现功能
+
+- 节点协议 1.0 的两类帧编解码（阻塞 `read_frame`/`write_frame` 与增量 `NodeFrameDecoder`），含分片、连续帧、超限前置拒绝、空负载拒绝与错误后毒化。
+- 六类节点消息的结构、命名映射编解码、原始形状校验、重复键拒绝、未知可选字段兼容、地址与字段校验。
+- 节点协议版本与能力协商规则（major 兼容、取较小 minor、最高共同能力版本）。
+- 管理协议 1.1 的请求/响应信封、全部请求类型、服务视图、错误码及真实编码测量所需的编解码接口。
+- 协议样本的完整帧十六进制 fixture 读取与往返验证（测试加载 `docs/protocols/samples/*.hex`）。
+
+## 部分实现 / 原型 / 未实现项
+
+- 节点协议目前是**消息与帧基线**，不包含 `hello` 会话流程、连接建立后的消息驱动、不兼容关闭动作（CAB-010），也不包含节点关系与入网流程（CAB-009）。
+- `service.invoke`、`health.report`、`unlink.notify`、`directory.sync` 仅有消息结构与校验，不包含转发语义（CAB-014）、健康探测与过期处理（CAB-013）、撤销宽限期（CAB-015）或远程目录同步实现（CAB-012）。
+- `DirectoryUpdate` 的 SQLite 持久化由 `nexcab-daemon::directory_store` 使用本 crate 的编解码实现；版本化迁移与关闭流程属于 CAB-005/`nexcab-daemon::storage`，不在本 crate。
+- 管理协议编解码已完成；管理服务分派、单连接多请求循环与 64 KiB 响应出口回退策略由 `nexcab-daemon::admin` 实现，本 crate 只提供消息类型和错误码。
+
+## 测试方式与平台验证现状
+
+```sh
+cargo test -p nexcab-protocol --locked
+```
+
+- 单元测试 21 项（`frame` 6、`node_message` 4、`version` 3、`admin` 8）；集成测试 `node_protocol` 18 项、`raw_allocation` 1 项；合计 40 项。
+- 测试直接读取 `docs/protocols/samples/` 中的样本帧：可解码帧 11 个、帧拒绝 3 个、消息/形状/字段/地址/重复键拒绝 24 个；并验证 `directory_update.frame.hex` 等样本解码后重编码一致。
+- Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
+- Windows 目标：仅编译链接通过，试验性集成测试可执行文件已产出；Windows 真机运行未验证。
+- GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
+
+## 已知限制
+
+- 节点协议仅支持 `http://` 上游语义之外的既有帧/消息约束；协议不定义 TLS/HTTP2/WebSocket，跨节点传输能力属于后续任务和 `nexcab-transport`。
+- 节点帧解码器出错后不可复用，调用方必须关闭流；同一分片若先完成合法帧后遇到后续错误，该分片的帧会被丢弃并返回错误（流必须关闭）。
+- 节点消息解码要求原始 MessagePack 为单一值且无尾随字节；未知消息类型直接拒绝，未知可选字段仅在已知映射内被忽略。
+- 管理协议负载上限 64 KiB；服务配置 TOML 与查询响应大小约束由服务端在提交前预校验，本 crate 不做业务大小拒绝。
+- 管理协议不提供认证令牌；管理面安全依赖本机 IPC 端点权限（见 `nexcab-platform`）。
+- 样本/协议版本表只覆盖当前基线 1.0/1.1；后续协议版本兼容性需随新增版本更新测试与表格。
+
+## 相关文档
+
+- [工作区总览](../../README.md)
+- [节点协议帧规范](../../docs/protocols/2026-12-14-NexCab节点协议帧规范.md)
+- [协议版本兼容表](../../docs/protocols/2026-12-14-协议版本兼容表.md)
+- [协议消息样本](../../docs/protocols/samples/README.md)
+- [本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)
+- [本机 HTTP 网关协议](../../docs/api/2026-12-14-本机HTTP网关协议.md)
+- [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
+- [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
