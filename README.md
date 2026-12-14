@@ -47,13 +47,13 @@ cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu
 | 类型 | 说明 |
 |---|---|
 | `node_frame` | 4 字节大端长度 + MessagePack 负载，负载 1..=1 MiB（`MAX_NODE_FRAME_BYTES = 1048576`）；`NodeFrameDecoder` 支持分段与连续帧，`read_frame` / `write_frame` 用于阻塞流；超限头部在分配负载前拒绝，错误后解码器毒化 |
-| `node_message` | `hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`；`{"type": ..., "body": ...}` 命名映射编码，先解析原始 MessagePack 校验信封及各层结构必须是实际映射（拒绝位置数组），保留未知可选字段忽略兼容；区分 `endpoint` 缺键与显式 `nil`（`tcp_port` 出现该键即拒绝）；`hello` 地址按可达 IPv4/带方括号 IPv6 `IP:port` 校验；未知类型/缺失字段/尾随字节/非法字段值拒绝；目录不携带 `upstream` |
+| `node_message` | `hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`；`{"type": ..., "body": ...}` 命名映射编码，先解析原始 MessagePack 校验信封及各层结构必须是实际映射（拒绝位置数组）并在转换前拒绝已知结构映射重复键（`DuplicateKey`），保留未知可选字段忽略兼容；区分 `endpoint` 缺键与显式 `nil`（`tcp_port` 出现该键即拒绝）；`hello` 地址按可达 IPv4/带方括号 IPv6 `IP:port` 校验；未知类型/缺失字段/尾随字节/非法字段值拒绝；目录不携带 `upstream` |
 | `version` | `ProtocolVersion`（`PROTOCOL_VERSION = 1.0`）Major 不同拒绝、同 Major 取较小 Minor；`negotiate_capabilities` 逐项选最高共同显式版本，无共同版本禁用，能力不授予权限 |
 | `directory_store` | 基线表 `directory_snapshots(node_id, node_name, version, snapshot)`，事务替换每个来源的完整快照，重启后加载一致；版本化迁移与生命周期由 CAB-005 完成 |
 
-样本位于 `docs/protocols/samples/`（可解码帧 11 个，其中 `hello_v2_0` 用于兼容拒绝、2 个证明未知可选字段兼容）；帧拒绝 3 个；消息/形状/字段/地址拒绝 17 个），以完整帧十六进制保存，测试加载样本并校验解码、重编码一致与拒绝错误。`directory_update.frame.hex` 另作为 SQLite 重启往返样本：写入临时数据库、释放连接、重新打开并比较完整 `DirectoryUpdate`，同时覆盖替换、空快照清空来源、多来源隔离、损坏负载、非规范负载读取拒绝与元数据不匹配拒绝。
+样本位于 `docs/protocols/samples/`（可解码帧 11 个，其中 `hello_v2_0` 用于兼容拒绝、2 个证明未知可选字段兼容）；帧拒绝 3 个；消息/形状/字段/地址/重复键拒绝 24 个），以完整帧十六进制保存，测试加载样本并校验解码、重编码一致与拒绝错误。`directory_update.frame.hex` 另作为 SQLite 重启往返样本：写入临时数据库、释放连接、重新打开并比较完整 `DirectoryUpdate`，同时覆盖替换、空快照清空来源、多来源隔离、损坏负载、非规范负载读取拒绝与元数据不匹配拒绝。
 
-测试位于 `crates/protocol/tests/node_protocol.rs`（17 项）与 `crates/daemon/tests/directory_store.rs`（7 项），另有 `nexcab-protocol` 单元测试 15 项（含既有管理帧 8 项）。运行：
+测试位于 `crates/protocol/tests/node_protocol.rs`（18 项）、`crates/protocol/tests/raw_allocation.rs`（1 项分配回归）与 `crates/daemon/tests/directory_store.rs`（7 项），另有 `nexcab-protocol` 单元测试 15 项（含既有管理帧 8 项）。运行：
 
 ```sh
 cargo test -p nexcab-protocol --locked
@@ -112,7 +112,7 @@ Linux 实际执行 13/13 通过；Windows 目标（`x86_64-pc-windows-gnu`）编
 - 客户端错误（`AdminError`）：`Ipc`（未启动为 `IpcError::NotRunning`；Windows 实例均忙且等待超时为 `IpcError::Busy`）、`Frame`、`ConnectionClosed`（未收到响应服务端关闭）、`Decode`（未知消息）、`UnexpectedMessage`。
 - 服务端错误（`ServeError`）：`Ipc`、`Frame`、`Decode`、`UnexpectedMessage`。干净断连在帧边界返回 `Ok(已响应请求数)`；截断帧、超限帧或未知消息只关闭当前连接并返回对应错误，监听器保持可用。
 
-当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。工作区测试共 71 个：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 17 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 7 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。工作区测试共 73 个：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 18 个、嵌套分配回归 1 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 7 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
 
 ## 运行可执行目标
 

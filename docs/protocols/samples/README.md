@@ -37,3 +37,10 @@ CAB-004 协议 1.0 的帧样本，每个文件保存完整帧（4 字节大端�
 | `reject_invalid_address_unbracketed_ipv6.frame.hex` | 地址拒绝 | 地址 `2001:db8::1:7040`（未加方括号） | `InvalidAddress { index: 0 }` |
 | `reject_invalid_address_zero_port.frame.hex` | 地址拒绝 | 地址 `192.168.1.10:0` | `InvalidAddress { index: 0 }` |
 | `reject_invalid_address_unspecified.frame.hex` | 地址拒绝 | 地址 `0.0.0.0:7040`（通配地址） | `InvalidAddress { index: 0 }` |
+| `reject_duplicate_capability_zero_first.frame.hex` | 重复键拒绝 | 能力 `tcp:[0]` 在前、`file.transfer:[1,2]`、`tcp:[1,2]` 在后 | `DuplicateKey { path: "hello.capabilities", key: "tcp" }` |
+| `reject_duplicate_capability_zero_last.frame.hex` | 重复键拒绝 | 能力 `file.transfer:[1,2]`、`tcp:[1,2]` 在前，重复 `tcp:[0]` 在后 | `DuplicateKey { path: "hello.capabilities", key: "tcp" }` |
+| `reject_duplicate_capability_conflict_1_first.frame.hex` | 重复键拒绝 | 冲突合法列表 `tcp:[1]` 在前、`tcp:[2]` 在后 | `DuplicateKey { path: "hello.capabilities", key: "tcp" }` |
+| `reject_duplicate_capability_conflict_2_first.frame.hex` | 重复键拒绝 | 冲突合法列表 `tcp:[2]` 在前、`tcp:[1]` 在后 | `DuplicateKey { path: "hello.capabilities", key: "tcp" }` |
+| `reject_duplicate_protocol_key.frame.hex` | 重复键拒绝 | `protocol` 重复 `major`（1 后 0） | `DuplicateKey { path: "hello.protocol", key: "major" }` |
+| `reject_duplicate_service_key.frame.hex` | 重复键拒绝 | `service` 重复 `group_name` | `DuplicateKey { path: "directory.update.entries[].service", key: "group_name" }` |
+| `reject_duplicate_envelope_key.frame.hex` | 重复键拒绝 | 信封重复 `type` | `DuplicateKey { path: "envelope", key: "type" }` |

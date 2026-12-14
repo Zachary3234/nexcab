@@ -106,6 +106,27 @@ fn sample_bytes(name: &str) -> Vec<u8> {
         "reject_invalid_address_unspecified.frame.hex" => {
             decode_hex(sample!("reject_invalid_address_unspecified.frame.hex"))
         }
+        "reject_duplicate_capability_zero_first.frame.hex" => {
+            decode_hex(sample!("reject_duplicate_capability_zero_first.frame.hex"))
+        }
+        "reject_duplicate_capability_zero_last.frame.hex" => {
+            decode_hex(sample!("reject_duplicate_capability_zero_last.frame.hex"))
+        }
+        "reject_duplicate_capability_conflict_1_first.frame.hex" => decode_hex(sample!(
+            "reject_duplicate_capability_conflict_1_first.frame.hex"
+        )),
+        "reject_duplicate_capability_conflict_2_first.frame.hex" => decode_hex(sample!(
+            "reject_duplicate_capability_conflict_2_first.frame.hex"
+        )),
+        "reject_duplicate_protocol_key.frame.hex" => {
+            decode_hex(sample!("reject_duplicate_protocol_key.frame.hex"))
+        }
+        "reject_duplicate_service_key.frame.hex" => {
+            decode_hex(sample!("reject_duplicate_service_key.frame.hex"))
+        }
+        "reject_duplicate_envelope_key.frame.hex" => {
+            decode_hex(sample!("reject_duplicate_envelope_key.frame.hex"))
+        }
         other => panic!("unknown sample fixture: {other}"),
     }
 }
@@ -1032,5 +1053,56 @@ fn address_validation_enforces_ip_port_boundaries() {
             ),
             "invalid address {invalid:?} must be rejected"
         );
+    }
+}
+
+#[test]
+fn duplicate_known_map_keys_are_rejected_before_conversion() {
+    let cases = [
+        (
+            "reject_duplicate_capability_zero_first.frame.hex",
+            "hello.capabilities",
+            "tcp",
+        ),
+        (
+            "reject_duplicate_capability_zero_last.frame.hex",
+            "hello.capabilities",
+            "tcp",
+        ),
+        (
+            "reject_duplicate_capability_conflict_1_first.frame.hex",
+            "hello.capabilities",
+            "tcp",
+        ),
+        (
+            "reject_duplicate_capability_conflict_2_first.frame.hex",
+            "hello.capabilities",
+            "tcp",
+        ),
+        (
+            "reject_duplicate_protocol_key.frame.hex",
+            "hello.protocol",
+            "major",
+        ),
+        (
+            "reject_duplicate_service_key.frame.hex",
+            "directory.update.entries[].service",
+            "group_name",
+        ),
+        (
+            "reject_duplicate_envelope_key.frame.hex",
+            "envelope",
+            "type",
+        ),
+    ];
+    for (name, expected_path, expected_key) in cases {
+        let payload = decode_single_frame(&sample_bytes(name));
+        match decode_message(&payload) {
+            Err(MessageError::DuplicateKey { path, key }) => {
+                assert_eq!(path, expected_path, "sample {name}");
+                assert_eq!(key, expected_key, "sample {name}");
+            }
+            other => panic!("sample {name} must fail with DuplicateKey, got {other:?}"),
+        }
     }
 }

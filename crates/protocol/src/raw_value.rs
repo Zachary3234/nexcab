@@ -234,9 +234,13 @@ impl<'a> Reader<'a> {
                 "MessagePack array length exceeds input",
             ));
         }
-        let mut values = Vec::with_capacity(length);
+        // Grow only with elements that were actually parsed successfully.
+        // Reserving the declared length here would let nested truncated
+        // containers reserve the same remaining input budget repeatedly.
+        let mut values = Vec::new();
         for _ in 0..length {
-            values.push(self.read_value(depth + 1)?);
+            let value = self.read_value(depth + 1)?;
+            values.push(value);
         }
         Ok(RawValue::Array(values))
     }
@@ -251,7 +255,8 @@ impl<'a> Reader<'a> {
                 "MessagePack map length exceeds input",
             ));
         }
-        let mut entries = Vec::with_capacity(length);
+        // Reserve nothing up front; capacity follows parsed key/value pairs.
+        let mut entries = Vec::new();
         for _ in 0..length {
             let key = self.read_value(depth + 1)?;
             let value = self.read_value(depth + 1)?;

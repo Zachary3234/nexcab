@@ -315,6 +315,14 @@ pub enum MessageError {
         /// Required MessagePack shape at that path.
         expected: &'static str,
     },
+    /// A schema-defined map repeats a field key, which would otherwise let one
+    /// value overwrite another during typed conversion.
+    DuplicateKey {
+        /// Schema path of the map containing the duplicate key.
+        path: &'static str,
+        /// Duplicated field key.
+        key: String,
+    },
     /// The `type` discriminator is not part of this protocol version.
     UnknownMessageType(String),
     /// Bytes remained after the single MessagePack message value.
@@ -330,6 +338,9 @@ impl fmt::Display for MessageError {
             Self::Malformed(reason) => write!(formatter, "malformed MessagePack payload: {reason}"),
             Self::InvalidShape { path, expected } => {
                 write!(formatter, "{path} must be encoded as {expected}")
+            }
+            Self::DuplicateKey { path, key } => {
+                write!(formatter, "duplicate key {key:?} in {path}")
             }
             Self::UnknownMessageType(kind) => {
                 write!(formatter, "unknown node message type: {kind:?}")
@@ -350,6 +361,7 @@ impl std::error::Error for MessageError {
             Self::Decode(error) => Some(error),
             Self::Malformed(_)
             | Self::InvalidShape { .. }
+            | Self::DuplicateKey { .. }
             | Self::UnknownMessageType(_)
             | Self::TrailingBytes { .. } => None,
         }
@@ -530,6 +542,7 @@ fn expect_string_map<'a>(
         });
     };
     let mut fields = Vec::with_capacity(entries.len());
+    let mut seen_keys = std::collections::BTreeSet::new();
     for (key, field_value) in entries {
         let RawValue::Str(key) = key else {
             return Err(MessageError::InvalidShape {
@@ -537,6 +550,12 @@ fn expect_string_map<'a>(
                 expected: "string map keys",
             });
         };
+        if !seen_keys.insert(key.as_str()) {
+            return Err(MessageError::DuplicateKey {
+                path,
+                key: key.clone(),
+            });
+        }
         fields.push((key.as_str(), field_value));
     }
     Ok(fields)
