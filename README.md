@@ -1,6 +1,6 @@
 # nexcab
 
-NexCab 工作区构建、本机管理 IPC（CAB-002）、SSH 传输原型（CAB-003）与节点协议基线（CAB-004）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。第三方依赖按任务验证后锁定于 `Cargo.lock`：`nexcab-platform` 的 Windows 目标使用 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）；`nexcab-transport` 使用 `russh 0.52.1` 与 `tokio 1.54.2`（传递依赖含 `windows-sys 0.59.0`，由 `home 0.5.11` 在 Windows 目标使用）；`nexcab-protocol` 使用 `rmp 0.8.15`、`rmp-serde 1.3.1` 与 `serde 1.0.230`（`serde_derive`）；`nexcab-daemon` 使用 `rusqlite 0.37.0`（`bundled` 特性，传递 `libsqlite3-sys 0.35.0`）并仅在测试使用 `tempfile 3.27.0`。`Cargo.lock` 共锁定 205 个包。
+NexCab 工作区构建、本机管理 IPC（CAB-002）、SSH 传输原型（CAB-003）、节点协议基线（CAB-004）与初始化流程（CAB-005）入口。工作区使用 Rust 2024 edition、resolver 3，统一版本 0.1.0。第三方依赖按任务验证后锁定于 `Cargo.lock`：`nexcab-platform` 的 Windows 目标使用 `windows-sys 0.61.2`（传递依赖 `windows-link 0.2.1`）；`nexcab-transport` 使用 `russh 0.52.1` 与 `tokio 1.54.2`（传递依赖含 `windows-sys 0.59.0`，由 `home 0.5.11` 在 Windows 目标使用）；`nexcab-protocol` 使用 `rmp 0.8.15`、`rmp-serde 1.3.1` 与 `serde 1.0.230`（`serde_derive`）；`nexcab-daemon` 使用 `nexcab-transport`（内部路径依赖，复用节点密钥编解码）与 `rusqlite 0.37.0`（`bundled` 特性，传递 `libsqlite3-sys 0.35.0`），仅在测试使用 `tempfile 3.27.0`（`nexcab-platform` 测试亦使用同一锁定版本）。`Cargo.lock` 共锁定 205 个包。
 
 ## 工作区
 
@@ -49,7 +49,7 @@ cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu
 | `node_frame` | 4 字节大端长度 + MessagePack 负载，负载 1..=1 MiB（`MAX_NODE_FRAME_BYTES = 1048576`）；`NodeFrameDecoder` 支持分段与连续帧，`read_frame` / `write_frame` 用于阻塞流；超限头部在分配负载前拒绝，错误后解码器毒化 |
 | `node_message` | `hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`；`{"type": ..., "body": ...}` 命名映射编码，先解析原始 MessagePack 校验信封及各层结构必须是实际映射（拒绝位置数组）并在转换前拒绝已知结构映射重复键（`DuplicateKey`），保留未知可选字段忽略兼容；区分 `endpoint` 缺键与显式 `nil`（`tcp_port` 出现该键即拒绝）；`hello` 地址按可达 IPv4/带方括号 IPv6 `IP:port` 校验；未知类型/缺失字段/尾随字节/非法字段值拒绝；目录不携带 `upstream` |
 | `version` | `ProtocolVersion`（`PROTOCOL_VERSION = 1.0`）Major 不同拒绝、同 Major 取较小 Minor；`negotiate_capabilities` 逐项选最高共同显式版本，无共同版本禁用，能力不授予权限 |
-| `directory_store` | 基线表 `directory_snapshots(node_id, node_name, version, snapshot)`，事务替换每个来源的完整快照，重启后加载一致；版本化迁移与生命周期由 CAB-005 完成 |
+| `directory_store` | 基线表 `directory_snapshots(node_id, node_name, version, snapshot)`，事务替换每个来源的完整快照，重启后加载一致；版本化迁移与关闭流程由 CAB-005 提供 |
 
 样本位于 `docs/protocols/samples/`（可解码帧 11 个，其中 `hello_v2_0` 用于兼容拒绝、2 个证明未知可选字段兼容）；帧拒绝 3 个；消息/形状/字段/地址/重复键拒绝 24 个），以完整帧十六进制保存，测试加载样本并校验解码、重编码一致与拒绝错误。`directory_update.frame.hex` 另作为 SQLite 重启往返样本：写入临时数据库、释放连接、重新打开并比较完整 `DirectoryUpdate`，同时覆盖替换、空快照清空来源、多来源隔离、损坏负载、非规范负载读取拒绝与元数据不匹配拒绝。
 
@@ -112,7 +112,24 @@ Linux 实际执行 13/13 通过；Windows 目标（`x86_64-pc-windows-gnu`）编
 - 客户端错误（`AdminError`）：`Ipc`（未启动为 `IpcError::NotRunning`；Windows 实例均忙且等待超时为 `IpcError::Busy`）、`Frame`、`ConnectionClosed`（未收到响应服务端关闭）、`Decode`（未知消息）、`UnexpectedMessage`。
 - 服务端错误（`ServeError`）：`Ipc`、`Frame`、`Decode`、`UnexpectedMessage`。干净断连在帧边界返回 `Ok(已响应请求数)`；截断帧、超限帧或未知消息只关闭当前连接并返回对应错误，监听器保持可用。
 
-当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。工作区测试共 73 个：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 18 个、嵌套分配回归 1 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 7 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+当前两个可执行入口仍只输出版本并退出；`nexcabd` 常驻与 CLI 管理命令由后续任务接入。CAB-004 交付时工作区测试 73 个（CAB-005 后为 108 个，见下一节）：协议库单元 15 个（含既有管理帧/消息 8 个与节点协议 7 个）、节点协议集成 18 个、嵌套分配回归 1 个、平台端点 3 个、Linux IPC 集成 15 个、跨平台往返 1 个、SQLite 目录快照 7 个、SSH 传输原型 13 个（Linux 实际执行，Windows 目标编译链接，真机运行待补）。Windows 命名管道运行、Windows 传输运行、Windows SQLite 运行、GitHub CI 实际执行与最低 Rust 1.85 未验证。双平台验收进度见任务看板（本机工作记录，不随仓库发布）。
+
+## 初始化与本机身份（CAB-005）
+
+`nexcab-platform` 新增路径与布局模块，`nexcab-daemon` 提供身份、日志、SQLite 迁移与生命周期；`nexcab-transport` 的 `NodeKeypair` 增加 OpenSSH 编解码、Ed25519 限制与 `node_id`。
+
+| 模块 | 说明 |
+|---|---|
+| `platform::paths` | `HomeLayout::resolve` 按 `--home` → `NEXCAB_HOME` → 平台默认（Unix `$HOME/.nexcab`，Windows `%USERPROFILE%\.nexcab`）解析；布局为 `config.toml`、`identity/`、`services/`、`data/`、`logs/`、`cache/`；新建目录 Unix `0700`，拒绝符号链接与非目录，沿用 CAB-002 的 group/other 可写校验，`identity/` 要求 group/other 无任何权限位 |
+| `daemon::identity` | `identity/node_key` 保存 OpenSSH Ed25519 私钥；`node_id` 为公钥 SHA-256 指纹小写 hex（64 字符）；首次创建用同目录临时文件 + `sync_all` + `hard_link` 原子且不覆盖，重复初始化复用已有身份，并发初始化收敛到首次写入；损坏、非 Ed25519、权限过宽（Unix `0600`）或符号链接/非普通文件均拒绝且不替换；`Debug` 与错误不输出私钥 |
+| `daemon::logging` | 追加写 `logs/nexcabd.log`（Unix `0600`），单行 `<unix-seconds> <LEVEL> <message>`；PEM 块替换为 `[redacted]`，换行折叠为空格；运行日志只记录 `node_id`、路径与 schema 版本 |
+| `daemon::storage` | `PRAGMA user_version` 版本化迁移，当前 v1 建 `directory_snapshots` 基线表；迁移版本须从 1 连续，每个迁移在 immediate 事务内执行并写版本号，失败回滚且保留前一版本；高于支持版本返回 `UnsupportedSchemaVersion`；`IF NOT EXISTS` 可无损接管 CAB-004 无版本基线库 |
+| `daemon::directory_store` | `DirectoryStore::open` 先执行迁移；新增 `schema_version()` 与 `close()`，原快照读写与错误语义不变 |
+| `daemon::runtime` | `DaemonRuntime::initialize(_in)` 串行执行：准备私有目录 → 确保 `config.toml`（缺失时创建英文注释占位，不覆盖已有文件）→ 打开日志 → 加载/创建身份 → 打开并迁移 SQLite；`shutdown()` 刷盘关闭日志与 SQLite 连接、可重复调用，关闭后拒绝 store 访问；`Drop` 兜底关闭。未接入管理协议或常驻循环（属 CAB-006） |
+
+验证：Linux `Linux 7.0.0-48-generic x86_64`、`rustc/cargo 1.100.0`、离线、`CARGO_HOME=target/cab004-cargo-home`、全新目录 `CARGO_TARGET_DIR=$PWD/target/verify-cab005-linux-final`。`cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`cargo build --workspace --locked` 全部退出 0；**108/108** 通过（新增 33 项：平台路径单元 7、传输密钥单元 4、`identity` 9、`storage_migrations` 8、`runtime_lifecycle` 6、`shutdown_resources` 1；其余既有测试保持通过）。`nexcab`/`nexcabd` 输出版本不变。测试覆盖重复初始化与并发初始化身份稳定、重启一致、损坏/不安全/符号链接与只读目录失败路径、触发器模拟的 SQLite 写入回滚、迁移 v1 失败与 v2 部分失败回滚、旧库接管、新版本拒绝、PEM 日志脱敏、25 次初始化/关闭后 Linux 描述符不增长。
+
+Windows 目标（`x86_64-pc-windows-gnu`，容器 `nexcab-win-cross:local`，离线，全新目录 `verify-cab005-win-final2`）：`cargo build --workspace --locked --target x86_64-pc-windows-gnu` 与 `cargo test --workspace --locked --no-run --target x86_64-pc-windows-gnu` 均退出 0 且无警告，含新增测试可执行文件链接产出；Windows 真机运行、GitHub CI 实际执行与最低 Rust 1.85 仍未验证。范围边界：不实现管理协议/CLI/常驻（CAB-006）、TOML 参数解析（CAB-006/007）或服务注册；`config.toml` 仅为不覆盖的占位文件。
 
 ## 运行可执行目标
 
