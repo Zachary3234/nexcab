@@ -539,12 +539,23 @@ mod tests {
             .wait_ready(Duration::from_secs(2))
             .expect("ready before injected panic");
         assert_ne!(address.port(), 0);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !coordinator.is_stopped() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+        // Publish of the GatewayPanic cause and the thread exit flag are two
+        // separate events; wait on a shared deadline for both before asserting
+        // the cause, the join result, and the cleanup state.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(coordinator.is_stopped() && coordinator.thread_exited())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(
+            coordinator.is_stopped() && coordinator.thread_exited(),
+            "gateway stop/exit not observed before deadline: stopped={} exited={} first_cause={:?}",
+            coordinator.is_stopped(),
+            coordinator.thread_exited(),
+            coordinator.first_cause()
+        );
         assert_eq!(coordinator.first_cause(), Some(StopCause::GatewayPanic));
-        assert!(coordinator.thread_exited());
         let result = service.join_thread().expect("join after panic");
         assert!(result.panicked);
         let outcome = result.outcome.expect("controlled finish outcome");

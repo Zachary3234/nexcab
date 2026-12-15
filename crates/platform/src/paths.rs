@@ -9,7 +9,19 @@
 //! policy as the CAB-002 administration endpoint: a managed directory must not
 //! be a symlink or non-directory, and must not be writable by group or other;
 //! the identity directory is stricter and must not be accessible by group or
-//! other at all. Windows relies on the default per-user profile ACLs.
+//! other at all.
+//!
+//! On Windows the same policies are enforced with explicit protected DACLs:
+//! managed directories are created with an explicit protected owner-only DACL
+//! (`D:P(A;OICI;GA;;;<current user SID>)`) so children inherit owner-only
+//! access, and existing managed directories and key files are validated by
+//! inspecting their DACL. Only the current user SID, `NT AUTHORITY\SYSTEM`
+//! and `BUILTIN\Administrators` may hold access on owner-only objects; any
+//! other trustee, an unreadable or absent DACL, or an inspection failure
+//! rejects the directory instead of trusting inherited profile rights. A
+//! managed directory that already exists with wider permissions is rejected
+//! rather than repaired, and parent directories supplied by the user are never
+//! modified recursively.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -195,12 +207,55 @@ fn check_directory_permissions(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn check_directory_permissions(
+    path: &Path,
+    _metadata: &std::fs::Metadata,
+    policy: DirectoryPolicy,
+) -> Result<(), HomeError> {
+    windows_acl::check_directory(path, policy)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn check_directory_permissions(
     _path: &Path,
     _metadata: &std::fs::Metadata,
     _policy: DirectoryPolicy,
 ) -> Result<(), HomeError> {
+    Ok(())
+}
+
+/// Validates that an existing file is private to the current user.
+///
+/// Used for the identity key file and any other owner-only managed file. On
+/// Unix the file must not grant any group or other permission bit; on Windows
+/// the DACL must only allow the current user, `SYSTEM`, or `Administrators`.
+pub fn verify_private_file(path: &Path) -> Result<(), HomeError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(HomeError::Io)?;
+    if !metadata.file_type().is_file() {
+        return Err(HomeError::NotADirectory(path.to_path_buf()));
+    }
+    check_file_permissions(path, &metadata)
+}
+
+#[cfg(unix)]
+fn check_file_permissions(path: &Path, metadata: &std::fs::Metadata) -> Result<(), HomeError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode();
+    if mode & GROUP_OR_WORLD_ACCESS_BITS != 0 {
+        return Err(HomeError::InsecureDirectory(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_file_permissions(path: &Path, _metadata: &std::fs::Metadata) -> Result<(), HomeError> {
+    windows_acl::check_file(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn check_file_permissions(_path: &Path, _metadata: &std::fs::Metadata) -> Result<(), HomeError> {
     Ok(())
 }
 
@@ -219,7 +274,11 @@ fn create_private_directory(path: &Path) -> Result<(), io::Error> {
             std::fs::Permissions::from_mode(CREATED_DIRECTORY_MODE),
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_acl::create_directory(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::create_dir_all(path)
     }
@@ -312,11 +371,305 @@ impl HomeLayout {
     }
 }
 
+#[cfg(windows)]
+mod windows_acl {
+    //! Explicit protected-DACL creation and verification for managed paths.
+
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, DELETE, FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    use super::{DirectoryPolicy, HomeError};
+
+    /// ACE type value for an `ACCESS_ALLOWED_ACE` entry.
+    const ACCESS_ALLOWED_ACE_TYPE: u32 = 0;
+    /// `MAXIMUM_ALLOWED` access right (0x02000000).
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
+    /// File access bits that modify or take over an object.
+    const WRITE_MASK: u32 = GENERIC_ALL
+        | GENERIC_WRITE
+        | MAXIMUM_ALLOWED
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER;
+
+    /// Principals always trusted for owner-only objects.
+    const TRUSTED_SYSTEM_SIDS: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
+
+    struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl SecurityDescriptor {
+        fn from_sddl(sddl: &[u16]) -> io::Result<Self> {
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let converted = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            };
+            if converted == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(descriptor))
+        }
+    }
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn current_user_sid_string() -> io::Result<String> {
+        let mut token: HANDLE = ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle(token);
+
+        let mut needed: u32 = 0;
+        unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        let filled = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if filled == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+        sid_to_string(token_user.User.Sid)
+    }
+
+    fn sid_to_string(sid: PSID) -> io::Result<String> {
+        let mut raw: *mut u16 = ptr::null_mut();
+        let converted = unsafe { ConvertSidToStringSidW(sid, &mut raw) };
+        if converted == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut length = 0usize;
+        unsafe {
+            while *raw.add(length) != 0 {
+                length += 1;
+            }
+        }
+        let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, length) });
+        unsafe {
+            LocalFree(raw.cast());
+        }
+        Ok(text)
+    }
+
+    /// Creates the final managed directory with a protected owner-only DACL
+    /// that is inheritable by child containers and objects. Missing parents are
+    /// created with default inherited permissions and are never re-permissioned.
+    pub(super) fn create_directory(path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let sid = current_user_sid_string()?;
+        let sddl = wide(&format!("D:P(A;OICI;GA;;;{sid})"));
+        let descriptor = SecurityDescriptor::from_sddl(&sddl)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
+                .expect("SECURITY_ATTRIBUTES size fits in u32"),
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let name = wide_path(path);
+        let created = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) };
+        if created == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_directory(path: &Path, policy: DirectoryPolicy) -> Result<(), HomeError> {
+        check_object(path, policy)
+    }
+
+    pub(super) fn check_file(path: &Path) -> Result<(), HomeError> {
+        check_object(path, DirectoryPolicy::OwnerOnly)
+    }
+
+    fn check_object(path: &Path, policy: DirectoryPolicy) -> Result<(), HomeError> {
+        let insecure = || HomeError::InsecureDirectory(path.to_path_buf());
+        let owner_sid = current_user_sid_string().map_err(|_| insecure())?;
+        let name = wide_path(path);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 || dacl.is_null() {
+            if !descriptor.is_null() {
+                unsafe {
+                    LocalFree(descriptor);
+                }
+            }
+            return Err(insecure());
+        }
+        let allowed = verify_dacl(&owner_sid, dacl, policy);
+        unsafe {
+            LocalFree(descriptor);
+        }
+        if allowed { Ok(()) } else { Err(insecure()) }
+    }
+
+    fn verify_dacl(owner_sid: &str, dacl: *const ACL, policy: DirectoryPolicy) -> bool {
+        let ace_count = unsafe { (*dacl).AceCount };
+        for index in 0..u32::from(ace_count) {
+            let mut ace_pointer: *mut c_void = ptr::null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace_pointer) } == 0 {
+                return false;
+            }
+            let header =
+                unsafe { &*(ace_pointer as *const windows_sys::Win32::Security::ACE_HEADER) };
+            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+                continue;
+            }
+            let ace = unsafe { &*(ace_pointer as *const ACCESS_ALLOWED_ACE) };
+            let sid = ptr::addr_of!(ace.SidStart).cast::<c_void>() as PSID;
+            let Ok(trustee) = sid_to_string(sid) else {
+                return false;
+            };
+            if trustee.eq_ignore_ascii_case(owner_sid) {
+                continue;
+            }
+            let trusted = TRUSTED_SYSTEM_SIDS
+                .iter()
+                .any(|candidate| trustee.eq_ignore_ascii_case(candidate));
+            match policy {
+                DirectoryPolicy::OwnerOnly => {
+                    if !trusted {
+                        return false;
+                    }
+                }
+                DirectoryPolicy::NotGroupOrWorldWritable => {
+                    if !trusted && ace.Mask & WRITE_MASK != 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_current_user_sid() -> String {
+        current_user_sid_string().expect("current user SID")
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_dacl(path: &Path, sddl: &str) {
+        use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+        use windows_sys::Win32::Security::GetSecurityDescriptorDacl;
+
+        let descriptor = SecurityDescriptor::from_sddl(&wide(sddl)).expect("parse SDDL for test");
+        let mut present = 0i32;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0i32;
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
+        };
+        assert_ne!(ok, 0, "read DACL from test SDDL");
+        let name = wide_path(path);
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, 0, "apply test DACL to {}", path.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
+    #[cfg(windows)]
+    use super::verify_private_file;
     use super::{DirectoryPolicy, HomeError, HomeLayout, ensure_directory, resolve_home_path};
 
     #[test]
@@ -458,5 +811,74 @@ mod tests {
             ensure_directory(&link, DirectoryPolicy::OwnerOnly),
             Err(HomeError::NotADirectory(rejected)) if rejected == link
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_creates_owner_only_dacl_and_is_idempotent() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let root = temp.path().join("home");
+        let home = HomeLayout::from_root(&root).expect("layout");
+        home.prepare()
+            .expect("prepare creates protected directories");
+        home.prepare()
+            .expect("repeated prepare accepts owner-only DACLs");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_rejects_identity_directory_with_foreign_trustee() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let root = temp.path().join("home");
+        let home = HomeLayout::from_root(&root).expect("layout");
+        home.prepare().expect("prepare layout");
+        let owner = super::windows_acl::test_current_user_sid();
+        // Add a read ACE for BUILTIN\Users on the identity directory.
+        super::windows_acl::test_set_dacl(
+            &home.identity_dir(),
+            &format!("D:P(A;OICI;GA;;;{owner})(A;OICI;GR;;;S-1-5-32-545)"),
+        );
+        assert!(matches!(
+            home.prepare(),
+            Err(HomeError::InsecureDirectory(path)) if path == home.identity_dir()
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_rejects_root_writable_by_other_trustee() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let root = temp.path().join("home");
+        let home = HomeLayout::from_root(&root).expect("layout");
+        home.prepare().expect("prepare layout");
+        let owner = super::windows_acl::test_current_user_sid();
+        super::windows_acl::test_set_dacl(
+            home.root(),
+            &format!("D:P(A;OICI;GA;;;{owner})(A;OICI;GW;;;S-1-5-32-545)"),
+        );
+        assert!(matches!(
+            home.prepare(),
+            Err(HomeError::InsecureDirectory(path)) if path == home.root()
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verify_private_file_rejects_file_readable_by_other_trustee() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let key = temp.path().join("node_key");
+        std::fs::write(&key, b"test key placeholder").expect("write file");
+        verify_private_file(&key).expect("fresh file is private to the current user");
+        let owner = super::windows_acl::test_current_user_sid();
+        super::windows_acl::test_set_dacl(
+            &key,
+            &format!("D:P(A;;GA;;;{owner})(A;;GR;;;S-1-5-32-545)"),
+        );
+        assert!(matches!(
+            verify_private_file(&key),
+            Err(HomeError::InsecureDirectory(path)) if path == key
+        ));
+        super::windows_acl::test_set_dacl(&key, &format!("D:P(A;;GA;;;{owner})"));
+        verify_private_file(&key).expect("owner-only file passes");
     }
 }

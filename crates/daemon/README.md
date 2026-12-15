@@ -1,6 +1,6 @@
 # nexcab-daemon
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`，文档整理时 main HEAD `9a34deccf0b3ba54e59c94aeb289e0f670c613c4`（2026-12-14）。Linux 实际测试通过；Windows 目标仅编译链接，真机运行、ACL 与常驻信号未验证。
+> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`；CAB-008-WIN Windows 验证修订（2026-12-15）新增 Windows 身份目录/密钥受保护 DACL 与复用前校验。Linux 实际测试通过；Windows Server 2022 原生构建与真机验证见 CAB-008-WIN 报告，命名管道与身份文件 ACL 已实测，常驻信号仍未实现。
 >
 > 注：验收矩阵中的 **H1、H2 是用例编号，不是 HTTP/2 协议**；本 crate 承载的网关仅支持 HTTP/1.0 与 HTTP/1.1，HTTP/2.0 请求返回 505。
 
@@ -40,7 +40,7 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 | 路径 | 用途 |
 |---|---|
 | `config.toml` | 静态配置；不存在时创建占位文件，永不覆盖既有文件 |
-| `identity/node_key` | Ed25519 节点私钥（OpenSSH PEM，Unix 权限 `0600`，目录 `0700`） |
+| `identity/node_key` | Ed25519 节点私钥（OpenSSH PEM，Unix 权限 `0600`，目录 `0700`；Windows 身份目录以受保护仅属主 DACL 创建，`node_key` 继承该 DACL 并在复用时校验） |
 | `services/<group_id>.toml` | 本机服务组定义（唯一权威来源） |
 | `data/nexcab.sqlite` | SQLite 动态状态库（当前 schema v1，仅 `directory_snapshots` 表） |
 | `logs/nexcabd.log` | 运行日志（单行 `<unix-seconds> <LEVEL> <message>`，PEM 块替换为 `[redacted]`） |
@@ -167,7 +167,7 @@ shutdown: closing storage and log
 | [`src/admin.rs`](src/admin.rs) | `AdminServer`、请求分派、服务视图响应、64 KiB 统一响应出口与超短错误回退，含 13 项单元测试 |
 | [`src/config.rs`](src/config.rs) | `config.toml` 解析与 `[gateway] listen` 校验（未知根键兼容、gateway 未知键拒绝），含 3 项单元测试 |
 | [`src/runtime.rs`](src/runtime.rs) | `DaemonRuntime` 初始化顺序（布局→配置→日志→身份→存储→服务）与 `shutdown` 清理顺序 |
-| [`src/identity.rs`](src/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限校验、`Debug` 脱敏 |
+| [`src/identity.rs`](src/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限位与 Windows DACL 校验（经 `nexcab_platform::paths::verify_private_file`）、`Debug` 脱敏 |
 | [`src/logging.rs`](src/logging.rs) | 追加日志、PEM 块脱敏、单行化清洗 |
 | [`src/atomic_file.rs`](src/atomic_file.rs) | 同目录短临时文件 + `sync_all` + 硬链接（新建）/rename（替换）原子写入；Unix 目录同步尽力而为 |
 | [`src/storage.rs`](src/storage.rs) | SQLite 连接设置、版本化迁移引擎、v1 schema 契约校验，含 2 项单元测试 |
@@ -200,7 +200,7 @@ shutdown: closing storage and log
 - CAB-007 服务注册：严格 TOML 导入、组/条目/上游/健康检查校验、组 ID 跨平台规则、提交锁串行化、候选完整快照校验（含 `service_list`/`service_show` 真实编码 ≤64 KiB 预校验）、原子文件持久化、版本推进、不可变快照发布、有界通知队列（容量 32）、`reload_required` 外部修改检测、`reload` 全量校验、重启恢复（版本从 0 重新计数）。
 - CAB-004/CAB-005 SQLite 持久化基础：`directory_snapshots` 表、目录快照事务替换/读取/删除、schema v1 契约校验与版本化迁移。
 - CAB-008 网关接入：`RegistryRouteSource` 快照消费与通知恢复；`[gateway] listen` 配置；专用线程启动握手与真实地址日志发现；真实进程默认/自定义/IPv6/端口 0 启动；端口占用、管理端点冲突、非法配置、日志打开失败的失败清理；SIGINT/SIGTERM 分阶段关闭、在途排空/有界中止、任务归零与日志偏序；阻塞管理残帧与网关线程 panic 的同生产核心子进程场景；`nexcab` CLI 真实 E2E。
-- 身份与日志安全：Ed25519 密钥不覆盖首次创建、Unix 权限校验、`Debug` 不含私钥、日志 PEM 脱敏与单行化。
+- 身份与日志安全：Ed25519 密钥不覆盖首次创建、Unix 权限位校验、Windows 身份目录/密钥受保护 DACL 与复用前校验（不可信或无法判定则拒绝启动，不静默替换身份）、`Debug` 不含私钥、日志 PEM 脱敏与单行化。
 - 生命周期注入回归：`StopCoordinator` 共享 T0/首因/失败位/并发首次停止、期限算术与到点边界、线程展开守卫、`cfg(test)` panic 捕获、ready 接收端丢失、阻塞残帧唤醒、异步 join 分类与最终收齐超限诊断。
 
 ## 部分实现 / 原型 / 未实现项
@@ -209,7 +209,7 @@ shutdown: closing storage and log
 - **SQLite 当前只有 schema v1 `directory_snapshots`**；关系、远程目录缓存、TCP 端口表等后续表尚未迁移。
 - **网关范围**：`nexcabd` 仅绑定回环明文 HTTP/1.0/1.1 监听；无 TLS、HTTP/2、WebSocket/Upgrade、健康状态拦截、代理认证或压缩变换；`/api/node:` 返回 501、`/api/directory/{node_ref}` 返回 404；不按请求做 SQLite 查询（转发只读快照）。
 - **通知队列**：`enqueued` 仅表示提示进入有界队列，不承诺逐条消费；当前生产消费方是 `RegistryRouteSource`，其他模块尚未接入；`queue_full`/`receiver_closed` 不阻塞提交、不回滚。
-- **Windows**：未实现控制台信号驱动的优雅停止；命名管道 ACL 与真机运行未验证；网关/进程 E2E 等 Unix 专属测试在 Windows 为空测试。
+- **Windows**：未实现控制台信号驱动的优雅停止（`app.rs` 信号处理与 `ShutdownAwareStream` 为 `cfg(unix)`，Windows 只能以进程终止方式停止，强杀仅验证断开与恢复）；网关/进程 E2E 等 Unix 专属测试在 Windows 为空测试（CAB-008-WIN 以原生探针覆盖）；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。
 - **故障注入边界**：真实 OS accept 错误注入、真实进程阻塞残帧+线程 panic 端到端（生产核心组合已有 `cfg(test)` 子进程测试，非真实 OS 故障注入）、OS 线程创建失败、tokio runtime 构建失败、绑定握手后日志刷新失败、真实墙钟延迟/超限注入、真实双顺序竞态、人为永久阻塞同步 I/O/DNS/日志/SQLite/join、panic=abort/双 panic/强杀不保证优雅退出。
 - **持久性边界**：文件安装是提交点，安装后进程在回复前退出可能已生效但未回复；临时清理与 Unix 目录同步尽力而为、错误忽略，Windows 无目录同步；未实测断电原子性；外部直接编辑文件不自动热加载，`enable/disable`、`update`、`remove` 检测目标文件外部变化并返回 `reload_required`，不锁外部编辑器；快照版本为进程内序号，重启归零；文件安装/读取存在固有竞态。
 - 不包含安装、升级、回滚、服务化（systemd/Windows service）或发布部署逻辑（CAB-020+）；无发布/部署授权。
@@ -235,11 +235,11 @@ cargo test -p nexcab-daemon --locked --test admin_daemon_e2e -- --test-threads=1
 
 ## 已知限制
 
-- **平台缺口**：Windows 真机运行、命名管道 ACL 属主/非属主拒绝与错误码取证（CAB-006 上线条件保留）、Windows 常驻信号驱动优雅停止、GitHub CI 实际执行、最低 Rust 1.85 实跑均未完成。
+- **平台缺口**：Windows 常驻信号驱动优雅停止（能力缺失，issue 未要求新增停止接口）、GitHub CI 实际执行、最低 Rust 1.85 实跑未完成；Windows 真机运行、命名管道 ACL（属主往返/非属主拒绝，错误码 5）与身份目录/密钥 DACL 已在 CAB-008-WIN 取证。
 - **文件系统与路径**：短 `TMPDIR`/107 字节 Unix socket 路径限制、断电/目录同步未验证、外部编辑与文件安装竞态未锁、临时 `.tmp` 残留不导入、Windows 无目录同步。
 - **HTTP 网关边界**：本机默认回环 `127.0.0.1:8787`（可配数值回环/端口 0）、仅明文 HTTP/1.0/1.1；无 TLS/HTTP2/WebSocket/Upgrade/健康拦截/远程目录/跨节点路由/TCP 转发/吞吐或长稳测量。
 - **生命周期与资源**：阻塞的同步 I/O、DNS、日志、SQLite 操作或 join 可能超出关闭预算；不承诺 panic=abort/双 panic/强杀下优雅退出；排空截止后未完成任务会被 abort（记录诊断且退出 1），不保证其副作用回滚。
-- **认证与信任**：管理面仅依赖本机 IPC 用户边界，无管理令牌；节点身份私钥以 OpenSSH PEM 明文存储，依赖文件权限（Unix `0600`）；无节点间会话/授权实现。
+- **认证与信任**：管理面仅依赖本机 IPC 用户边界，无管理令牌；节点身份私钥以 OpenSSH PEM 明文存储，依赖文件/目录权限（Unix `0600`/`0700`；Windows 身份目录受保护仅属主 DACL，`SYSTEM`/`Administrators` 可信）；无节点间会话/授权实现。
 - **配置与通知**：`config.toml` 仅解析 `[gateway] listen`，未知根键被忽略且不回写；服务配置无自动热加载；通知为有界尽力提示；快照版本重启归零，不代表跨节点目录同步版本。
 - **服务边界**：本地服务不写 SQLite；`health_check` 仅解析不探测；`tcp_port` 可登记但无监听/转发；单帧 64 KiB 限制约束服务 TOML 与查询响应大小；超长错误诊断仅保留错误码与固定短消息。
 

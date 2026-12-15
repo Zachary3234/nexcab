@@ -8,14 +8,18 @@
 //! Private key material is never formatted by [`Identity`]'s `Debug`
 //! implementation and is never included in error messages. On Unix the key file
 //! must be owner-only (`0600`) and the identity directory must have no group or
-//! other permission bits (`0700`).
+//! other permission bits (`0700`). On Windows the identity directory is created
+//! with an explicit protected owner-only DACL, and both the existing directory
+//! and key file must have a DACL that only allows the current user, SYSTEM, or
+//! Administrators; any other trustee or an uninspectable DACL is reported as
+//! insecure instead of being silently repaired or replaced.
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nexcab_platform::paths::{DirectoryPolicy, HomeError, ensure_directory};
+use nexcab_platform::paths::{DirectoryPolicy, HomeError, ensure_directory, verify_private_file};
 use nexcab_transport::{NodeKeypair, TransportError};
 
 use crate::atomic_file::write_new_file;
@@ -24,8 +28,6 @@ use crate::atomic_file::write_new_file;
 pub const NODE_KEY_FILE_NAME: &str = "node_key";
 
 const KEY_FILE_MODE: u32 = 0o600;
-#[cfg(unix)]
-const GROUP_OR_WORLD_ACCESS_BITS: u32 = 0o077;
 
 /// Failures while loading or creating the local identity.
 #[derive(Debug)]
@@ -178,13 +180,8 @@ fn read_key_file(key_path: &Path, metadata: &fs::Metadata) -> Result<NodeKeypair
     if !metadata.file_type().is_file() {
         return Err(IdentityError::NotAFile(key_path.to_path_buf()));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode();
-        if mode & GROUP_OR_WORLD_ACCESS_BITS != 0 {
-            return Err(IdentityError::InsecurePermissions(key_path.to_path_buf()));
-        }
+    if verify_private_file(key_path).is_err() {
+        return Err(IdentityError::InsecurePermissions(key_path.to_path_buf()));
     }
     let pem = fs::read(key_path).map_err(IdentityError::Io)?;
     NodeKeypair::from_openssh(&pem).map_err(IdentityError::Key)

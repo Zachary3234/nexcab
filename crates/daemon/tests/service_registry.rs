@@ -1,6 +1,7 @@
 //! Integration tests for CAB-007 local service registry behavior.
 
 use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -1533,18 +1534,52 @@ fn long_group_ids_support_full_crud_restart_and_platform_boundaries() {
     assert!(consumer.try_recv().is_none());
 }
 
+/// Raw file names and byte contents of one services directory.
+///
+/// Comparing this snapshot avoids relying on `Path::exists`, which aliases
+/// names differing only by case on case-insensitive filesystems.
+fn directory_file_entries(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
+        .expect("read services directory")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+        })
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let contents = fs::read(entry.path()).expect("read service file");
+            (name, contents)
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
 #[test]
-fn case_insensitive_group_ids_collide_and_external_collisions_fail_startup() {
+fn case_insensitive_group_ids_collide_and_external_collisions_match_filesystem() {
     let (_temp, registry, consumer) = open_registry("services", 8);
     registry.add_group("web", WEB).expect("add web");
     let before = registry.current_snapshot();
+    let entries_before = directory_file_entries(registry.services_dir());
+    assert_eq!(
+        entries_before,
+        vec![("web.toml".to_owned(), WEB.as_bytes().to_vec())]
+    );
     let error = registry
         .add_group("Web", &OTHER.replace("/other/", "/other2/"))
         .expect_err("case-colliding group id");
     assert!(matches!(error, ServiceError::Conflict { .. }));
     assert!(Arc::ptr_eq(&before, &registry.current_snapshot()));
     assert_eq!(registry.snapshot_version(), 1);
-    assert!(!registry.services_dir().join("Web.toml").exists());
+    // Compare the raw directory entry names and contents instead of a single
+    // case-folded path lookup.
+    assert_eq!(
+        directory_file_entries(registry.services_dir()),
+        entries_before
+    );
     assert_eq!(drain_versions(&consumer), vec![1]);
 
     let temp = tempfile::tempdir().expect("temp directory");
@@ -1552,24 +1587,43 @@ fn case_insensitive_group_ids_collide_and_external_collisions_fail_startup() {
     fs::create_dir(&services_dir).expect("create services directory");
     let alpha = "[[entries]]\nid = \"alpha-api\"\nendpoint_type = \"http_path\"\nendpoint = \"/alpha/\"\nupstream = \"127.0.0.1:8080\"\n";
     let upper = "[[entries]]\nid = \"upper-api\"\nendpoint_type = \"http_path\"\nendpoint = \"/upper/\"\nupstream = \"127.0.0.1:8080\"\n";
-    #[cfg(unix)]
-    {
-        fs::write(services_dir.join("Alpha.toml"), alpha).expect("write Alpha");
-        fs::write(services_dir.join("alpha.toml"), upper).expect("write alpha");
+
+    // Detect the volume's case behavior before choosing the expected outcome.
+    let probe_upper = services_dir.join("CaseProbe.tmp");
+    let probe_lower = services_dir.join("caseprobe.tmp");
+    fs::write(&probe_upper, b"probe").expect("write case probe");
+    let case_sensitive = !probe_lower.exists();
+    fs::remove_file(&probe_upper).expect("remove case probe");
+
+    fs::write(services_dir.join("Alpha.toml"), alpha).expect("write Alpha");
+    fs::write(services_dir.join("alpha.toml"), upper).expect("write alpha");
+    if case_sensitive {
         let error = ServiceRegistry::open(&services_dir, 8).expect_err("case collision startup");
         assert!(matches!(error, ServiceError::Conflict { .. }));
         assert_eq!(
-            fs::read_to_string(services_dir.join("Alpha.toml")).expect("Alpha"),
-            alpha
+            directory_file_entries(&services_dir),
+            vec![
+                ("Alpha.toml".to_owned(), alpha.as_bytes().to_vec()),
+                ("alpha.toml".to_owned(), upper.as_bytes().to_vec()),
+            ]
         );
+    } else {
+        // On a case-insensitive volume both spellings address one file: the
+        // second write replaces the first, so a single group loads and adding
+        // another case variant still collides.
         assert_eq!(
-            fs::read_to_string(services_dir.join("alpha.toml")).expect("alpha"),
-            upper
+            directory_file_entries(&services_dir),
+            vec![("Alpha.toml".to_owned(), upper.as_bytes().to_vec())]
         );
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (alpha, upper);
+        let (registry, _consumer) = ServiceRegistry::open(&services_dir, 8)
+            .expect("one case-folded group file loads on a case-insensitive volume");
+        assert_eq!(registry.snapshot_version(), 0);
+        assert_eq!(registry.current_snapshot().groups().len(), 1);
+        let error = registry
+            .add_group("alpha", WEB)
+            .expect_err("case-colliding group id after startup");
+        assert!(matches!(error, ServiceError::Conflict { .. }));
+        assert_eq!(registry.snapshot_version(), 0);
     }
 }
 
