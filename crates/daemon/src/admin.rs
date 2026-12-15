@@ -79,6 +79,28 @@ impl From<AdminEncodeError> for ServeError {
     }
 }
 
+impl ServeError {
+    /// Returns whether this error is the expected stop-requested cancellation
+    /// of a cancelable server operation.
+    pub fn is_shutdown_cancelled(&self) -> bool {
+        match self {
+            Self::Ipc(IpcError::Io(error)) => nexcab_platform::is_shutdown_cancelled(error),
+            Self::Frame(FrameError::Io(error)) => nexcab_platform::is_shutdown_cancelled(error),
+            _ => false,
+        }
+    }
+
+    /// Returns whether this error is a fatal administration IPC wait, cancel,
+    /// or completion failure that must be reported through the coordinator.
+    pub fn is_fatal_ipc(&self) -> bool {
+        match self {
+            Self::Ipc(IpcError::Io(error)) => nexcab_platform::is_fatal_ipc(error),
+            Self::Frame(FrameError::Io(error)) => nexcab_platform::is_fatal_ipc(error),
+            _ => false,
+        }
+    }
+}
+
 /// Local administration server bound to one endpoint.
 #[derive(Debug)]
 pub struct AdminServer {
@@ -148,6 +170,22 @@ impl AdminServer {
     ) -> Result<Option<IpcStream>, ServeError> {
         self.listener
             .accept_timeout(timeout)
+            .map_err(ServeError::Ipc)
+    }
+
+    /// Waits for one local connection while polling `should_stop` on Windows.
+    ///
+    /// Returns `Ok(None)` when stop was observed before a connection was
+    /// dispatched. Pending pipe operations are cancelled with `CancelIoEx`
+    /// and completed before returning.
+    #[cfg(windows)]
+    pub fn accept_cancelable<F: Fn() -> bool>(
+        &self,
+        should_stop: F,
+        poll_interval: std::time::Duration,
+    ) -> Result<Option<nexcab_platform::CancelableServerStream<F>>, ServeError> {
+        self.listener
+            .accept_cancelable(should_stop, poll_interval)
             .map_err(ServeError::Ipc)
     }
 

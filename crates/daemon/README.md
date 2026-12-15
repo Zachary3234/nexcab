@@ -1,6 +1,6 @@
 # nexcab-daemon
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`；CAB-008-WIN Windows 验证修订（2026-12-15）新增 Windows 身份目录/密钥受保护 DACL 与复用前校验。Linux 实际测试通过；Windows Server 2022 原生构建与真机验证见 CAB-008-WIN 报告，命名管道与身份文件 ACL 已实测，常驻信号仍未实现。
+> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`；CAB-008-WIN Windows 验证修订（2026-12-15）新增 Windows 身份目录/密钥受保护 DACL 与复用前校验；CAB-008-WIN-STOP 新增 Windows 控制台信号优雅停止与可取消命名管道服务端 I/O。Linux 实际测试通过；Windows Server 2022 原生构建与真机验证见 CAB-008-WIN/CAB-008-WIN-STOP 报告，命名管道、身份 ACL 与常驻 `CTRL_BREAK_EVENT`/`CTRL_C_EVENT` 停止已实测。
 >
 > 注：验收矩阵中的 **H1、H2 是用例编号，不是 HTTP/2 协议**；本 crate 承载的网关仅支持 HTTP/1.0 与 HTTP/1.1，HTTP/2.0 请求返回 505。
 
@@ -30,7 +30,8 @@ Options:
 ```
 
 - `--version` 输出 `nexcabd 0.1.0`（与 workspace 版本一致）；参数错误退出码 2。
-- 无参数启动常驻守护进程：初始化运行时 → 绑定本机管理端点 → 启动网关线程并绑定回环监听 → 写并刷新启动日志 → 服务管理连接；Unix 上收到 SIGINT/SIGTERM 后执行分阶段关闭。
+- 无参数启动常驻守护进程：初始化运行时 → 绑定本机管理端点 → 启动网关线程并绑定回环监听 → 写并刷新启动日志 → 服务管理连接；Unix 上收到 SIGINT/SIGTERM、Windows 控制台模式下收到 `CTRL_BREAK_EVENT` 或 `CTRL_C_EVENT` 后执行分阶段关闭。
+- **Windows 使用与兼容性变化（CAB-008-WIN-STOP）**：`nexcabd.exe` 必须附加到控制台后启动并监听控制台事件（SSH 等无控制台会话需先创建控制台，例如 `AllocConsole` 或由控制台驱动程序启动）。**没有控制台时启动会输出明确诊断并以非零退出码（1）退出**，不再以无信号方式常驻；这是本轮明确的兼容性变化。收到 `CTRL_BREAK_EVENT`（可由 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 子进程PID)` 定向下发）或 `CTRL_C_EVENT` 后，进程执行与 Unix 相同的停止协调、预算和资源回收，正常收尾退出 0；启动就绪分界前观察到停止属于启动取消，会清理已取得资源并退出 1；重复事件保持单 T0、单次收尾，收尾中的后续事件仍由控制台处理器确认且不会强制终止进程。
 - 未提供 `nexcabd` 运行中配置热加载命令；服务文件需通过 `nexcab reload` 或启停/更新操作生效，网关监听地址在启动时读取 `config.toml`。
 
 ### 运行目录布局
@@ -119,9 +120,9 @@ shutdown: closing storage and log
 
 | 接口/模块 | 说明 |
 |---|---|
-| `admin::AdminServer` | `bind(endpoint, status)`（无服务注册表时服务请求返回 `internal`）、`bind_with_services(endpoint, status, services)`、`endpoint()`、`status()`、`serve_one()`、`serve_connection(&mut S)`、Unix `accept_timeout(timeout)` |
+| `admin::AdminServer` | `bind(endpoint, status)`（无服务注册表时服务请求返回 `internal`）、`bind_with_services(endpoint, status, services)`、`endpoint()`、`status()`、`serve_one()`、`serve_connection(&mut S)`、Unix `accept_timeout(timeout)`、Windows `accept_cancelable(should_stop, poll_interval)` |
 | `admin::OVERSIZED_ERROR_FALLBACK_MESSAGE` | 固定短 ASCII 文本 `message omitted: exceeds management frame limit` |
-| `admin::ServeError` | `Ipc`、`Frame`、`Encode`、`ResponseTooLarge { length }` |
+| `admin::ServeError` | `Ipc`、`Frame`、`Encode`、`ResponseTooLarge { length }`；`is_shutdown_cancelled()` 区分停止取消，`is_fatal_ipc()` 标记必须上报告警的等待/取消/回收异常 |
 | `protocol::admin` 服务行为 | 同 major 协商较小 minor；1.0 客户端保留 `ping`/`status`；未知/畸形请求返回 `unsupported_request`；错误响应超限保留协议版本与错误码并回退短消息；成功响应先按真实编码测量，≤64 KiB 才写出 |
 | `app::run_daemon(home: Option<PathBuf>) -> ExitCode` | `nexcabd` 二进制与测试驱动共用的完整启动/服务/停止流程；`cfg(test)` 下包含生产核心路径的故障注入钩子（仅库测试构建，生产二进制无隐藏开关） |
 
@@ -151,11 +152,13 @@ shutdown: closing storage and log
 
 ### 关闭与退出码
 
-- 启动失败（home/配置/日志/身份/存储/服务加载/管理端点/网关绑定/握手/日志刷新失败）统一清理本次自有资源、保留既有数据并退出 1；参数错误退出 2；`--version`/`--help` 退出 0。
-- 运行期正常信号（SIGINT/SIGTERM）且自然排空、无失败位、预算内退出 0；网关监听/线程失败、panic、任务中止、排空或收齐超限、日志/清理失败退出 1。
+- 启动失败（home/配置/日志/身份/存储/服务加载/管理端点/网关绑定/握手/日志刷新失败，以及 Windows 无控制台/控制台处理器注册失败）统一清理本次自有资源、保留既有数据并退出 1；参数错误退出 2；`--version`/`--help` 退出 0。
+- 启动取消以最终停止检查为分界（两次启动日志刷新且最终检查通过之后才算就绪）：分界前观察到停止时清理已取得资源、记录 `startup cancelled at stage=<stage>` 并退出 1；分界后正常信号且自然排空、无失败位、预算内退出 0。真实失败位优先并保持非零退出；重复停止不重设 T0，只做一次收尾。
+- 运行期正常信号（Unix SIGINT/SIGTERM；Windows 控制台 `CTRL_BREAK_EVENT`/`CTRL_C_EVENT`）且自然排空、无失败位、预算内退出 0；网关监听/线程失败、panic、任务中止、排空或收齐超限、管理 IPC 等待/取消/回收异常、日志/清理失败退出 1。
 - 共享绝对期限：排空 `D = min(G + 100ms, T0 + 120ms)`，任务收齐诊断截止 `T0 + 120ms`，线程目标 `T0 + 160ms`，总释放 `T0 + 200ms`；`std::time::Instant` 严格大于比较，恰好到点不算超限。
-- 收尾顺序：发布停止/失败 → 单次 join 网关线程 → 核对任务归零与各预算 → 写 `gateway shutdown budget:`/`gateway shutdown sequence:` → 释放管理端点并写 `shutdown: admin endpoint released` → `runtime.shutdown()` 写 `shutdown: closing storage and log` 并关闭 SQLite/日志。
-- Unix 管理 accept 使用 10 ms 轮询并处理 `EINTR`；管理连接经 `ShutdownAwareStream` 在阻塞残帧读/写时可被停止或网关线程退出唤醒，无需新管理流量。Windows 未实现控制台信号驱动的优雅停止，仅阻塞等待命名管道连接。
+- 收尾顺序：发布停止/失败 → 单次 join 网关线程 → 核对任务归零与各预算 → 写 `gateway shutdown budget:`/`gateway shutdown sequence:` → 释放管理端点并写 `shutdown: admin endpoint released` → `runtime.shutdown()` 写 `shutdown: closing storage and log` 并关闭 SQLite/日志。总释放超限发生在日志关闭之后时按既有约定写 stderr。
+- Unix 管理 accept 使用 10 ms 轮询并处理 `EINTR`；管理连接经 `ShutdownAwareStream` 在阻塞残帧读/写时可被停止或网关线程退出唤醒，无需新管理流量。
+- Windows 控制台处理器在初始化前注册（只写入进程静态原子并返回 TRUE，其他事件返回 FALSE；同时清除 `CREATE_NEW_PROCESS_GROUP` 继承的 CTRL+C 忽略标志）；管理服务端使用按操作独立事件的 overlapped 命名管道流，按 10 ms 轮询停止谓词，停止时对指定操作调用 `CancelIoEx` 并核实最终结果；普通客户端断连只影响当前连接（含连接后立即断开的 `ERROR_NO_DATA`），等待/取消/回收真实故障会传至协调器并使退出码为 1；取消流关闭服务端句柄时不调用阻塞的 `FlushFileBuffers`/`DisconnectNamedPipe`，已写响应在停止后仍可由正常客户端完整读回。
 
 ## 内部实现与源码地图
 
@@ -209,7 +212,7 @@ shutdown: closing storage and log
 - **SQLite 当前只有 schema v1 `directory_snapshots`**；关系、远程目录缓存、TCP 端口表等后续表尚未迁移。
 - **网关范围**：`nexcabd` 仅绑定回环明文 HTTP/1.0/1.1 监听；无 TLS、HTTP/2、WebSocket/Upgrade、健康状态拦截、代理认证或压缩变换；`/api/node:` 返回 501、`/api/directory/{node_ref}` 返回 404；不按请求做 SQLite 查询（转发只读快照）。
 - **通知队列**：`enqueued` 仅表示提示进入有界队列，不承诺逐条消费；当前生产消费方是 `RegistryRouteSource`，其他模块尚未接入；`queue_full`/`receiver_closed` 不阻塞提交、不回滚。
-- **Windows**：未实现控制台信号驱动的优雅停止（`app.rs` 信号处理与 `ShutdownAwareStream` 为 `cfg(unix)`，Windows 只能以进程终止方式停止，强杀仅验证断开与恢复）；网关/进程 E2E 等 Unix 专属测试在 Windows 为空测试（CAB-008-WIN 以原生探针覆盖）；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。
+- **Windows**：控制台信号驱动的优雅停止已实现并在 Windows Server 2022 原生验证（CAB-008-WIN-STOP）；无控制台启动明确报错并非零退出，需附加控制台运行；关闭窗口/注销/关机事件不提供优雅停止保证；部分 Unix 专属集成测试在 Windows 为空测试，管理/停止矩阵由原生探针覆盖；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。
 - **故障注入边界**：真实 OS accept 错误注入、真实进程阻塞残帧+线程 panic 端到端（生产核心组合已有 `cfg(test)` 子进程测试，非真实 OS 故障注入）、OS 线程创建失败、tokio runtime 构建失败、绑定握手后日志刷新失败、真实墙钟延迟/超限注入、真实双顺序竞态、人为永久阻塞同步 I/O/DNS/日志/SQLite/join、panic=abort/双 panic/强杀不保证优雅退出。
 - **持久性边界**：文件安装是提交点，安装后进程在回复前退出可能已生效但未回复；临时清理与 Unix 目录同步尽力而为、错误忽略，Windows 无目录同步；未实测断电原子性；外部直接编辑文件不自动热加载，`enable/disable`、`update`、`remove` 检测目标文件外部变化并返回 `reload_required`，不锁外部编辑器；快照版本为进程内序号，重启归零；文件安装/读取存在固有竞态。
 - 不包含安装、升级、回滚、服务化（systemd/Windows service）或发布部署逻辑（CAB-020+）；无发布/部署授权。
@@ -235,7 +238,7 @@ cargo test -p nexcab-daemon --locked --test admin_daemon_e2e -- --test-threads=1
 
 ## 已知限制
 
-- **平台缺口**：Windows 常驻信号驱动优雅停止（能力缺失，issue 未要求新增停止接口）、GitHub CI 实际执行、最低 Rust 1.85 实跑未完成；Windows 真机运行、命名管道 ACL（属主往返/非属主拒绝，错误码 5）与身份目录/密钥 DACL 已在 CAB-008-WIN 取证。
+- **平台缺口**：Windows 优雅停止已由 CAB-008-WIN-STOP 补齐并原生验证；GitHub CI 实际执行、最低 Rust 1.85 实跑未完成；Windows 真机运行、命名管道 ACL（属主往返/非属主拒绝，错误码 5）与身份目录/密钥 DACL 已在 CAB-008-WIN 取证；Windows 定时器粒度可能使网关观察延迟接近 15 ms 系统节拍，仍满足既有绝对预算。
 - **文件系统与路径**：短 `TMPDIR`/107 字节 Unix socket 路径限制、断电/目录同步未验证、外部编辑与文件安装竞态未锁、临时 `.tmp` 残留不导入、Windows 无目录同步。
 - **HTTP 网关边界**：本机默认回环 `127.0.0.1:8787`（可配数值回环/端口 0）、仅明文 HTTP/1.0/1.1；无 TLS/HTTP2/WebSocket/Upgrade/健康拦截/远程目录/跨节点路由/TCP 转发/吞吐或长稳测量。
 - **生命周期与资源**：阻塞的同步 I/O、DNS、日志、SQLite 操作或 join 可能超出关闭预算；不承诺 panic=abort/双 panic/强杀下优雅退出；排空截止后未完成任务会被 abort（记录诊断且退出 1），不保证其副作用回滚。

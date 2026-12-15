@@ -208,6 +208,15 @@ nexcab 0.1.0
 nexcabd 0.1.0
 ```
 
+## Windows 优雅停止与使用兼容性变化（CAB-008-WIN-STOP）
+
+Windows 版 `nexcabd` 现在以控制台信号作为正常停止入口：在附加控制台的会话中启动后，收到 `CTRL_C_EVENT` 或定向的 `CTRL_BREAK_EVENT`（控制台驱动或同控制台父进程 `CreateProcessW(..., CREATE_NEW_PROCESS_GROUP)` 后用 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 子进程 PID)`）会进入与 Unix `SIGINT`/`SIGTERM` 相同的停止协调、预算与资源回收流程。
+
+- **兼容性变化**：Windows 上**没有附加控制台时启动会明确报错并以非零退出码 1 退出**，不再作为无信号常驻进程运行；SSH 等无控制台会话需先创建/附加控制台（例如 `AllocConsole`，或由控制台驱动程序启动）。无控制台错误诊断不创建运行时资源。
+- **启动取消分界**：最终停止检查（两条启动日志刷新且最终检查通过）之前观察到停止按启动取消处理：记录阶段、清理已取得资源并退出 1；分界之后纯信号且收尾成功退出 0。重复停止事件不重设 T0、只执行一次收尾，并保留并发失败位。
+- **管理面**：Windows 命名管道改为按操作独立事件/`OVERLAPPED` 的服务端流；停止时可取消阻塞的 accept/读/写，普通客户端断连仅影响本连接，已写响应在停止后仍可完整读回；等待/取消/回收真实异常上报协调器并使退出码非零。不新增管理协议、端口或服务安装。
+- 原关闭预算（排空/任务收齐 `T0+120ms`、线程目标 `T0+160ms`、总释放 `T0+200ms`）与失败非零要求保留；Linux 语义不变。原生验证矩阵、产物哈希、清理与未验证项见 CAB-008-WIN-STOP 实施报告与任务记录。历史 CAB-006/007/008 章节中的“Windows 常驻信号未实现”等表述仅描述当时验收基线，当前 Windows 行为以本节及 `crates/daemon/README.md`、`crates/platform/README.md` 为准。
+
 ## CI
 
 `.github/workflows/ci.yml` 在 Linux 与 Windows 上执行格式检查、`--locked` 的 check、Clippy（警告视为错误）、test、build，并断言 `nexcab --version` 与 `nexcabd --version` 的版本输出。工作流仅使用 `contents: read` 权限。`Cargo.lock` 由主会话统一生成并提交，CI 通过 `--locked` 保证依赖清单一致。

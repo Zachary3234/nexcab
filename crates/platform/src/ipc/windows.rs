@@ -12,15 +12,27 @@
 //!   instead of silently sharing another server's endpoint;
 //! - named pipe objects disappear when their last handle is closed, so there is
 //!   no endpoint file left behind after a restart.
+//!
+//! All server instances are created with `FILE_FLAG_OVERLAPPED` and every
+//! connect/read/write operation uses a dedicated event and `OVERLAPPED`
+//! structure. `CancelableServerStream` lets the daemon server wait for I/O with
+//! a stop predicate, check the predicate between operations and cancel its
+//! own pending operation with `CancelIoEx` while keeping the handle,
+//! `OVERLAPPED`, event and buffer alive until completion. Its drop closes only
+//! the server handle: it does not call the blocking `FlushFileBuffers` or
+//! `DisconnectNamedPipe`, so a complete response already written remains
+//! readable by a normal client and a stalled client cannot block shutdown.
 
 use std::io::{self, Read, Write};
 use std::ptr;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_NO_DATA, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -30,17 +42,20 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     WaitNamedPipeW,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
+};
 
-use super::{AdminEndpoint, IpcError};
+use super::{AdminEndpoint, IpcError, fatal_ipc_error, shutdown_cancelled_error};
 
 const PIPE_NAME_PREFIX: &str = r"\\.\pipe\";
 /// Time to wait for a free pipe instance before reporting the endpoint as busy.
@@ -64,6 +79,154 @@ impl Drop for OwnedHandle {
     fn drop(&mut self) {
         unsafe {
             CloseHandle(self.0);
+        }
+    }
+}
+
+/// One overlapped operation with its own manual-reset event.
+struct Operation {
+    event: OwnedHandle,
+    overlapped: Box<OVERLAPPED>,
+}
+
+impl Operation {
+    fn new() -> io::Result<Self> {
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = OwnedHandle(event);
+        let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { std::mem::zeroed() });
+        overlapped.hEvent = event.0;
+        Ok(Self { event, overlapped })
+    }
+}
+
+enum WaitOutcome {
+    /// Operation completed with `code` (0 for success) and transferred bytes.
+    Completed { code: u32, transferred: u32 },
+    /// Shutdown was observed and this operation was cancelled and completed.
+    Stopped,
+    /// A real wait, cancellation or completion failure that must be reported.
+    Fatal(io::Error),
+}
+
+fn last_os_code() -> u32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+}
+
+fn poll_milliseconds(poll_interval: Duration) -> u32 {
+    let millis = poll_interval.as_millis().min(u32::MAX as u128) as u32;
+    millis.max(1)
+}
+
+fn is_disconnect_code(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED
+    )
+}
+
+/// Resolves the final result of an operation that was cancelled because stop
+/// was observed. Both a completed cancellation (`ERROR_OPERATION_ABORTED`) and
+/// a completion race (`CancelIoEx` returned `ERROR_NOT_FOUND`) are checked
+/// through `GetOverlappedResult` before the caller releases any buffer.
+fn resolve_stopped_operation(handle: HANDLE, operation: &mut Operation) -> WaitOutcome {
+    let mut transferred = 0u32;
+    let ok = unsafe { GetOverlappedResult(handle, &*operation.overlapped, &mut transferred, 1) };
+    let final_code = if ok != 0 { 0 } else { last_os_code() };
+    if final_code == 0 || final_code == ERROR_OPERATION_ABORTED {
+        return WaitOutcome::Stopped;
+    }
+    if is_disconnect_code(final_code) {
+        return WaitOutcome::Completed {
+            code: final_code,
+            transferred,
+        };
+    }
+    WaitOutcome::Fatal(fatal_ipc_error(format!(
+        "cancelled overlapped operation completed with unexpected OS error {final_code}"
+    )))
+}
+
+/// Classifies an unexpected CancelIoEx failure as a fatal IPC error.
+fn cancel_failure_outcome(cancel_code: u32, final_code: u32) -> WaitOutcome {
+    WaitOutcome::Fatal(fatal_ipc_error(format!(
+        "CancelIoEx failed during stop: OS error {cancel_code}; final_result={final_code}"
+    )))
+}
+
+/// Classifies a WaitForSingleObject failure as a fatal IPC error.
+fn wait_failure_outcome(wait_result: u32, os_error: u32, final_code: u32) -> WaitOutcome {
+    let _ = WAIT_FAILED;
+    WaitOutcome::Fatal(fatal_ipc_error(format!(
+        "WaitForSingleObject failed: wait={wait_result} OS error={os_error}; final_result={final_code}"
+    )))
+}
+
+/// Waits for a pending overlapped operation while polling the stop predicate.
+///
+/// When stop is observed, `CancelIoEx` targets this operation only. Both a
+/// successful cancellation and a completion race (`ERROR_NOT_FOUND`) are
+/// resolved through `GetOverlappedResult` before returning, so the caller may
+/// release the buffer, `OVERLAPPED` and event safely.
+fn wait_pending(
+    handle: HANDLE,
+    operation: &mut Operation,
+    should_stop: &dyn Fn() -> bool,
+    poll_interval: Duration,
+) -> WaitOutcome {
+    let wait_ms = poll_milliseconds(poll_interval);
+    loop {
+        if should_stop() {
+            let cancel_ok =
+                unsafe { CancelIoEx(handle, &*operation.overlapped as *const OVERLAPPED) };
+            let cancel_code = if cancel_ok != 0 { 0 } else { last_os_code() };
+            if cancel_ok != 0 || cancel_code == ERROR_NOT_FOUND {
+                return resolve_stopped_operation(handle, operation);
+            }
+            // Unexpected CancelIoEx failure: force handle-wide cancellation and
+            // wait for completion before any buffer is released.
+            let _ = unsafe { CancelIoEx(handle, ptr::null()) };
+            let mut transferred = 0u32;
+            let ok =
+                unsafe { GetOverlappedResult(handle, &*operation.overlapped, &mut transferred, 1) };
+            let final_code = if ok != 0 { 0 } else { last_os_code() };
+            return cancel_failure_outcome(cancel_code, final_code);
+        }
+        let waited = unsafe { WaitForSingleObject(operation.event.0, wait_ms) };
+        match waited {
+            WAIT_OBJECT_0 => {
+                let mut transferred = 0u32;
+                let ok = unsafe {
+                    GetOverlappedResult(handle, &*operation.overlapped, &mut transferred, 0)
+                };
+                let code = if ok != 0 { 0 } else { last_os_code() };
+                if code == 0 || is_disconnect_code(code) {
+                    return WaitOutcome::Completed { code, transferred };
+                }
+                if code == ERROR_OPERATION_ABORTED {
+                    return WaitOutcome::Fatal(fatal_ipc_error(
+                        "overlapped operation aborted without a stop request",
+                    ));
+                }
+                return WaitOutcome::Fatal(fatal_ipc_error(format!(
+                    "overlapped operation completed with unexpected OS error {code}"
+                )));
+            }
+            WAIT_TIMEOUT => continue,
+            other => {
+                let os_error = last_os_code();
+                // Pending operation must complete before buffers are released.
+                let _ = unsafe { CancelIoEx(handle, ptr::null()) };
+                let mut transferred = 0u32;
+                let ok = unsafe {
+                    GetOverlappedResult(handle, &*operation.overlapped, &mut transferred, 1)
+                };
+                let final_code = if ok != 0 { 0 } else { last_os_code() };
+                let _ = WAIT_FAILED;
+                return wait_failure_outcome(other, os_error, final_code);
+            }
         }
     }
 }
@@ -99,31 +262,115 @@ impl IpcListener {
 
     /// Waits for one local client connection.
     pub fn accept(&self) -> Result<IpcStream, IpcError> {
-        let handle = {
-            let mut pending = self
-                .pending
-                .lock()
-                .expect("admin listener pending instance lock poisoned");
-            match pending.take() {
-                Some(handle) => handle,
-                None => create_pipe_instance(&self.name, false).map_err(IpcError::Io)?,
-            }
-        };
-        let connected = unsafe { ConnectNamedPipe(handle.0, ptr::null_mut()) };
-        if connected == 0 {
-            let error = io::Error::last_os_error();
-            if last_error_code(&error) != Some(ERROR_PIPE_CONNECTED) {
-                return Err(IpcError::Io(error));
-            }
-        }
+        let handle = take_or_create_instance(&self.pending, &self.name)?;
+        connect_blocking(&handle).map_err(IpcError::Io)?;
         Ok(IpcStream {
             handle,
             is_server: true,
         })
     }
+
+    /// Waits for one local client connection while polling `should_stop`.
+    ///
+    /// Returns `Ok(None)` when the stop predicate was observed before a
+    /// connection was dispatched; the connection handle is closed without
+    /// flushing or disconnecting. A real pipe, wait or cancellation failure is
+    /// returned as an error and must be reported by the caller.
+    #[cfg(windows)]
+    pub fn accept_cancelable<F: Fn() -> bool>(
+        &self,
+        should_stop: F,
+        poll_interval: Duration,
+    ) -> Result<Option<CancelableServerStream<F>>, IpcError> {
+        if should_stop() {
+            return Ok(None);
+        }
+        let handle = take_or_create_instance(&self.pending, &self.name)?;
+        if should_stop() {
+            drop(handle);
+            return Ok(None);
+        }
+        let mut operation = Operation::new().map_err(IpcError::Io)?;
+        let connected = unsafe { ConnectNamedPipe(handle.0, &mut *operation.overlapped) };
+        let connected = if connected != 0 {
+            true
+        } else {
+            let code = last_os_code();
+            match code {
+                ERROR_PIPE_CONNECTED => true,
+                ERROR_IO_PENDING => {
+                    match wait_pending(handle.0, &mut operation, &should_stop, poll_interval) {
+                        WaitOutcome::Stopped => {
+                            drop(handle);
+                            return Ok(None);
+                        }
+                        WaitOutcome::Fatal(error) => return Err(IpcError::Io(error)),
+                        WaitOutcome::Completed { code: 0, .. } => true,
+                        WaitOutcome::Completed {
+                            code: ERROR_PIPE_CONNECTED,
+                            ..
+                        } => true,
+                        WaitOutcome::Completed { code, .. } if is_disconnect_code(code) => {
+                            // The client disconnected before accept completed;
+                            // this is limited to that client and must not fail
+                            // the listener.
+                            drop(handle);
+                            return Ok(None);
+                        }
+                        WaitOutcome::Completed { code, .. } => {
+                            return Err(IpcError::Io(io::Error::from_raw_os_error(code as i32)));
+                        }
+                    }
+                }
+                other if is_disconnect_code(other) => {
+                    // ConnectNamedPipe reports a client that connected and
+                    // closed before the call as ERROR_NO_DATA (or a related
+                    // disconnect code); discard this instance and keep serving.
+                    drop(handle);
+                    return Ok(None);
+                }
+                other => return Err(IpcError::Io(io::Error::from_raw_os_error(other as i32))),
+            }
+        };
+        if !connected {
+            drop(handle);
+            return Ok(None);
+        }
+        if should_stop() {
+            // Stop wins over a connection that completed concurrently; the
+            // request is not dispatched.
+            drop(handle);
+            return Ok(None);
+        }
+        Ok(Some(CancelableServerStream {
+            handle,
+            should_stop,
+            poll_interval,
+        }))
+    }
 }
 
-/// Connected local administration stream.
+fn take_or_create_instance(
+    pending: &Mutex<Option<OwnedHandle>>,
+    name: &[u16],
+) -> Result<OwnedHandle, IpcError> {
+    let mut pending = pending
+        .lock()
+        .expect("admin listener pending instance lock poisoned");
+    match pending.take() {
+        Some(handle) => {
+            // Prepare the next listening instance before serving this one so a
+            // sequential reconnect never observes the pipe name as missing.
+            let next = create_pipe_instance(name, false).map_err(IpcError::Io)?;
+            *pending = Some(next);
+            Ok(handle)
+        }
+        None => create_pipe_instance(name, false).map_err(IpcError::Io),
+    }
+}
+
+/// Connected local administration stream used by synchronous clients and the
+/// legacy `serve_one` path.
 #[derive(Debug)]
 pub struct IpcStream {
     handle: OwnedHandle,
@@ -190,27 +437,44 @@ impl Read for IpcStream {
                 "read buffer exceeds u32 length",
             )
         })?;
-        let mut read = 0u32;
-        let succeeded = unsafe {
-            ReadFile(
+        if self.is_server {
+            let mut transferred = 0u32;
+            let result = blocking_overlapped_io(
                 self.handle.0,
                 buffer.as_mut_ptr(),
                 length,
-                &mut read,
-                ptr::null_mut(),
-            )
-        };
-        if succeeded == 0 {
-            let error = io::Error::last_os_error();
-            if matches!(
-                last_error_code(&error),
-                Some(ERROR_BROKEN_PIPE) | Some(ERROR_PIPE_NOT_CONNECTED)
-            ) {
-                return Ok(0);
+                false,
+                &mut transferred,
+            );
+            match result {
+                Ok(()) => Ok(transferred as usize),
+                Err(code) if code == ERROR_IO_PENDING => Ok(0),
+                Err(code) if is_disconnect_code(code) => Ok(0),
+                Err(code) => Err(io::Error::from_raw_os_error(code as i32)),
             }
-            return Err(error);
+        } else {
+            let mut read = 0u32;
+            let succeeded = unsafe {
+                ReadFile(
+                    self.handle.0,
+                    buffer.as_mut_ptr(),
+                    length,
+                    &mut read,
+                    ptr::null_mut(),
+                )
+            };
+            if succeeded == 0 {
+                let error = io::Error::last_os_error();
+                if matches!(
+                    last_error_code(&error),
+                    Some(ERROR_BROKEN_PIPE) | Some(ERROR_PIPE_NOT_CONNECTED)
+                ) {
+                    return Ok(0);
+                }
+                return Err(error);
+            }
+            Ok(read as usize)
         }
-        Ok(read as usize)
     }
 }
 
@@ -222,32 +486,289 @@ impl Write for IpcStream {
                 "write buffer exceeds u32 length",
             )
         })?;
-        let mut written = 0u32;
-        let succeeded = unsafe {
-            WriteFile(
+        if self.is_server {
+            let mut transferred = 0u32;
+            let result = blocking_overlapped_io(
                 self.handle.0,
-                buffer.as_ptr(),
+                buffer.as_ptr() as *mut u8,
                 length,
-                &mut written,
-                ptr::null_mut(),
-            )
-        };
-        if succeeded == 0 {
-            let error = io::Error::last_os_error();
-            if matches!(
-                last_error_code(&error),
-                Some(ERROR_BROKEN_PIPE) | Some(ERROR_NO_DATA) | Some(ERROR_PIPE_NOT_CONNECTED)
-            ) {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, error));
+                true,
+                &mut transferred,
+            );
+            match result {
+                Ok(()) => Ok(transferred as usize),
+                Err(code) if code == ERROR_IO_PENDING => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    io::Error::from_raw_os_error(code as i32),
+                )),
+                Err(code) if is_disconnect_code(code) => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    io::Error::from_raw_os_error(code as i32),
+                )),
+                Err(code) => Err(io::Error::from_raw_os_error(code as i32)),
             }
-            return Err(error);
+        } else {
+            let mut written = 0u32;
+            let succeeded = unsafe {
+                WriteFile(
+                    self.handle.0,
+                    buffer.as_ptr(),
+                    length,
+                    &mut written,
+                    ptr::null_mut(),
+                )
+            };
+            if succeeded == 0 {
+                let error = io::Error::last_os_error();
+                if matches!(
+                    last_error_code(&error),
+                    Some(ERROR_BROKEN_PIPE) | Some(ERROR_NO_DATA) | Some(ERROR_PIPE_NOT_CONNECTED)
+                ) {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, error));
+                }
+                return Err(error);
+            }
+            Ok(written as usize)
         }
-        Ok(written as usize)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Server stream used by the daemon's cancelable administration accept path.
+///
+/// Every read and write polls `should_stop` before issuing an overlapped
+/// operation and while waiting for completion. On stop, the pending operation
+/// is cancelled with `CancelIoEx` and awaited before the call returns. Dropping
+/// this stream only closes the server handle; it never calls the blocking
+/// `FlushFileBuffers` or `DisconnectNamedPipe`.
+pub struct CancelableServerStream<F> {
+    handle: OwnedHandle,
+    should_stop: F,
+    poll_interval: Duration,
+}
+
+impl<F: Fn() -> bool> Read for CancelableServerStream<F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.should_stop)() {
+            return Err(shutdown_cancelled_error());
+        }
+        let length = u32::try_from(buffer.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read buffer exceeds u32 length",
+            )
+        })?;
+        let mut operation = Operation::new().map_err(|error| {
+            fatal_ipc_error(format!("CreateEventW for pipe read failed: {error}"))
+        })?;
+        let mut immediate = 0u32;
+        let issued = unsafe {
+            ReadFile(
+                self.handle.0,
+                buffer.as_mut_ptr(),
+                length,
+                &mut immediate,
+                &mut *operation.overlapped,
+            )
+        };
+        if issued != 0 {
+            if (self.should_stop)() {
+                return Err(shutdown_cancelled_error());
+            }
+            return Ok(immediate as usize);
+        }
+        let code = last_os_code();
+        if code == ERROR_IO_PENDING {
+            return match wait_pending(
+                self.handle.0,
+                &mut operation,
+                &self.should_stop,
+                self.poll_interval,
+            ) {
+                WaitOutcome::Stopped => Err(shutdown_cancelled_error()),
+                WaitOutcome::Fatal(error) => Err(error),
+                WaitOutcome::Completed {
+                    code: 0,
+                    transferred,
+                } => {
+                    if (self.should_stop)() {
+                        Err(shutdown_cancelled_error())
+                    } else {
+                        Ok(transferred as usize)
+                    }
+                }
+                WaitOutcome::Completed { code, .. } if is_disconnect_code(code) => Ok(0),
+                WaitOutcome::Completed { code, .. } => Err(fatal_ipc_error(format!(
+                    "pending pipe read completed with unexpected OS error {code}"
+                ))),
+            };
+        }
+        if is_disconnect_code(code) {
+            return Ok(0);
+        }
+        if code == ERROR_OPERATION_ABORTED {
+            return Err(fatal_ipc_error("pipe read aborted without a stop request"));
+        }
+        Err(fatal_ipc_error(format!("ReadFile failed: OS error {code}")))
+    }
+}
+
+impl<F: Fn() -> bool> Write for CancelableServerStream<F> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if (self.should_stop)() {
+            return Err(shutdown_cancelled_error());
+        }
+        let length = u32::try_from(buffer.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write buffer exceeds u32 length",
+            )
+        })?;
+        let mut operation = Operation::new().map_err(|error| {
+            fatal_ipc_error(format!("CreateEventW for pipe write failed: {error}"))
+        })?;
+        let mut immediate = 0u32;
+        let issued = unsafe {
+            WriteFile(
+                self.handle.0,
+                buffer.as_ptr(),
+                length,
+                &mut immediate,
+                &mut *operation.overlapped,
+            )
+        };
+        if issued != 0 {
+            if (self.should_stop)() {
+                return Err(shutdown_cancelled_error());
+            }
+            return Ok(immediate as usize);
+        }
+        let code = last_os_code();
+        if code == ERROR_IO_PENDING {
+            return match wait_pending(
+                self.handle.0,
+                &mut operation,
+                &self.should_stop,
+                self.poll_interval,
+            ) {
+                WaitOutcome::Stopped => Err(shutdown_cancelled_error()),
+                WaitOutcome::Fatal(error) => Err(error),
+                WaitOutcome::Completed {
+                    code: 0,
+                    transferred,
+                } => {
+                    if (self.should_stop)() {
+                        Err(shutdown_cancelled_error())
+                    } else {
+                        Ok(transferred as usize)
+                    }
+                }
+                WaitOutcome::Completed { code, .. } if is_disconnect_code(code) => {
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        io::Error::from_raw_os_error(code as i32),
+                    ))
+                }
+                WaitOutcome::Completed { code, .. } => Err(fatal_ipc_error(format!(
+                    "pending pipe write completed with unexpected OS error {code}"
+                ))),
+            };
+        }
+        if is_disconnect_code(code) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                io::Error::from_raw_os_error(code as i32),
+            ));
+        }
+        if code == ERROR_OPERATION_ABORTED {
+            return Err(fatal_ipc_error("pipe write aborted without a stop request"));
+        }
+        Err(fatal_ipc_error(format!(
+            "WriteFile failed: OS error {code}"
+        )))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Connects a server instance synchronously for the legacy `accept` path.
+fn connect_blocking(handle: &OwnedHandle) -> io::Result<()> {
+    let mut operation = Operation::new()?;
+    let connected = unsafe { ConnectNamedPipe(handle.0, &mut *operation.overlapped) };
+    if connected != 0 {
+        return Ok(());
+    }
+    let code = last_os_code();
+    match code {
+        ERROR_PIPE_CONNECTED => Ok(()),
+        ERROR_IO_PENDING => {
+            let waited = unsafe { WaitForSingleObject(operation.event.0, u32::MAX) };
+            if waited != WAIT_OBJECT_0 {
+                return Err(io::Error::from_raw_os_error(last_os_code() as i32));
+            }
+            let mut transferred = 0u32;
+            let ok = unsafe {
+                GetOverlappedResult(handle.0, &*operation.overlapped, &mut transferred, 0)
+            };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(last_os_code() as i32))
+            }
+        }
+        other => Err(io::Error::from_raw_os_error(other as i32)),
+    }
+}
+
+/// Performs one blocking overlapped read/write for the legacy server stream.
+fn blocking_overlapped_io(
+    handle: HANDLE,
+    pointer: *mut u8,
+    length: u32,
+    write: bool,
+    transferred: &mut u32,
+) -> Result<(), u32> {
+    let mut operation =
+        Operation::new().map_err(|error| error.raw_os_error().unwrap_or(0) as u32)?;
+    let issued = if write {
+        unsafe {
+            WriteFile(
+                handle,
+                pointer,
+                length,
+                transferred,
+                &mut *operation.overlapped,
+            )
+        }
+    } else {
+        unsafe {
+            ReadFile(
+                handle,
+                pointer,
+                length,
+                transferred,
+                &mut *operation.overlapped,
+            )
+        }
+    };
+    if issued != 0 {
+        return Ok(());
+    }
+    let code = last_os_code();
+    if code != ERROR_IO_PENDING {
+        return Err(code);
+    }
+    let waited = unsafe { WaitForSingleObject(operation.event.0, u32::MAX) };
+    if waited != WAIT_OBJECT_0 {
+        return Err(last_os_code());
+    }
+    let ok = unsafe { GetOverlappedResult(handle, &*operation.overlapped, transferred, 0) };
+    if ok != 0 { Ok(()) } else { Err(last_os_code()) }
 }
 
 fn wide_pipe_name(endpoint: &AdminEndpoint) -> Result<Vec<u16>, IpcError> {
@@ -268,7 +789,7 @@ fn wide_pipe_name(endpoint: &AdminEndpoint) -> Result<Vec<u16>, IpcError> {
 }
 
 fn create_pipe_instance(name: &[u16], first_instance: bool) -> io::Result<OwnedHandle> {
-    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
@@ -402,4 +923,259 @@ fn read_wide_string(pointer: *const u16) -> Vec<u16> {
 
 fn last_error_code(error: &io::Error) -> Option<u32> {
     error.raw_os_error().map(|code| code as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CancelableServerStream, IpcListener, Operation, WaitOutcome, cancel_failure_outcome,
+        connect_blocking, create_pipe_instance, resolve_stopped_operation, wait_failure_outcome,
+    };
+    use crate::ipc::{
+        AdminEndpoint, IpcStream, is_fatal_ipc, is_shutdown_cancelled, shutdown_cancelled_error,
+    };
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    fn endpoint(label: &str) -> AdminEndpoint {
+        AdminEndpoint::from_pipe_name(format!(
+            "nexcab-win-unit-{}-{label}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ))
+        .expect("pipe endpoint")
+    }
+
+    #[test]
+    fn shutdown_and_fatal_markers_are_distinct_and_not_interrupted() {
+        let cancelled = shutdown_cancelled_error();
+        assert!(is_shutdown_cancelled(&cancelled));
+        assert!(!is_fatal_ipc(&cancelled));
+        assert_ne!(cancelled.kind(), std::io::ErrorKind::Interrupted);
+
+        let fatal = match wait_failure_outcome(0xffff_ffff, 6, 0) {
+            WaitOutcome::Fatal(error) => error,
+            _ => panic!("wait failure must be fatal"),
+        };
+        assert!(is_fatal_ipc(&fatal));
+        assert!(!is_shutdown_cancelled(&fatal));
+
+        let fatal = match cancel_failure_outcome(1, 995) {
+            WaitOutcome::Fatal(error) => error,
+            _ => panic!("cancel failure must be fatal"),
+        };
+        assert!(is_fatal_ipc(&fatal));
+    }
+
+    #[test]
+    fn cancelable_stream_close_delivers_complete_response_and_rebinds() {
+        let endpoint = endpoint("complete");
+        let listener = IpcListener::bind(&endpoint).expect("bind listener");
+        let payload: Vec<u8> = (0..40_000u32).map(|index| (index % 251) as u8).collect();
+        let expected = payload.clone();
+        let client_endpoint = endpoint.clone();
+        let reader = thread::spawn(move || {
+            let mut client = IpcStream::connect(&client_endpoint).expect("connect client");
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match client.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => received.extend_from_slice(&chunk[..count]),
+                    Err(error) => panic!("client read failed: {error}"),
+                }
+            }
+            received
+        });
+        let mut stream = loop {
+            if let Some(stream) = listener
+                .accept_cancelable(|| false, Duration::from_millis(10))
+                .expect("accept cancelable")
+            {
+                break stream;
+            }
+        };
+        stream.write_all(&payload).expect("write response");
+        // Dropping the cancelable stream closes only the server handle; no
+        // FlushFileBuffers or DisconnectNamedPipe.
+        drop(stream);
+        let received = reader.join().expect("client reader");
+        assert_eq!(received, expected);
+        drop(listener);
+        let rebound = IpcListener::bind(&endpoint).expect("rebind same name");
+        drop(rebound);
+    }
+
+    #[test]
+    fn stalled_write_cancels_within_budget_and_releases_name() {
+        let endpoint = endpoint("stalled-write");
+        let listener = IpcListener::bind(&endpoint).expect("bind listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let mut stream: CancelableServerStream<_> = loop {
+                if let Some(stream) = listener
+                    .accept_cancelable(
+                        {
+                            let stop = Arc::clone(&thread_stop);
+                            move || stop.load(Ordering::SeqCst)
+                        },
+                        Duration::from_millis(10),
+                    )
+                    .expect("accept cancelable")
+                {
+                    break stream;
+                }
+            };
+            let payload = vec![0x5au8; 256 * 1024];
+            let started = Instant::now();
+            let result = stream.write_all(&payload);
+            let elapsed = started.elapsed();
+            drop(stream);
+            (result, elapsed)
+        });
+        let client = IpcStream::connect(&endpoint).expect("connect client");
+        thread::sleep(Duration::from_millis(60));
+        stop.store(true, Ordering::SeqCst);
+        let (result, elapsed) = server.join().expect("server thread");
+        let error = result.expect_err("stalled write must be cancelled by stop");
+        assert!(is_shutdown_cancelled(&error), "unexpected error: {error}");
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "stalled write cancellation took {elapsed:?}"
+        );
+        drop(client);
+        let rebound = IpcListener::bind(&endpoint).expect("rebind same name");
+        drop(rebound);
+    }
+
+    #[test]
+    fn pending_read_of_incomplete_frame_cancels_and_releases_name() {
+        let endpoint = endpoint("pending-read");
+        let listener = IpcListener::bind(&endpoint).expect("bind listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut stream: CancelableServerStream<_> = loop {
+                if let Some(stream) = listener
+                    .accept_cancelable(
+                        {
+                            let stop = Arc::clone(&thread_stop);
+                            move || stop.load(Ordering::SeqCst)
+                        },
+                        Duration::from_millis(10),
+                    )
+                    .expect("accept cancelable")
+                {
+                    break stream;
+                }
+            };
+            let mut header = [0u8; 4];
+            stream
+                .read_exact(&mut header[..2])
+                .expect("first header bytes");
+            entered_tx.send(()).expect("signal entered");
+            let started = Instant::now();
+            let result = stream.read_exact(&mut header[2..]);
+            let elapsed = started.elapsed();
+            drop(stream);
+            (result, elapsed)
+        });
+        let mut client = IpcStream::connect(&endpoint).expect("connect client");
+        client.write_all(&[0u8, 0u8]).expect("write partial header");
+        client.flush().expect("flush partial header");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("entered read");
+        thread::sleep(Duration::from_millis(30));
+        stop.store(true, Ordering::SeqCst);
+        let (result, elapsed) = server.join().expect("server thread");
+        let error = result.expect_err("pending read must be cancelled by stop");
+        assert!(is_shutdown_cancelled(&error), "unexpected error: {error}");
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "pending read cancellation took {elapsed:?}"
+        );
+        drop(client);
+        let rebound = IpcListener::bind(&endpoint).expect("rebind same name");
+        drop(rebound);
+    }
+
+    #[test]
+    fn connect_then_disconnect_before_accept_does_not_fail_listener() {
+        let endpoint = endpoint("connect-close");
+        let listener = IpcListener::bind(&endpoint).expect("bind listener");
+        {
+            let client = IpcStream::connect(&endpoint).expect("connect client");
+            drop(client);
+        }
+        thread::sleep(Duration::from_millis(20));
+        let first = listener
+            .accept_cancelable(|| false, Duration::from_millis(10))
+            .expect("accept after early client close must not fail");
+        drop(first);
+        // The listener still accepts a normal client afterwards.
+        let client_endpoint = endpoint.clone();
+        let client =
+            thread::spawn(move || IpcStream::connect(&client_endpoint).expect("reconnect client"));
+        let mut accepted = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while accepted.is_none() && Instant::now() < deadline {
+            accepted = listener
+                .accept_cancelable(|| false, Duration::from_millis(10))
+                .expect("accept after disconnect");
+        }
+        assert!(accepted.is_some(), "listener did not accept next client");
+        let _client = client.join().expect("client thread");
+        drop(accepted);
+        drop(listener);
+        let rebound = IpcListener::bind(&endpoint).expect("rebind same name");
+        drop(rebound);
+    }
+
+    #[test]
+    fn completed_operation_race_resolves_as_stopped_success() {
+        // Simulate CancelIoEx returning ERROR_NOT_FOUND because the operation
+        // completed first; resolution must inspect the final result and allow
+        // the stop cleanup to succeed.
+        let endpoint = endpoint("completion-race");
+        let name = super::wide_pipe_name(&endpoint).expect("wide name");
+        let server_handle = create_pipe_instance(&name, true).expect("create pipe");
+        let mut client = IpcStream::connect(&endpoint).expect("connect client");
+        connect_blocking(&server_handle).expect("connect server");
+        let mut operation = Operation::new().expect("operation");
+        let mut buffer = [0u8; 4];
+        let mut immediate = 0u32;
+        let issued = unsafe {
+            ReadFile(
+                server_handle.0,
+                buffer.as_mut_ptr(),
+                4,
+                &mut immediate,
+                &mut *operation.overlapped,
+            )
+        };
+        let pending = issued == 0 && std::io::Error::last_os_error().raw_os_error() == Some(997);
+        assert!(pending, "expected pending overlapped read");
+        client.write_all(&[1u8, 2, 3, 4]).expect("write bytes");
+        client.flush().expect("flush bytes");
+        let waited = unsafe { WaitForSingleObject(operation.event.0, 2_000) };
+        assert_eq!(waited, WAIT_OBJECT_0);
+        let outcome = resolve_stopped_operation(server_handle.0, &mut operation);
+        assert!(matches!(outcome, WaitOutcome::Stopped));
+        drop(client);
+        drop(server_handle);
+        let rebound = IpcListener::bind(&endpoint).expect("rebind same name");
+        drop(rebound);
+    }
 }

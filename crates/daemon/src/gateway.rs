@@ -409,7 +409,7 @@ impl GatewayService {
         )
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn spawn_test_panic_with_trigger(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,

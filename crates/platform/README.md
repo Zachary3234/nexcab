@@ -1,6 +1,6 @@
 # nexcab-platform
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`；CAB-008-WIN Windows 验证修订（2026-12-15）新增 Windows 显式受保护目录/密钥 DACL 与校验（见下文平台差异）。Linux 实际测试通过；Windows Server 2022 原生构建与真机验证见 CAB-008-WIN 报告，命名管道与目录 ACL 已实测，常驻信号仍未实现。
+> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`；CAB-008-WIN Windows 验证修订（2026-12-15）新增 Windows 显式受保护目录/密钥 DACL 与校验；CAB-008-WIN-STOP 新增 Windows 可取消 overlapped 命名管道服务端流（`CancelableServerStream`）与停止取消/致命错误标记。Linux 实际测试通过；Windows Server 2022 原生构建与真机验证见 CAB-008-WIN/CAB-008-WIN-STOP 报告。
 
 ## 职责与边界
 
@@ -36,9 +36,11 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 | 接口 | 说明 |
 |---|---|
 | `AdminEndpoint` | `default_for_user()`；Unix 提供 `from_path`、`as_path`，Windows 提供 `from_pipe_name`、`as_pipe_path`；`Display` 输出端点字符串 |
-| `IpcListener` | `bind(&AdminEndpoint)`、`endpoint()`；`accept()`；Unix 额外提供 `accept_timeout(Duration)`（Windows 命名管道阻塞等待连接） |
+| `IpcListener` | `bind(&AdminEndpoint)`、`endpoint()`；`accept()`；Unix 额外提供 `accept_timeout(Duration)`；Windows 额外提供 `accept_cancelable(should_stop, poll_interval) -> Result<Option<CancelableServerStream<F>>, IpcError>` |
 | `IpcStream` | `connect(&AdminEndpoint)`、`Read`/`Write`；Unix 额外提供 `set_nonblocking`、`wait_readable`、`wait_writable` |
+| `CancelableServerStream`（Windows） | `accept_cancelable` 返回的服务端流；实现 `Read`/`Write`，每次操作使用独立事件与 `OVERLAPPED`，按停止谓词轮询并在停止时对指定操作 `CancelIoEx` 后核实最终结果；Drop 只关闭服务端句柄，不调用阻塞的 `FlushFileBuffers`/`DisconnectNamedPipe` |
 | `IpcError` | `NotRunning`、`EndpointInUse`、`AccessDenied`、`EndpointOccupied`、`EndpointPathTooLong`、`MissingRuntimeDir`、`InsecureDirectory`、`InvalidEndpoint`、`Busy`、`Io` |
+| 停止/异常标记 | `ShutdownCancelled`/`shutdown_cancelled_error`/`is_shutdown_cancelled`（停止触发的取消，不是 `Interrupted`，不会被 framing 重试）；`FatalIpcError`/`fatal_ipc_error`/`is_fatal_ipc`（必须上报的等待/取消/回收异常） |
 
 ### 路径与 home 布局（`paths` 模块）
 
@@ -68,6 +70,9 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 默认端点：`\\.\pipe\nexcab-admin-<USERNAME>`；管道创建带 `PIPE_REJECT_REMOTE_CLIENTS`，拒绝远程客户端。
 - 创建管道时显式传入受保护 DACL，仅授权当前用户 SID（SDDL `D:P(A;;GA;;;<当前用户 SID>)`），不依赖进程默认安全描述符。
 - 第一实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，同名管道已存在时返回 `EndpointInUse`；等待忙管道超时返回 `Busy`；客户端打开被拒返回 `AccessDenied`（不混用服务端绑定错误）。
+- 服务端实例统一以 `FILE_FLAG_OVERLAPPED` 创建，监听器在取出待接受实例后立即准备下一个监听实例，避免连续重连短暂看到管道名不存在。同步 `accept`/`serve_one` 路径用内部阻塞等待保持兼容，客户端同步接口不变。
+- `CancelableServerStream` 的 ConnectNamedPipe/ReadFile/WriteFile 每次使用独立事件与 `OVERLAPPED`；停止谓词在发起操作前、等待超时后及完成后检查；`CancelIoEx` 遇到 `ERROR_NOT_FOUND`（完成抢先）仍通过 `GetOverlappedResult` 核实最终结果，取消完成结果既不是 `Interrupted` 也不被 `read_exact`/`write_all` 重试；只有停止触发的取消按正常收尾处理。`WaitForSingleObject`/`CancelIoEx`/`GetOverlappedResult` 的意外错误标记为 fatal IPC 错误。内部探测（实时管道）已验证写完响应仅关闭服务端句柄后客户端完整读回 40 KiB、滞读写取消与半帧读取消释放后同名重绑。
+- 客户端在 `ConnectNamedPipe` 前连接又断开导致的 `ERROR_NO_DATA` 视为该连接结束，丢弃本次实例并继续服务，不影响监听器；普通客户端断连只影响当前连接。
 - 命名管道对象在最后句柄关闭后自动消失，重启无残留端点文件。
 - Windows Server 2022 实测属主往返及普通非属主拒绝（Win32 5）。结论仅适用于已测令牌。
 
@@ -81,7 +86,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 | [`src/ipc/endpoint.rs`](src/ipc/endpoint.rs) | `AdminEndpoint` 端点解析与显示，含 3 项单元测试 |
 | [`src/ipc/error.rs`](src/ipc/error.rs) | `IpcError` 定义与显示文本 |
 | [`src/ipc/unix.rs`](src/ipc/unix.rs) | Unix 域套接字监听/连接、权限校验、非阻塞等待与端点清理 |
-| [`src/ipc/windows.rs`](src/ipc/windows.rs) | Windows 命名管道监听/连接、显式 DACL、忙碌/占用分类与句柄清理 |
+| [`src/ipc/windows.rs`](src/ipc/windows.rs) | Windows 命名管道监听/连接、显式 DACL、忙碌/占用分类、每操作独立事件/OVERLAPPED 的可取消服务端流、`CancelIoEx` 完成竞态核实、停止/致命错误标记与句柄清理 |
 | [`Cargo.toml`](Cargo.toml) | Unix `libc 0.2`；Windows `windows-sys 0.61.2`（Foundation/Security/Security_Authorization/Storage_FileSystem/System_IO/System_Pipes/System_Threading）；测试 `tempfile 3.27` |
 
 ## 上下游依赖关系
@@ -101,11 +106,11 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 
 ## 部分实现 / 原型 / 未实现项
 
-- Windows 命名管道 ACL 与拒绝行为已在 Windows Server 2022 真机取证（属主往返、同机普通用户访问同一管道被拒、错误码 Win32 5 / `UnauthorizedAccessException` 0x80070005；CAB-008-WIN R01 与修复轮）。Windows 下没有 `accept_timeout`，也没有信号驱动的优雅停止支持（daemon 无 Windows 信号处理，只能被终止）。
+- Windows 命名管道 ACL 与拒绝行为已在 Windows Server 2022 真机取证（属主往返、同机普通用户访问同一管道被拒、错误码 Win32 5 / `UnauthorizedAccessException` 0x80070005；CAB-008-WIN R01 与修复轮）。Windows 下没有 `accept_timeout`；优雅停止由 `CancelableServerStream` 提供可取消服务端等待，控制台事件与退出码语义由 `nexcab-daemon` 实现（见 daemon README 的 Windows 使用与兼容性变化：无控制台启动非零退出）。
 - 管理 IPC 仅提供字节流与端点生命周期；协议版本、请求分派、错误响应由 `nexcab-protocol` 与 `nexcab-daemon::admin` 实现。
 - Windows 目录/文件权限不再依赖默认 profile ACL：新建对象使用显式受保护仅属主 DACL，既有对象按 DACL 校验并在不可信时拒绝（不修复、不替换身份）；允许 `SYSTEM` 与 `Administrators` 受托人（本地管理员/SYSTEM 在 Windows 上本就具备完全访问能力）。非 Windows/非 Unix 平台仍跳过权限检查。
 - 未实现跨平台文件锁；不提供网络监听、TLS 或管理面令牌鉴权。
-- Windows IPC 已在 Windows Server 2022 MSVC 原生构建和运行。
+- Windows IPC 已在 Windows Server 2022 MSVC 原生构建和运行；CAB-008-WIN-STOP 新增可取消流与连接即断回归测试，原生 `cargo test` 通过。
 
 ## 测试方式与平台验证现状
 
@@ -116,7 +121,7 @@ cargo test -p nexcab-platform --locked
 - 基线 092bcf6 的 Linux 单测 10 项，Windows 8 项（paths 既有 4 项与新增 DACL 4 项）。
 - 跨平台集成行为主要由 `nexcab-daemon` 的 `admin_ipc`（23 项）、`admin_ipc_local`（2 项，Unix + Windows 条件测试）、`admin_daemon_e2e`（16 项 Unix）和 `nexcab-cli` 测试间接覆盖。
 - Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 原生（`x86_64-pc-windows-msvc`，Windows Server 2022，CAB-008-WIN）：构建、单元测试与真机 ACL 已验证（092bcf6 基线 8/8 单元测试与受保护 DACL 取证）；Windows 常驻信号仍未实现。
+- Windows 原生（`x86_64-pc-windows-msvc`，Windows Server 2022，CAB-008-WIN/CAB-008-WIN-STOP）：构建、单元测试、真机 ACL 与可取消命名管道停止路径已验证；CAB-008-WIN-STOP 的原生微测与探针证据见报告。
 - GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
 
 ## 已知限制

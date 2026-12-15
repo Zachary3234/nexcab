@@ -73,3 +73,67 @@ impl From<io::Error> for IpcError {
         Self::Io(error)
     }
 }
+
+/// Marker error for a cancelable server operation that ended because the
+/// daemon stop predicate was observed.
+///
+/// This is intentionally not [`io::ErrorKind::Interrupted`], so framing and
+/// write-all retry loops do not retry an operation cancelled by shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownCancelled;
+
+impl fmt::Display for ShutdownCancelled {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("admin operation cancelled by shutdown request")
+    }
+}
+
+impl std::error::Error for ShutdownCancelled {}
+
+/// Builds an I/O error that marks a stop-requested operation cancellation.
+pub fn shutdown_cancelled_error() -> io::Error {
+    io::Error::other(ShutdownCancelled)
+}
+
+/// Returns whether an I/O error marks a stop-requested cancellation.
+pub fn is_shutdown_cancelled(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ShutdownCancelled>())
+}
+
+/// Marker error for a fatal administration IPC wait, cancel or cleanup
+/// failure that must not be classified as an ordinary client disconnect.
+#[derive(Debug)]
+pub struct FatalIpcError {
+    message: String,
+}
+
+impl FatalIpcError {
+    /// Creates a fatal IPC marker error with a diagnostic message.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for FatalIpcError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FatalIpcError {}
+
+/// Builds an I/O error that marks a fatal administration IPC failure.
+pub fn fatal_ipc_error(message: impl Into<String>) -> io::Error {
+    io::Error::other(FatalIpcError::new(message))
+}
+
+/// Returns whether an I/O error marks a fatal administration IPC failure.
+pub fn is_fatal_ipc(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<FatalIpcError>())
+}
