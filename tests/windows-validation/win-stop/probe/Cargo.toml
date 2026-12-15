@@ -1,0 +1,22 @@
+[package]
+name = "nexcab-win-stop-probe"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+nexcab-client = { path = "../../../../crates/client" }
+nexcab-platform = { path = "../../../../crates/platform" }
+nexcab-protocol = { path = "../../../../crates/protocol" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

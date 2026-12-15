@@ -1,0 +1,16 @@
+[package]
+name = "nexcab-win-probe"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+nexcab-transport = { path = "../../../crates/transport" }
+nexcab-protocol = { path = "../../../crates/protocol" }
+nexcab-platform = { path = "../../../crates/platform" }
+russh = "0.52.1"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+nexcab-daemon = { path = "../../../crates/daemon" }
