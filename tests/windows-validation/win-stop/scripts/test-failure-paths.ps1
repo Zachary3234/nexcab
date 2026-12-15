@@ -241,6 +241,61 @@ try {
     $expectedLogs = @('fmt', 'check', 'clippy', 'build', 'build-bin', 'test-build', 'test') | ForEach-Object { Join-Path $buildLog4 "native-$_.log" }
     Assert-True (@($expectedLogs | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) 'all seven step logs exist on success'
     Assert-True ((Get-ChildItem -LiteralPath $caller | Measure-Object).Count -eq 1) 'caller directory remains untouched on success'
+
+    # 12. Relative SrcDir and LogDir resolve against the caller directory, not SrcDir.
+    $mixedCaller = Join-Path $root 'mixed-caller'
+    $mixedSrc = Join-Path $mixedCaller 'src'
+    New-Item -ItemType Directory -Force -Path $mixedSrc | Out-Null
+    try {
+        $env:PATH = "$fakeBinOk;$originalPath"
+        $r = Invoke-Script $buildNative @(
+            '-SrcDir', 'src',
+            '-CargoHome', 'cargo-home',
+            '-TargetDir', 'target',
+            '-LogDir', 'logs-rel'
+        ) $mixedCaller
+    } finally {
+        $env:PATH = $originalPath
+    }
+    Assert-True ($r.Code -eq 0) "build-native accepts relative SrcDir and LogDir (exit=$($r.Code))"
+    $relativeLogs = @('fmt', 'check', 'clippy', 'build', 'build-bin', 'test-build', 'test') | ForEach-Object { Join-Path $mixedCaller "logs-rel\native-$_.log" }
+    Assert-True (@($relativeLogs | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) 'relative LogDir logs written under caller'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $mixedSrc 'src'))) 'relative SrcDir is not resolved as src\src'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $mixedSrc 'logs-rel'))) 'relative LogDir is not written under SrcDir'
+
+    # 13. Relative SrcDir with absolute LogDir.
+    $absoluteLog = Join-Path $root 'build-log-mixed-src'
+    try {
+        $env:PATH = "$fakeBinOk;$originalPath"
+        $r = Invoke-Script $buildNative @(
+            '-SrcDir', 'src',
+            '-CargoHome', (Join-Path $root 'cargo-home'),
+            '-TargetDir', (Join-Path $root 'target'),
+            '-LogDir', $absoluteLog
+        ) $mixedCaller
+    } finally {
+        $env:PATH = $originalPath
+    }
+    Assert-True ($r.Code -eq 0) "build-native accepts relative SrcDir and absolute LogDir (exit=$($r.Code))"
+    Assert-True (Test-Path -LiteralPath (Join-Path $absoluteLog 'native-fmt.log')) 'absolute LogDir used with relative SrcDir'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $mixedSrc 'src'))) 'relative SrcDir not duplicated with absolute LogDir'
+
+    # 14. Absolute SrcDir with relative LogDir.
+    $mixedLog = 'logs-mixed'
+    try {
+        $env:PATH = "$fakeBinOk;$originalPath"
+        $r = Invoke-Script $buildNative @(
+            '-SrcDir', $mixedSrc,
+            '-CargoHome', (Join-Path $root 'cargo-home'),
+            '-TargetDir', (Join-Path $root 'target'),
+            '-LogDir', $mixedLog
+        ) $mixedCaller
+    } finally {
+        $env:PATH = $originalPath
+    }
+    Assert-True ($r.Code -eq 0) "build-native accepts absolute SrcDir and relative LogDir (exit=$($r.Code))"
+    Assert-True (Test-Path -LiteralPath (Join-Path $mixedCaller "logs-mixed\native-fmt.log")) 'relative LogDir written under caller with absolute SrcDir'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $mixedSrc 'logs-mixed'))) 'relative LogDir not written under SrcDir'
 } finally {
     if (Test-Path -LiteralPath $root) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
