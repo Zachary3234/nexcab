@@ -1,0 +1,100 @@
+#!/bin/sh
+# Validate commit message format, language, and forbidden external references.
+set -eu
+
+msg_file="${1:?usage: commit-msg <message-file>}"
+subject="$(sed -n '1p' "$msg_file" | tr -d '\r')"
+fail() {
+    echo "commit-msg: $*" >&2
+    exit 1
+}
+
+[ -n "$subject" ] || fail "empty subject line"
+
+body="$(awk '
+NR == 1 { next }
+/^[[:space:]]*#/ { next }
+{ sub(/\r$/, ""); lines[n++] = $0 }
+END {
+    while (n > 0 && lines[n - 1] ~ /^[[:space:]]*$/) n--
+    for (i = 0; i < n; i++) print lines[i]
+}
+' "$msg_file")"
+
+is_merge=0
+case "$subject" in
+    "Merge "*)
+        if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] || [ "${ALLOW_MERGE_SUBJECT:-0}" = "1" ]; then
+            is_merge=1
+        else
+            fail "Merge subjects are reserved for actual merge commits"
+        fi
+        ;;
+    *)
+        if ! printf '%s\n' "$subject" | grep -Eq '^(feat|fix|docs|test|refactor|chore|build|ci|perf|style|revert)(\([a-z0-9._/-]+\))?: .+'; then
+            fail "subject must use Conventional Commits: <type>(<scope>): <summary>"
+        fi
+        if printf '%s\n' "$subject" | grep -Eq '^[a-z]+\(merge\): '; then
+            is_merge=1
+        fi
+        ;;
+esac
+
+if printf '%s' "$subject" | LC_ALL=C grep -q '[^ -~]'; then
+    fail "subject must be ASCII English text"
+fi
+
+length=${#subject}
+if [ "$length" -gt 72 ]; then
+    fail "subject must be at most 72 characters (got $length)"
+fi
+
+if printf '%s\n%s\n' "$subject" "$body" | LC_ALL=C grep -Eqi 'merc-[0-9]+|mention://|https?://'; then
+    fail "external tracker references, mention links, and URLs are not allowed"
+fi
+
+if [ -n "$body" ]; then
+    if [ "$is_merge" -ne 1 ]; then
+        fail "body is reserved for merge or large aggregate commits (Merge subject or (merge) scope)"
+    fi
+    if printf '%s' "$body" | LC_ALL=C grep -q '[^ -~]'; then
+        fail "body must be ASCII English text"
+    fi
+    printf '%s\n' "$body" | LC_ALL=C awk '
+        /^- / {
+            bullets++
+            if (length($0) > 72) {
+                print "commit-msg: body line exceeds 72 characters: " $0 > "/dev/stderr"
+                bad = 1
+            }
+            next
+        }
+        /^  / {
+            if (length($0) > 72) {
+                print "commit-msg: body line exceeds 72 characters: " $0 > "/dev/stderr"
+                bad = 1
+            }
+            next
+        }
+        /^BREAKING CHANGE: / {
+            if (length($0) > 72) {
+                print "commit-msg: body line exceeds 72 characters: " $0 > "/dev/stderr"
+                bad = 1
+            }
+            next
+        }
+        {
+            print "commit-msg: body must contain only \"- \" change items, continuation lines, or BREAKING CHANGE footer" > "/dev/stderr"
+            bad = 1
+        }
+        END {
+            if (!bad && bullets == 0) {
+                print "commit-msg: body must list change items with \"- \" bullets" > "/dev/stderr"
+                bad = 1
+            }
+            exit bad
+        }
+    ' || exit 1
+fi
+
+exit 0
