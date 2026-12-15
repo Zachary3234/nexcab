@@ -29,3 +29,17 @@
 [命令行](../crates/cli/README.md) · [客户端](../crates/client/README.md) · [守护进程](../crates/daemon/README.md) · [领域模型](../crates/core/README.md) · [网关](../crates/gateway/README.md) · [平台](../crates/platform/README.md) · [协议](../crates/protocol/README.md) · [传输](../crates/transport/README.md)
 
 [Windows 原生验证](../tests/windows-validation/README.md) · [持续集成](../.github/workflows/ci.yml)
+
+## 文档维护
+
+根页只介绍产品目标、可用功能和快速开始。模块说明放在对应 crate，协议与目标设计按主题维护。实现过程和版本差异用 `git log` 查询，文档与代码注释不嵌入提交号或验收流水。
+
+在仓库根目录准备 Python 3 和 [Markdown 解析依赖](../scripts/docs-requirements.txt)，为当前克隆启用 [提交前检查](../.githooks/pre-commit) 和 [提交消息检查](../.githooks/commit-msg)。
+
+```sh
+python3 -m pip install -r scripts/docs-requirements.txt
+git config --local core.hooksPath .githooks
+python3 scripts/check-docs.py
+```
+
+[引用检查器](../scripts/check-docs.py) 读取整个 Git 暂存区。引用文档、源码和图片请使用仓内相对链接；文件名大小写需要一致。可链接 Markdown 标题或源码行号。能力编号须在[能力表](development/2026-12-14-NexCab开发计划.md)定义。引用目标和引用者可以一同暂存。未跟踪的文件不能作为依据。命令示例、运行时路径和设计论断仍需人工核实。

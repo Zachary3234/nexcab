@@ -20,6 +20,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Validate documentation and test the staged snapshot hook
+        run: |
+          python3 -m pip install -r scripts/docs-requirements.txt
+          python3 scripts/check-docs.py
+          python3 scripts/test-docs.py
+
       - name: Test commit message validator
         shell: bash
         run: ./scripts/test-commit-messages.sh
