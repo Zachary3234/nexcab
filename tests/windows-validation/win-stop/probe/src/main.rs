@@ -729,6 +729,12 @@ struct RawPipe {
 }
 
 impl RawPipe {
+    #[cfg(not(windows))]
+    fn connect() -> ProbeResult<Self> {
+        Err("native pipe probes require Windows".into())
+    }
+
+    #[cfg(windows)]
     fn connect() -> ProbeResult<Self> {
         let endpoint = AdminEndpoint::default_for_user().map_err(|e| e.to_string())?;
         let path = wide(endpoint.as_pipe_path());
