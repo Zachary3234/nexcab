@@ -2032,8 +2032,20 @@ mod lifecycle_tests {
             let _task_guard = task_guard;
             tokio::time::sleep(Duration::from_millis(125)).await;
         });
-        coordinator.request_stop(StopCause::Signal);
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        let t0 = coordinator.request_stop(StopCause::Signal);
+        // Wait explicitly for the task to complete naturally and leave the
+        // set; do not infer completion from a fixed wall-clock sleep.
+        let joined = supervised
+            .tasks
+            .join_next()
+            .await
+            .expect("spawned task remains in the set");
+        joined.expect("task completes naturally without panic");
+        assert_eq!(coordinator.active_tasks(), 0);
+        assert!(
+            t0.elapsed() > Duration::from_millis(120),
+            "natural completion must happen after the original collection deadline"
+        );
         let outcome = supervised.finish(false).await;
         assert_eq!(outcome.active_tasks_after, 0);
         assert_eq!(outcome.aborted_connections, 0);
