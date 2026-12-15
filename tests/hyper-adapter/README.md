@@ -10,4 +10,4 @@ cargo clippy --manifest-path tests/hyper-adapter/Cargo.toml --locked --all-targe
 
 端口默认在 `127.0.0.1` 的 `39200-39299` 范围内自动选择空闲端口；可用 `NEXCAB_PROTOTYPE_PORT_BASE` 调整起点、`NEXCAB_PROTOTYPE_BIND_HOST`/`NEXCAB_PROTOTYPE_CONNECT_HOST` 指定跨机地址。`NEXCAB_PROTOTYPE_BP_MIB` 调整背压用例数据量（默认 32）。测试结束自动关闭监听、会话与流；原始日志由调用方重定向保存到工作区根 `tmp/` 的本次任务目录。
 
-覆盖场景（TCP 与真实 SSH channel 各一套）：流式大包全双工转发、`Expect: 100-continue`、上游提前响应、双向背压、中途取消与清理、关闭/停止预算、解析预读字节保留；另有 TCP 协议限制差异探针，输出 Hyper 1.13.1 对单行超限头、重复相同 `Content-Length` 与 `Content-Length`+`Transfer-Encoding` 的实测行为。依赖版本与实测结果见 [成熟库复用与 Hyper 适配验证](../../docs/architecture/2026-12-15-成熟库复用与Hyper适配验证.md)。
+覆盖场景（TCP 与真实 SSH channel 各一套）：流式大包全双工转发、`Expect: 100-continue` 时机（含上游连接失败不发 100）、上游提前响应、双向背压（初始写入、连续两次稳定采样、下载逐字节/上传校验和）、中途取消与清理、关闭/停止预算（每场景同一 T0 共用 200 ms 截止与可信关闭判定）、解析预读字节保留。另有协议边界探针：精确 128/129 头与 32768/32769 总长边界、单行 9 KiB 头、重复相同 `Content-Length` 与 `Content-Length`+`Transfer-Encoding`、trailer 限额、`Date`/头超时/24 KiB 多头、上游 100/103/101 与分帧错误、服务端 101/103、chunked+trailer 流水线与无效 chunk 关闭。`cargo test --lib` 运行关闭判定与停滞检测的分类反例。依赖版本、差异与生产迁移前置台账见 [成熟库复用与 Hyper 适配验证](../../docs/architecture/2026-12-15-成熟库复用与Hyper适配验证.md)。

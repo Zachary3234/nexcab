@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -9,10 +10,12 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use nexcab_hyper_adapter::{
-    BoxBody, Endpoint, RawConn, TransportKind, channel_body, evidence, full_body, http_client,
+    BoxBody, BoxedStream, Endpoint, FNV1A_OFFSET_BASIS, RawConn, RawResponse, TransportKind,
+    bind_tcp_listener, channel_body, detect_stall, evidence, fnv1a_update, full_body, http_client,
     pattern_chunk, serve_one,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 const CHUNK_BYTES: usize = 16 * 1024;
@@ -416,11 +419,14 @@ async fn run_early_response_case(kind: TransportKind, timeout: Duration) {
                 tokio::time::Instant::now() + Duration::from_millis(800),
             )
             .await;
-        let closed = raw
-            .wait_closed(tokio::time::Instant::now() + Duration::from_secs(2))
-            .await
-            .expect("wait for early-response close");
-        assert!(closed, "client connection closed after early response");
+        let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let close_observation = raw.wait_for_trusted_close(close_deadline).await;
+        assert!(
+            close_observation.is_trusted_close(),
+            "early response close not trusted: {}",
+            close_observation.label()
+        );
+        let closed = true;
         drop(raw);
 
         // A fresh connection must still be forwarded normally.
@@ -452,6 +458,7 @@ async fn run_early_response_case(kind: TransportKind, timeout: Duration) {
                 ("early_body_len", response.body.len().to_string()),
                 ("response_before_upload_complete", "true".to_string()),
                 ("connection_close_header", connection_close.to_string()),
+                ("close_observation", close_observation.label()),
                 ("closed_bounded", closed.to_string()),
                 ("recovery_status", recovery_response.status.to_string()),
                 ("early_response_ms", early_response_ms.to_string()),
@@ -522,16 +529,57 @@ async fn gated_upload_handler(
     gate.notified().await;
     let mut incoming = request.into_body();
     let mut total = 0usize;
+    let mut hash = FNV1A_OFFSET_BASIS;
     while let Some(frame) = incoming.frame().await {
         let Ok(frame) = frame else { break };
         if let Ok(data) = frame.into_data() {
             total += data.len();
+            fnv1a_update(&mut hash, &data);
         }
     }
     Ok(Response::builder()
         .status(StatusCode::OK)
-        .body(full_body(total.to_string()))
+        .body(full_body(format!("{total}:{hash:016x}")))
         .expect("valid response"))
+}
+
+async fn wait_for_progress(counter: Arc<AtomicUsize>, timeout: Duration, label: &str) {
+    let deadline = Instant::now() + timeout;
+    while counter.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "{label}: no progress before observation timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn sample_progress(
+    counter: Arc<AtomicUsize>,
+    initial_delay: Duration,
+    interval: Duration,
+    max_samples: usize,
+    total_limit: usize,
+) -> Vec<usize> {
+    tokio::time::sleep(initial_delay).await;
+    let mut samples = vec![counter.load(Ordering::SeqCst)];
+    for _ in 0..max_samples {
+        tokio::time::sleep(interval).await;
+        let now = counter.load(Ordering::SeqCst);
+        samples.push(now);
+        if detect_stall(&samples, 2, total_limit).is_some() || now >= total_limit {
+            break;
+        }
+    }
+    samples
+}
+
+fn join_samples(samples: &[usize]) -> String {
+    samples
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 async fn run_backpressure_case(kind: TransportKind, timeout: Duration) {
@@ -572,35 +620,30 @@ async fn run_backpressure_case(kind: TransportKind, timeout: Duration) {
         assert_eq!(response.status(), StatusCode::OK);
 
         // Do not poll the response body while observing producer progress.
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        let mut stalled_chunks = sent_chunks.load(Ordering::SeqCst);
-        let mut stable_samples = 0usize;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let now = sent_chunks.load(Ordering::SeqCst);
-            if now == stalled_chunks {
-                stable_samples += 1;
-                if stable_samples >= 2 {
-                    break;
-                }
-            } else {
-                stalled_chunks = now;
-                stable_samples = 0;
-            }
-            if now >= total_chunks {
-                break;
-            }
-        }
-        let paused_produced_bytes = sent_chunks.load(Ordering::SeqCst) * CHUNK_BYTES;
+        wait_for_progress(sent_chunks.clone(), Duration::from_secs(5), "download").await;
+        let download_samples = sample_progress(
+            sent_chunks.clone(),
+            Duration::from_millis(350),
+            Duration::from_millis(100),
+            14,
+            total_chunks,
+        )
+        .await;
+        let download_stall = detect_stall(&download_samples, 2, total_chunks)
+            .unwrap_or_else(|| panic!("response producer did not stall: {download_samples:?}"));
+        let paused_produced_bytes = download_samples.last().copied().unwrap_or(0) * CHUNK_BYTES;
         assert!(
-            sent_chunks.load(Ordering::SeqCst) < total_chunks,
-            "response producer completed without backpressure ({} bytes)",
-            total_mib * 1024 * 1024
+            download_samples[0] > 0,
+            "response producer had no prior writes"
         );
-        assert!(stable_samples >= 2, "response producer did not stall");
+        assert!(
+            paused_produced_bytes < total_mib * 1024 * 1024,
+            "response producer completed without backpressure"
+        );
 
         let mut received = 0usize;
-        let check = |data: &[u8], offset: usize| {
+        let mut download_hash = FNV1A_OFFSET_BASIS;
+        let check = |data: &[u8], offset: usize, hash: &mut u64| {
             for (index, byte) in data.iter().enumerate() {
                 assert_eq!(
                     *byte,
@@ -609,16 +652,28 @@ async fn run_backpressure_case(kind: TransportKind, timeout: Duration) {
                     offset + index
                 );
             }
+            fnv1a_update(hash, data);
         };
         while let Some(frame) = response.body_mut().frame().await {
             let frame = frame.expect("download frame");
             if let Ok(data) = frame.into_data() {
-                check(&data, received);
+                check(&data, received, &mut download_hash);
                 received += data.len();
             }
         }
         let expected_total = total_chunks * CHUNK_BYTES;
+        let mut expected_download_hash = FNV1A_OFFSET_BASIS;
+        for index in 0..total_chunks {
+            fnv1a_update(
+                &mut expected_download_hash,
+                &pattern_chunk(index, CHUNK_BYTES),
+            );
+        }
         assert_eq!(received, expected_total, "download total bytes");
+        assert_eq!(
+            download_hash, expected_download_hash,
+            "download content checksum"
+        );
         assert_eq!(
             sent_chunks.load(Ordering::SeqCst),
             total_chunks,
@@ -675,29 +730,22 @@ async fn run_backpressure_case(kind: TransportKind, timeout: Duration) {
             }
             (raw, result)
         });
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let mut stalled_written = written.load(Ordering::SeqCst);
-        let mut upload_stable = 0usize;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let now = written.load(Ordering::SeqCst);
-            if now == stalled_written {
-                upload_stable += 1;
-                if upload_stable >= 2 {
-                    break;
-                }
-            } else {
-                stalled_written = now;
-                upload_stable = 0;
-            }
-            if now >= upload_bytes {
-                break;
-            }
-        }
-        let paused_written_bytes = written.load(Ordering::SeqCst);
+        wait_for_progress(written.clone(), Duration::from_secs(5), "upload").await;
+        let upload_samples = sample_progress(
+            written.clone(),
+            Duration::from_millis(350),
+            Duration::from_millis(100),
+            14,
+            upload_bytes,
+        )
+        .await;
+        let upload_stall = detect_stall(&upload_samples, 2, upload_bytes)
+            .unwrap_or_else(|| panic!("upload writer did not stall: {upload_samples:?}"));
+        let paused_written_bytes = upload_samples.last().copied().unwrap_or(0);
+        assert!(upload_samples[0] > 0, "upload writer had no prior writes");
         assert!(
-            paused_written_bytes < upload_bytes,
-            "upload writer completed without backpressure"
+            !writer.is_finished(),
+            "upload writer finished before backpressure release"
         );
         gate.notify_one();
         let (mut raw, write_result) = writer.await.expect("upload writer join");
@@ -708,11 +756,20 @@ async fn run_backpressure_case(kind: TransportKind, timeout: Duration) {
             .await
             .expect("upload response");
         assert_eq!(upload_response.status, 200);
+        let mut expected_upload_hash = FNV1A_OFFSET_BASIS;
+        for index in 0..upload_chunks {
+            fnv1a_update(
+                &mut expected_upload_hash,
+                &pattern_chunk(index, CHUNK_BYTES),
+            );
+        }
+        let expected_upload_response = format!("{upload_bytes}:{expected_upload_hash:016x}");
         assert_eq!(
             upload_response.body,
-            upload_bytes.to_string().into_bytes(),
-            "uploaded byte count response"
+            expected_upload_response.as_bytes(),
+            "uploaded byte count and content checksum response"
         );
+        let upload_hash_text = format!("{expected_upload_hash:016x}");
         drop(raw);
         upload_accept_task.await.expect("upload accept task join");
         drop(upload_endpoint);
@@ -727,11 +784,24 @@ async fn run_backpressure_case(kind: TransportKind, timeout: Duration) {
                     "download_paused_produced_bytes",
                     paused_produced_bytes.to_string(),
                 ),
+                ("download_samples_chunks", join_samples(&download_samples)),
+                (
+                    "download_stable_intervals",
+                    download_stall.stable_intervals.to_string(),
+                ),
+                ("download_content_checksum", format!("{download_hash:016x}")),
                 ("download_resumed_total_bytes", received.to_string()),
+                ("upload_samples_bytes", join_samples(&upload_samples)),
+                (
+                    "upload_stable_intervals",
+                    upload_stall.stable_intervals.to_string(),
+                ),
                 (
                     "upload_paused_written_bytes",
                     paused_written_bytes.to_string(),
                 ),
+                ("upload_content_checksum", upload_hash_text),
+                ("upload_checksum_verified", "true".to_string()),
                 ("upload_resumed_total_bytes", upload_bytes.to_string()),
                 ("download_ms", download_ms.to_string()),
                 ("elapsed_ms", elapsed_ms.to_string()),
@@ -1046,7 +1116,7 @@ where
 async fn run_graceful_shutdown_case(kind: TransportKind, timeout: Duration) {
     let started = Instant::now();
     let outcome = tokio::time::timeout(timeout, async move {
-        // Case A: idle keep-alive connection closes immediately after graceful_shutdown.
+        // Case A: idle keep-alive connection closes within the shared 200 ms budget.
         let endpoint = Arc::new(Endpoint::bind(kind).await.expect("bind idle endpoint"));
         let accept_endpoint = endpoint.clone();
         let accept_task =
@@ -1069,30 +1139,32 @@ async fn run_graceful_shutdown_case(kind: TransportKind, timeout: Duration) {
         let response = raw.read_response(deadline).await.expect("idle response");
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"fast");
-        let shutdown_at = Instant::now();
+        let shutdown_at = tokio::time::Instant::now();
+        let budget_deadline = shutdown_at + Duration::from_millis(200);
         let _ = shutdown_tx.send(());
-        let join_result = tokio::time::timeout(Duration::from_millis(500), server_task)
+        let join_result = tokio::time::timeout_at(budget_deadline, server_task)
             .await
-            .expect("idle server task timeout")
+            .expect("idle join exceeded shared 200 ms budget")
             .expect("idle server task join");
         assert!(
             join_result.is_ok(),
             "idle connection graceful result: {join_result:?}"
         );
+        let idle_close = raw.wait_for_trusted_close(budget_deadline).await;
+        assert!(
+            idle_close.is_trusted_close(),
+            "idle client close not trusted: {}",
+            idle_close.label()
+        );
         let idle_shutdown_ms = shutdown_at.elapsed().as_millis();
         assert!(
             idle_shutdown_ms <= 200,
-            "idle graceful shutdown exceeded 200 ms budget: {idle_shutdown_ms} ms"
+            "idle graceful shutdown exceeded shared 200 ms budget: {idle_shutdown_ms} ms"
         );
-        let closed = raw
-            .wait_closed(tokio::time::Instant::now() + Duration::from_millis(200))
-            .await
-            .unwrap_or(false);
-        assert!(closed, "idle client observes close within budget");
         drop(raw);
         drop(endpoint);
 
-        // Case B: in-flight short request completes within the drain budget.
+        // Case B: in-flight short request completes and closes within the same budget.
         let endpoint = Arc::new(Endpoint::bind(kind).await.expect("bind slow endpoint"));
         let accept_endpoint = endpoint.clone();
         let accept_task =
@@ -1117,37 +1189,38 @@ async fn run_graceful_shutdown_case(kind: TransportKind, timeout: Duration) {
             .expect("slow_started timeout")
             .expect("slow_started event");
         assert_eq!(event, "slow_started");
-        let shutdown_at = Instant::now();
+        let shutdown_at = tokio::time::Instant::now();
+        let budget_deadline = shutdown_at + Duration::from_millis(200);
         let _ = shutdown_tx.send(());
-        let response_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let (response_result, join_result) = tokio::join!(
-            raw.read_response(response_deadline),
-            tokio::time::timeout(Duration::from_millis(500), server_task)
+            raw.read_response(budget_deadline),
+            tokio::time::timeout_at(budget_deadline, server_task)
         );
         let response = response_result.expect("in-flight response during graceful shutdown");
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"slow");
         let join_result = join_result
-            .expect("in-flight server task timeout")
+            .expect("in-flight join exceeded shared 200 ms budget")
             .expect("in-flight server task join");
         assert!(
             join_result.is_ok(),
             "in-flight connection graceful result: {join_result:?}"
         );
+        let in_flight_close = raw.wait_for_trusted_close(budget_deadline).await;
+        assert!(
+            in_flight_close.is_trusted_close(),
+            "in-flight client close not trusted: {}",
+            in_flight_close.label()
+        );
         let in_flight_shutdown_ms = shutdown_at.elapsed().as_millis();
         assert!(
             in_flight_shutdown_ms <= 200,
-            "in-flight graceful shutdown exceeded 200 ms budget: {in_flight_shutdown_ms} ms"
+            "in-flight graceful shutdown exceeded shared 200 ms budget: {in_flight_shutdown_ms} ms"
         );
-        let closed = raw
-            .wait_closed(tokio::time::Instant::now() + Duration::from_millis(200))
-            .await
-            .unwrap_or(false);
-        assert!(closed, "in-flight client observes close within budget");
         drop(raw);
         drop(endpoint);
 
-        // Case C: hung request is aborted after the 100 ms drain budget and collected.
+        // Case C: hung request is aborted at the 100 ms drain deadline and collected within the same 200 ms budget.
         let endpoint = Arc::new(Endpoint::bind(kind).await.expect("bind hang endpoint"));
         let accept_endpoint = endpoint.clone();
         let accept_task =
@@ -1172,26 +1245,41 @@ async fn run_graceful_shutdown_case(kind: TransportKind, timeout: Duration) {
             .expect("hang_started timeout")
             .expect("hang_started event");
         assert_eq!(event, "hang_started");
-        let shutdown_at = Instant::now();
+        let shutdown_at = tokio::time::Instant::now();
+        let budget_deadline = shutdown_at + Duration::from_millis(200);
+        let drain_deadline = shutdown_at + Duration::from_millis(100);
         let _ = shutdown_tx.send(());
-        let drain_budget = Duration::from_millis(100);
-        let natural = tokio::time::timeout(drain_budget, &mut server_task).await;
+        let natural = tokio::time::timeout_at(drain_deadline, &mut server_task).await;
         assert!(
             natural.is_err(),
             "hung connection completed naturally before drain deadline"
         );
         let drain_deadline_ms = shutdown_at.elapsed().as_millis();
         server_task.abort();
-        let _ = server_task.await;
-        let forced_join_ms = shutdown_at.elapsed().as_millis();
+        let join_result = tokio::time::timeout_at(budget_deadline, &mut server_task)
+            .await
+            .expect("forced join exceeded shared 200 ms budget");
+        let forced_join_cancelled = match join_result {
+            Err(error) if error.is_cancelled() => true,
+            Err(error) => panic!("forced branch ended without cancellation: {error:?}"),
+            Ok(result) => panic!("hung connection completed before abort: {result:?}"),
+        };
         assert!(
-            forced_join_ms <= 200,
-            "forced shutdown exceeded 200 ms budget: {forced_join_ms} ms"
+            forced_join_cancelled,
+            "forced branch did not report cancellation"
         );
-        let close_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        let closed = raw.wait_closed(close_deadline).await.unwrap_or(false);
-        assert!(closed, "hung client observes close after abort");
+        let forced_join_ms = shutdown_at.elapsed().as_millis();
+        let forced_close = raw.wait_for_trusted_close(budget_deadline).await;
+        assert!(
+            forced_close.is_trusted_close(),
+            "forced close not trusted: {}",
+            forced_close.label()
+        );
         let close_ms = shutdown_at.elapsed().as_millis();
+        assert!(
+            close_ms <= 200,
+            "forced shutdown plus close exceeded shared 200 ms budget: {close_ms} ms"
+        );
         drop(raw);
         drop(endpoint);
 
@@ -1201,12 +1289,17 @@ async fn run_graceful_shutdown_case(kind: TransportKind, timeout: Duration) {
             kind,
             &[
                 ("idle_shutdown_ms", idle_shutdown_ms.to_string()),
+                ("idle_close_observation", idle_close.label()),
                 ("in_flight_shutdown_ms", in_flight_shutdown_ms.to_string()),
+                ("in_flight_close_observation", in_flight_close.label()),
                 ("in_flight_response", "200".to_string()),
                 ("drain_deadline_ms", drain_deadline_ms.to_string()),
                 ("forced_join_ms", forced_join_ms.to_string()),
+                ("forced_join_cancelled", forced_join_cancelled.to_string()),
                 ("client_close_after_abort_ms", close_ms.to_string()),
+                ("forced_close_observation", forced_close.label()),
                 ("budget_ms", "200".to_string()),
+                ("shared_deadline_per_case", "true".to_string()),
                 ("elapsed_ms", elapsed_ms.to_string()),
                 ("timeout_cap_ms", timeout.as_millis().to_string()),
             ],
@@ -1388,7 +1481,7 @@ async fn readahead_preserved_ssh() {
     run_readahead_case(TransportKind::Ssh, Duration::from_secs(15)).await;
 }
 
-async fn probe_request(kind: TransportKind, request: &[u8]) -> Option<u16> {
+async fn probe_raw_response(kind: TransportKind, request: &[u8]) -> Option<RawResponse> {
     let endpoint = Arc::new(Endpoint::bind(kind).await.expect("bind probe endpoint"));
     let accept_endpoint = endpoint.clone();
     let accept_task = tokio::spawn(async move {
@@ -1399,15 +1492,18 @@ async fn probe_request(kind: TransportKind, request: &[u8]) -> Option<u16> {
     let mut raw = RawConn::new(client_stream);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let _ = raw.write_all(request, deadline).await;
-    let status = match raw.read_response(deadline).await {
-        Ok(response) => Some(response.status),
-        Err(_) => None,
-    };
+    let response = raw.read_response(deadline).await.ok();
     drop(raw);
     accept_task.abort();
     let _ = accept_task.await;
     drop(endpoint);
-    status
+    response
+}
+
+async fn probe_request(kind: TransportKind, request: &[u8]) -> Option<u16> {
+    probe_raw_response(kind, request)
+        .await
+        .map(|response| response.status)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1460,4 +1556,757 @@ async fn contract_divergence_probe_tcp() {
     })
     .await;
     assert!(outcome.is_ok(), "contract probe timed out");
+}
+
+fn counted_header_request(total_headers: usize) -> Vec<u8> {
+    assert!(total_headers >= 2, "Host and Connection are counted");
+    let mut request = String::from("GET / HTTP/1.1\r\n");
+    for index in 0..total_headers {
+        match index {
+            0 => request.push_str("Host: prototype\r\n"),
+            1 => request.push_str("Connection: close\r\n"),
+            _ => request.push_str(&format!("X-H{}: v\r\n", index - 2)),
+        }
+    }
+    request.push_str("\r\n");
+    request.into_bytes()
+}
+
+fn sized_header_request(fill_len: usize) -> Vec<u8> {
+    format!(
+        "GET / HTTP/1.1\r\nHost: prototype\r\nConnection: close\r\nX-Fill: {}\r\n\r\n",
+        "a".repeat(fill_len)
+    )
+    .into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn header_count_and_size_boundary_probe_tcp() {
+    let outcome = tokio::time::timeout(Duration::from_secs(25), async {
+        let status_128 = probe_request(TransportKind::Tcp, &counted_header_request(128)).await;
+        let status_129 = probe_request(TransportKind::Tcp, &counted_header_request(129)).await;
+        assert_eq!(
+            status_128,
+            Some(200),
+            "configured max_headers(128) accepts exactly 128 headers including Host and Connection"
+        );
+        assert_eq!(
+            status_129,
+            Some(431),
+            "configured max_headers(128) rejects exactly 129 headers with 431"
+        );
+
+        let mut low = 0usize;
+        let mut high = 40_000usize;
+        while low < high {
+            let middle = (low + high).div_ceil(2);
+            let status = probe_request(TransportKind::Tcp, &sized_header_request(middle)).await;
+            if status == Some(200) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        let accepted = sized_header_request(low);
+        let rejected = sized_header_request(low + 1);
+        let accepted_status = probe_request(TransportKind::Tcp, &accepted).await;
+        let rejected_status = probe_request(TransportKind::Tcp, &rejected).await;
+        assert_eq!(accepted_status, Some(200), "largest accepted header block");
+        assert_eq!(
+            rejected_status,
+            Some(431),
+            "first rejected header block must return 431"
+        );
+        assert_eq!(rejected.len(), accepted.len() + 1);
+        assert!(
+            accepted.len() <= 32 * 1024 && rejected.len() > 32 * 1024,
+            "boundary must cross 32768 bytes: accepted={} rejected={}",
+            accepted.len(),
+            rejected.len()
+        );
+        evidence(
+            "header_count_and_size_boundary",
+            TransportKind::Tcp,
+            &[
+                ("header_count_128_status", format!("{status_128:?}")),
+                ("header_count_129_status", format!("{status_129:?}")),
+                ("header_count_includes_host_connection", "true".to_string()),
+                ("max_accepted_header_bytes", accepted.len().to_string()),
+                ("min_rejected_header_bytes", rejected.len().to_string()),
+                ("accepted_status", format!("{accepted_status:?}")),
+                ("rejected_status", format!("{rejected_status:?}")),
+            ],
+        );
+    })
+    .await;
+    assert!(outcome.is_ok(), "header boundary probe timed out");
+}
+
+async fn probe_server_with_builder<F, Fut>(
+    builder_factory: F,
+    handler: fn(Request<Incoming>) -> Fut,
+) -> Option<u16>
+where
+    F: FnOnce() -> hyper::server::conn::http1::Builder + Send + 'static,
+    Fut: Future<Output = Result<Response<BoxBody>, Infallible>> + Send + 'static,
+{
+    let endpoint = Arc::new(
+        Endpoint::bind(TransportKind::Tcp)
+            .await
+            .expect("bind probe endpoint"),
+    );
+    let accept_endpoint = endpoint.clone();
+    let accept_task = tokio::spawn(async move {
+        let stream = accept_endpoint.accept().await.expect("accept probe stream");
+        let builder = builder_factory();
+        let _ = builder
+            .serve_connection(TokioIo::new(stream), service_fn(handler))
+            .await;
+    });
+    let client_stream = endpoint.connect().await.expect("connect probe client");
+    let mut raw = RawConn::new(client_stream);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let _ = raw
+        .write_all(
+            b"GET / HTTP/1.1\r\nHost: prototype\r\nConnection: close\r\n\r\n",
+            deadline,
+        )
+        .await;
+    let status = raw.read_response(deadline).await.ok().map(|r| r.status);
+    drop(raw);
+    accept_task.abort();
+    let _ = accept_task.await;
+    drop(endpoint);
+    status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn header_policy_and_timeout_probe_tcp() {
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        let response = probe_raw_response(
+            TransportKind::Tcp,
+            b"GET / HTTP/1.1\r\nHost: prototype\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("basic probe response");
+        assert_eq!(response.status, 200);
+        let date_present = response
+            .head
+            .to_ascii_lowercase()
+            .lines()
+            .any(|line| line.starts_with("date:"));
+        assert!(!date_present, "auto_date_header(false) must omit Date");
+
+        // A 24 KiB multi-header request is accepted although it exceeds the
+        // production 16 KiB ConnReader budget; each individual line stays below 8 KiB.
+        let value = "a".repeat(7_900);
+        let large_multi = format!(
+            "GET / HTTP/1.1\r\nHost: prototype\r\nConnection: close\r\nX-A: {value}\r\nX-B: {value}\r\nX-C: {value}\r\n\r\n"
+        );
+        let large_status = probe_request(TransportKind::Tcp, large_multi.as_bytes()).await;
+        assert_eq!(large_status, Some(200), "24 KiB multi-header request accepted");
+        assert!(large_multi.len() > 16 * 1024 && large_multi.len() < 32 * 1024);
+
+        // Default builder has a default 30 s header timeout that is only enabled
+        // when a timer is configured; without a timer the connection stays open.
+        let endpoint = Arc::new(Endpoint::bind(TransportKind::Tcp).await.expect("bind default timeout endpoint"));
+        let accept_endpoint = endpoint.clone();
+        let server_task = tokio::spawn(async move {
+            let stream = accept_endpoint.accept().await.expect("accept default timeout stream");
+            let _ = serve_one(stream, echo_path_handler).await;
+        });
+        let client_stream = endpoint.connect().await.expect("connect default timeout client");
+        let mut raw = RawConn::new(client_stream);
+        let write_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        raw.write_all(
+            b"GET / HTTP/1.1\r\nHost: prototype\r\nX-Partial: value",
+            write_deadline,
+        )
+        .await
+        .expect("write partial header");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let default_observation = raw
+            .wait_for_trusted_close(tokio::time::Instant::now() + Duration::from_millis(120))
+            .await;
+        assert_eq!(
+            default_observation,
+            nexcab_hyper_adapter::CloseObservation::Timeout,
+            "default builder without timer must not close partial header within 250 ms"
+        );
+        drop(raw);
+        server_task.abort();
+        let _ = server_task.await;
+        drop(endpoint);
+
+        // Configured 150 ms header_read_timeout with TokioTimer closes the partial header.
+        let endpoint = Arc::new(Endpoint::bind(TransportKind::Tcp).await.expect("bind timer endpoint"));
+        let accept_endpoint = endpoint.clone();
+        let timed_server = tokio::spawn(async move {
+            let stream = accept_endpoint.accept().await.expect("accept timer stream");
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder.max_headers(128);
+            builder.max_header_size(32 * 1024);
+            builder.auto_date_header(false);
+            builder.header_read_timeout(Some(Duration::from_millis(150)));
+            builder.timer(hyper_util::rt::TokioTimer::new());
+            let _ = builder
+                .serve_connection(TokioIo::new(stream), service_fn(echo_path_handler))
+                .await;
+        });
+        let client_stream = endpoint.connect().await.expect("connect timer client");
+        let mut raw = RawConn::new(client_stream);
+        let timer_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let started = Instant::now();
+        raw.write_all(
+            b"GET / HTTP/1.1\r\nHost: prototype\r\nX-Partial: value",
+            timer_deadline,
+        )
+        .await
+        .expect("write partial header for timeout");
+        let timeout_observation = raw
+            .wait_for_trusted_close(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        let timeout_ms = started.elapsed().as_millis();
+        assert!(
+            timeout_observation.is_trusted_close(),
+            "configured header timeout must close with trusted close: {}",
+            timeout_observation.label()
+        );
+        assert!(
+            (100..=1000).contains(&timeout_ms),
+            "configured 150 ms header timeout closed after {timeout_ms} ms"
+        );
+        drop(raw);
+        timed_server.abort();
+        let _ = timed_server.await;
+        drop(endpoint);
+
+        evidence(
+            "header_policy_and_timeout",
+            TransportKind::Tcp,
+            &[
+                ("date_header_present", date_present.to_string()),
+                ("large_multi_header_bytes", large_multi.len().to_string()),
+                ("large_multi_header_status", format!("{large_status:?}")),
+                ("default_no_timer_partial_close", default_observation.label()),
+                ("configured_timeout_ms", timeout_ms.to_string()),
+                ("configured_timeout_close", timeout_observation.label()),
+            ],
+        );
+    })
+    .await;
+    assert!(outcome.is_ok(), "header policy probe timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trailer_limit_probe_tcp() {
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        let trailer_9k = format!(
+            "POST /trailer HTTP/1.1\r\nHost: prototype\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nX-Trailer: {}\r\n\r\n",
+            "a".repeat(9000)
+        );
+        let status_9k = probe_request(TransportKind::Tcp, trailer_9k.as_bytes()).await;
+        assert_eq!(
+            status_9k,
+            Some(200),
+            "Hyper accepts a 9 KiB trailer because max_header_size is shared with trailers"
+        );
+        let trailer_33k = format!(
+            "POST /trailer HTTP/1.1\r\nHost: prototype\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nX-Trailer: {}\r\n\r\n",
+            "a".repeat(33_000)
+        );
+        let status_33k = probe_request(TransportKind::Tcp, trailer_33k.as_bytes()).await;
+        assert!(
+            status_33k != Some(200),
+            "oversized trailer over 32 KiB must not succeed: {status_33k:?}"
+        );
+        evidence(
+            "trailer_limit_probe",
+            TransportKind::Tcp,
+            &[
+                ("trailer_9k_status", format!("{status_9k:?}")),
+                ("contract_trailer_limit_bytes", "8192".to_string()),
+                ("trailer_33k_status", format!("{status_33k:?}")),
+                ("hyper_trailer_limit", "32768 (shared max_header_size)".to_string()),
+            ],
+        );
+    })
+    .await;
+    assert!(outcome.is_ok(), "trailer probe timed out");
+}
+
+#[derive(Debug)]
+struct RawUpstreamObservation {
+    status: Option<u16>,
+    body: Result<Vec<u8>, String>,
+    error: Option<String>,
+}
+
+async fn probe_hyper_client_raw_upstream(response_bytes: &[u8]) -> RawUpstreamObservation {
+    let listener = bind_tcp_listener()
+        .await
+        .expect("bind raw upstream listener");
+    let addr = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        listener.local_addr().expect("raw upstream addr").port(),
+    );
+    let response_bytes = response_bytes.to_vec();
+    let server_task = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let read_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !find_bytes(&buffer, b"\r\n\r\n") {
+            match tokio::time::timeout_at(read_deadline, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(count)) => buffer.extend_from_slice(&chunk[..count]),
+                Ok(Err(_)) => break,
+            }
+        }
+        let _ = stream.write_all(&response_bytes).await;
+        let _ = stream.flush().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+    let stream = match TcpStream::connect(addr).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            server_task.abort();
+            return RawUpstreamObservation {
+                status: None,
+                body: Err("connect failed".to_string()),
+                error: Some(error.to_string()),
+            };
+        }
+    };
+    let mut client = match http_client(BoxedStream::new(stream)).await {
+        Ok(client) => client,
+        Err(error) => {
+            server_task.abort();
+            return RawUpstreamObservation {
+                status: None,
+                body: Err("handshake failed".to_string()),
+                error: Some(error.to_string()),
+            };
+        }
+    };
+    let request = Request::builder()
+        .uri("/")
+        .header("host", "prototype")
+        .body(full_body(""))
+        .expect("valid request");
+    let send_result =
+        tokio::time::timeout(Duration::from_secs(2), client.sender.send_request(request)).await;
+    let observation = match send_result {
+        Err(_) => RawUpstreamObservation {
+            status: None,
+            body: Err("send_request timeout".to_string()),
+            error: Some("send_request timeout".to_string()),
+        },
+        Ok(Err(error)) => RawUpstreamObservation {
+            status: None,
+            body: Err("send_request error".to_string()),
+            error: Some(error.to_string()),
+        },
+        Ok(Ok(response)) => {
+            let status = response.status().as_u16();
+            let body = if status == 101 {
+                Ok(Vec::new())
+            } else {
+                match tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
+                    .await
+                {
+                    Ok(Ok(collected)) => Ok(collected.to_bytes().to_vec()),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err("body timeout".to_string()),
+                }
+            };
+            RawUpstreamObservation {
+                status: Some(status),
+                body,
+                error: None,
+            }
+        }
+    };
+    client.task.abort();
+    let _ = client.task.await;
+    server_task.abort();
+    let _ = server_task.await;
+    observation
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_informational_and_framing_probe_tcp() {
+    let outcome = tokio::time::timeout(Duration::from_secs(25), async {
+        let info_100_200 = probe_hyper_client_raw_upstream(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .await;
+        assert_eq!(info_100_200.status, Some(200));
+        assert_eq!(info_100_200.body, Ok(b"ok".to_vec()));
+
+        let info_103_200 = probe_hyper_client_raw_upstream(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .await;
+        assert_eq!(info_103_200.status, Some(200));
+        assert_eq!(info_103_200.body, Ok(b"ok".to_vec()));
+
+        let switch_101 = probe_hyper_client_raw_upstream(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await;
+        assert_eq!(switch_101.status, Some(101), "Hyper client exposes 101");
+
+        let duplicate_cl = probe_hyper_client_raw_upstream(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .await;
+        let duplicate_cl_expected = if duplicate_cl.status == Some(200) {
+            "accepted_status_200"
+        } else {
+            "rejected"
+        };
+
+        let cl_and_te = probe_hyper_client_raw_upstream(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        )
+        .await;
+        let cl_and_te_expected = if cl_and_te.status == Some(200) {
+            "accepted_status_200"
+        } else {
+            "rejected"
+        };
+
+        let malformed_chunk = probe_hyper_client_raw_upstream(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n",
+        )
+        .await;
+
+        evidence(
+            "upstream_informational_and_framing",
+            TransportKind::Tcp,
+            &[
+                ("info_100_then_200_status", format!("{:?}", info_100_200.status)),
+                ("info_103_then_200_status", format!("{:?}", info_103_200.status)),
+                ("upstream_101_status", format!("{:?}", switch_101.status)),
+                ("upstream_101_adapter_contract", "502".to_string()),
+                ("duplicate_cl_status", format!("{:?}", duplicate_cl.status)),
+                ("duplicate_cl_body_error", duplicate_cl.error.is_some().to_string()),
+                ("duplicate_cl_contract_expected", "502".to_string()),
+                ("duplicate_cl_behavior", duplicate_cl_expected.to_string()),
+                ("cl_and_te_status", format!("{:?}", cl_and_te.status)),
+                ("cl_and_te_behavior", cl_and_te_expected.to_string()),
+                ("cl_and_te_contract_expected", "502".to_string()),
+                ("malformed_chunk_status", format!("{:?}", malformed_chunk.status)),
+                ("malformed_chunk_body_error", malformed_chunk.body.is_err().to_string()),
+                ("malformed_chunk_error", format!("{:?}", malformed_chunk.error)),
+            ],
+        );
+    })
+    .await;
+    assert!(outcome.is_ok(), "upstream informational probe timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_informational_response_probe_tcp() {
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        async fn early_hints(_request: Request<Incoming>) -> Result<Response<BoxBody>, Infallible> {
+            Ok(Response::builder()
+                .status(StatusCode::EARLY_HINTS)
+                .body(full_body("early"))
+                .expect("valid response"))
+        }
+        async fn switching_protocols(
+            _request: Request<Incoming>,
+        ) -> Result<Response<BoxBody>, Infallible> {
+            Ok(Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .body(full_body("upgrade"))
+                .expect("valid response"))
+        }
+        let build_builder = || {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder.max_headers(128);
+            builder.max_header_size(32 * 1024);
+            builder.auto_date_header(false);
+            builder
+        };
+        let status_103 = probe_server_with_builder(build_builder, early_hints).await;
+        let status_101 = probe_server_with_builder(build_builder, switching_protocols).await;
+        assert_eq!(
+            status_101,
+            Some(101),
+            "server 101 Response is passed through"
+        );
+        assert_eq!(
+            status_103,
+            Some(500),
+            "server non-101 1xx Response becomes 500"
+        );
+        evidence(
+            "server_informational_response",
+            TransportKind::Tcp,
+            &[
+                ("server_103_response_status", format!("{status_103:?}")),
+                ("server_101_response_status", format!("{status_101:?}")),
+                ("server_101_contract_action", "502".to_string()),
+                ("adapter_must_not_return_1xx", "true".to_string()),
+            ],
+        );
+    })
+    .await;
+    assert!(outcome.is_ok(), "server informational probe timed out");
+}
+
+enum ExpectTarget {
+    Reachable(Arc<Endpoint>),
+    Unreachable(SocketAddr),
+}
+
+async fn expect_upstream_probe_handler(
+    request: Request<Incoming>,
+    target: Arc<ExpectTarget>,
+    gate: Option<Arc<Notify>>,
+) -> Result<Response<BoxBody>, Infallible> {
+    if let Some(gate) = gate {
+        gate.notified().await;
+    }
+    let upstream_connection = match &*target {
+        ExpectTarget::Reachable(endpoint) => endpoint
+            .connect()
+            .await
+            .map(|_stream| ())
+            .map_err(|error| error.to_string()),
+        ExpectTarget::Unreachable(addr) => TcpStream::connect(*addr)
+            .await
+            .map(|_stream| ())
+            .map_err(|error| error.to_string()),
+    };
+    if let Err(error) = upstream_connection {
+        return Ok(Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(full_body(format!("upstream failed: {error}")))
+            .expect("valid response"));
+    }
+    // Polling the request body is what triggers Hyper's automatic 100 Continue.
+    let mut incoming = request.into_body();
+    let mut total = 0usize;
+    while let Some(frame) = incoming.frame().await {
+        let Ok(frame) = frame else { break };
+        if let Ok(data) = frame.into_data() {
+            total += data.len();
+        }
+    }
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .body(full_body(total.to_string()))
+        .expect("valid response"))
+}
+
+async fn run_expect_100_upstream_timing_case(kind: TransportKind, timeout: Duration) {
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(timeout, async move {
+        // Success case: 100 Continue is held until the upstream connect phase finishes.
+        let upstream = Arc::new(Endpoint::bind(kind).await.expect("bind reachable upstream"));
+        let gate = Arc::new(Notify::new());
+        let target = Arc::new(ExpectTarget::Reachable(upstream.clone()));
+        let gate_for_accept = gate.clone();
+        let server_endpoint = Arc::new(Endpoint::bind(kind).await.expect("bind expect server"));
+        let accept_endpoint = server_endpoint.clone();
+        let accept_task = tokio::spawn(async move {
+            let stream = accept_endpoint.accept().await.expect("accept expect server stream");
+            let target_for_handler = target.clone();
+            let gate_for_handler = gate_for_accept.clone();
+            let handler = move |request: Request<Incoming>| {
+                let target = target_for_handler.clone();
+                let gate = gate_for_handler.clone();
+                async move { expect_upstream_probe_handler(request, target, Some(gate)).await }
+            };
+            let _ = serve_one(stream, handler).await;
+        });
+        let client_stream = server_endpoint.connect().await.expect("connect expect client");
+        let mut raw = RawConn::new(client_stream);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        raw.write_all(
+            b"POST /expect HTTP/1.1\r\nHost: prototype\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+            deadline,
+        )
+        .await
+        .expect("write expect headers");
+        let early = tokio::time::timeout(Duration::from_millis(200), raw.read_response(deadline)).await;
+        assert!(
+            early.is_err(),
+            "received response before upstream connect phase was released"
+        );
+        gate.notify_one();
+        let interim = raw.read_response(deadline).await.expect("read 100 Continue after upstream connect");
+        assert_eq!(interim.status, 100, "100 Continue after upstream connect");
+        raw.write_all(b"hello", deadline)
+            .await
+            .expect("write expect body after 100");
+        let final_response = raw.read_response(deadline).await.expect("read final expect response");
+        assert_eq!(final_response.status, 200);
+        assert_eq!(final_response.body, b"5");
+        let success_ms = started.elapsed().as_millis();
+        drop(raw);
+        accept_task.await.expect("expected server task join");
+        drop(upstream);
+        drop(server_endpoint);
+
+        // Failure case: failed upstream connect returns 502 and never sends 100 Continue.
+        let dead_listener = bind_tcp_listener().await.expect("bind temporary dead listener");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+        let target = Arc::new(ExpectTarget::Unreachable(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dead_addr.port(),
+        )));
+        let server_endpoint = Arc::new(Endpoint::bind(kind).await.expect("bind failure expect server"));
+        let accept_endpoint = server_endpoint.clone();
+        let accept_task = tokio::spawn(async move {
+            let stream = accept_endpoint.accept().await.expect("accept failure expect stream");
+            let target_for_handler = target.clone();
+            let handler = move |request: Request<Incoming>| {
+                let target = target_for_handler.clone();
+                async move { expect_upstream_probe_handler(request, target, None).await }
+            };
+            let _ = serve_one(stream, handler).await;
+        });
+        let client_stream = server_endpoint.connect().await.expect("connect failure expect client");
+        let mut raw = RawConn::new(client_stream);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        raw.write_all(
+            b"POST /expect HTTP/1.1\r\nHost: prototype\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+            deadline,
+        )
+        .await
+        .expect("write failure expect headers");
+        let failure_response = raw.read_response(deadline).await.expect("read 502 failure response");
+        assert_eq!(failure_response.status, 502, "upstream failure must return 502");
+        assert_ne!(failure_response.status, 100, "upstream failure must not send 100");
+        let failure_close = raw
+            .wait_for_trusted_close(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        assert!(
+            failure_close.is_trusted_close(),
+            "failure response close not trusted: {}",
+            failure_close.label()
+        );
+        drop(raw);
+        accept_task.await.expect("failure expect server task join");
+        drop(server_endpoint);
+        let elapsed_ms = started.elapsed().as_millis();
+        evidence(
+            "expect_100_upstream_timing",
+            kind,
+            &[
+                ("held_before_upstream_connect_release", "true".to_string()),
+                ("success_interim_status", interim.status.to_string()),
+                ("success_final_status", final_response.status.to_string()),
+                ("success_final_body", String::from_utf8_lossy(&final_response.body).into_owned()),
+                ("failure_first_status", failure_response.status.to_string()),
+                ("failure_sent_100", "false".to_string()),
+                ("failure_close_observation", failure_close.label()),
+                ("success_ms", success_ms.to_string()),
+                ("elapsed_ms", elapsed_ms.to_string()),
+                ("timeout_cap_ms", timeout.as_millis().to_string()),
+            ],
+        );
+    })
+    .await;
+    if outcome.is_err() {
+        panic!(
+            "expect/upstream timing case timed out after {} ms (cap {} ms)",
+            started.elapsed().as_millis(),
+            timeout.as_millis()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expect_100_upstream_timing_tcp() {
+    run_expect_100_upstream_timing_case(TransportKind::Tcp, Duration::from_secs(15)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expect_100_upstream_timing_ssh() {
+    run_expect_100_upstream_timing_case(TransportKind::Ssh, Duration::from_secs(20)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keepalive_framing_probe_tcp() {
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        // Valid chunked body with trailer followed by a pipelined request.
+        let endpoint = Arc::new(Endpoint::bind(TransportKind::Tcp).await.expect("bind valid framing endpoint"));
+        let accept_endpoint = endpoint.clone();
+        let accept_task = tokio::spawn(async move {
+            let stream = accept_endpoint.accept().await.expect("accept valid framing stream");
+            let _ = serve_one(stream, echo_path_handler).await;
+        });
+        let client_stream = endpoint.connect().await.expect("connect valid framing client");
+        let mut raw = RawConn::new(client_stream);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let valid = b"POST /chunked HTTP/1.1\r\nHost: prototype\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nAAAAA\r\n0\r\nX-Trailer: v\r\n\r\nGET /two HTTP/1.1\r\nHost: prototype\r\nConnection: keep-alive\r\n\r\n";
+        raw.write_all(valid, deadline)
+            .await
+            .expect("write chunked pipelined requests");
+        let first = raw.read_response(deadline).await.expect("read chunked response");
+        let second = raw.read_response(deadline).await.expect("read pipelined response");
+        assert_eq!(first.status, 200);
+        assert_eq!(second.status, 200);
+        assert_eq!(first.body, b"/chunked:AAAAA");
+        assert_eq!(second.body, b"/two:");
+        drop(raw);
+        accept_task.await.expect("valid framing task join");
+        drop(endpoint);
+
+        // Invalid chunk framing must return an error and close without parsing the trailing request.
+        let endpoint = Arc::new(Endpoint::bind(TransportKind::Tcp).await.expect("bind invalid framing endpoint"));
+        let accept_endpoint = endpoint.clone();
+        let accept_task = tokio::spawn(async move {
+            let stream = accept_endpoint.accept().await.expect("accept invalid framing stream");
+            let _ = serve_one(stream, echo_path_handler).await;
+        });
+        let client_stream = endpoint.connect().await.expect("connect invalid framing client");
+        let mut raw = RawConn::new(client_stream);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let invalid = b"POST /bad HTTP/1.1\r\nHost: prototype\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\nZZ\r\n\r\nGET /two HTTP/1.1\r\nHost: prototype\r\nConnection: keep-alive\r\n\r\n";
+        raw.write_all(invalid, deadline)
+            .await
+            .expect("write invalid chunked request");
+        let invalid_response = raw.read_response(deadline).await.expect("read invalid chunk response");
+        assert_eq!(invalid_response.status, 400);
+        let invalid_close = raw
+            .wait_for_trusted_close(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        assert!(
+            invalid_close.is_trusted_close(),
+            "invalid framing close not trusted: {}",
+            invalid_close.label()
+        );
+        drop(raw);
+        accept_task.await.expect("invalid framing task join");
+        drop(endpoint);
+        evidence(
+            "keepalive_framing_probe",
+            TransportKind::Tcp,
+            &[
+                ("chunked_trailer_pipeline_statuses", "200,200".to_string()),
+                ("chunked_trailer_pipeline_bodies", "/chunked:AAAAA,/two:".to_string()),
+                ("invalid_chunk_status", invalid_response.status.to_string()),
+                ("invalid_chunk_close_observation", invalid_close.label()),
+                ("trailing_request_not_parsed", "true".to_string()),
+            ],
+        );
+    })
+    .await;
+    assert!(outcome.is_ok(), "keepalive framing probe timed out");
 }

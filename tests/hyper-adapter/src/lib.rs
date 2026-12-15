@@ -378,6 +378,11 @@ impl Drop for Endpoint {
     }
 }
 
+/// Binds a local probe TCP listener on a free port in 39200-39299.
+pub async fn bind_tcp_listener() -> io::Result<TcpListener> {
+    bind_tcp().await
+}
+
 async fn bind_tcp() -> io::Result<TcpListener> {
     for addr in candidate_ports() {
         match TcpListener::bind(addr).await {
@@ -639,17 +644,126 @@ impl RawConn {
     }
 
     /// Waits for the peer to close or reset the connection before `deadline`.
-    pub async fn wait_closed(&mut self, deadline: tokio::time::Instant) -> io::Result<bool> {
-        let mut buffer = [0u8; 1024];
-        loop {
-            match timeout_at(deadline, "close-wait", self.stream.read(&mut buffer)).await {
-                Ok(Ok(0)) => return Ok(true),
-                Ok(Ok(_)) => continue,
-                Ok(Err(_)) => return Ok(true),
-                Err(_) => return Ok(false),
-            }
+    pub async fn wait_for_trusted_close(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> CloseObservation {
+        if !self.pending.is_empty() {
+            return CloseObservation::UnexpectedData(self.pending.len());
+        }
+        observe_close(&mut self.stream, deadline).await
+    }
+}
+
+/// Classification of the peer close observation used by shutdown and early-response tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseObservation {
+    /// Peer closed cleanly with EOF (read returned 0).
+    Eof,
+    /// Peer reset or aborted the connection; only explainable reset kinds are trusted.
+    Reset(io::ErrorKind),
+    /// No EOF or reset was observed before the deadline.
+    Timeout,
+    /// Unexpected data arrived while waiting for closure.
+    UnexpectedData(usize),
+    /// A read error that does not represent a trusted connection close.
+    UnexpectedError(io::ErrorKind, String),
+}
+
+impl CloseObservation {
+    /// Returns true only for EOF or an explainable connection reset kind.
+    pub fn is_trusted_close(&self) -> bool {
+        match self {
+            Self::Eof => true,
+            Self::Reset(kind) => matches!(
+                kind,
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ),
+            Self::Timeout | Self::UnexpectedData(_) | Self::UnexpectedError(_, _) => false,
         }
     }
+
+    /// Short label used in evidence lines.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Eof => "eof".to_owned(),
+            Self::Reset(kind) => format!("reset:{kind:?}"),
+            Self::Timeout => "timeout".to_owned(),
+            Self::UnexpectedData(count) => format!("unexpected_data:{count}"),
+            Self::UnexpectedError(kind, _) => format!("unexpected_error:{kind:?}"),
+        }
+    }
+}
+
+/// Observes peer closure until `deadline`, distinguishing EOF, explainable reset,
+/// timeout, unexpected data, and non-close errors.
+pub async fn observe_close<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+) -> CloseObservation {
+    let mut buffer = [0u8; 1024];
+    match tokio::time::timeout_at(deadline, stream.read(&mut buffer)).await {
+        Err(_) => CloseObservation::Timeout,
+        Ok(Ok(0)) => CloseObservation::Eof,
+        Ok(Ok(count)) => CloseObservation::UnexpectedData(count),
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            CloseObservation::Reset(error.kind())
+        }
+        Ok(Err(error)) => CloseObservation::UnexpectedError(error.kind(), error.to_string()),
+    }
+}
+
+/// Evidence that a sampled producer stopped making progress before completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StallEvidence {
+    /// Sampled counters in order.
+    pub samples: Vec<usize>,
+    /// Number of consecutive unchanged intervals at the end of the sample list.
+    pub stable_intervals: usize,
+}
+
+/// Requires an initial nonzero sample, at least `required_stable_intervals`
+/// unchanged trailing samples, and that the last sample is below `total_limit`.
+///
+/// A continuously slow writer never produces the required trailing plateau and
+/// returns `None`; zero samples are rejected as missing prior writes.
+pub fn detect_stall(
+    samples: &[usize],
+    required_stable_intervals: usize,
+    total_limit: usize,
+) -> Option<StallEvidence> {
+    if samples.len() < required_stable_intervals + 1 {
+        return None;
+    }
+    let first = *samples.first()?;
+    let last = *samples.last()?;
+    if first == 0 || last == 0 || last >= total_limit {
+        return None;
+    }
+    let mut stable_intervals = 0usize;
+    for pair in samples.windows(2).rev() {
+        if pair[0] == pair[1] && pair[1] > 0 {
+            stable_intervals += 1;
+        } else {
+            break;
+        }
+    }
+    if stable_intervals < required_stable_intervals {
+        return None;
+    }
+    Some(StallEvidence {
+        samples: samples.to_vec(),
+        stable_intervals,
+    })
 }
 
 fn parse_status(head: &str) -> io::Result<u16> {
@@ -696,15 +810,23 @@ pub fn pattern_chunk(index: usize, length: usize) -> Bytes {
     Bytes::from(data)
 }
 
+/// Incremental FNV-1a checksum update.
+pub fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= *byte as u64;
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
 /// FNV-1a checksum used to assert stream content without retaining every byte.
 pub fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in bytes {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    fnv1a_update(&mut hash, bytes);
     hash
 }
+
+/// Initial FNV-1a offset basis.
+pub const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 
 /// Prints one structured evidence line.
 pub fn evidence(label: &str, kind: TransportKind, fields: &[(&str, String)]) {
@@ -731,5 +853,114 @@ pub async fn with_deadline_ms<F: Future<Output = ()>>(
             "{label} exceeded timeout cap {} ms",
             timeout.as_millis()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_stall;
+    use super::{CloseObservation, observe_close};
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct OneShotReader {
+        item: Option<io::Result<u8>>,
+    }
+
+    impl AsyncRead for OneShotReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.item.take() {
+                Some(Ok(byte)) => {
+                    buf.put_slice(&[byte]);
+                    Poll::Ready(Ok(()))
+                }
+                Some(Err(error)) => Poll::Ready(Err(error)),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn close_observation_distinguishes_eof_reset_and_non_close_error() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(80);
+
+        // Use a real duplex EOF source for the EOF case.
+        let (mut client, server) = tokio::io::duplex(16);
+        drop(server);
+        assert_eq!(
+            observe_close(&mut client, deadline).await,
+            CloseObservation::Eof
+        );
+
+        let mut reset_reader = OneShotReader {
+            item: Some(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "scripted reset",
+            ))),
+        };
+        assert_eq!(
+            observe_close(&mut reset_reader, deadline).await,
+            CloseObservation::Reset(io::ErrorKind::ConnectionReset)
+        );
+
+        let mut broken_reader = OneShotReader {
+            item: Some(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "scripted pipe",
+            ))),
+        };
+        assert_eq!(
+            observe_close(&mut broken_reader, deadline).await,
+            CloseObservation::Reset(io::ErrorKind::BrokenPipe)
+        );
+
+        let mut other_error_reader = OneShotReader {
+            item: Some(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "scripted non-close error",
+            ))),
+        };
+        let observation = observe_close(&mut other_error_reader, deadline).await;
+        assert!(matches!(
+            observation,
+            CloseObservation::UnexpectedError(io::ErrorKind::PermissionDenied, _)
+        ));
+        assert!(!observation.is_trusted_close());
+
+        let mut data_reader = OneShotReader {
+            item: Some(Ok(b'x')),
+        };
+        assert_eq!(
+            observe_close(&mut data_reader, deadline).await,
+            CloseObservation::UnexpectedData(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn close_observation_reports_late_close_timeout() {
+        let (_client, mut server) = tokio::io::duplex(16);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(60);
+        let observation = observe_close(&mut server, deadline).await;
+        assert_eq!(observation, CloseObservation::Timeout);
+        assert!(!observation.is_trusted_close());
+    }
+
+    #[test]
+    fn stall_detection_requires_nonzero_plateau_and_rejects_slow_progress() {
+        let stalled = detect_stall(&[128, 128, 128], 2, 1024).expect("plateau is stalled");
+        assert_eq!(stalled.stable_intervals, 2);
+        assert_eq!(stalled.samples, vec![128, 128, 128]);
+
+        assert_eq!(detect_stall(&[128, 129, 130, 131], 2, 1024), None);
+        assert_eq!(detect_stall(&[0, 0, 0], 2, 1024), None);
+        assert_eq!(detect_stall(&[128, 128, 129], 2, 1024), None);
+        assert_eq!(detect_stall(&[128, 128, 1024], 2, 1024), None);
+        assert_eq!(detect_stall(&[128, 128], 2, 1024), None);
     }
 }
