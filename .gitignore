@@ -13,3 +13,4 @@ __pycache__/
 /tests/windows-validation/**/target/
 /tests/windows-validation/**/Cargo.lock
 /tests/windows-validation/output/
+/tests/hyper-adapter/target/
