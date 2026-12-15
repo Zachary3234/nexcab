@@ -189,6 +189,19 @@ impl AdminServer {
             .map_err(ServeError::Ipc)
     }
 
+    /// Windows cancelable accept with an optional test-build pending observer.
+    #[cfg(windows)]
+    pub fn accept_cancelable_observed<F: Fn() -> bool>(
+        &self,
+        should_stop: F,
+        poll_interval: std::time::Duration,
+        observer: Option<nexcab_platform::PendingObserver>,
+    ) -> Result<Option<nexcab_platform::CancelableServerStream<F>>, ServeError> {
+        self.listener
+            .accept_cancelable_observed(should_stop, poll_interval, observer)
+            .map_err(ServeError::Ipc)
+    }
+
     /// Serves management requests on one accepted stream until the client
     /// disconnects or a frame error occurs.
     ///

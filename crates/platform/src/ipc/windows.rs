@@ -26,6 +26,7 @@
 use std::io::{self, Read, Write};
 use std::ptr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -55,7 +56,10 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
 };
 
-use super::{AdminEndpoint, IpcError, fatal_ipc_error, shutdown_cancelled_error};
+use super::{
+    AdminEndpoint, IpcError, PendingEvent, PendingObserver, PendingOperationKind, fatal_ipc_error,
+    shutdown_cancelled_error,
+};
 
 const PIPE_NAME_PREFIX: &str = r"\\.\pipe\";
 /// Time to wait for a free pipe instance before reporting the endpoint as busy.
@@ -154,23 +158,55 @@ struct CancelCompletion {
 /// and blocks in `GetOverlappedResult` until the kernel confirms completion.
 /// Only after that does the contained `Operation` drop and the caller's
 /// borrow end.
+static NEXT_PENDING_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_pending_operation_id() -> u64 {
+    NEXT_PENDING_OPERATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+struct PendingSpec {
+    kind: PendingOperationKind,
+    requested: u32,
+    observer: Option<PendingObserver>,
+}
+
 struct PendingOperation {
+    id: u64,
+    kind: PendingOperationKind,
     handle: HANDLE,
-    operation: Operation,
+    operation: Option<Operation>,
     completed: bool,
+    observer: Option<PendingObserver>,
 }
 
 impl PendingOperation {
-    fn new(handle: HANDLE, operation: Operation) -> Self {
+    fn new(handle: HANDLE, operation: Operation, spec: PendingSpec) -> Self {
+        let id = next_pending_operation_id();
+        if let Some(observer) = spec.observer.as_ref() {
+            observer(PendingEvent::Issued {
+                id,
+                kind: spec.kind,
+                requested: spec.requested,
+            });
+        }
         Self {
+            id,
+            kind: spec.kind,
             handle,
-            operation,
+            operation: Some(operation),
             completed: false,
+            observer: spec.observer,
         }
     }
 
+    fn operation(&self) -> &Operation {
+        self.operation
+            .as_ref()
+            .expect("pending operation is held until Drop releases it")
+    }
+
     fn event_handle(&self) -> HANDLE {
-        self.operation.event.0
+        self.operation().event.0
     }
 
     /// Waits for final completion and records the completion when it returns.
@@ -179,7 +215,7 @@ impl PendingOperation {
         let ok = unsafe {
             GetOverlappedResult(
                 self.handle,
-                &*self.operation.overlapped,
+                &*self.operation().overlapped,
                 &mut transferred,
                 1,
             )
@@ -188,13 +224,21 @@ impl PendingOperation {
         self.completed = true;
         #[cfg(test)]
         test_observe::record("completion_confirmed");
+        if let Some(observer) = self.observer.as_ref() {
+            observer(PendingEvent::Confirmed {
+                id: self.id,
+                kind: self.kind,
+                final_code: code,
+                transferred,
+            });
+        }
         (code, transferred)
     }
 
     fn cancel_and_confirm(&mut self) -> CancelCompletion {
         #[cfg(test)]
         test_observe::record("cancel_requested");
-        let cancel_ok = unsafe { CancelIoEx(self.handle, &*self.operation.overlapped) };
+        let cancel_ok = unsafe { CancelIoEx(self.handle, &*self.operation().overlapped) };
         let cancel_code = if cancel_ok != 0 { 0 } else { last_os_code() };
         if cancel_code == ERROR_NOT_FOUND {
             #[cfg(test)]
@@ -230,6 +274,16 @@ impl Drop for PendingOperation {
     fn drop(&mut self) {
         if !self.completed {
             let _ = self.cancel_and_confirm();
+        }
+        // Release the Operation (event/OVERLAPPED) before reporting Released.
+        if let Some(operation) = self.operation.take() {
+            drop(operation);
+        }
+        if let Some(observer) = self.observer.as_ref() {
+            observer(PendingEvent::Released {
+                id: self.id,
+                kind: self.kind,
+            });
         }
     }
 }
@@ -307,6 +361,7 @@ fn wait_failure_outcome(wait_result: u32, os_error: u32, final_code: u32) -> Wai
 fn wait_pending(
     handle: HANDLE,
     operation: Operation,
+    spec: PendingSpec,
     should_stop: &dyn Fn() -> bool,
     poll_interval: Duration,
 ) -> WaitOutcome {
@@ -315,6 +370,7 @@ fn wait_pending(
     wait_pending_with_wait(
         handle,
         operation,
+        spec,
         should_stop,
         poll_interval,
         &mut wait_once,
@@ -324,11 +380,12 @@ fn wait_pending(
 fn wait_pending_with_wait(
     handle: HANDLE,
     operation: Operation,
+    spec: PendingSpec,
     should_stop: &dyn Fn() -> bool,
     poll_interval: Duration,
     wait_once: &mut dyn FnMut(HANDLE, u32) -> u32,
 ) -> WaitOutcome {
-    let mut guard = PendingOperation::new(handle, operation);
+    let mut guard = PendingOperation::new(handle, operation, spec);
     let wait_ms = poll_milliseconds(poll_interval);
     loop {
         if should_stop() {
@@ -357,9 +414,19 @@ fn wait_pending_with_wait(
 fn wait_blocking_operation(
     handle: HANDLE,
     operation: Operation,
+    kind: PendingOperationKind,
+    requested: u32,
     wait_once: &mut dyn FnMut(HANDLE, u32) -> u32,
 ) -> io::Result<(u32, u32)> {
-    let mut guard = PendingOperation::new(handle, operation);
+    let mut guard = PendingOperation::new(
+        handle,
+        operation,
+        PendingSpec {
+            kind,
+            requested,
+            observer: None,
+        },
+    );
     let waited = wait_once(guard.event_handle(), u32::MAX);
     if waited != WAIT_OBJECT_0 {
         let os_error = last_os_code();
@@ -422,6 +489,17 @@ impl IpcListener {
         should_stop: F,
         poll_interval: Duration,
     ) -> Result<Option<CancelableServerStream<F>>, IpcError> {
+        self.accept_cancelable_observed(should_stop, poll_interval, None)
+    }
+
+    /// Windows cancelable accept with an optional test-build operation observer.
+    #[cfg(windows)]
+    pub fn accept_cancelable_observed<F: Fn() -> bool>(
+        &self,
+        should_stop: F,
+        poll_interval: Duration,
+        observer: Option<PendingObserver>,
+    ) -> Result<Option<CancelableServerStream<F>>, IpcError> {
         if should_stop() {
             return Ok(None);
         }
@@ -439,7 +517,17 @@ impl IpcListener {
             match code {
                 ERROR_PIPE_CONNECTED => true,
                 ERROR_IO_PENDING => {
-                    match wait_pending(handle.0, operation, &should_stop, poll_interval) {
+                    match wait_pending(
+                        handle.0,
+                        operation,
+                        PendingSpec {
+                            kind: PendingOperationKind::Accept,
+                            requested: 0,
+                            observer: observer.clone(),
+                        },
+                        &should_stop,
+                        poll_interval,
+                    ) {
                         WaitOutcome::Stopped => {
                             drop(handle);
                             return Ok(None);
@@ -486,6 +574,7 @@ impl IpcListener {
             handle,
             should_stop,
             poll_interval,
+            pending_observer: observer,
         }))
     }
 }
@@ -676,6 +765,7 @@ pub struct CancelableServerStream<F> {
     handle: OwnedHandle,
     should_stop: F,
     poll_interval: Duration,
+    pending_observer: Option<PendingObserver>,
 }
 
 impl<F: Fn() -> bool> Read for CancelableServerStream<F> {
@@ -713,6 +803,11 @@ impl<F: Fn() -> bool> Read for CancelableServerStream<F> {
             return match wait_pending(
                 self.handle.0,
                 operation,
+                PendingSpec {
+                    kind: PendingOperationKind::Read,
+                    requested: length,
+                    observer: self.pending_observer.clone(),
+                },
                 &self.should_stop,
                 self.poll_interval,
             ) {
@@ -779,6 +874,11 @@ impl<F: Fn() -> bool> Write for CancelableServerStream<F> {
             return match wait_pending(
                 self.handle.0,
                 operation,
+                PendingSpec {
+                    kind: PendingOperationKind::Write,
+                    requested: length,
+                    observer: self.pending_observer.clone(),
+                },
                 &self.should_stop,
                 self.poll_interval,
             ) {
@@ -844,8 +944,13 @@ fn connect_blocking_with_wait(
     match code {
         ERROR_PIPE_CONNECTED => Ok(()),
         ERROR_IO_PENDING => {
-            let (final_code, _transferred) =
-                wait_blocking_operation(handle.0, operation, wait_once)?;
+            let (final_code, _transferred) = wait_blocking_operation(
+                handle.0,
+                operation,
+                PendingOperationKind::Accept,
+                0,
+                wait_once,
+            )?;
             if final_code == 0 || final_code == ERROR_PIPE_CONNECTED {
                 Ok(())
             } else {
@@ -911,7 +1016,13 @@ fn blocking_overlapped_io_with_wait(
             "blocking pipe operation failed: OS error {code}"
         )));
     }
-    let (final_code, transferred) = wait_blocking_operation(handle, operation, wait_once)?;
+    let kind = if write {
+        PendingOperationKind::Write
+    } else {
+        PendingOperationKind::Read
+    };
+    let (final_code, transferred) =
+        wait_blocking_operation(handle, operation, kind, length, wait_once)?;
     if final_code == 0 {
         Ok(transferred)
     } else if is_disconnect_code(final_code) {
@@ -1084,9 +1195,10 @@ fn last_error_code(error: &io::Error) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CancelableServerStream, IpcListener, Operation, PendingOperation, WaitOutcome,
-        cancel_failure_outcome, connect_blocking, connect_blocking_with_wait, create_pipe_instance,
-        test_observe, wait_failure_outcome, wait_pending_with_wait, wide_pipe_name,
+        CancelableServerStream, IpcListener, Operation, PendingOperation, PendingOperationKind,
+        WaitOutcome, cancel_failure_outcome, connect_blocking, connect_blocking_with_wait,
+        create_pipe_instance, test_observe, wait_failure_outcome, wait_pending_with_wait,
+        wide_pipe_name,
     };
     use crate::ipc::{
         AdminEndpoint, IpcStream, is_fatal_ipc, is_shutdown_cancelled, shutdown_cancelled_error,
@@ -1363,6 +1475,11 @@ mod tests {
         let outcome = wait_pending_with_wait(
             fixture.server.0,
             operation,
+            super::PendingSpec {
+                kind: PendingOperationKind::Read,
+                requested: 4,
+                observer: None,
+            },
             &|| false,
             Duration::from_millis(20),
             &mut |_, _| WAIT_FAILED_RESULT,
@@ -1445,7 +1562,15 @@ mod tests {
         let waited = unsafe { WaitForSingleObject(operation.event.0, 2_000) };
         assert_eq!(waited, WAIT_OBJECT_0);
         test_observe::clear();
-        let mut guard = PendingOperation::new(fixture.server.0, operation);
+        let mut guard = PendingOperation::new(
+            fixture.server.0,
+            operation,
+            super::PendingSpec {
+                kind: PendingOperationKind::Read,
+                requested: 4,
+                observer: None,
+            },
+        );
         let outcome = guard.cancel_for_stop();
         assert!(matches!(outcome, WaitOutcome::Stopped));
         assert_eq!(

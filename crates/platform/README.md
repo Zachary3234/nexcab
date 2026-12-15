@@ -41,6 +41,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 | `CancelableServerStream`（Windows） | `accept_cancelable` 返回的服务端流；实现 `Read`/`Write`，每次操作使用独立事件与 `OVERLAPPED`，按停止谓词轮询并在停止时对指定操作 `CancelIoEx` 后核实最终结果；Drop 只关闭服务端句柄，不调用阻塞的 `FlushFileBuffers`/`DisconnectNamedPipe` |
 | `IpcError` | `NotRunning`、`EndpointInUse`、`AccessDenied`、`EndpointOccupied`、`EndpointPathTooLong`、`MissingRuntimeDir`、`InsecureDirectory`、`InvalidEndpoint`、`Busy`、`Io` |
 | 停止/异常标记 | `ShutdownCancelled`/`shutdown_cancelled_error`/`is_shutdown_cancelled`（停止触发的取消，不是 `Interrupted`，不会被 framing 重试）；`FatalIpcError`/`fatal_ipc_error`/`is_fatal_ipc`（必须上报的等待/取消/回收异常） |
+| `PendingEvent`/`PendingObserver`/`PendingOperationKind`（Windows） | 可选测试观测接口：仅当调用方显式传入 observer 时，在真实 `ERROR_IO_PENDING` 操作创建后发出 `Issued{id,kind,requested}`、在 `GetOverlappedResult` 确认后发出 `Confirmed{id,kind,final_code,transferred}`、在事件/OVERLAPPED 释放后发出 `Released{id,kind}`，同一 pending 操作共享唯一 id；正式 `nexcabd` 不传 observer，仅 cfg(test) 测试驱动接线 |
 
 ### 路径与 home 布局（`paths` 模块）
 

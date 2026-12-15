@@ -861,7 +861,15 @@ fn accept_and_serve(
             || coordinator.is_stopped()
             || gateway.is_finished()
     };
-    let Some(mut stream) = server.accept_cancelable(requested, SHUTDOWN_POLL_INTERVAL)? else {
+    #[cfg(test)]
+    let accepted = server.accept_cancelable_observed(
+        requested,
+        SHUTDOWN_POLL_INTERVAL,
+        test_hooks::pending_observer(),
+    )?;
+    #[cfg(not(test))]
+    let accepted = server.accept_cancelable(requested, SHUTDOWN_POLL_INTERVAL)?;
+    let Some(mut stream) = accepted else {
         return Ok(None);
     };
     if coordinator.observe_stop(StopCause::GatewayFailed)
@@ -890,6 +898,8 @@ pub(crate) mod test_hooks {
         pub barrier_stage: Option<String>,
         pub barrier_dir: Option<PathBuf>,
         pub fault: Option<String>,
+        #[cfg(windows)]
+        pub pending_evidence: Option<PathBuf>,
     }
 
     static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -913,6 +923,42 @@ pub(crate) mod test_hooks {
                 let _ = fs::write(path, b"admin_read_entered");
             }
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pending_observer() -> Option<nexcab_platform::PendingObserver> {
+        let path = hooks().and_then(|hooks| hooks.pending_evidence.clone())?;
+        Some(std::sync::Arc::new(move |event| {
+            let line = match event {
+                nexcab_platform::PendingEvent::Issued {
+                    id,
+                    kind,
+                    requested,
+                } => {
+                    format!(
+                        "pending id={id} kind={} requested={requested}",
+                        kind.as_str()
+                    )
+                }
+                nexcab_platform::PendingEvent::Confirmed {
+                    id,
+                    kind,
+                    final_code,
+                    transferred,
+                } => format!(
+                    "confirmed id={id} kind={} final_code={final_code} transferred={transferred}",
+                    kind.as_str()
+                ),
+                nexcab_platform::PendingEvent::Released { id, kind } => {
+                    format!("released id={id} kind={}", kind.as_str())
+                }
+            };
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                use std::io::Write;
+                let _ = writeln!(file, "{line}");
+                let _ = file.flush();
+            }
+        }))
     }
 
     pub fn fault_enabled(name: &str) -> bool {
@@ -1249,11 +1295,14 @@ mod windows_tests {
         let barrier_stage = std::env::var("CAB008_WINSTOP_BARRIER_STAGE").ok();
         let barrier_dir = std::env::var_os("CAB008_WINSTOP_BARRIER_DIR").map(PathBuf::from);
         let fault = std::env::var("CAB008_WINSTOP_FAULT").ok();
+        let pending_evidence =
+            std::env::var_os("CAB008_WINSTOP_PENDING_EVIDENCE").map(PathBuf::from);
         test_hooks::set_hooks(test_hooks::Hooks {
             trigger,
             barrier_stage,
             barrier_dir,
             fault,
+            pending_evidence,
         });
         let code = run_daemon(Some(PathBuf::from(home)));
         let success = code == ExitCode::SUCCESS;
