@@ -876,7 +876,7 @@ fn accept_and_serve(
 }
 
 #[cfg(test)]
-mod test_hooks {
+pub(crate) mod test_hooks {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::OnceLock;

@@ -282,6 +282,11 @@ fn run_gateway_thread_inner(
     let server = Arc::new(GatewayServer::new(routes));
     let mut gateway_listener = GatewayListener::new(server, listener, Arc::clone(coordinator));
 
+    // cfg(test) seam: blocks inside the ready handshake before the ready
+    // message is sent, while the main thread is waiting in wait_ready.
+    #[cfg(test)]
+    crate::app::test_hooks::barrier("ready_handshake");
+
     if coordinator.observe_stop(StopCause::StartupFailure) || coordinator.thread_exited() {
         let message = "gateway stopped before ready".to_owned();
         let _ = ready_tx.send(Err(message.clone()));

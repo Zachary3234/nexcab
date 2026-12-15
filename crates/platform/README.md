@@ -72,6 +72,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 第一实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，同名管道已存在时返回 `EndpointInUse`；等待忙管道超时返回 `Busy`；客户端打开被拒返回 `AccessDenied`（不混用服务端绑定错误）。
 - 服务端实例统一以 `FILE_FLAG_OVERLAPPED` 创建，监听器在取出待接受实例后立即准备下一个监听实例，避免连续重连短暂看到管道名不存在。同步 `accept`/`serve_one` 路径用内部阻塞等待保持兼容，客户端同步接口不变。
 - `CancelableServerStream` 的 ConnectNamedPipe/ReadFile/WriteFile 每次使用独立事件与 `OVERLAPPED`；停止谓词在发起操作前、等待超时后及完成后检查；`CancelIoEx` 遇到 `ERROR_NOT_FOUND`（完成抢先）仍通过 `GetOverlappedResult` 核实最终结果，取消完成结果既不是 `Interrupted` 也不被 `read_exact`/`write_all` 重试；只有停止触发的取消按正常收尾处理。`WaitForSingleObject`/`CancelIoEx`/`GetOverlappedResult` 的意外错误标记为 fatal IPC 错误。内部探测（实时管道）已验证写完响应仅关闭服务端句柄后客户端完整读回 40 KiB、滞读写取消与半帧读取消释放后同名重绑。
+- 所有 pending 操作由 `PendingOperation` 守卫持有：正常完成在 `GetOverlappedResult` 返回后解除；停止谓词 panic/栈展开、等待失败或取消的 Drop 路径先取消指定操作（或核实已完成结果），并阻塞确认内核完成，之后才释放事件、`OVERLAPPED` 与调用方缓冲借用；旧同步 `accept`/`blocking_overlapped_io` 路径复用同一确认流程。原生单测覆盖谓词展开、注入等待失败（含旧路径）及取消完成抢先的回收顺序（`cancel_requested` → `completion_confirmed` → `operation_released`）。
 - 客户端在 `ConnectNamedPipe` 前连接又断开导致的 `ERROR_NO_DATA` 视为该连接结束，丢弃本次实例并继续服务，不影响监听器；普通客户端断连只影响当前连接。
 - 命名管道对象在最后句柄关闭后自动消失，重启无残留端点文件。
 - Windows Server 2022 实测属主往返及普通非属主拒绝（Win32 5）。结论仅适用于已测令牌。
@@ -110,7 +111,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 管理 IPC 仅提供字节流与端点生命周期；协议版本、请求分派、错误响应由 `nexcab-protocol` 与 `nexcab-daemon::admin` 实现。
 - Windows 目录/文件权限不再依赖默认 profile ACL：新建对象使用显式受保护仅属主 DACL，既有对象按 DACL 校验并在不可信时拒绝（不修复、不替换身份）；允许 `SYSTEM` 与 `Administrators` 受托人（本地管理员/SYSTEM 在 Windows 上本就具备完全访问能力）。非 Windows/非 Unix 平台仍跳过权限检查。
 - 未实现跨平台文件锁；不提供网络监听、TLS 或管理面令牌鉴权。
-- Windows IPC 已在 Windows Server 2022 MSVC 原生构建和运行；CAB-008-WIN-STOP 新增可取消流与连接即断回归测试，原生 `cargo test` 通过。
+- Windows IPC 已在 Windows Server 2022 MSVC 原生构建和运行；CAB-008-WIN-STOP 新增可取消流、连接即断与 pending 寿命安全（谓词展开/等待失败/完成抢先）回归测试，原生 `cargo test`（platform 17 项）通过。
 
 ## 测试方式与平台验证现状
 
