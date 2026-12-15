@@ -1,4 +1,4 @@
-# Native Windows build and test driver for CAB-008-WIN-STOP.
+# Native Windows build and test driver for the graceful-shutdown probe.
 param(
     [Parameter(Mandatory = $true)][string]$SrcDir,
     [Parameter(Mandatory = $true)][string]$CargoHome,
@@ -6,16 +6,32 @@ param(
     [Parameter(Mandatory = $true)][string]$LogDir
 )
 $ErrorActionPreference = 'Stop'
+
+function Resolve-CurrentPath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw 'path argument must not be empty'
+    }
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+    $location = Get-Location
+    if ($location.Provider.Name -ne 'FileSystem') {
+        throw "current PowerShell location is not a file system path: $($location.Path)"
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $location.ProviderPath $Path))
+}
+
 try {
     if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) {
         throw "SrcDir is not an existing directory: $SrcDir"
     }
-    # Resolve every input path before changing directory so relative arguments
-    # are not re-resolved against SrcDir after Push-Location.
+    # Resolve every input path against the current PowerShell file system
+    # location before changing directory; [IO.Path]::GetFullPath alone uses
+    # the process start directory in Windows PowerShell 5.1.
     $srcPath = (Resolve-Path -LiteralPath $SrcDir -ErrorAction Stop).ProviderPath.TrimEnd('\', '/')
-    $cargoHomePath = [System.IO.Path]::GetFullPath($CargoHome)
-    $targetDirPath = [System.IO.Path]::GetFullPath($TargetDir)
-    $logDirPath = [System.IO.Path]::GetFullPath($LogDir)
+    $cargoHomePath = Resolve-CurrentPath $CargoHome
+    $targetDirPath = Resolve-CurrentPath $TargetDir
+    $logDirPath = Resolve-CurrentPath $LogDir
     $env:CARGO_HOME = $cargoHomePath
     $env:CARGO_TARGET_DIR = $targetDirPath
     $env:CARGO_NET_OFFLINE = 'true'

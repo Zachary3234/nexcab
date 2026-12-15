@@ -1,4 +1,4 @@
-# Isolated failure-path checks for the CAB-008-WIN-STOP Windows wrapper scripts.
+# Isolated failure-path checks for the Windows validation wrapper scripts.
 # Uses temporary directories and fake probe/cargo commands; never runs the
 # native probe or a real product build. Run with Windows PowerShell.
 $ErrorActionPreference = 'Stop'
@@ -296,6 +296,46 @@ try {
     Assert-True ($r.Code -eq 0) "build-native accepts absolute SrcDir and relative LogDir (exit=$($r.Code))"
     Assert-True (Test-Path -LiteralPath (Join-Path $mixedCaller "logs-mixed\native-fmt.log")) 'relative LogDir written under caller with absolute SrcDir'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $mixedSrc 'logs-mixed'))) 'relative LogDir not written under SrcDir'
+
+    # 15. Same-process Set-Location resolves relative paths from the PowerShell location.
+    $sameCaller = Join-Path $root 'same-process-caller'
+    $sameSrc = Join-Path $sameCaller 'src'
+    New-Item -ItemType Directory -Force -Path $sameSrc | Out-Null
+    $fakeBinSame = Join-Path $root 'fake-bin-same'
+    New-Item -ItemType Directory -Force -Path $fakeBinSame | Out-Null
+    $sameCargo = @(
+        '@echo fake-cargo %CD%^|%CARGO_HOME%^|%CARGO_TARGET_DIR%^|%*',
+        '@if not exist "%CARGO_HOME%" mkdir "%CARGO_HOME%"',
+        '@echo cache-marker> "%CARGO_HOME%\marker.txt"',
+        '@if not exist "%CARGO_TARGET_DIR%" mkdir "%CARGO_TARGET_DIR%"',
+        '@echo target-marker> "%CARGO_TARGET_DIR%\marker.txt"',
+        '@exit /b 0'
+    ) -join "`r`n"
+    Set-Content -LiteralPath (Join-Path $fakeBinSame 'cargo.cmd') -Value $sameCargo -Encoding ASCII
+    $processCwd = [System.IO.Path]::GetFullPath('.')
+    $previousLocation = Get-Location
+    $sameOk = $false
+    try {
+        $env:PATH = "$fakeBinSame;$originalPath"
+        Set-Location -LiteralPath $sameCaller
+        $null = & $buildNative -SrcDir 'src' -CargoHome 'same-cache' -TargetDir 'same-target' -LogDir 'same-logs' 2>&1
+        $sameOk = $?
+    } finally {
+        Set-Location $previousLocation
+        $env:PATH = $originalPath
+    }
+    $sameLogs = @('fmt', 'check', 'clippy', 'build', 'build-bin', 'test-build', 'test') | ForEach-Object { Join-Path $sameCaller "same-logs\native-$_.log" }
+    Assert-True $sameOk 'same-process build-native succeeds after Set-Location'
+    Assert-True (@($sameLogs | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) 'same-process logs land under current caller location'
+    Assert-True (Test-Path -LiteralPath (Join-Path $sameCaller 'same-cache\marker.txt')) 'same-process cache lands under current caller location'
+    Assert-True (Test-Path -LiteralPath (Join-Path $sameCaller 'same-target\marker.txt')) 'same-process target lands under current caller location'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $processCwd 'same-logs'))) 'same-process logs do not land in process start directory'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $processCwd 'same-cache'))) 'same-process cache does not land in process start directory'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $processCwd 'same-target'))) 'same-process target does not land in process start directory'
+    $sameFmtLog = Get-Content -LiteralPath (Join-Path $sameCaller 'same-logs\native-fmt.log') -Raw
+    Assert-True ($sameFmtLog -match [regex]::Escape($sameSrc)) 'same-process cargo runs in SrcDir under caller'
+    Assert-True ($sameFmtLog -match [regex]::Escape((Join-Path $sameCaller 'same-cache'))) 'same-process cargo sees caller cache path'
+    Assert-True ($sameFmtLog -match [regex]::Escape((Join-Path $sameCaller 'same-target'))) 'same-process cargo sees caller target path'
 } finally {
     if (Test-Path -LiteralPath $root) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
