@@ -1,6 +1,6 @@
 //! Static daemon configuration (`config.toml`).
 //!
-//! Only the `[gateway]` table is interpreted in CAB-008. Unknown root keys and
+//! Only the `[gateway]` table is interpreted by the daemon. Unknown root keys and
 //! other tables are preserved and ignored for compatibility with existing
 //! custom config files; unknown fields inside `[gateway]` are rejected.
 

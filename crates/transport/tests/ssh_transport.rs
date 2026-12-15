@@ -1,4 +1,4 @@
-//! Integration tests for the CAB-003 SSH transport prototype.
+//! Integration tests for the SSH transport prototype.
 
 use std::net::SocketAddr;
 use std::sync::Mutex;

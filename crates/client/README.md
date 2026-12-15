@@ -1,7 +1,5 @@
 # nexcab-client
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`，文档整理时 main HEAD `9a34deccf0b3ba54e59c94aeb289e0f670c613c4`（2026-12-14）。Linux 实际测试通过；Windows 目标仅编译链接，真机运行未验证。
-
 ## 职责与边界
 
 `nexcab-client` 是本机管理面的同步客户端库：连接 `nexcab-daemon` 的管理端点，按管理协议 1.1 发送请求、解码响应，并把失败分为“守护进程未启动”“管理协议版本不兼容”和“其他请求失败”三类，供 `nexcab` CLI 映射为独立退出码。
@@ -75,24 +73,15 @@ println!(
 
 ## 部分实现 / 原型 / 未实现项
 
-- 本 crate 自身**没有单元或集成测试**（`cargo test -p nexcab-client --locked` 运行 0 项）；行为由 `nexcab-cli` 的 15 项集成测试与 `nexcab-daemon` 的管理测试间接覆盖。CLI 测试中仅 4 项经过真实 `AdminServer`，6 项以假 `UnixListener` 模拟协议响应，3 项为无服务/端点不可用，2 项为不连接服务端的纯参数测试；daemon 管理测试也包含真实服务端与模拟端点场景。这不是协议未完成，但间接覆盖不等同于客户端对真实服务端的全量验证。
+- 客户端行为由 [CLI 集成测试](../cli/tests/) 和 [管理端测试](../daemon/tests/) 覆盖，分别使用真实服务端与模拟端点。
 - 不包含异步客户端或连接池；没有请求超时/重试/断线自动重连，阻塞 I/O 直接沿用平台 IPC 流。
 - 不支持管理协议 1.0 的显式 minor 协商参数（固定宣告 `1.1`，由服务端处理兼容性）；不提供原始请求/响应透传接口（`request` 返回响应体，不暴露响应信封）。
 - 不处理 CLI 输出格式、退出码或文件读取（`service add/update` 的文件读取在 `nexcab-cli` 完成）。
 - 不管理端点发现来源（`--home` 只影响 `nexcabd`，客户端仍按 `AdminEndpoint::default_for_user` 或测试传入端点）。
 
-## 测试方式与平台验证现状
+## 测试
 
-```sh
-cargo test -p nexcab-client --locked
-```
-
-- 本 crate 0 项测试。相关间接覆盖：
-  - `nexcab-cli` 集成测试（均 Unix 条件测试、启动 `nexcab` 子进程）：`status_cli` 11 项中 1 项经真实 `AdminServer`、6 项用 `UnixListener` 返回模拟协议响应/断开（覆盖客户端编解码与错误分类，不是真实服务端）、3 项覆盖无服务/残留 socket/缺 `XDG_RUNTIME_DIR` 的端点连接或解析失败、1 项纯参数；`service_cli` 4 项中 3 项经真实 `AdminServer` + `ServiceRegistry`、1 项纯参数且不连接服务端。即 15 项中仅 4 项经过真实服务端（`status_cli` 1 + `service_cli` 3）；
-  - `nexcab-daemon` 的 `admin_ipc`、`admin_ipc_local`、`admin_services`、`admin_daemon_e2e` 等测试把本 crate 作为开发依赖，部分连接真实 `AdminServer`/守护进程，部分连接模拟端点；它们主要验证服务端多请求循环与错误码映射，不能整体计为客户端全量真实服务验证。
-- Linux：在 CAB-008 基线 `4404bd2` 上相关测试全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 目标：仅编译链接通过；`nexcab-cli` 的 Unix 集成测试在 Windows 下为空测试，Windows 真机 CLI/客户端运行未验证。
-- GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
+`cargo test --locked -p nexcab-client`
 
 ## 已知限制
 
@@ -104,8 +93,6 @@ cargo test -p nexcab-client --locked
 
 ## 相关文档
 
-- [工作区总览](../../README.md)
+- [快速开始](../../README.md)
 - [本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)
-- CAB-006 实施报告（本机工作记录，不随仓库发布）
-- CAB-007 实施报告（本机工作记录，不随仓库发布）
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)

@@ -1,7 +1,5 @@
 # nexcab-gateway
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`，文档整理时 main HEAD `9a34deccf0b3ba54e59c94aeb289e0f670c613c4`（2026-12-14）。Linux 实际测试通过；Windows 目标仅编译链接，真机运行未验证。
->
 > 注：验收矩阵中的 **H1、H2 是用例编号，不是 HTTP/2 协议**。本 crate 不支持 HTTP/2；HTTP/2.0 请求按协议版本错误返回 505。
 
 ## 职责与边界
@@ -101,10 +99,10 @@ match route_request(&snapshot, "GET", "/api/directory") {
 | 文件 | 职责 |
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出与公共常量/函数重导出 |
-| [`src/mapping.rs`](src/mapping.rs) | 原始目标解析、公开路径分类、精确/前缀路由映射、目录 JSON 渲染，含 8 项单元测试 |
-| [`src/lifecycle.rs`](src/lifecycle.rs) | `StopCoordinator`、首因/T0、失败位、绝对期限与完成时刻评估，含 5 项单元测试 |
-| [`src/server.rs`](src/server.rs) | HTTP 解析/转发/全双工/背压/取消/预算、`GatewayServer`、`GatewayListener` 生命周期收尾与 5 项单元测试（join 分类、最终收齐超限、退出守卫与模拟注入） |
-| [`tests/http_gateway.rs`](tests/http_gateway.rs) | 26 项真实 TCP 集成测试：映射与编码路径、流式双向、取消与恢复、方法/头/HEAD、keep-alive、保留目录、禁用组、Until-EOF、非法路径零上游 accept、请求/响应消息边界、chunked trailers、全双工提前响应、双向慢端背压（32 MiB）、静默上游取消、同实例恢复、并发/缓冲预算、错误后连接关闭、单响应头竞争、公开/监听共享预算 |
+| [`src/mapping.rs`](src/mapping.rs) | 原始目标解析、公开路径分类、精确/前缀路由映射、目录 JSON 渲染 |
+| [`src/lifecycle.rs`](src/lifecycle.rs) | `StopCoordinator`、首因/T0、失败位、绝对期限与完成时刻评估 |
+| [`src/server.rs`](src/server.rs) | HTTP 解析/转发/全双工/背压/取消/预算、`GatewayServer`、`GatewayListener` 生命周期收尾（join 分类、最终收齐超限、退出守卫与模拟注入） |
+| [`tests/http_gateway.rs`](tests/http_gateway.rs) | 真实 TCP 集成测试：映射与编码路径、流式双向、取消与恢复、方法/头/HEAD、keep-alive、保留目录、禁用组、Until-EOF、非法路径零上游 accept、请求/响应消息边界、chunked trailers、全双工提前响应、双向慢端背压（32 MiB）、静默上游取消、同实例恢复、并发/缓冲预算、错误后连接关闭、单响应头竞争、公开/监听共享预算 |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`tokio 1.54`（`io-util`/`macros`/`net`/`rt`/`sync`/`time`，测试另用 `rt-multi-thread`）；不依赖 SQLite/daemon |
 
 ## 上下游依赖关系
@@ -129,21 +127,11 @@ match route_request(&snapshot, "GET", "/api/directory") {
 - **仅明文 HTTP/1.0/1.1**：不支持 TLS、HTTP/2、WebSocket/Upgrade（101 返回 502）、代理认证、请求/响应压缩变换。
 - **跨节点与后续能力未实现**：`/api/node:` 仅返回 501（CAB-014）；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；不做撤销宽限期（CAB-015）；不含 TCP 监听/转发/端口分配（CAB-016）。
 - **消息边界仅定向补证**：已覆盖契约内的分帧/头/chunk/trailer/提前 EOF/竞争边界，但未进行完整漏洞挖掘或请求走私审计，不代表全面安全签署。
-- **注入测试有限**：真实 OS accept 错误、线程/runtime 创建失败、绑定后日志刷新失败、真实墙钟延迟/超限、真实双顺序进程竞态等未实测；`lifecycle`/`listener` 仅以单元、时间算术和模拟注入验证。
 - **性能未测量**：无吞吐、尾延迟、连接数或 24 小时稳定性基准；请求/响应体无总字节上限（流式有界缓冲设计，但不拒绝超大流）。
 
-## 测试方式与平台验证现状
+## 测试
 
-```sh
-cargo test -p nexcab-gateway --locked
-```
-
-- 单元测试 18 项：`mapping.rs` 8 项、`lifecycle.rs` 5 项、`server.rs` 5 项。
-- 集成测试 26 项：`crates/gateway/tests/http_gateway.rs`，全部使用真实回环 TCP upstream/gateway。
-- 相关跨 crate 覆盖：`nexcab-daemon` 的 `gateway_service`（4 项：H2 双序、快照/通知恢复、SQLite 隔离与重启）和 `gateway_daemon_e2e`（9 项真实进程）。
-- Linux：CAB-008 实现基线 `4404bd2` 上全部通过；项目负责人独立 R05 复跑 100/100 定向及真实进程 QA 25/25，同实现 workspace 五项检查 316/316（见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 目标（`x86_64-pc-windows-gnu`）：`http_gateway` 等 27 个测试程序与 2 个产品程序编译链接通过；Windows 真机运行未验证。
-- GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
+`cargo test --locked -p nexcab-gateway`
 
 ## 已知限制
 
@@ -153,18 +141,14 @@ cargo test -p nexcab-gateway --locked
 - 不支持 HTTP 流水线；响应等待期间客户端提前发送的数据只保存在有界缓冲，超出预算按断开处理。
 - 保留路径按原始路径字符串判定，不做规范化；`%64irectory` 等编码形式按普通服务路径处理。
 - 错误响应会关闭当前客户端连接（包括 404/405 等），不保持 keep-alive。
-- Windows 目标只验证编译链接；网关停止信号/预算场景仅在 Unix 真实进程测试中覆盖。
 
 ## 相关文档
 
-- [工作区总览](../../README.md)
+- [快速开始](../../README.md)
 - [本机 HTTP 网关协议](../../docs/api/2026-12-14-本机HTTP网关协议.md)
 - [HTTP 网关路径与映射契约](../../.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md)
 - [HTTP 路径注册与路由](../../.agents/notes/decisions/2026-12-14-HTTP路径注册与路由.md)
 - [CAB-008 停止与线程退出协调方案](../../docs/architecture/2026-12-14-CAB-008-停止与线程退出协调方案.md)
 - [CAB-008 监听契约](../../docs/architecture/2026-12-14-CAB-008-监听契约草案.md)
-- CAB-008 实施报告（本机工作记录，不随仓库发布）
-- CAB-008 R05 复审（本机工作记录，不随仓库发布）
-- CAB-008 独立 QA（本机工作记录，不随仓库发布）
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)

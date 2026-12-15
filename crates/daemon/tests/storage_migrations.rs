@@ -1,4 +1,4 @@
-//! Integration tests for the CAB-005 dedicated-database migration contract.
+//! Integration tests for the dedicated-database migration contract.
 //!
 //! The tests cover the approved compatibility contract: supported historical
 //! templates, catalog allowlist, connection preconditions, transaction and
@@ -18,7 +18,7 @@ use rusqlite::types::ValueRef;
 const SAMPLE_FRAME_HEX: &str =
     include_str!("../../../docs/protocols/samples/directory_update.frame.hex");
 
-/// Historical CAB-004 baseline DDL (literal fixture, not generated from the
+/// Legacy baseline DDL (literal fixture, not generated from the
 /// production constant).
 const HISTORICAL_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS directory_snapshots (

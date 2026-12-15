@@ -1,4 +1,4 @@
-# Runs the CAB-008-WIN-STOP native Windows stop probe and preserves its result log.
+# Runs the native Windows stop probe and preserves its result log.
 param(
     [Parameter(Mandatory = $true)][string]$ProbeExe,
     [Parameter(Mandatory = $true)][string]$BinDir,

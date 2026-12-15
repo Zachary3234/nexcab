@@ -1,10 +1,8 @@
 # nexcab-core
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`，文档整理时 main HEAD `9a34deccf0b3ba54e59c94aeb289e0f670c613c4`（2026-12-14）。Linux 实际测试通过；Windows 目标仅编译链接，真机运行未验证。
-
 ## 职责与边界
 
-`nexcab-core` 是 NexCab 的纯领域模型 crate，不依赖任何第三方库，也不接触文件系统、网络、SQLite、Tokio 或传输协议。CAB-008 已验收范围内，它负责：
+`nexcab-core` 是 NexCab 的纯领域模型 crate，不依赖任何第三方库，也不接触文件系统、网络、SQLite、Tokio 或传输协议。它负责：
 
 - 服务组 `ServiceGroup` 与服务项 `ServiceEntry` 的字段结构、单组校验与跨组不变量校验；
 - 可见性、端点类型、健康检查声明与上游地址的解析和校验；
@@ -63,7 +61,7 @@ assert!(snapshot.match_http("/api").is_none());
 
 | 文件 | 职责 |
 |---|---|
-| [`src/lib.rs`](src/lib.rs) | 全部领域类型、常量（`MAX_ID_BYTES`、`MAX_GROUP_ID_BYTES`、`MAX_NAME_BYTES`、`MAX_ENDPOINT_BYTES`、`MAX_HEALTH_PAYLOAD_BYTES`）、校验函数、`Upstream` 解析、`RouteSnapshot` 构建与匹配，以及 16 项单元测试 |
+| [`src/lib.rs`](src/lib.rs) | 全部领域类型、常量（`MAX_ID_BYTES`、`MAX_GROUP_ID_BYTES`、`MAX_NAME_BYTES`、`MAX_ENDPOINT_BYTES`、`MAX_HEALTH_PAYLOAD_BYTES`）、校验函数、`Upstream` 解析、`RouteSnapshot` 构建与匹配，以 |
 | [`Cargo.toml`](Cargo.toml) | 包元数据；无任何依赖 |
 
 关键实现细节：
@@ -96,16 +94,9 @@ assert!(snapshot.match_http("/api").is_none());
 - 不支持最长前缀优先：任意重叠 HTTP 端点都会被快照构建拒绝，这是 CAB-007/CAB-008 的既定契约，不属于缺失。
 - 路径匹配不做百分号解码、点段归一或斜杠合并；非法路径语法在登记/请求入口即被拒绝。
 
-## 测试方式与平台验证现状
+## 测试
 
-```sh
-cargo test -p nexcab-core --locked
-```
-
-- 单元测试位于 [`src/lib.rs`](src/lib.rs)，共 16 项：可见性与端点类型解析、组 ID 规则、大小写碰撞、上游解析与拒绝矩阵、条目与组校验、有效可见性/健康检查继承、HTTP 重叠矩阵、快照重复与冲突拒绝、排序确定性、精确/前缀/查询/禁用组匹配、根前缀匹配与条目迭代。
-- Linux：五项 workspace 检查与 316/316 测试在 CAB-008 实现基线 `4404bd2` 上通过（见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 目标（`x86_64-pc-windows-gnu`）：仅完成 `cargo build` 与 `cargo test --no-run` 编译链接；Windows 真机运行未验证。
-- GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
+`cargo test --locked -p nexcab-core`
 
 ## 已知限制
 
@@ -116,7 +107,7 @@ cargo test -p nexcab-core --locked
 
 ## 相关文档
 
-- [工作区总览](../../README.md)
+- [快速开始](../../README.md)
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
 - [本机管理协议（服务注册与路由快照语义）](../../docs/api/2026-12-14-本机管理协议.md)
 - [本机 HTTP 网关协议（路径映射契约）](../../docs/api/2026-12-14-本机HTTP网关协议.md)

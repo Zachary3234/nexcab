@@ -1,13 +1,11 @@
 # nexcab-protocol
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`，文档整理时 main HEAD `9a34deccf0b3ba54e59c94aeb289e0f670c613c4`（2026-12-14）。Linux 实际测试通过；Windows 目标仅编译链接，真机运行未验证。
-
 ## 职责与边界
 
 `nexcab-protocol` 定义 NexCab 的两套消息协议及其编码、版本与错误类型：
 
 - **节点协议基线（CAB-004，协议版本 1.0）**：4 字节大端长度前缀 + MessagePack 负载的有界节点帧、六类节点消息（`hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`）、协议版本协商与能力协商。
-- **本机管理协议（CAB-006 基线 1.0、CAB-007 扩展到 1.1）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status` 与 `service_*`/`reload` 请求、服务视图、错误码和版本协商。
+- **本机管理协议（1.0 与 1.1）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status` 与 `service_*`/`reload` 请求、服务视图、错误码和版本协商。
 
 边界之外：本 crate 只做消息模型与编解码，不实现会话握手流程、连接管理、服务注册表、网关转发或 CLI 呈现；这些分别由 `nexcab-transport`、`nexcab-daemon`、`nexcab-gateway`、`nexcab-cli` 承担。节点协议消息样本与规范位于 `docs/protocols/`；节点协议版本（1.0）与管理协议版本（1.1）独立于软件版本 0.1.0。
 
@@ -78,7 +76,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 
 | 接口 | 说明 |
 |---|---|
-| `ADMIN_PROTOCOL_VERSION` | `1.1`（CAB-007 扩展；1.0 基线仅 `ping`/`status`） |
+| `ADMIN_PROTOCOL_VERSION` | `1.1`（1.0 基线仅 `ping`/`status`） |
 | `AdminProtocolVersion` | 同 major 协商较小 minor；major 不同或 major 0 拒绝 |
 | `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`；`min_minor()` 标明请求所需 minor |
 | `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
@@ -93,14 +91,14 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | 文件 | 职责 |
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出 |
-| [`src/frame.rs`](src/frame.rs) | 本机管理帧有界编解码与 6 项单元测试 |
+| [`src/frame.rs`](src/frame.rs) | 本机管理帧有界编解码 |
 | [`src/node_frame.rs`](src/node_frame.rs) | 节点帧有界编解码与增量 `NodeFrameDecoder` |
-| [`src/node_message.rs`](src/node_message.rs) | 节点消息结构、命名映射编码/解码、原始形状校验入口与 4 项单元测试 |
+| [`src/node_message.rs`](src/node_message.rs) | 节点消息结构、命名映射编码/解码、原始形状校验入口 |
 | [`src/raw_value.rs`](src/raw_value.rs) | 私有原始 MessagePack 解析器，保留 map/array 区别并限制嵌套深度 64 |
-| [`src/version.rs`](src/version.rs) | 节点协议版本、能力校验与协商及 3 项单元测试 |
-| [`src/admin.rs`](src/admin.rs) | 管理协议版本、请求/响应/视图/错误码与 8 项单元测试 |
-| [`tests/node_protocol.rs`](tests/node_protocol.rs) | 18 项协议集成测试：样本解码/重编码、分片与连续帧、超限/空帧/截断、畸形消息、版本表、能力矩阵、字段校验、`upstream` 不发布、未知可选字段、位置数组拒绝、显式 `nil` 拒绝、地址边界、重复键拒绝 |
-| [`tests/raw_allocation.rs`](tests/raw_allocation.rs) | 1 项分配回归测试：声明超限长度时在分配负载前拒绝 |
+| [`src/version.rs`](src/version.rs) | 节点协议版本、能力校验与协商 |
+| [`src/admin.rs`](src/admin.rs) | 管理协议版本、请求/响应/视图/错误码 |
+| [`tests/node_protocol.rs`](tests/node_protocol.rs) | 协议集成测试：样本解码/重编码、分片与连续帧、超限/空帧/截断、畸形消息、版本表、能力矩阵、字段校验、`upstream` 不发布、未知可选字段、位置数组拒绝、显式 `nil` 拒绝、地址边界、重复键拒绝 |
+| [`tests/raw_allocation.rs`](tests/raw_allocation.rs) | 分配回归测试：声明超限长度时在分配负载前拒绝 |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `rmp 0.8`、`rmp-serde 1.3.1`、`serde 1.0`（`derive`） |
 
 关键实现细节：
@@ -130,19 +128,11 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 - 节点协议目前是**消息与帧基线**，不包含 `hello` 会话流程、连接建立后的消息驱动、不兼容关闭动作（CAB-010），也不包含节点关系与入网流程（CAB-009）。
 - `service.invoke`、`health.report`、`unlink.notify`、`directory.sync` 仅有消息结构与校验，不包含转发语义（CAB-014）、健康探测与过期处理（CAB-013）、撤销宽限期（CAB-015）或远程目录同步实现（CAB-012）。
 - `DirectoryUpdate` 的 SQLite 持久化由 `nexcab-daemon::directory_store` 使用本 crate 的编解码实现；版本化迁移与关闭流程属于 CAB-005/`nexcab-daemon::storage`，不在本 crate。
-- 管理协议编解码已完成；管理服务分派、单连接多请求循环与 64 KiB 响应出口回退策略由 `nexcab-daemon::admin` 实现，本 crate 只提供消息类型和错误码。
+- 管理服务分派、单连接多请求循环与 64 KiB 响应出口回退策略由 `nexcab-daemon::admin` 实现，本 crate 只提供消息类型和错误码。
 
-## 测试方式与平台验证现状
+## 测试
 
-```sh
-cargo test -p nexcab-protocol --locked
-```
-
-- 单元测试 21 项（`frame` 6、`node_message` 4、`version` 3、`admin` 8）；集成测试 `node_protocol` 18 项、`raw_allocation` 1 项；合计 40 项。
-- 测试直接读取 `docs/protocols/samples/` 中的样本帧：可解码帧 11 个、帧拒绝 3 个、消息/形状/字段/地址/重复键拒绝 24 个；并验证 `directory_update.frame.hex` 等样本解码后重编码一致。
-- Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 目标：仅编译链接通过，试验性集成测试可执行文件已产出；Windows 真机运行未验证。
-- GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
+`cargo test --locked -p nexcab-protocol`
 
 ## 已知限制
 
@@ -155,7 +145,7 @@ cargo test -p nexcab-protocol --locked
 
 ## 相关文档
 
-- [工作区总览](../../README.md)
+- [快速开始](../../README.md)
 - [节点协议帧规范](../../docs/protocols/2026-12-14-NexCab节点协议帧规范.md)
 - [协议版本兼容表](../../docs/protocols/2026-12-14-协议版本兼容表.md)
 - [协议消息样本](../../docs/protocols/samples/README.md)

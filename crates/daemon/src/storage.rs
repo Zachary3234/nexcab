@@ -7,7 +7,7 @@
 //! before `PRAGMA user_version` is updated; the contract is also re-checked for
 //! already-versioned databases without creating or rewriting any object.
 //!
-//! CAB-005 v1 contract (dedicated NexCab database):
+//! v1 contract (dedicated NexCab database):
 //! - the connection must have foreign key enforcement enabled (read back as 1),
 //!   no active transaction, no attached database other than `main`, and no
 //!   temporary schema objects;
@@ -15,7 +15,7 @@
 //!   implicit `sqlite_autoindex_directory_snapshots_*` index, and confirmed
 //!   SQLite internal statistics tables;
 //! - `directory_snapshots` must match one of the three approved templates
-//!   derived from the CAB-004 historical table (inline `PRIMARY KEY`, inline
+//!   derived from the legacy table (inline `PRIMARY KEY`, inline
 //!   `UNIQUE`, or trailing table-level `UNIQUE(node_id)`; the latter two may
 //!   carry a `CONSTRAINT <name>`);
 //! - column metadata (`PRAGMA table_xinfo`), foreign keys, index metadata
@@ -80,7 +80,7 @@ pub struct Migration {
 pub enum MigrationContract {
     /// No schema contract (migration engine ordering/rollback tests only).
     None,
-    /// CAB-005 v1 dedicated database contract for `directory_snapshots`.
+    /// v1 dedicated database contract for `directory_snapshots`.
     DirectorySnapshotsV1,
 }
 
@@ -373,7 +373,7 @@ impl SnapshotTemplate {
     }
 }
 
-/// Validates the CAB-005 v1 contract for the dedicated database.
+/// Validates the v1 contract for the dedicated database.
 fn validate_directory_snapshots_v1(connection: &Connection) -> Result<(), StorageError> {
     let catalog = load_catalog(connection)?;
     let mut table_sql: Option<String> = None;

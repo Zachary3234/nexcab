@@ -1,4 +1,4 @@
-//! Automated acceptance tests for the CAB-004 node protocol baseline.
+//! Automated acceptance tests for the node protocol baseline.
 //!
 //! Samples live under `docs/protocols/samples/` and are loaded at compile time
 //! so the documented fixtures, the frame codec, message codec, and version

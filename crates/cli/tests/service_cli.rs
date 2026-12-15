@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! CLI integration tests for CAB-007 service registration commands.
+//! CLI integration tests for service registration commands.
 
 use std::fs;
 use std::path::Path;

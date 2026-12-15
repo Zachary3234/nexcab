@@ -1,5 +1,5 @@
 //! Local service configuration, TOML import, CRUD, and immutable route
-//! snapshots (CAB-007).
+//! snapshots.
 //!
 //! Per the project decision, each service group is a `services/<group_id>.toml`
 //! file and TOML is the authoritative source for local service definitions.

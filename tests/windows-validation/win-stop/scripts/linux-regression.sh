@@ -1,5 +1,5 @@
 #!/bin/sh
-# Linux regression driver for CAB-008-WIN-STOP; records each command exit code and log.
+# Linux regression driver; records each command exit code and log.
 set -eu
 root="${1:?usage: linux-regression.sh <repo-root> <log-dir>}"
 logs="${2:?usage: linux-regression.sh <repo-root> <log-dir>}"

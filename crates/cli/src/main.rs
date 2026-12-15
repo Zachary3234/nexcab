@@ -4,7 +4,7 @@
 //! interface and handles command parsing and presentation. `status` reports the
 //! daemon state snapshot and uses distinct exit codes for success, usage
 //! errors, a daemon that is not running, an incompatible management protocol
-//! version, and failed admin requests. CAB-007 adds service registration
+//! version, and failed admin requests. The interface supports service registration
 //! commands (`service add|update|remove|enable|disable|show|list`) and
 //! `reload`.
 

@@ -1,4 +1,4 @@
-//! Windows named-pipe administration probe for CAB-008-WIN.
+//! Windows named-pipe administration probe.
 //!
 //! Modes:
 //! - `access-denied <pipe>`: expects the current user to be denied access to the

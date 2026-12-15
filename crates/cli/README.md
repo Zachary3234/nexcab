@@ -1,7 +1,5 @@
 # nexcab-cli
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`，文档整理时 main HEAD `9a34deccf0b3ba54e59c94aeb289e0f670c613c4`（2026-12-14）。Linux 实际测试通过；Windows 目标仅编译链接，真机运行未验证。
-
 ## 职责与边界
 
 `nexcab-cli` 生成按需启动的命令行可执行文件 `nexcab`，负责命令解析、读取服务 TOML 文件、调用本机管理客户端并呈现结果。它通过本机管理 IPC 与常驻进程 `nexcabd` 通信，不是网络客户端，也不直接访问 SQLite、服务文件（除读取待导入文件）或 HTTP 网关。
@@ -76,8 +74,8 @@ notification: enqueued|queue_full|receiver_closed
 | 文件 | 职责 |
 |---|---|
 | [`src/main.rs`](src/main.rs) | 唯一实现文件：`parse_args`/`parse_service_args` 解析命令，`main` 映射版本/帮助/用法错误，`connect` 解析默认用户管理端点并连接，`run_command` 分派状态与全部服务命令，`run_service_file` 读取 TOML，`print_*` 输出，`report_error` 按错误类型映射退出码 |
-| [`tests/status_cli.rs`](tests/status_cli.rs) | 11 项 Unix 集成测试（均启动 `nexcab` 子进程）：1 项真实 `AdminServer` 状态往返；6 项用 `UnixListener` 模拟协议响应/断连；3 项无服务或端点不可用（无监听、残留 socket、缺 `XDG_RUNTIME_DIR`）；1 项纯参数/帮助/版本输出 |
-| [`tests/service_cli.rs`](tests/service_cli.rs) | 4 项 Unix 集成测试（均启动 `nexcab` 子进程）：3 项真实 `AdminServer` + `ServiceRegistry`（服务 CRUD/reload、`response_too_large`/`reload_required`、超长错误回退）；1 项纯参数/用法错误且不连接服务端 |
+| [`tests/status_cli.rs`](tests/status_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：真实 `AdminServer` 状态往返；用 `UnixListener` 模拟协议响应/断连；无服务或端点不可用（无监听、残留 socket、缺 `XDG_RUNTIME_DIR`）；纯参数/帮助/版本输出 |
+| [`tests/service_cli.rs`](tests/service_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：真实 `AdminServer` + `ServiceRegistry`（服务 CRUD/reload、`response_too_large`/`reload_required`、超长错误回退）；纯参数/用法错误且不连接服务端 |
 | [`Cargo.toml`](Cargo.toml) | 二进制目标 `nexcab`；依赖 `nexcab-client`、`nexcab-platform`、`nexcab-protocol`；开发依赖 `nexcab-daemon`、`tempfile 3.27` |
 
 实现细节：
@@ -101,30 +99,16 @@ notification: enqueued|queue_full|receiver_closed
 - `service add|update|remove|enable|disable|show|list` 与 `reload` 全部管理命令。
 - 文件读取、组 ID 从 `.toml` 文件名推导、TOML 内容经管理帧发送。
 - 成功/用法/未启动/版本不兼容/请求失败五类退出码映射与 stderr 诊断。
-- Unix 上通过 15 项 `nexcab` 子进程集成测试验证（4 项经真实 `AdminServer`，6 项用模拟响应测试协议错误分类，3 项覆盖无服务/端点不可用，2 项纯参数测试不连接服务端）。
 
 ## 部分实现 / 原型 / 未实现项
 
 - 仅提供本机管理命令；没有 `nexcab init`、身份显示、关系管理（CAB-009）、`hello`/对端状态（CAB-010/011）、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。
 - 不提供 `--home` 或端点覆盖选项；`nexcabd --home` 仅改变守护进程 home，CLI 仍使用当前用户默认管理端点（测试通过设置 `XDG_RUNTIME_DIR` 控制端点）。
-- 集成测试文件均以 `#![cfg(unix)]` 标注，在 Windows 目标仅编译链接、测试为空；Windows 真机 CLI 行为未验证。
 - 无机器可读输出格式（如 JSON）、无交互式 shell、无批量导入命令。
 
-## 测试方式与平台验证现状
+## 测试
 
-```sh
-cargo test -p nexcab-cli --locked
-```
-
-- 集成测试 15 项（`status_cli` 11 + `service_cli` 4），全部为 Unix 条件测试，均启动真实 `nexcab` 子进程；按服务端条件区分：
-  - **真实 `AdminServer` 4 项**：`status_cli` 1 项（绑定 `AdminServer::bind` 并连续服务两次完整状态往返）、`service_cli` 3 项（`AdminServer::bind_with_services` + `ServiceRegistry`，覆盖 add/update/remove/enable/disable/show/list/reload 与输出、`response_too_large`/`reload_required`、超长错误回退与无副作用）；
-  - **模拟协议响应 6 项**（均在 `status_cli`）：使用 `UnixListener` 伪造服务端响应，覆盖 `incompatible_version` 错误响应、响应信封 major 不符、服务端 `internal` 错误、连接关闭无响应、畸形响应帧、意外响应类型（`Pong`）；这些用例不经过真实 `AdminServer`；
-  - **无服务/端点不可用 3 项**（均在 `status_cli`）：无守护进程监听、残留旧 socket 文件、缺少 `XDG_RUNTIME_DIR` 导致端点解析失败（退出码 3 或 5）；
-  - **纯参数/用法测试 2 项**（均在连接服务端前结束，不访问守护进程）：`status_cli` 1 项中 `--version`/`--help` 成功返回退出码 0，缺参、未知命令/选项、多余参数等用法错误返回退出码 2；`service_cli` 1 项（12 组缺少参数、未知子命令、非 `.toml` 扩展名）均为用法错误，返回退出码 2。
-- 真实进程端到端覆盖也出现在 `nexcab-daemon` 的 `gateway_daemon_e2e`（9 项，Unix），其中调用真实 `nexcab` 完成 add/update/remove/list/show/status 及 H1/H2 场景。
-- Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 目标：仅编译链接通过；Unix 测试在 Windows 为空测试，Windows 真机运行未验证。
-- GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
+`cargo test --locked -p nexcab-cli`
 
 ## 已知限制
 
@@ -136,9 +120,6 @@ cargo test -p nexcab-cli --locked
 
 ## 相关文档
 
-- [工作区总览](../../README.md)
+- [快速开始](../../README.md)
 - [本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)
-- CAB-006 实施报告（本机工作记录，不随仓库发布）
-- CAB-007 实施报告（本机工作记录，不随仓库发布）
-- CAB-008 实施报告（本机工作记录，不随仓库发布）
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)

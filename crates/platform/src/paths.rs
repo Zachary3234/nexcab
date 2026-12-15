@@ -6,7 +6,7 @@
 //!
 //! Directories created by this module use owner-only permissions (`0700`) on
 //! Unix. Existing directories are validated with the same private-directory
-//! policy as the CAB-002 administration endpoint: a managed directory must not
+//! policy as the administration endpoint: a managed directory must not
 //! be a symlink or non-directory, and must not be writable by group or other;
 //! the identity directory is stricter and must not be accessible by group or
 //! other at all.

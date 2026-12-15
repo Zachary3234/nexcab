@@ -4,7 +4,7 @@
 //! as the encoded `directory.update` MessagePack message, together with the
 //! source identity and snapshot version for queries. Opening the store applies
 //! the versioned SQLite migrations from [`crate::storage`]; the durable
-//! roundtrip behavior is shared with the CAB-004 restart sample.
+//! roundtrip behavior is shared with the restart sample.
 
 use std::fmt;
 use std::path::Path;

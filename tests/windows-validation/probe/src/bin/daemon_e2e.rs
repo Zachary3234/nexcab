@@ -1,4 +1,4 @@
-//! Real-process end-to-end validation of nexcabd/nexcab on Windows (CAB-008-WIN).
+//! Real-process end-to-end validation of nexcabd/nexcab on Windows.
 //!
 //! Runs only against the real binaries built from the verified source tree:
 //! daemon start/stop, CLI exit codes, service registration conflicts and

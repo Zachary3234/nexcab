@@ -3,7 +3,7 @@
 //! Defines nodes, relations, services, visibility, and matching rules,
 //! independent of I/O and free of transport and storage details.
 //!
-//! CAB-007 adds local service group/entry validation and immutable route
+//! Provides local service group/entry validation and immutable route
 //! snapshots. A snapshot is built once from a complete set of service groups,
 //! validates cross-group invariants (unique entry ids and non-overlapping HTTP
 //! paths), and is only ever read after publication.
@@ -97,8 +97,8 @@ impl fmt::Display for EndpointType {
 
 /// Optional health-check configuration carried by a group or entry.
 ///
-/// CAB-007 only parses and validates the declaration; active probing belongs
-/// to CAB-013.
+/// The validator only parses and validates the declaration; active probing is
+/// outside this module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthCheck {
     /// HTTP GET probe against a path.

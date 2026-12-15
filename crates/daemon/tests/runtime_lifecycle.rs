@@ -1,4 +1,4 @@
-//! Integration tests for daemon startup, restart, and shutdown lifecycle (CAB-005).
+//! Integration tests for daemon startup, restart, and shutdown lifecycle.
 
 use std::path::Path;
 

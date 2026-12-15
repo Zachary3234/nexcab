@@ -1,10 +1,8 @@
 # nexcab-transport
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`，文档整理时 main HEAD `9a34deccf0b3ba54e59c94aeb289e0f670c613c4`（2026-12-14）。Linux 实际测试通过；Windows 目标仅编译链接，真机运行未验证。
-
 ## 职责与边界
 
-`nexcab-transport` 是 CAB-003 交付的**节点间 SSH 传输原型**：主动端通过一条 TCP 连接与被动端建立 SSH 会话，双方以 Ed25519 节点密钥做 `publickey` 认证；认证完成后任一端都可以在会话内按需开通新的 SSH `session` 通道作为双向业务流，对端通过 `accept_stream` 取得对应流。
+`nexcab-transport` 是 **节点间 SSH 传输原型**：主动端通过一条 TCP 连接与被动端建立 SSH 会话，双方以 Ed25519 节点密钥做 `publickey` 认证；认证完成后任一端都可以在会话内按需开通新的 SSH `session` 通道作为双向业务流，对端通过 `accept_stream` 取得对应流。
 
 边界之外：
 
@@ -15,7 +13,7 @@
 
 ## 适用场景与调用方式
 
-- CAB-003/CAB-008 阶段的集成测试与后续节点会话层通过 `ServerConfig` + `TransportListener` 接受连接、通过 `ClientConfig` + `dial` 建立会话；
+- 集成测试和节点会话层通过 `ServerConfig` + `TransportListener` 接受连接、通过 `ClientConfig` + `dial` 建立会话；
 - 每条已认证的 `TransportSession` 可并发承载多个 `TransportStream`，任何一端都可主动 `open_stream()`，不需要控制通道协调对端开流；
 - 流对象实现 Tokio `AsyncRead + AsyncWrite`，可承载未来业务帧或测试回显。
 
@@ -84,12 +82,12 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | 文件 | 职责 |
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出、公开类型重导出、`AUTH_USER`、`INCOMING_STREAM_QUEUE`、`TransportError` |
-| [`src/keys.rs`](src/keys.rs) | `NodeKeypair`：Ed25519 生成/解析/导出、指纹与 node_id，含 4 项单元测试 |
+| [`src/keys.rs`](src/keys.rs) | `NodeKeypair`：Ed25519 生成/解析/导出、指纹与 node_id |
 | [`src/client.rs`](src/client.rs) | `ClientConfig`、`dial`、`ClientHandler`：主动拨号、阶段超时、固定 host key 校验、被动端开流回调 |
 | [`src/server.rs`](src/server.rs) | `ServerConfig`、`TransportListener`、`ServerHandlerImpl`：监听、握手超时、授权公钥校验、认证完成信号、通道开流/拒绝 |
 | [`src/session.rs`](src/session.rs) | `TransportSession`、`TransportStream`、`SessionHandle`：双向按需开流、接收队列、关闭与会话状态 |
 | [`src/connection.rs`](src/connection.rs) | TCP 连接关闭句柄 `ConnectionCloser`，保证取消/超时/释放时有界关闭连接 |
-| [`tests/ssh_transport.rs`](tests/ssh_transport.rs) | 13 项 Tokio 集成测试：双端并发流、单流关闭隔离、通道时序、大负载、未授权密钥、未固定 host key、握手超时、版本交换后拨号超时、取消拨号/接受、释放会话对端 EOF、重复失败拨号不积累描述符（Linux）、双向满队列隔离与恢复 |
+| [`tests/ssh_transport.rs`](tests/ssh_transport.rs) | Tokio 集成测试：双端并发流、单流关闭隔离、通道时序、大负载、未授权密钥、未固定 host key、握手超时、版本交换后拨号超时、取消拨号/接受、释放会话对端 EOF、重复失败拨号不积累描述符（Linux）、双向满队列隔离与恢复 |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.52.1`、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；开发依赖 tokio 额外特性 |
 
 ## 上下游依赖关系
@@ -115,19 +113,10 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 对端地址解析、被动/主动状态机、断线检测后的合并重连与退避（CAB-011）未实现。
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。
-- Windows 真机运行未验证；仅验证 Windows 目标编译链接。
 
-## 测试方式与平台验证现状
+## 测试
 
-```sh
-cargo test -p nexcab-transport --locked
-```
-
-- 单元测试 4 项（`keys.rs`：Ed25519 往返与 node_id 稳定、非 Ed25519 拒绝、Debug 不泄露私钥、损坏/加密 PEM 拒绝）。
-- 集成测试 13 项（`tests/ssh_transport.rs`），其中 `repeated_failed_dials_release_connections` 为 `target_os = "linux"` 条件测试（检查描述符不增长）；测试绑定回环端口（含端口 0，使用 `listener.local_addr()` 的实际地址并以 `tokio::join!` 并发驱动 `dial`/`accept`）并覆盖完整握手、认证、流并发、超时、取消、连接释放、满队列隔离与恢复。
-- Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 目标（`x86_64-pc-windows-gnu`）：仅编译链接通过；Windows 真机运行与网络行为未验证。
-- GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
+`cargo test --locked -p nexcab-transport`
 
 ## 已知限制
 
@@ -142,9 +131,8 @@ cargo test -p nexcab-transport --locked
 
 ## 相关文档
 
-- [工作区总览](../../README.md)
+- [快速开始](../../README.md)
 - [传输库选型与通道时序决策](../../.agents/notes/decisions/2026-12-14-传输库选型与通道时序.md)
 - [核心语言与节点传输决策](../../.agents/notes/decisions/2026-12-14-核心语言与节点传输.md)
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
-- CAB-003 实施报告（本机工作记录，不随仓库发布）
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)

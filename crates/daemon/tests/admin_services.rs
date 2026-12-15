@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! Unix integration tests for CAB-007 service commands over the local admin IPC.
+//! Unix integration tests for service commands over the local admin IPC.
 
 use std::fs;
 use std::io::Write;
@@ -446,7 +446,7 @@ fn oversized_error_diagnostics_keep_connection_and_state_intact() {
             decode_response(&payload).expect("decode response")
         };
 
-        // R02 case 1: unclosed TOML string with 40000 'a' characters.
+        // Case 1: unclosed TOML string with 40000 'a' characters.
         let mut bad_toml = String::from("name = \"");
         bad_toml.push_str(&"a".repeat(40000));
         let response = send_request(
@@ -468,7 +468,7 @@ fn oversized_error_diagnostics_keep_connection_and_state_intact() {
             other => panic!("unexpected bad add response: {other:?}"),
         }
 
-        // R02 case 2: show id containing 35000 double quotes (debug escaping
+        // Case 2: show id containing 35000 double quotes (debug escaping
         // would otherwise exceed the frame).
         let huge_group_id = "\"".repeat(35000);
         let response = send_request(

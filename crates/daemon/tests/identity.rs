@@ -1,4 +1,4 @@
-//! Integration tests for local node identity persistence (CAB-005).
+//! Integration tests for local node identity persistence.
 
 use std::path::PathBuf;
 

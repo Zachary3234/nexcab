@@ -1,4 +1,4 @@
-//! Integration tests for CAB-008 gateway snapshot consumption, H2
+//! Integration tests for gateway snapshot consumption, H2
 //! registration ordering, notification recovery, SQLite isolation, and
 //! restart/rollback behavior.
 

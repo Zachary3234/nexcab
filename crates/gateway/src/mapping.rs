@@ -13,7 +13,7 @@ use nexcab_core::{EndpointType, RouteMatch, RouteSnapshot, Upstream, validate_ht
 pub const GATEWAY_PREFIX: &str = "/api";
 /// Reserved public path for the local aggregated directory.
 pub const RESERVED_DIRECTORY_PUBLIC: &str = "/api/directory";
-/// Reserved public prefix for cross-node routing (CAB-014).
+/// Reserved public prefix for cross-node routing.
 pub const RESERVED_NODE_PUBLIC_PREFIX: &str = "/api/node:";
 
 /// A raw request target split into path and optional query.
@@ -153,9 +153,9 @@ pub enum GatewayResolution {
         /// Rendered JSON body.
         json: String,
     },
-    /// Reserved remote directory path (not implemented in CAB-008).
+    /// Reserved remote directory path (not implemented).
     DirectoryNotFound,
-    /// Reserved cross-node path (CAB-014).
+    /// Reserved cross-node path.
     NodeReserved,
     /// A local service match ready to forward.
     Service(ServiceRoute),
@@ -205,7 +205,7 @@ pub fn map_service_route(matched: &RouteMatch<'_>, parsed: ParsedTarget<'_>) -> 
     }
 }
 
-/// Resolves one request against the snapshot following the CAB-008 contracts.
+/// Resolves one request against the snapshot following the contracts.
 pub fn route_request(snapshot: &RouteSnapshot, method: &str, target: &str) -> GatewayResolution {
     let parsed = match parse_request_target(target) {
         Ok(parsed) => parsed,

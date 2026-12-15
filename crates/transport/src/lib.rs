@@ -1,4 +1,4 @@
-//! Transport layer prototype (CAB-003).
+//! Transport layer prototype.
 //!
 //! The prototype establishes one SSH session over a single TCP connection using
 //! `russh`, authenticates both node keys with SSH public-key authentication, and
@@ -30,7 +30,7 @@
 //!
 //! Service invocation metadata carried inside a business channel, the `hello`
 //! handshake, capability negotiation, and the control channel message format
-//! belong to CAB-004 and CAB-010 and are not part of this prototype.
+//! are not part of this prototype.
 
 mod client;
 mod connection;

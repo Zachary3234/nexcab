@@ -5,7 +5,7 @@
 //! `nexcab_protocol::admin`. Requests that use an incompatible management
 //! protocol major version, an unknown request type, or a malformed payload are
 //! answered with an error response carrying the daemon protocol version; the
-//! daemon keeps serving subsequent connections. CAB-007 adds service
+//! daemon keeps serving subsequent connections. The interface supports service
 //! registration requests backed by the shared [`ServiceRegistry`] snapshot.
 
 use std::fmt;
@@ -125,7 +125,7 @@ impl AdminServer {
     }
 
     /// Binds the local administration endpoint with the shared service
-    /// registry used to serve CAB-007 service registration requests.
+    /// registry used to serve service registration requests.
     pub fn bind_with_services(
         endpoint: &AdminEndpoint,
         status: DaemonStatus,

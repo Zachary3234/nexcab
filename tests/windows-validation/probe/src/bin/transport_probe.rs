@@ -1,4 +1,4 @@
-//! Cross-machine CAB-003 SSH transport validation probe.
+//! Cross-machine SSH transport validation probe.
 //!
 //! Roles:
 //! - `keygen`: writes a fresh node identity private key and prints its public key.

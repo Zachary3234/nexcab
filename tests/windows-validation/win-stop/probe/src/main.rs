@@ -1,4 +1,4 @@
-//! Native Windows validation probe for CAB-008-WIN-STOP graceful shutdown.
+//! Native Windows validation probe for graceful shutdown.
 //!
 //! Launches real `nexcabd.exe` or the cfg(test) child driver through
 //! `CreateProcessW` with `CREATE_NEW_PROCESS_GROUP` on a shared console, sends
@@ -2776,7 +2776,7 @@ fn run_named<F: FnOnce(&mut Probe) -> ProbeResult<String>>(probe: &mut Probe, na
 const USAGE: &str = "\
 Usage: nexcab-win-stop-probe --bin-dir <DIR> --child-exe <FILE> --work <DIR> --artifacts <DIR> [--only <FILTER>]
 
-Runs the CAB-008-WIN-STOP native Windows graceful-shutdown probe cases.
+Runs the native Windows graceful-shutdown probe cases.
 
 Options:
   --bin-dir <DIR>     Existing directory containing nexcabd.exe (required)

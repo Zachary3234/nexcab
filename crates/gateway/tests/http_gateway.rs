@@ -1,4 +1,4 @@
-//! Integration tests for the CAB-008 local HTTP gateway (H1, mapping
+//! Integration tests for the local HTTP gateway (H1, mapping
 //! boundaries, streaming, cancellation, and error recovery).
 
 use std::io;

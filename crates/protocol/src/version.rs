@@ -24,7 +24,7 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-/// Node protocol baseline version defined by CAB-004.
+/// Node protocol baseline version.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
 
 /// Capability name mapped to the positive versions supported for that capability.

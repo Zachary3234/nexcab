@@ -1,4 +1,4 @@
-//! Native Windows named-pipe semantics micro-probe for CAB-008-WIN-STOP.
+//! Native Windows named-pipe semantics micro-probe.
 //!
 //! Verifies before product changes:
 //! 1. one-shot overlapped instance: server writes a complete response and

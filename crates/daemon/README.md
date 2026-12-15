@@ -1,12 +1,10 @@
 # nexcab-daemon
 
-> 依据代码版本：CAB-008 已验收实现提交 `4404bd2a12baa01a30b1888852c592f755c7777a`；CAB-008-WIN Windows 验证修订（2026-12-15）新增 Windows 身份目录/密钥受保护 DACL 与复用前校验；CAB-008-WIN-STOP 新增 Windows 控制台信号优雅停止与可取消命名管道服务端 I/O。Linux 实际测试通过；Windows Server 2022 原生构建与真机验证见 CAB-008-WIN/CAB-008-WIN-STOP 报告，命名管道、身份 ACL 与常驻 `CTRL_BREAK_EVENT`/`CTRL_C_EVENT` 停止已实测。
->
 > 注：验收矩阵中的 **H1、H2 是用例编号，不是 HTTP/2 协议**；本 crate 承载的网关仅支持 HTTP/1.0 与 HTTP/1.1，HTTP/2.0 请求返回 505。
 
 ## 职责与边界
 
-`nexcab-daemon` 生成唯一常驻进程 `nexcabd`，并暴露 daemon 库供真实进程测试与后续任务使用。CAB-008 已验收范围内，它负责组装并管理：
+`nexcab-daemon` 生成唯一常驻进程 `nexcabd`，并暴露 daemon 库供进程测试与嵌入调用使用。它负责组装并管理：
 
 - **本机运行时**：home 目录解析与私有目录布局、`config.toml` 占位/解析（`[gateway] listen`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与版本化迁移（schema v1）、服务配置加载与通知队列；
 - **管理面**：本机管理端点绑定、管理协议 1.1 服务端（`ping`/`status`/服务注册/`reload`）、64 KiB 响应统一出口与超长错误短消息回退、Unix 中断感知的管理连接包装；
@@ -31,7 +29,7 @@ Options:
 
 - `--version` 输出 `nexcabd 0.1.0`（与 workspace 版本一致）；参数错误退出码 2。
 - 无参数启动常驻守护进程：初始化运行时 → 绑定本机管理端点 → 启动网关线程并绑定回环监听 → 写并刷新启动日志 → 服务管理连接；Unix 上收到 SIGINT/SIGTERM、Windows 控制台模式下收到 `CTRL_BREAK_EVENT` 或 `CTRL_C_EVENT` 后执行分阶段关闭。
-- **Windows 使用与兼容性变化（CAB-008-WIN-STOP）**：`nexcabd.exe` 必须附加到控制台后启动并监听控制台事件（SSH 等无控制台会话需先创建控制台，例如 `AllocConsole` 或由控制台驱动程序启动）。**没有控制台时启动会输出明确诊断并以非零退出码（1）退出**，不再以无信号方式常驻；这是本轮明确的兼容性变化。收到 `CTRL_BREAK_EVENT`（可由 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 子进程PID)` 定向下发）或 `CTRL_C_EVENT` 后，进程执行与 Unix 相同的停止协调、预算和资源回收，正常收尾退出 0；启动就绪分界前观察到停止属于启动取消，会清理已取得资源并退出 1；重复事件保持单 T0、单次收尾，收尾中的后续事件仍由控制台处理器确认且不会强制终止进程。
+- **Windows 使用与运行条件**：`nexcabd.exe` 必须附加到控制台后启动并监听控制台事件（SSH 等无控制台会话需先创建控制台，例如 `AllocConsole` 或由控制台驱动程序启动）。**没有控制台时启动会输出明确诊断并以非零退出码（1）退出**。收到 `CTRL_BREAK_EVENT`（可由 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 子进程PID)` 定向下发）或 `CTRL_C_EVENT` 后，进程执行与 Unix 相同的停止协调、预算和资源回收，正常收尾退出 0；启动就绪分界前观察到停止属于启动取消，会清理已取得资源并退出 1；重复事件保持单 T0、单次收尾，收尾中的后续事件仍由控制台处理器确认且不会强制终止进程。
 - 未提供 `nexcabd` 运行中配置热加载命令；服务文件需通过 `nexcab reload` 或启停/更新操作生效，网关监听地址在启动时读取 `config.toml`。
 
 ### 运行目录布局
@@ -165,22 +163,22 @@ shutdown: closing storage and log
 | 文件 | 职责 |
 |---|---|
 | [`src/main.rs`](src/main.rs) | `nexcabd` 参数解析（`--home`、`--version`、`--help`）并委托 `app::run_daemon` |
-| [`src/app.rs`](src/app.rs) | 启动顺序、管理端点绑定、网关线程握手、管理服务循环、信号处理、统一资源收尾与退出码判定；含 R04 组合子进程测试 2 项 |
+| [`src/app.rs`](src/app.rs) | 启动顺序、管理端点绑定、网关线程握手、管理服务循环、信号处理、统一资源收尾与退出码判定 |
 | [`src/lib.rs`](src/lib.rs) | daemon 库模块导出 |
-| [`src/admin.rs`](src/admin.rs) | `AdminServer`、请求分派、服务视图响应、64 KiB 统一响应出口与超短错误回退，含 13 项单元测试 |
-| [`src/config.rs`](src/config.rs) | `config.toml` 解析与 `[gateway] listen` 校验（未知根键兼容、gateway 未知键拒绝），含 3 项单元测试 |
+| [`src/admin.rs`](src/admin.rs) | `AdminServer`、请求分派、服务视图响应、64 KiB 统一响应出口与超短错误回退 |
+| [`src/config.rs`](src/config.rs) | `config.toml` 解析与 `[gateway] listen` 校验（未知根键兼容、gateway 未知键拒绝） |
 | [`src/runtime.rs`](src/runtime.rs) | `DaemonRuntime` 初始化顺序（布局→配置→日志→身份→存储→服务）与 `shutdown` 清理顺序 |
 | [`src/identity.rs`](src/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限位与 Windows DACL 校验（经 `windows_acl::verify_key` 按句柄校验和无覆盖重命名，发布者关闭前遇共享冲突最多重试 2 秒，超时报 IdentityBusy）、`Debug` 脱敏 |
 | [`src/logging.rs`](src/logging.rs) | 追加日志、PEM 块脱敏、单行化清洗 |
 | [`src/atomic_file.rs`](src/atomic_file.rs) | 同目录短临时文件 + `sync_all` + 硬链接（新建）/rename（替换）原子写入；Unix 目录同步尽力而为 |
-| [`src/storage.rs`](src/storage.rs) | SQLite 连接设置、版本化迁移引擎、v1 schema 契约校验，含 2 项单元测试 |
+| [`src/storage.rs`](src/storage.rs) | SQLite 连接设置、版本化迁移引擎、v1 schema 契约校验 |
 | [`src/directory_store.rs`](src/directory_store.rs) | `directory_snapshots` 表的目录快照读写与消息/元数据一致性校验 |
 | [`src/services/mod.rs`](src/services/mod.rs) | 服务模块导出与 `ServiceError` |
-| [`src/services/config.rs`](src/services/config.rs) | TOML 严格解析、`render_enabled_update`，含 7 项单元测试 |
-| [`src/services/registry.rs`](src/services/registry.rs) | `ServiceRegistry` 串行提交、候选快照校验、原子持久化、不可变快照发布、有界通知队列，含 5 项单元测试 |
-| [`src/services/view.rs`](src/services/view.rs) | 管理视图转换与提交前查询响应 64 KiB 预校验，含 3 项单元测试 |
-| [`src/gateway.rs`](src/gateway.rs) | `RegistryRouteSource`、`GatewayService` 专用线程、启动握手、`ThreadExitGuard`、受控 panic 捕获、`GatewayThreadResult`，含 3 项单元测试 |
-| [`src/shutdown_stream.rs`](src/shutdown_stream.rs) | 中断感知管理流包装，含 5 项单元测试 |
+| [`src/services/config.rs`](src/services/config.rs) | TOML 严格解析、`render_enabled_update` |
+| [`src/services/registry.rs`](src/services/registry.rs) | `ServiceRegistry` 串行提交、候选快照校验、原子持久化、不可变快照发布、有界通知队列 |
+| [`src/services/view.rs`](src/services/view.rs) | 管理视图转换与提交前查询响应 64 KiB 预校验 |
+| [`src/gateway.rs`](src/gateway.rs) | `RegistryRouteSource`、`GatewayService` 专用线程、启动握手、`ThreadExitGuard`、受控 panic 捕获、`GatewayThreadResult` |
+| [`src/shutdown_stream.rs`](src/shutdown_stream.rs) | 中断感知管理流包装 |
 | [`tests/`](tests) | 12 个集成测试文件，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务与真实进程 E2E（计数见下） |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.37`（`bundled`）、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.22.27`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
 
@@ -212,33 +210,17 @@ shutdown: closing storage and log
 - **SQLite 当前只有 schema v1 `directory_snapshots`**；关系、远程目录缓存、TCP 端口表等后续表尚未迁移。
 - **网关范围**：`nexcabd` 仅绑定回环明文 HTTP/1.0/1.1 监听；无 TLS、HTTP/2、WebSocket/Upgrade、健康状态拦截、代理认证或压缩变换；`/api/node:` 返回 501、`/api/directory/{node_ref}` 返回 404；不按请求做 SQLite 查询（转发只读快照）。
 - **通知队列**：`enqueued` 仅表示提示进入有界队列，不承诺逐条消费；当前生产消费方是 `RegistryRouteSource`，其他模块尚未接入；`queue_full`/`receiver_closed` 不阻塞提交、不回滚。
-- **Windows**：控制台信号驱动的优雅停止已实现并在 Windows Server 2022 原生验证（CAB-008-WIN-STOP）；无控制台启动明确报错并非零退出，需附加控制台运行；关闭窗口/注销/关机事件不提供优雅停止保证；部分 Unix 专属集成测试在 Windows 为空测试，管理/停止矩阵由原生探针覆盖；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。
+- **Windows**：控制台信号驱动的优雅停止依赖已附加的控制台；无控制台启动明确报错并非零退出，需附加控制台运行；关闭窗口/注销/关机事件不提供优雅停止保证；部分 Unix 专属集成测试在 Windows 为空测试，管理/停止矩阵由原生探针覆盖；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。
 - **故障注入边界**：真实 OS accept 错误注入、真实进程阻塞残帧+线程 panic 端到端（生产核心组合已有 `cfg(test)` 子进程测试，非真实 OS 故障注入）、OS 线程创建失败、tokio runtime 构建失败、绑定握手后日志刷新失败、真实墙钟延迟/超限注入、真实双顺序竞态、人为永久阻塞同步 I/O/DNS/日志/SQLite/join、panic=abort/双 panic/强杀不保证优雅退出。
-- **持久性边界**：文件安装是提交点，安装后进程在回复前退出可能已生效但未回复；临时清理与 Unix 目录同步尽力而为、错误忽略，Windows 无目录同步；未实测断电原子性；外部直接编辑文件不自动热加载，`enable/disable`、`update`、`remove` 检测目标文件外部变化并返回 `reload_required`，不锁外部编辑器；快照版本为进程内序号，重启归零；文件安装/读取存在固有竞态。
-- 不包含安装、升级、回滚、服务化（systemd/Windows service）或发布部署逻辑（CAB-020+）；无发布/部署授权。
+- **持久性边界**：文件安装是提交点，安装后进程在回复前退出可能已生效但未回复；临时清理与 Unix 目录同步尽力而为、错误忽略，Windows 无目录同步；不保证断电原子性；外部直接编辑文件不自动热加载，`enable/disable`、`update`、`remove` 检测目标文件外部变化并返回 `reload_required`，不锁外部编辑器；快照版本为进程内序号，重启归零；文件安装/读取存在固有竞态。
+- 不包含安装、升级、回滚、服务化（systemd/Windows service）或发布部署逻辑（CAB-020+）。
 
-## 测试方式与平台验证现状
+## 测试
 
-```sh
-cargo test -p nexcab-daemon --locked
-
-# Focused real-process suites (Unix).
-cargo test -p nexcab-daemon --locked --test gateway_daemon_e2e -- --test-threads=1
-cargo test -p nexcab-daemon --locked --test admin_daemon_e2e -- --test-threads=1
-```
-
-测试计数（CAB-008 基线 `4404bd2`）：
-
-- 库单元测试 **43 项**：`admin.rs` 13、`app.rs` 2、`config.rs` 3、`gateway.rs` 3、`services/config.rs` 7、`services/registry.rs` 5、`services/view.rs` 3、`shutdown_stream.rs` 5、`storage.rs` 2。
-- 集成测试 **131 项**：`admin_daemon_e2e` 16、`admin_ipc` 23、`admin_ipc_local` 2、`admin_services` 5、`directory_store` 7、`gateway_daemon_e2e` 9、`gateway_service` 4、`identity` 9、`runtime_lifecycle` 8、`service_registry` 21、`shutdown_resources` 1、`storage_migrations` 26。
-- 本 crate 合计 **174 项**；workspace 合计 **316/316**（其余：core 16、protocol 40、platform 10、transport 17、gateway 44、cli 15、client 0）。
-- Linux（`Linux 7.0.0-48-generic x86_64`、`rustc/cargo 1.100.0`）：CAB-008 实现基线 `4404bd2` 上 `fmt`、`check`、`clippy -D warnings`、`test`、`build` 五项退出 0、316/316 通过；项目负责人独立 R05 复跑 100/100，独立 QA 真实进程 25/25（16+9），同实现 Linux 五项 316/316（见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 目标（`x86_64-pc-windows-gnu`、容器 `nexcab-win-cross:local`、离线）：`cargo build` 与 `cargo test --no-run` 退出 0，八个包与 27 个测试程序 + 2 个产品程序（`nexcab.exe`、`nexcabd.exe`）编译链接通过；CAB-008 交叉编译轮未运行真机，CAB-008-WIN 在 092bcf6 独立原生测试 237 项，Linux 316 项为复用开发日志，`gateway_daemon_e2e`/`admin_daemon_e2e` 等 Unix 测试在 Windows 为空测试。
-- GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证；`rust-version = "1.85"` 为声明值。
+`cargo test --locked -p nexcab-daemon`
 
 ## 已知限制
 
-- **平台缺口**：Windows 优雅停止已由 CAB-008-WIN-STOP 补齐并原生验证；GitHub CI 实际执行、最低 Rust 1.85 实跑未完成；Windows 真机运行、命名管道 ACL（属主往返/非属主拒绝，错误码 5）与身份目录/密钥 DACL 已在 CAB-008-WIN 取证；Windows 定时器粒度可能使网关观察延迟接近 15 ms 系统节拍，仍满足既有绝对预算。
 - **文件系统与路径**：短 `TMPDIR`/107 字节 Unix socket 路径限制、断电/目录同步未验证、外部编辑与文件安装竞态未锁、临时 `.tmp` 残留不导入、Windows 无目录同步。
 - **HTTP 网关边界**：本机默认回环 `127.0.0.1:8787`（可配数值回环/端口 0）、仅明文 HTTP/1.0/1.1；无 TLS/HTTP2/WebSocket/Upgrade/健康拦截/远程目录/跨节点路由/TCP 转发/吞吐或长稳测量。
 - **生命周期与资源**：阻塞的同步 I/O、DNS、日志、SQLite 操作或 join 可能超出关闭预算；不承诺 panic=abort/双 panic/强杀下优雅退出；排空截止后未完成任务会被 abort（记录诊断且退出 1），不保证其副作用回滚。
@@ -248,17 +230,14 @@ cargo test -p nexcab-daemon --locked --test admin_daemon_e2e -- --test-threads=1
 
 ## 相关文档
 
-- [工作区总览](../../README.md)
+- [快速开始](../../README.md)
 - [本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)
 - [本机 HTTP 网关协议](../../docs/api/2026-12-14-本机HTTP网关协议.md)
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
-- [NexCab 开发计划](../../docs/development/2026-12-14-NexCab开发计划.md)
+- [能力与目标](../../docs/development/2026-12-14-NexCab开发计划.md)
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
-- CAB-008 实施报告（本机工作记录，不随仓库发布）
 - [CAB-008 监听契约](../../docs/architecture/2026-12-14-CAB-008-监听契约草案.md)
 - [CAB-008 停止与线程退出协调方案](../../docs/architecture/2026-12-14-CAB-008-停止与线程退出协调方案.md)
-- CAB-008 R05 复审（本机工作记录，不随仓库发布）
-- CAB-008 独立 QA（本机工作记录，不随仓库发布）
 - [运行目录与声明式服务配置决策](../../.agents/notes/decisions/2026-12-14-运行目录与声明式服务配置.md)
 - [服务注册提交与通知语义决策](../../.agents/notes/decisions/2026-12-14-服务注册提交与通知语义.md)
 - [HTTP 网关路径与映射契约](../../.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md)

@@ -1,4 +1,4 @@
-//! Integration tests for CAB-007 local service registry behavior.
+//! Integration tests for local service registry behavior.
 
 use std::fs;
 use std::path::Path;
@@ -690,7 +690,7 @@ fn sqlite_directory_commit_failure_is_isolated_from_service_snapshot() {
     let database_path = home_path.join("data").join("nexcab.sqlite");
 
     // Make the next SQLite directory snapshot commit fail through a trigger on
-    // the already-opened store (matching the CAB-005 write-failure fixture).
+    // the already-opened store (matching the write-failure fixture).
     {
         let connection = Connection::open(&database_path).expect("open raw database");
         connection
@@ -765,7 +765,7 @@ fn sqlite_directory_commit_failure_is_isolated_from_service_snapshot() {
     reopened.shutdown().expect("shutdown reopened runtime");
 }
 
-// --- R01 regression helpers and tests ---
+// --- Regression helpers and tests ---
 
 fn protocol_visibility(visibility: CoreVisibility) -> ServiceVisibility {
     match visibility {

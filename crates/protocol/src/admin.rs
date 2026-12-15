@@ -1,4 +1,4 @@
-//! Local management protocol (CAB-006).
+//! Local management protocol.
 //!
 //! Management messages travel in the bounded local administration frames from
 //! [`crate::frame`] as named MessagePack maps. The management protocol has its
@@ -8,7 +8,7 @@
 //! with an explicit error response that carries the daemon protocol version.
 //!
 //! Protocol 1.0 defines two requests (`ping` and `status`) and three response
-//! shapes (`pong`, `status`, and `error`). CAB-007 adds protocol 1.1 service
+//! shapes (`pong`, `status`, and `error`). Protocol 1.1 defines service
 //! registration requests (`service_add`, `service_update`, `service_remove`,
 //! `service_enable`, `service_disable`, `service_list`, `service_show`, and
 //! `reload`) plus typed service views and `service_changed`, `service_list`,
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 /// Management protocol version implemented by this build.
 ///
-/// Minor 0 is the CAB-006 baseline (`ping`, `status`); minor 1 adds CAB-007
+/// Minor 0 is the baseline (`ping`, `status`); minor 1 supports
 /// service registration requests and responses within the same major.
 pub const ADMIN_PROTOCOL_VERSION: AdminProtocolVersion =
     AdminProtocolVersion { major: 1, minor: 1 };

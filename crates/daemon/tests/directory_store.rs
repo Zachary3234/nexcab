@@ -1,4 +1,4 @@
-//! SQLite restart roundtrip sample for the CAB-004 protocol baseline.
+//! SQLite restart roundtrip sample for the protocol baseline.
 //!
 //! The sample directory snapshot lives under `docs/protocols/samples/` and is
 //! stored, reopened, and compared across store restarts.
