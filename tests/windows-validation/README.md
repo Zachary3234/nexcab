@@ -18,4 +18,4 @@ cargo check --manifest-path tests/windows-validation/win-stop/micro/Cargo.toml
 
 Windows 在原生 MSVC shell 使用同样的 manifest 路径构建。运行 `win-stop/scripts/build-native.ps1` 时显式传 SrcDir、CargoHome、TargetDir、LogDir；运行 `run-probe.ps1` 时传 ProbeExe、BinDir、ChildExe、全新 WorkDir、ArtifactsDir、ResultLog。测试驱动通过产品 `cargo test --no-run` 生成，具体开关见探针 `--help`。输出放在 `output/` 或仓外目录。
 
-历史结果与兼容边界见独立保存的验证记录。固定现场路径的 R01–R05 执行器仅存于 CAB-008-WIN/CAB-008-WIN-STOP 证据附件，不作为当前复测入口；本迁移不声称重跑 Windows 原生行为。
+历史结果与兼容边界见 迁移报告（本机工作记录，不随仓库发布）。固定现场路径的 R01–R05 执行器仅存于 CAB-008-WIN/CAB-008-WIN-STOP 证据附件，不作为当前复测入口；本迁移不声称重跑 Windows 原生行为。
