@@ -41,7 +41,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 | `CancelableServerStream`（Windows） | `accept_cancelable` 返回的服务端流；实现 `Read`/`Write`，每次操作使用独立事件与 `OVERLAPPED`，按停止谓词轮询并在停止时对指定操作 `CancelIoEx` 后核实最终结果；Drop 只关闭服务端句柄，不调用阻塞的 `FlushFileBuffers`/`DisconnectNamedPipe` |
 | `IpcError` | `NotRunning`、`EndpointInUse`、`AccessDenied`、`EndpointOccupied`、`EndpointPathTooLong`、`MissingRuntimeDir`、`InsecureDirectory`、`InvalidEndpoint`、`Busy`、`Io` |
 | 停止/异常标记 | `ShutdownCancelled`/`shutdown_cancelled_error`/`is_shutdown_cancelled`（停止触发的取消，不是 `Interrupted`，不会被 framing 重试）；`FatalIpcError`/`fatal_ipc_error`/`is_fatal_ipc`（必须上报的等待/取消/回收异常） |
-| `PendingEvent`/`PendingObserver`/`PendingOperationKind`（Windows） | 可选测试观测接口：仅当调用方显式传入 observer 时，在真实 `ERROR_IO_PENDING` 操作创建后发出 `Issued{id,kind,requested}`、在 `GetOverlappedResult` 确认后发出 `Confirmed{id,kind,final_code,transferred}`、在事件/OVERLAPPED 释放后发出 `Released{id,kind}`，同一 pending 操作共享唯一 id；正式 `nexcabd` 不传 observer，仅 cfg(test) 测试驱动接线 |
+| `PendingEvent`/`PendingObserver`/`PendingOperationKind`（Windows） | 可选测试观测接口：仅当调用方显式传入 observer 时，守卫先构造持有 pending 操作再发出 `Issued{id,kind,requested}`，在 `GetOverlappedResult` 确认后发出 `Confirmed{id,kind,final_code,transferred}`，在事件/OVERLAPPED 释放后发出 `Released{id,kind}`，同一 pending 操作共享唯一 id；三阶段回调均以 `catch_unwind` 隔离，回调 panic 后标记观察失败并抑制后续事件（不会伪造完整序列），`pending_observer_failures()` 统计被隔离的回调异常；析构/展开路径上的回调异常不会向外抛出。正式 `nexcabd` 不传 observer，仅 cfg(test) 测试驱动接线 |
 
 ### 路径与 home 布局（`paths` 模块）
 
@@ -112,7 +112,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 管理 IPC 仅提供字节流与端点生命周期；协议版本、请求分派、错误响应由 `nexcab-protocol` 与 `nexcab-daemon::admin` 实现。
 - Windows 目录/文件权限不再依赖默认 profile ACL：新建对象使用显式受保护仅属主 DACL，既有对象按 DACL 校验并在不可信时拒绝（不修复、不替换身份）；允许 `SYSTEM` 与 `Administrators` 受托人（本地管理员/SYSTEM 在 Windows 上本就具备完全访问能力）。非 Windows/非 Unix 平台仍跳过权限检查。
 - 未实现跨平台文件锁；不提供网络监听、TLS 或管理面令牌鉴权。
-- Windows IPC 已在 Windows Server 2022 MSVC 原生构建和运行；CAB-008-WIN-STOP 新增可取消流、连接即断与 pending 寿命安全（谓词展开/等待失败/完成抢先）回归测试，原生 `cargo test`（platform 17 项）通过。
+- Windows IPC 已在 Windows Server 2022 MSVC 原生构建和运行；CAB-008-WIN-STOP 新增可取消流、连接即断、pending 寿命安全与观察器异常边界（三阶段回调 panic、谓词展开叠加回调异常）回归测试，原生 `cargo test`（platform 19 项）通过。
 
 ## 测试方式与平台验证现状
 

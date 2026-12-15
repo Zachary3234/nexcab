@@ -61,4 +61,4 @@ pub use error::{
 #[cfg(unix)]
 pub use unix::{IpcListener, IpcStream};
 #[cfg(windows)]
-pub use windows::{CancelableServerStream, IpcListener, IpcStream};
+pub use windows::{CancelableServerStream, IpcListener, IpcStream, pending_observer_failures};

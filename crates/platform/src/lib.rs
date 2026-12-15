@@ -6,12 +6,12 @@
 pub mod ipc;
 pub mod paths;
 
-#[cfg(windows)]
-pub use ipc::CancelableServerStream;
 pub use ipc::{
     AdminEndpoint, IpcError, IpcListener, IpcStream, PendingEvent, PendingObserver,
     PendingOperationKind,
 };
+#[cfg(windows)]
+pub use ipc::{CancelableServerStream, pending_observer_failures};
 pub use ipc::{
     FatalIpcError, ShutdownCancelled, fatal_ipc_error, is_fatal_ipc, is_shutdown_cancelled,
     shutdown_cancelled_error,

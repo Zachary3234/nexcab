@@ -159,9 +159,18 @@ struct CancelCompletion {
 /// Only after that does the contained `Operation` drop and the caller's
 /// borrow end.
 static NEXT_PENDING_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_OBSERVER_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 fn next_pending_operation_id() -> u64 {
     NEXT_PENDING_OPERATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Count of observer callbacks whose panic was isolated by the pending guard.
+///
+/// Test and diagnostic callers can use this to recognize observation failure
+/// instead of treating missing events as a complete observation.
+pub fn pending_observer_failures() -> u64 {
+    PENDING_OBSERVER_FAILURES.load(Ordering::Relaxed)
 }
 
 struct PendingSpec {
@@ -177,25 +186,50 @@ struct PendingOperation {
     operation: Option<Operation>,
     completed: bool,
     observer: Option<PendingObserver>,
+    observer_failed: bool,
 }
 
 impl PendingOperation {
     fn new(handle: HANDLE, operation: Operation, spec: PendingSpec) -> Self {
         let id = next_pending_operation_id();
-        if let Some(observer) = spec.observer.as_ref() {
-            observer(PendingEvent::Issued {
-                id,
-                kind: spec.kind,
-                requested: spec.requested,
-            });
-        }
-        Self {
+        // Construct the guard that owns the pending operation before any
+        // user-supplied observer can run. A panicking Issued callback must not
+        // bypass cancellation/completion confirmation.
+        let mut guard = Self {
             id,
             kind: spec.kind,
             handle,
             operation: Some(operation),
             completed: false,
             observer: spec.observer,
+            observer_failed: false,
+        };
+        guard.notify(PendingEvent::Issued {
+            id,
+            kind: guard.kind,
+            requested: spec.requested,
+        });
+        guard
+    }
+
+    /// Runs an observer callback with panic isolation. Once an observer panics
+    /// its observation is marked incomplete and later lifecycle events are
+    /// suppressed, so missing/short event sequences cannot look complete.
+    fn notify(&mut self, event: PendingEvent) -> bool {
+        if self.observer_failed {
+            return false;
+        }
+        let Some(observer) = self.observer.as_ref() else {
+            return false;
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(event)));
+        match outcome {
+            Ok(()) => true,
+            Err(_) => {
+                self.observer_failed = true;
+                PENDING_OBSERVER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                false
+            }
         }
     }
 
@@ -224,14 +258,13 @@ impl PendingOperation {
         self.completed = true;
         #[cfg(test)]
         test_observe::record("completion_confirmed");
-        if let Some(observer) = self.observer.as_ref() {
-            observer(PendingEvent::Confirmed {
-                id: self.id,
-                kind: self.kind,
-                final_code: code,
-                transferred,
-            });
-        }
+        let (id, kind) = (self.id, self.kind);
+        self.notify(PendingEvent::Confirmed {
+            id,
+            kind,
+            final_code: code,
+            transferred,
+        });
         (code, transferred)
     }
 
@@ -279,12 +312,8 @@ impl Drop for PendingOperation {
         if let Some(operation) = self.operation.take() {
             drop(operation);
         }
-        if let Some(observer) = self.observer.as_ref() {
-            observer(PendingEvent::Released {
-                id: self.id,
-                kind: self.kind,
-            });
-        }
+        let (id, kind) = (self.id, self.kind);
+        self.notify(PendingEvent::Released { id, kind });
     }
 }
 
@@ -1197,16 +1226,17 @@ mod tests {
     use super::{
         CancelableServerStream, IpcListener, Operation, PendingOperation, PendingOperationKind,
         WaitOutcome, cancel_failure_outcome, connect_blocking, connect_blocking_with_wait,
-        create_pipe_instance, test_observe, wait_failure_outcome, wait_pending_with_wait,
-        wide_pipe_name,
+        create_pipe_instance, pending_observer_failures, test_observe, wait_failure_outcome,
+        wait_pending_with_wait, wide_pipe_name,
     };
     use crate::ipc::{
-        AdminEndpoint, IpcStream, is_fatal_ipc, is_shutdown_cancelled, shutdown_cancelled_error,
+        AdminEndpoint, IpcStream, PendingEvent, PendingObserver, is_fatal_ipc,
+        is_shutdown_cancelled, shutdown_cancelled_error,
     };
     use std::io::{Read, Write};
     use std::panic::AssertUnwindSafe;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, WAIT_OBJECT_0};
@@ -1592,6 +1622,166 @@ mod tests {
         drop(fixture.server);
         let rebound = IpcListener::bind(&fixture.endpoint).expect("rebind same name");
         drop(rebound);
+    }
+
+    fn pending_event_name(event: PendingEvent) -> &'static str {
+        match event {
+            PendingEvent::Issued { .. } => "issued",
+            PendingEvent::Confirmed { .. } => "confirmed",
+            PendingEvent::Released { .. } => "released",
+        }
+    }
+
+    fn panicking_observer(
+        target: &'static str,
+    ) -> (PendingObserver, Arc<Mutex<Vec<&'static str>>>) {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_for_observer = Arc::clone(&recorded);
+        let observer: PendingObserver = Arc::new(move |event| {
+            let name = pending_event_name(event);
+            recorded_for_observer.lock().unwrap().push(name);
+            if name == target {
+                panic!("injected observer panic at {name}");
+            }
+        });
+        (observer, recorded)
+    }
+
+    fn issue_pending_read(fixture: &PipeFixture) -> (Vec<u8>, Operation) {
+        let mut buffer = [0u8; 4];
+        let mut operation = Operation::new().expect("operation");
+        let mut immediate = 0u32;
+        let issued = unsafe {
+            ReadFile(
+                fixture.server.0,
+                buffer.as_mut_ptr(),
+                4,
+                &mut immediate,
+                &mut *operation.overlapped,
+            )
+        };
+        assert_eq!(issued, 0);
+        assert_eq!(super::last_os_code(), ERROR_IO_PENDING);
+        (buffer.to_vec(), operation)
+    }
+
+    #[test]
+    fn observer_panic_at_each_stage_is_isolated_and_preserves_cleanup_order() {
+        for target in ["issued", "confirmed", "released"] {
+            let fixture = pipe_fixture(&format!("observer-panic-{target}"));
+            let (_buffer, operation) = issue_pending_read(&fixture);
+            let (observer, recorded) = panicking_observer(target);
+            let failures_before = pending_observer_failures();
+            test_observe::clear();
+            // Construction must install the guard before Issued can run.
+            let mut guard = PendingOperation::new(
+                fixture.server.0,
+                operation,
+                super::PendingSpec {
+                    kind: PendingOperationKind::Read,
+                    requested: 4,
+                    observer: Some(observer),
+                },
+            );
+            assert_eq!(*recorded.lock().unwrap(), vec!["issued"]);
+            assert_eq!(
+                pending_observer_failures(),
+                failures_before + u64::from(target == "issued")
+            );
+            let outcome = guard.cancel_for_stop();
+            assert!(matches!(outcome, WaitOutcome::Stopped));
+            drop(guard);
+            let expected: Vec<&'static str> = match target {
+                "issued" => vec!["issued"],
+                "confirmed" => vec!["issued", "confirmed"],
+                _ => vec!["issued", "confirmed", "released"],
+            };
+            assert_eq!(*recorded.lock().unwrap(), expected, "target={target}");
+            assert_eq!(
+                pending_observer_failures(),
+                failures_before + 1,
+                "target={target}"
+            );
+            assert_event_order(&[
+                "cancel_requested",
+                "completion_confirmed",
+                "operation_released",
+            ]);
+            drop(fixture.client);
+            drop(fixture.server);
+            let rebound = IpcListener::bind(&fixture.endpoint).expect("rebind same name");
+            drop(rebound);
+        }
+    }
+
+    #[test]
+    fn predicate_unwind_with_panicking_observer_confirms_releases_and_rebinds() {
+        for target in ["issued", "confirmed", "released"] {
+            let endpoint = endpoint(&format!("predicate-observer-panic-{target}"));
+            let listener = IpcListener::bind(&endpoint).expect("bind listener");
+            let client = IpcStream::connect(&endpoint).expect("connect client");
+            let armed = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (observer, recorded) = panicking_observer(target);
+            let mut stream = loop {
+                let armed = Arc::clone(&armed);
+                let calls = Arc::clone(&calls);
+                if let Some(stream) = listener
+                    .accept_cancelable_observed(
+                        move || {
+                            if !armed.load(Ordering::SeqCst) {
+                                return false;
+                            }
+                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                false
+                            } else {
+                                panic!("injected stop-predicate panic");
+                            }
+                        },
+                        Duration::from_millis(10),
+                        Some(observer.clone()),
+                    )
+                    .expect("accept cancelable observed")
+                {
+                    break stream;
+                }
+            };
+            armed.store(true, Ordering::SeqCst);
+            calls.store(0, Ordering::SeqCst);
+            recorded.lock().unwrap().clear();
+            let failures_before = pending_observer_failures();
+            test_observe::clear();
+            let mut buffer = [0u8; 4];
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let _ = stream.read(&mut buffer);
+            }));
+            assert!(
+                outcome.is_err(),
+                "target={target}: predicate panic must unwind"
+            );
+            assert_eq!(buffer, [0u8; 4]);
+            let expected: Vec<&'static str> = match target {
+                "issued" => vec!["issued"],
+                "confirmed" => vec!["issued", "confirmed"],
+                _ => vec!["issued", "confirmed", "released"],
+            };
+            assert_eq!(*recorded.lock().unwrap(), expected, "target={target}");
+            assert_eq!(
+                pending_observer_failures(),
+                failures_before + 1,
+                "target={target}"
+            );
+            assert_event_order(&[
+                "cancel_requested",
+                "completion_confirmed",
+                "operation_released",
+            ]);
+            drop(stream);
+            drop(client);
+            drop(listener);
+            let rebound = IpcListener::bind(&endpoint).expect("rebind same name");
+            drop(rebound);
+        }
     }
 
     #[test]
