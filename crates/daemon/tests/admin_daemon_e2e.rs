@@ -441,6 +441,10 @@ fn real_daemon_stops_within_budget_with_incomplete_frame_on_sigint() {
     let endpoint = endpoint_for(runtime.path());
     let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
     daemon.wait_for_socket(&endpoint);
+    // The socket can appear before gateway startup completes.
+    let mut client = AdminClient::connect(&endpoint).expect("connect for readiness check");
+    client.status().expect("status before incomplete frame");
+    drop(client);
 
     let payload = encode_request(&AdminRequest {
         protocol: ADMIN_PROTOCOL_VERSION,
@@ -455,7 +459,7 @@ fn real_daemon_stops_within_budget_with_incomplete_frame_on_sigint() {
     stream
         .write_all(&payload[..1])
         .expect("write partial payload");
-    // The daemon is now blocked reading the rest of the frame.
+    // Leave the frame incomplete without assuming when the server reads it.
     let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGINT);
     assert_clean_shutdown_within_budget("incomplete frame (SIGINT)", status, elapsed, &endpoint);
     drop(stream);
