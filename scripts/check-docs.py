@@ -25,6 +25,8 @@ md = MarkdownIt("commonmark").enable("table")
 problems = []
 targets = []
 capabilities = set()
+PLAN = "docs/development/2026-12-14-NexCab开发计划.md"
+PROCESS = re.compile(r"(?:CAB|MERC|ECO|HUD|BOT|TAB)-[0-9]+|(?<![A-Za-z0-9])(?:R[0-9]{2,}|P[0-9]+-[0-9]+)(?![A-Za-z0-9])", re.I)
 mentions = []
 headings = {}
 files = {}
@@ -87,9 +89,12 @@ def code_path(path, line, text):
 
 
 def inspect(path, text):
+    if PROCESS.search(posixpath.basename(path)):
+        error(path, 1, "process identifier in filename")
+    cited = False
     ids = headings[path] = set()
     for i, line in enumerate(text.splitlines(), 1):
-        if path.startswith("docs/development/") and line.startswith("| CAB-"):
+        if path == PLAN and line.startswith("| CAB-"):
             capabilities.add(line.split()[1])
         for number in re.findall(r"(?<![A-Za-z0-9])CAB-[0-9]+(?![0-9])", line):
             mentions.append((path, i, number))
@@ -102,6 +107,8 @@ def inspect(path, text):
         line = token.map[0] + 1 if token.map else 1
         if token.type == "heading_open":
             label = "".join(c.content for c in tokens[idx + 1].children if c.type in ("text", "code_inline"))
+            if PROCESS.search(label):
+                error(path, line, "process identifier in heading")
             slug = re.sub(r"[^\w -]", "", label.lower()).replace(" ", "-")
             suffix = 0
             key = slug
@@ -109,6 +116,11 @@ def inspect(path, text):
                 suffix += 1
                 key = f"{slug}-{suffix}"
             ids.add(key)
+        if token.type == "inline" and tokens[idx - 1].type != "heading_open":
+            visible = "".join(c.content for c in token.children if c.type in ("text", "code_inline"))
+            if "编号来自" + posixpath.basename(PLAN) in visible:
+                cited |= any(c.type == "link_open" and unquote(c.attrGet("href")) ==
+                             posixpath.relpath(PLAN, posixpath.dirname(path) or ".") for c in token.children)
         for part in [token, *(token.children or [])]:
             if part.type in ("link_open", "image"):
                 targets.append((path, line, part.attrGet("href" if part.type == "link_open" else "src")))
@@ -118,6 +130,9 @@ def inspect(path, text):
                 error(path, line, "use Markdown links instead of HTML")
             elif part.type == "text" and re.search(r"\[[^\]]+\]\[[^\]]*\]", part.content):
                 error(path, line, "unresolved reference link")
+
+    if path != PLAN and not cited and any(src == path for src, _, _ in mentions):
+        error(path, 1, "cite the development plan in the body")
 
 
 for record in git("ls-files", "--stage", "-z").decode().split("\0"):

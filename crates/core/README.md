@@ -1,5 +1,7 @@
 # nexcab-core
 
+阶段编号来自[2026-12-14-NexCab开发计划.md](../../docs/development/2026-12-14-NexCab开发计划.md)。
+
 ## 职责与边界
 
 `nexcab-core` 是 NexCab 的纯领域模型 crate，不依赖任何第三方库，也不接触文件系统、网络、SQLite、Tokio 或传输协议。它负责：

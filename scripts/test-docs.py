@@ -47,6 +47,21 @@ class IndexTest(unittest.TestCase):
         self.git("rm", "--cached", "guide.md")
         self.commit("missing staged target")
 
+    def test_plan_citation(self):
+        plan = "docs/development/2026-12-14-NexCab开发计划.md"
+        (self.root / "docs").mkdir()
+        self.stage(plan, "| CAB-008 gateway |")
+        citation = f"阶段编号来自[{Path(plan).name}]({plan})。"
+        self.stage("CAB-008.md", citation)
+        self.commit("process identifier in filename")
+        self.git("rm", "-f", "CAB-008.md")
+        self.stage("guide.md", f"# **CAB-008**\n\n{citation}")
+        self.commit("process identifier in heading")
+        self.stage("guide.md", "CAB-008")
+        self.commit("cite the development plan")
+        self.stage("guide.md", f"CAB-008\n\n{citation}")
+        self.commit()
+
     def test_rejections(self):
         cases = [
             ("![missing](local.png)", "missing staged target"),

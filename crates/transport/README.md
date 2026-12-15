@@ -1,5 +1,7 @@
 # nexcab-transport
 
+阶段编号来自[2026-12-14-NexCab开发计划.md](../../docs/development/2026-12-14-NexCab开发计划.md)。
+
 ## 职责与边界
 
 `nexcab-transport` 是 **节点间 SSH 传输原型**：主动端通过一条 TCP 连接与被动端建立 SSH 会话，双方以 Ed25519 节点密钥做 `publickey` 认证；认证完成后任一端都可以在会话内按需开通新的 SSH `session` 通道作为双向业务流，对端通过 `accept_stream` 取得对应流。

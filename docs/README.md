@@ -24,7 +24,7 @@
 
 ## 运行与实现
 
-[监听配置](architecture/2026-12-14-CAB-008-监听契约草案.md) · [停止协调](architecture/2026-12-14-CAB-008-停止与线程退出协调方案.md) · [设计约束](../.agents/notes/README.md)
+[监听配置](architecture/2026-12-14-本机HTTP监听契约.md) · [停止协调](architecture/2026-12-14-停止与线程退出协调方案.md) · [设计约束](../.agents/notes/README.md)
 
 [命令行](../crates/cli/README.md) · [客户端](../crates/client/README.md) · [守护进程](../crates/daemon/README.md) · [领域模型](../crates/core/README.md) · [网关](../crates/gateway/README.md) · [平台](../crates/platform/README.md) · [协议](../crates/protocol/README.md) · [传输](../crates/transport/README.md)
 
@@ -42,6 +42,6 @@ git config --local core.hooksPath .githooks
 python3 scripts/check-docs.py
 ```
 
-[引用检查器](../scripts/check-docs.py) 读取整个 Git 暂存区。引用文档、源码和图片请使用仓内相对链接；文件名大小写需要一致。可链接 Markdown 标题或源码行号。能力编号须在[能力表](development/2026-12-14-NexCab开发计划.md)定义。引用目标和引用者可以一同暂存。未跟踪的文件不能作为依据。命令示例、运行时路径和设计论断仍需人工核实。
+[引用检查器](../scripts/check-docs.py) 读取整个 Git 暂存区。引用文档、源码和图片请使用仓内相对链接；文件名大小写需要一致。可链接 Markdown 标题或源码行号。文件名和各级标题禁用阶段、工单和评审轮次编号。仅在确需关联阶段时，在正文写明“阶段编号来自[2026-12-14-NexCab开发计划.md](development/2026-12-14-NexCab开发计划.md)”。引用目标和引用者可以一同暂存。未跟踪的文件不能作为依据。命令示例、运行时路径和设计论断仍需人工核实。
 
 [跨节点协议与实现边界提案](architecture/2026-12-15-跨节点协议与实现边界.md)

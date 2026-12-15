@@ -1,5 +1,7 @@
 # nexcab-daemon
 
+阶段编号来自[2026-12-14-NexCab开发计划.md](../../docs/development/2026-12-14-NexCab开发计划.md)。
+
 > 注：验收矩阵中的 **H1、H2 是用例编号，不是 HTTP/2 协议**；本 crate 承载的网关仅支持 HTTP/1.0 与 HTTP/1.1，HTTP/2.0 请求返回 505。
 
 ## 职责与边界
@@ -236,8 +238,8 @@ shutdown: closing storage and log
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
 - [能力与目标](../../docs/development/2026-12-14-NexCab开发计划.md)
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
-- [CAB-008 监听契约](../../docs/architecture/2026-12-14-CAB-008-监听契约草案.md)
-- [CAB-008 停止与线程退出协调方案](../../docs/architecture/2026-12-14-CAB-008-停止与线程退出协调方案.md)
+- [CAB-008 监听契约](../../docs/architecture/2026-12-14-本机HTTP监听契约.md)
+- [CAB-008 停止与线程退出协调方案](../../docs/architecture/2026-12-14-停止与线程退出协调方案.md)
 - [运行目录与声明式服务配置决策](../../.agents/notes/decisions/2026-12-14-运行目录与声明式服务配置.md)
 - [服务注册提交与通知语义决策](../../.agents/notes/decisions/2026-12-14-服务注册提交与通知语义.md)
 - [HTTP 网关路径与映射契约](../../.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md)

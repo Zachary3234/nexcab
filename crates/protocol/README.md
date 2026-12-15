@@ -1,5 +1,7 @@
 # nexcab-protocol
 
+阶段编号来自[2026-12-14-NexCab开发计划.md](../../docs/development/2026-12-14-NexCab开发计划.md)。
+
 ## 职责与边界
 
 `nexcab-protocol` 定义 NexCab 的两套消息协议及其编码、版本与错误类型：
