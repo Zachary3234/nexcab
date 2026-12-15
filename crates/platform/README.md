@@ -96,7 +96,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 本机 IPC 监听/连接字节流，支持超时接受（Unix）、就绪等待（Unix）、非阻塞设置与读写。
 - Linux 权限与生命周期防护：socket `0600`、父目录 `0700`、属主/`SO_PEERCRED` 校验、非 socket 占用拒绝、活动端点不覆盖、陈旧 socket 清理、Drop 按 device/inode 清理。
 - Windows 安全基础：拒绝远程客户端、显式按当前用户 SID 的受保护 DACL、首实例标记、占用/忙碌错误分类、句柄自动清理；Windows 真机已实测属主往返与同机非属主访问被拒（`UnauthorizedAccessException`/Win32 5），见 CAB-008-WIN 报告。
-- 新建目录使用显式受保护且可继承的用户 DACL。临时密钥显式指定用户属主和私有 DACL。复用时按句柄检查有效允许项（跳过仅继承项，不以拒绝项抵消允许项），仅接受普通允许和拒绝 ACE。身份对象须授权当前用户，其他允许项限 SYSTEM 和 Administrators。旧版提升令牌生成的 Administrators 属主对象仅在当前令牌默认属主也为该组、且权限检查通过时兼容。
+- 新建目录使用显式受保护且可继承的用户 DACL。临时密钥显式指定用户属主和私有 DACL。复用时按句柄检查有效允许项（跳过仅继承项，不以拒绝项抵消允许项），仅接受普通允许和拒绝 ACE。身份对象须授权当前用户，其他允许项限 SYSTEM 和 Administrators。对既有身份目录或密钥，Administrators 属主仅在当前令牌默认属主也为该组且私有 DACL 校验通过时兼容。该判断依据对象和令牌，不识别安装版本。普通令牌即使有读取权限也不能使用此例外。
 - home 路径优先级（显式 > `NEXCAB_HOME` > 平台默认）、完整目录布局、`0700` 创建与私有权限校验（含符号链接拒绝）。
 
 ## 部分实现 / 原型 / 未实现项

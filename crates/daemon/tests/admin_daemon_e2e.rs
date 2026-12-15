@@ -136,6 +136,10 @@ impl DaemonProcess {
             {
                 Some(status) => {
                     let elapsed = started.elapsed();
+                    if !status.success() {
+                        let stderr = self.take_stderr();
+                        eprintln!("shutdown signal={signal} status={status} stderr={stderr}");
+                    }
                     self.child = None;
                     return (status, elapsed);
                 }
