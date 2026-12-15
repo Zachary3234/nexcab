@@ -11,21 +11,38 @@ fail() {
 
 [ -n "$subject" ] || fail "empty subject line"
 
-body="$(awk '
+# Git editor templates (COMMIT_EDITMSG/MERGE_MSG) contain comment lines and
+# optional scissors diffs. Persisted commit messages must never drop lines
+# starting with '#': such lines are real body content.
+editor_template=0
+case "$(basename -- "$msg_file")" in
+    COMMIT_EDITMSG|MERGE_MSG) editor_template=1 ;;
+esac
+if [ "${COMMIT_MSG_PERSISTED:-0}" = "1" ]; then
+    editor_template=0
+fi
+
+body="$(awk -v strip_comments="$editor_template" '
 NR == 1 { next }
-/^[[:space:]]*#/ { next }
-{ sub(/\r$/, ""); lines[n++] = $0 }
+{
+    sub(/\r$/, "")
+    if (strip_comments == 1 && $0 ~ /^# -+ >8 -+/) exit
+    if (strip_comments == 1 && $0 ~ /^[[:space:]]*#/) next
+    lines[n++] = $0
+}
 END {
-    while (n > 0 && lines[n - 1] ~ /^[[:space:]]*$/) n--
-    for (i = 0; i < n; i++) print lines[i]
+    start = 0
+    while (start < n && lines[start] ~ /^[[:space:]]*$/) start++
+    while (n > start && lines[n - 1] ~ /^[[:space:]]*$/) n--
+    for (i = start; i < n; i++) print lines[i]
 }
 ' "$msg_file")"
 
-is_merge=0
+is_aggregate=0
 case "$subject" in
     "Merge "*)
         if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] || [ "${ALLOW_MERGE_SUBJECT:-0}" = "1" ]; then
-            is_merge=1
+            is_aggregate=1
         else
             fail "Merge subjects are reserved for actual merge commits"
         fi
@@ -35,7 +52,7 @@ case "$subject" in
             fail "subject must use Conventional Commits: <type>(<scope>): <summary>"
         fi
         if printf '%s\n' "$subject" | grep -Eq '^[a-z]+\(merge\): '; then
-            is_merge=1
+            is_aggregate=1
         fi
         ;;
 esac
@@ -49,18 +66,47 @@ if [ "$length" -gt 72 ]; then
     fail "subject must be at most 72 characters (got $length)"
 fi
 
-if printf '%s\n%s\n' "$subject" "$body" | LC_ALL=C grep -Eqi 'merc-[0-9]+|mention://|https?://'; then
-    fail "external tracker references, mention links, and URLs are not allowed"
+case "$subject" in
+    *.) fail "subject must not end with a period" ;;
+esac
+
+combined="$(printf '%s\n%s\n' "$subject" "$body")"
+
+if printf '%s' "$combined" | LC_ALL=C grep -Eqi '(^|[^a-z0-9])[a-z][a-z0-9+.-]*://|(^|[^a-z0-9])www\.'; then
+    fail "external links are not allowed"
 fi
 
+if printf '%s' "$combined" | LC_ALL=C grep -Eq '(^|[^A-Za-z0-9])#[0-9]+'; then
+    fail "external issue references are not allowed"
+fi
+
+tokens="$(printf '%s' "$combined" | LC_ALL=C grep -oE '[A-Z][A-Z0-9]+-[A-Z0-9]+' || true)"
+for token in $tokens; do
+    case "$token" in
+        CAB-*)
+            if ! printf '%s' "$token" | LC_ALL=C grep -Eq '^CAB-[0-9]+$'; then
+                fail "invalid internal tracker reference: $token"
+            fi
+            ;;
+        UTF-8|UTF-16|UTF-32|SHA-1|SHA-256|SHA-384|SHA-512|HTTP-2|HTTP-3|TLS-1|TLS-2)
+            ;;
+        *)
+            fail "external tracker reference is not allowed: $token"
+            ;;
+    esac
+done
+
 if [ -n "$body" ]; then
-    if [ "$is_merge" -ne 1 ]; then
+    if [ "$is_aggregate" -ne 1 ]; then
         fail "body is reserved for merge or large aggregate commits (Merge subject or (merge) scope)"
     fi
     if printf '%s' "$body" | LC_ALL=C grep -q '[^ -~]'; then
         fail "body must be ASCII English text"
     fi
     printf '%s\n' "$body" | LC_ALL=C awk '
+        /^[[:space:]]*$/ {
+            next
+        }
         /^- / {
             bullets++
             if (length($0) > 72) {
@@ -95,6 +141,8 @@ if [ -n "$body" ]; then
             exit bad
         }
     ' || exit 1
+elif [ "$is_aggregate" -eq 1 ]; then
+    fail "merge or large aggregate commits must list change items in a body"
 fi
 
 exit 0

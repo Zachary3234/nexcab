@@ -20,6 +20,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test commit message validator
+        shell: bash
+        run: ./scripts/test-commit-messages.sh
+
       - name: Validate commit messages
         shell: bash
         env:
