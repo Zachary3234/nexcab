@@ -2,9 +2,11 @@
 
 阶段编号来自[2026-12-14-NexCab开发计划.md](../../development/2026-12-14-NexCab开发计划.md)。
 
-CAB-004 协议 1.0 的帧样本，每个文件保存完整帧（4 字节大端长度 + MessagePack 负载）的小写十六进制文本，允许空白换行。正向样本由实现按规范编码生成，测试要求解码后重编码字节完全一致；拒绝样本用于锁定畸形、超限与不兼容输入的拒绝行为。
+包含 CAB-004 协议 1.0 实现基线样本与按已批准设计同步的协议 1.1 契约样本。每个文件保存完整帧（4 字节大端长度 + MessagePack 负载）的小写十六进制文本，允许空白换行。正向样本按规范确定性 MessagePack 编码生成，现有 1.0 测试要求解码后重编码字节完全一致；拒绝样本用于锁定畸形、超限与不兼容输入的拒绝行为。
 
-规范与字段定义见[节点协议帧规范](../2026-12-14-NexCab节点协议帧规范.md)，版本与能力协商见[协议版本兼容表](../2026-12-14-协议版本兼容表.md)，自动化测试位于 `crates/protocol/tests/node_protocol.rs` 与 `crates/daemon/tests/directory_store.rs`。
+规范与字段定义见[节点协议帧规范](../2026-12-14-NexCab节点协议帧规范.md)，版本与能力协商见[协议版本兼容表](../2026-12-14-协议版本兼容表.md)，1.0 自动化测试位于 `crates/protocol/tests/node_protocol.rs` 与 `crates/daemon/tests/directory_store.rs`。
+
+**验证边界**：1.1 样本是待 CAB-010～015 实现的契约 fixture。当前仓库 `nexcab-protocol` 1.0 codec 尚未注册 1.1 新消息类型，现有 Rust 测试不会也无法解码这些 1.1 样本（缺少仓库 codec 校验能力）；它们仅经过文档链接检查与独立帧长度/MessagePack 规范检查，不能声明已通过仓库 Rust 测试或实现验证。
 
 | 文件 | 类型 | 说明 | 预期 |
 |---|---|---|---|
@@ -46,3 +48,28 @@ CAB-004 协议 1.0 的帧样本，每个文件保存完整帧（4 字节大端�
 | `reject_duplicate_protocol_key.frame.hex` | 重复键拒绝 | `protocol` 重复 `major`（1 后 0） | `DuplicateKey { path: "hello.protocol", key: "major" }` |
 | `reject_duplicate_service_key.frame.hex` | 重复键拒绝 | `service` 重复 `group_name` | `DuplicateKey { path: "directory.update.entries[].service", key: "group_name" }` |
 | `reject_duplicate_envelope_key.frame.hex` | 重复键拒绝 | 信封重复 `type` | `DuplicateKey { path: "envelope", key: "type" }` |
+
+## 1.1 契约样本
+
+以下样本覆盖已批准协议 1.1 的新消息、新增字段、握手与错误边界，均为完整帧（含 4 字节大端长度头）的 MessagePack 映射编码；未实现前不得当作代码验收证据。
+
+| 文件 | 类型 | 说明 | 预期 |
+|---|---|---|---|
+| `session_ready.frame.hex` | 正向 / 握手 | `session.ready`，选定协议 1.1，能力 `file.transfer:2`、`tcp:2` | 解码/重编码一致；与双方协商结果一致后进入 Ready |
+| `session_heartbeat.frame.hex` | 正向 / 心跳 | `session.heartbeat`，会话首个 `seq=1` | 解码/重编码一致；有效心跳刷新节点 TTL |
+| `directory_sync_v1_1.frame.hex` | 正向 / 目录 | 1.1 `directory.sync` 带 `grant_id` | 解码/重编码一致；绑定同一 grant 的响应 |
+| `directory_update_v1_1.frame.hex` | 正向 / 目录 | 1.1 `directory.update`，来源 `gpu-01` 版本 7 加 `grant_id` | 解码/重编码一致；水位与同版语义；不含 `upstream` |
+| `service_invoke_v1_1.frame.hex` | 正向 / 调用 | 1.1 `service.invoke`，登记路径 `/v1/chat/completions` 加 `grant_id` | 解码/重编码一致；`service_path` 保持登记路径 |
+| `health_report_v1_1.frame.hex` | 正向 / 健康 | 1.1 `health.report`，目录版本 7，`report_seq=3`，`grant_id` | 解码/重编码一致；仅展示，不刷新节点 TTL |
+| `service_accept.frame.hex` | 正向 / 应答 | `service.accept` 空映射 `{}` | 解码/重编码一致；accept 后切换 HTTP 字节流 |
+| `service_reject.frame.hex` | 正向 / 应答 | `service.reject`，`code=unauthorized` | 解码/重编码一致；映射 HTTP 403 |
+| `relation_revoke.frame.hex` | 正向 / 撤销 | `relation.revoke`，发送者 B 撤销 B→A 的 `grant_id` | 解码/重编码一致；仅匹配边生效 |
+| `relation_revoke_dual.frame.hex` | 正向 / 撤销 | `relation.revoke` 默认双向，两条边各自 `grant_id` | 解码/重编码一致；逐边处理，不按 peer 全删 |
+| `reject_session_heartbeat_zero_seq.frame.hex` | 拒绝 / 心跳 | `session.heartbeat` 的 `seq=0` | 拒绝：`seq` 必须为正整数 |
+| `reject_session_ready_protocol_1_0.frame.hex` | 拒绝 / 握手 | `session.ready` 选定协议 1.0 | 拒绝：1.1 握手不得用 1.0 进入 Ready |
+| `reject_service_reject_unknown_code.frame.hex` | 拒绝 / 应答 | `service.reject` 未知拒绝码 `teapot` | 拒绝：未知拒绝码按协议错误 |
+| `reject_relation_revoke_missing_grants.frame.hex` | 拒绝 / 撤销 | `relation.revoke` 缺 `grants` | 拒绝：缺少必需字段/协议错误 |
+| `reject_relation_revoke_empty_grants.frame.hex` | 拒绝 / 撤销 | `relation.revoke` 的 `grants=[]` | 拒绝：默认双向也必须逐边带 ID |
+| `reject_directory_sync_bad_grant_id.frame.hex` | 拒绝 / 目录 | `directory.sync` 的 `grant_id` 长度非法 | 拒绝：授权 ID 必须为 64 位十六进制 |
+
+受限入网控制消息的具体类型名与字段未在已批准设计中固定，由 CAB-009 在受限认证微测后定义并补齐正反例；本目录不编造未获批的入网消息样本。
