@@ -461,9 +461,11 @@ impl Probe {
         services: &[(&str, &str)],
     ) -> ProbeResult<PathBuf> {
         let home = self.home(case);
-        if home.exists() {
-            std::fs::remove_dir_all(&home)
-                .map_err(|e| format!("remove old home {}: {e}", home.display()))?;
+        if path_entry_exists(&home) {
+            return Err(format!(
+                "refusing to reuse existing home {}",
+                home.display()
+            ));
         }
         private_dir(&home)?;
         private_dir(&home.join("services"))?;
@@ -1411,8 +1413,11 @@ fn case_barrier(
 ) -> ProbeResult<String> {
     let home = probe.setup_home(case, if with_config { Some(port) } else { None }, &[])?;
     let barrier_dir = probe.work.join("barriers").join(case);
-    if barrier_dir.exists() {
-        let _ = std::fs::remove_dir_all(&barrier_dir);
+    if path_entry_exists(&barrier_dir) {
+        return Err(format!(
+            "refusing to reuse existing barrier dir {}",
+            barrier_dir.display()
+        ));
     }
     std::fs::create_dir_all(&barrier_dir).map_err(|e| format!("barrier dir: {e}"))?;
     let result = (|| -> ProbeResult<String> {
@@ -2768,45 +2773,169 @@ fn run_named<F: FnOnce(&mut Probe) -> ProbeResult<String>>(probe: &mut Probe, na
     }
 }
 
+const USAGE: &str = "\
+Usage: nexcab-win-stop-probe --bin-dir <DIR> --child-exe <FILE> --work <DIR> --artifacts <DIR> [--only <FILTER>]
+
+Runs the CAB-008-WIN-STOP native Windows graceful-shutdown probe cases.
+
+Options:
+  --bin-dir <DIR>     Existing directory containing nexcabd.exe (required)
+  --child-exe <FILE>  Existing test binary containing
+                      app::windows_tests::child_driver (required)
+  --work <DIR>        New working directory; must not already exist (required)
+  --artifacts <DIR>   New artifacts directory; must not already exist (required)
+  --only <FILTER>     Run only cases whose name contains FILTER
+  -h, --help          Show this help and exit without touching the disk
+
+The probe never reuses, deletes, or overwrites pre-existing --work,
+--artifacts, home, or barrier directories.";
+
+struct ProbeOptions {
+    bin_dir: PathBuf,
+    child_exe: PathBuf,
+    work: PathBuf,
+    artifacts: PathBuf,
+    only: Option<String>,
+}
+
+enum ParsedInvocation {
+    Help,
+    Options(ProbeOptions),
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn set_path(slot: &mut Option<PathBuf>, flag: &str, value: &str) -> ProbeResult<()> {
+    if slot.is_some() {
+        return Err(format!("duplicate argument: {flag}"));
+    }
+    *slot = Some(PathBuf::from(value));
+    Ok(())
+}
+
+fn parse_probe_args(args: &[String]) -> ProbeResult<ParsedInvocation> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(ParsedInvocation::Help);
+    }
+    let mut bin_dir: Option<PathBuf> = None;
+    let mut child_exe: Option<PathBuf> = None;
+    let mut work: Option<PathBuf> = None;
+    let mut artifacts: Option<PathBuf> = None;
+    let mut only: Option<String> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        if !matches!(
+            flag,
+            "--bin-dir" | "--child-exe" | "--work" | "--artifacts" | "--only"
+        ) {
+            return Err(format!("unknown argument: {flag}"));
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        if value.is_empty() || value.starts_with('-') {
+            return Err(format!("missing value for {flag}"));
+        }
+        match flag {
+            "--bin-dir" => set_path(&mut bin_dir, flag, value)?,
+            "--child-exe" => set_path(&mut child_exe, flag, value)?,
+            "--work" => set_path(&mut work, flag, value)?,
+            "--artifacts" => set_path(&mut artifacts, flag, value)?,
+            "--only" => {
+                if only.is_some() {
+                    return Err("duplicate argument: --only".to_owned());
+                }
+                only = Some(value.clone());
+            }
+            _ => unreachable!(),
+        }
+        index += 2;
+    }
+    let require_path = |slot: Option<PathBuf>, flag: &str| -> ProbeResult<PathBuf> {
+        slot.ok_or_else(|| format!("missing required argument: {flag}"))
+    };
+    Ok(ParsedInvocation::Options(ProbeOptions {
+        bin_dir: require_path(bin_dir, "--bin-dir")?,
+        child_exe: require_path(child_exe, "--child-exe")?,
+        work: require_path(work, "--work")?,
+        artifacts: require_path(artifacts, "--artifacts")?,
+        only,
+    }))
+}
+
+fn validate_probe_paths(options: &ProbeOptions) -> ProbeResult<()> {
+    if options.work == options.artifacts {
+        return Err("--work and --artifacts must be different directories".to_owned());
+    }
+    if !options.bin_dir.is_dir() {
+        return Err(format!(
+            "--bin-dir is not an existing directory: {}",
+            options.bin_dir.display()
+        ));
+    }
+    if !options.child_exe.is_file() {
+        return Err(format!(
+            "--child-exe is not an existing file: {}",
+            options.child_exe.display()
+        ));
+    }
+    if path_entry_exists(&options.work) {
+        return Err(format!(
+            "--work must be a new directory and must not already exist: {}",
+            options.work.display()
+        ));
+    }
+    if path_entry_exists(&options.artifacts) {
+        return Err(format!(
+            "--artifacts must be a new directory and must not already exist: {}",
+            options.artifacts.display()
+        ));
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("ctrl-c-driver") {
         std::process::exit(run_ctrl_c_driver(&args[2..]));
     }
-    let mut bin_dir = PathBuf::from(r"C:\work\win-stop\src\target\debug");
-    let mut child_exe = PathBuf::new();
-    let mut work = PathBuf::from(r"C:\work\win-stop\run");
-    let mut artifacts = PathBuf::from(r"C:\work\win-stop\artifacts");
-    let mut only: Option<String> = None;
-    let mut index = 1;
-    while index + 1 < args.len() {
-        match args[index].as_str() {
-            "--bin-dir" => bin_dir = PathBuf::from(&args[index + 1]),
-            "--child-exe" => child_exe = PathBuf::from(&args[index + 1]),
-            "--work" => work = PathBuf::from(&args[index + 1]),
-            "--artifacts" => artifacts = PathBuf::from(&args[index + 1]),
-            "--only" => only = Some(args[index + 1].clone()),
-            _ => {}
+    let options = match parse_probe_args(&args[1..]) {
+        Ok(ParsedInvocation::Help) => {
+            println!("{USAGE}");
+            return;
         }
-        index += 2;
+        Ok(ParsedInvocation::Options(options)) => options,
+        Err(error) => {
+            eprintln!("error: {error}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = validate_probe_paths(&options) {
+        eprintln!("error: {error}\n\n{USAGE}");
+        std::process::exit(2);
     }
     if let Err(error) = ensure_console() {
         eprintln!("probe console setup failed: {error}");
         std::process::exit(2);
     }
-    if let Err(error) = std::fs::create_dir_all(&work) {
+    if let Err(error) = std::fs::create_dir_all(&options.work) {
         eprintln!("create work dir: {error}");
         std::process::exit(2);
     }
-    if let Err(error) = std::fs::create_dir_all(&artifacts) {
+    if let Err(error) = std::fs::create_dir_all(&options.artifacts) {
         eprintln!("create artifacts dir: {error}");
         std::process::exit(2);
     }
-    let child_exe = if child_exe.as_os_str().is_empty() {
-        std::env::current_exe().unwrap_or_default()
-    } else {
-        child_exe
-    };
+    let ProbeOptions {
+        bin_dir,
+        child_exe,
+        work,
+        artifacts,
+        only,
+    } = options;
     let mut probe = Probe {
         work,
         bin_dir,
@@ -3039,6 +3168,237 @@ fn main() {
     let _ = std::fs::write(&out_path, probe.lines.join("\n") + "\n");
     if probe.failed != 0 {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::{parse_probe_args, validate_probe_paths, ParsedInvocation, ProbeOptions, USAGE};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "nexcab-win-stop-args-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp root");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn parse(values: &[&str]) -> Result<ParsedInvocation, String> {
+        parse_probe_args(&owned(values))
+    }
+
+    fn fixture(root: &Path) -> (PathBuf, PathBuf) {
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let child_exe = root.join("child.exe");
+        fs::write(&child_exe, b"placeholder").expect("create child exe");
+        (bin_dir, child_exe)
+    }
+
+    fn path_str(path: &Path) -> String {
+        path.display().to_string()
+    }
+
+    #[test]
+    fn help_is_detected_without_disk_side_effects() {
+        assert!(matches!(parse(&["--help"]), Ok(ParsedInvocation::Help)));
+        assert!(matches!(parse(&["-h"]), Ok(ParsedInvocation::Help)));
+        assert!(matches!(
+            parse(&["--bogus", "--help"]),
+            Ok(ParsedInvocation::Help)
+        ));
+        assert!(USAGE.contains("--child-exe"));
+        assert!(USAGE.contains("app::windows_tests::child_driver"));
+        assert!(USAGE.contains("must not already exist"));
+    }
+
+    #[test]
+    fn parser_rejects_unknown_missing_and_duplicate_arguments() {
+        let error = match parse(&["--bogus", "value"]) {
+            Err(error) => error,
+            Ok(_) => panic!("unknown argument accepted"),
+        };
+        assert!(error.contains("unknown argument"), "{error}");
+
+        let error = match parse(&["--work"]) {
+            Err(error) => error,
+            Ok(_) => panic!("missing value accepted"),
+        };
+        assert!(error.contains("missing value"), "{error}");
+
+        let error = match parse(&[
+            "--bin-dir",
+            "bin",
+            "--child-exe",
+            "child",
+            "--work",
+            "--artifacts",
+            "artifacts",
+        ]) {
+            Err(error) => error,
+            Ok(_) => panic!("option accepted as value"),
+        };
+        assert!(error.contains("missing value"), "{error}");
+
+        let error = match parse(&["--bin-dir", "bin", "--work", "work"]) {
+            Err(error) => error,
+            Ok(_) => panic!("missing required arguments accepted"),
+        };
+        assert!(error.contains("missing required argument"), "{error}");
+
+        let error = match parse(&[
+            "--bin-dir",
+            "bin",
+            "--bin-dir",
+            "other",
+            "--child-exe",
+            "child",
+            "--work",
+            "work",
+            "--artifacts",
+            "artifacts",
+        ]) {
+            Err(error) => error,
+            Ok(_) => panic!("duplicate argument accepted"),
+        };
+        assert!(error.contains("duplicate argument"), "{error}");
+
+        let parsed = parse(&[
+            "--bin-dir",
+            "bin",
+            "--child-exe",
+            "child",
+            "--work",
+            "work",
+            "--artifacts",
+            "artifacts",
+            "--only",
+            "idle",
+        ]);
+        let options = match parsed {
+            Ok(ParsedInvocation::Options(options)) => options,
+            other => panic!("unexpected parse result: {}", other.is_ok()),
+        };
+        assert_eq!(options.bin_dir, PathBuf::from("bin"));
+        assert_eq!(options.child_exe, PathBuf::from("child"));
+        assert_eq!(options.work, PathBuf::from("work"));
+        assert_eq!(options.artifacts, PathBuf::from("artifacts"));
+        assert_eq!(options.only.as_deref(), Some("idle"));
+    }
+
+    #[test]
+    fn validation_rejects_reused_and_invalid_paths_without_modifying_data() {
+        let root = TempRoot::new("validation");
+        let (bin_dir, child_exe) = fixture(root.path());
+        let work = root.path().join("fresh-work");
+        let artifacts = root.path().join("fresh-artifacts");
+        let options = ProbeOptions {
+            bin_dir: bin_dir.clone(),
+            child_exe: child_exe.clone(),
+            work: work.clone(),
+            artifacts: artifacts.clone(),
+            only: None,
+        };
+        assert!(validate_probe_paths(&options).is_ok());
+        assert!(!work.exists());
+        assert!(!artifacts.exists());
+
+        let old_work = root.path().join("old-work");
+        let old_home = old_work.join("homes").join("case");
+        fs::create_dir_all(&old_home).expect("create old home");
+        let work_sentinel = old_home.join("sentinel.txt");
+        fs::write(&work_sentinel, b"keep-work").expect("write sentinel");
+        let options = ProbeOptions {
+            work: old_work.clone(),
+            artifacts: artifacts.clone(),
+            ..options
+        };
+        let error = validate_probe_paths(&options).expect_err("existing work accepted");
+        assert!(error.contains("--work must be a new directory"), "{error}");
+        assert_eq!(
+            fs::read(&work_sentinel).expect("read sentinel"),
+            b"keep-work"
+        );
+        assert!(!artifacts.exists());
+
+        let old_artifacts = root.path().join("old-artifacts");
+        fs::create_dir_all(&old_artifacts).expect("create old artifacts");
+        let artifact_sentinel = old_artifacts.join("keep.txt");
+        fs::write(&artifact_sentinel, b"keep-artifacts").expect("write sentinel");
+        let options = ProbeOptions {
+            bin_dir: bin_dir.clone(),
+            child_exe: child_exe.clone(),
+            work: root.path().join("another-work"),
+            artifacts: old_artifacts,
+            only: None,
+        };
+        let error = validate_probe_paths(&options).expect_err("existing artifacts accepted");
+        assert!(
+            error.contains("--artifacts must be a new directory"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(&artifact_sentinel).expect("read sentinel"),
+            b"keep-artifacts"
+        );
+        assert!(!options.work.exists());
+
+        let same = root.path().join("same-dir");
+        let options = ProbeOptions {
+            bin_dir: bin_dir.clone(),
+            child_exe: child_exe.clone(),
+            work: same.clone(),
+            artifacts: same,
+            only: None,
+        };
+        let error = validate_probe_paths(&options).expect_err("same dirs accepted");
+        assert!(error.contains("different directories"), "{error}");
+
+        let options = ProbeOptions {
+            bin_dir: root.path().join("absent-bin"),
+            child_exe: child_exe.clone(),
+            work: root.path().join("work-a"),
+            artifacts: root.path().join("artifacts-a"),
+            only: None,
+        };
+        assert!(validate_probe_paths(&options).is_err());
+
+        let options = ProbeOptions {
+            bin_dir,
+            child_exe: root.path().join("absent-child.exe"),
+            work: root.path().join("work-b"),
+            artifacts: root.path().join("artifacts-b"),
+            only: None,
+        };
+        assert!(validate_probe_paths(&options).is_err());
+
+        let _ = path_str(child_exe.as_path());
     }
 }
 
