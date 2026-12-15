@@ -6,7 +6,11 @@
 
 规范与字段定义见[节点协议帧规范](../2026-12-14-NexCab节点协议帧规范.md)，版本与能力协商见[协议版本兼容表](../2026-12-14-协议版本兼容表.md)，1.0 自动化测试位于 `crates/protocol/tests/node_protocol.rs` 与 `crates/daemon/tests/directory_store.rs`。
 
-**验证边界**：1.1 样本是待 CAB-010～015 实现的契约 fixture。当前仓库 `nexcab-protocol` 1.0 codec 尚未注册 1.1 新消息类型，现有 Rust 测试不会也无法解码这些 1.1 样本（缺少仓库 codec 校验能力）；它们仅经过文档链接检查与独立帧长度/MessagePack 规范检查，不能声明已通过仓库 Rust 测试或实现验证。
+**验证边界**：1.1 样本是待 CAB-010～015 实现的契约 fixture，必须区分三类验证：
+
+- **字节往返检查**：16/16 帧十六进制、4 字节大端长度及独立 MessagePack 解码/重编码字节往返通过；这是格式检查，不是仓库 codec 或协议实现验证。
+- **契约检查**：10 个正例的字段与方向、6 个反例分别命中零序号、session.ready 选 1.0、未知拒绝码、缺失/空 grants、非法 grant_id 等约束；反例结论来自契约核对，不是仓库 codec 拒绝。
+- **仓库 codec 能力（当前 `nexcab-protocol` 1.0 codec 实测）**：11 帧因包含 1.1 新消息类型返回 `UnknownMessageType`（6 个新消息正例加 5 个新消息反例）；5 帧解码成功但 `encode_message` 重编码会丢失新增字段，后者为 `directory_sync_v1_1.frame.hex`、`directory_update_v1_1.frame.hex`、`service_invoke_v1_1.frame.hex`、`health_report_v1_1.frame.hex`、`reject_directory_sync_bad_grant_id.frame.hex`。旧 codec 把 `grant_id`/`report_seq` 当作未知字段忽略，不校验其存在、格式或授权绑定，连 `grant_id: "abcd"` 的非法值也被忽略；因此解码成功或非法值被忽略均不证明 1.1 授权、握手、目录绑定或拒绝条件生效。现有 `cargo test` 40 项仅覆盖 1.0 样本，不验证 1.1 样本。
 
 | 文件 | 类型 | 说明 | 预期 |
 |---|---|---|---|
@@ -51,7 +55,7 @@
 
 ## 1.1 契约样本
 
-以下样本覆盖已批准协议 1.1 的新消息、新增字段、握手与错误边界，均为完整帧（含 4 字节大端长度头）的 MessagePack 映射编码；未实现前不得当作代码验收证据。
+以下样本覆盖已批准协议 1.1 的新消息、新增字段、握手与错误边界，均为完整帧（含 4 字节大端长度头）的 MessagePack 映射编码；未实现前不得当作代码验收证据。其独立字节往返、契约检查与仓库 1.0 codec 能力分流见上文“验证边界”；仓库 1.0 codec 对 11 帧返回 `UnknownMessageType`，对上述 5 帧解码成功但重编码丢新增字段且不校验 `grant_id`/`report_seq`。
 
 | 文件 | 类型 | 说明 | 预期 |
 |---|---|---|---|
