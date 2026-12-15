@@ -157,7 +157,7 @@ fn invalid_input(message: &'static str) -> io::Error {
 /// The `.tmp` suffix is ignored by service directory loading. Keeping this
 /// component short avoids exceeding platform filename limits when the final
 /// `<group_id>.toml` name is near its 255-byte boundary.
-fn next_temp_path(parent: &Path) -> PathBuf {
+pub(crate) fn next_temp_path(parent: &Path) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

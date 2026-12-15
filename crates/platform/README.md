@@ -50,7 +50,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 | `HomeLayout` | `resolve(explicit)`、`from_root(root)`、`root()`、`config_path()`、`identity_dir()`、`services_dir()`、`data_dir()`、`logs_dir()`、`cache_dir()`、`database_path()`、`log_path()`、`prepare()` |
 | `HomeError` | `MissingHome`、`Io`、`InsecureDirectory`、`NotADirectory` |
 
-`HomeLayout::prepare()` 创建/校验完整布局：根目录、`services/`、`data/`、`logs/`、`cache/` 拒绝 group/other 可写；`identity/` 使用更严格的仅属主可访问策略。Unix 新建目录显式设为 `0700`，不依赖 umask；已有目录必须是真实目录（拒绝符号链接），权限不符则拒绝。Windows 新建受管目录使用显式受保护 DACL（SDDL `D:P(A;OICI;GA;;;<当前用户 SID>)`，仅属主且可继承给子对象），已有目录与密钥文件按 DACL 校验：仅允许当前用户 SID、`NT AUTHORITY\SYSTEM`（`S-1-5-18`）与 `BUILTIN\Administrators`（`S-1-5-32-544`）；出现其他受托人、DACL 不可读或校验失败均拒绝（`InsecureDirectory`）。用户自定义父目录不会被递归改动，已有宽权限目录不会被静默修复。
+`HomeLayout::prepare()` 创建/校验完整布局：根目录、`services/`、`data/`、`logs/`、`cache/` 拒绝 group/other 可写；`identity/` 使用更严格的仅属主可访问策略。Unix 新建目录显式设为 `0700`，不依赖 umask；已有目录必须是真实目录（拒绝符号链接），权限不符则拒绝。Windows 对根和普通受管目录禁止非可信受托人写入，对身份目录和密钥还禁止读取。仅支持本地固定卷，逐层检查卷根至父目录的属主、权限和重解析属性，不自动创建缺失祖先。
 
 ## 平台差异与安全语义
 
@@ -69,14 +69,14 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 创建管道时显式传入受保护 DACL，仅授权当前用户 SID（SDDL `D:P(A;;GA;;;<当前用户 SID>)`），不依赖进程默认安全描述符。
 - 第一实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE`，同名管道已存在时返回 `EndpointInUse`；等待忙管道超时返回 `Busy`；客户端打开被拒返回 `AccessDenied`（不混用服务端绑定错误）。
 - 命名管道对象在最后句柄关闭后自动消失，重启无残留端点文件。
-- Windows 真机上的属主往返、同机非属主被拒及具体错误码取证尚未执行（CAB-006 上线条件保留）；当前仅证明 Windows 目标编译链接通过。
+- Windows Server 2022 实测属主往返及普通非属主拒绝（Win32 5）。结论仅适用于已测令牌。
 
 ## 内部实现与源码地图
 
 | 文件 | 职责 |
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出与公共类型重导出 |
-| [`src/paths.rs`](src/paths.rs) | home 解析、目录布局、私有目录创建与策略校验，含 7 项单元测试 |
+| [`src/paths.rs`](src/paths.rs) | home 解析、目录布局、私有目录创建与策略校验，基线 Linux 7 项、Windows 8 项单元测试 |
 | [`src/ipc/mod.rs`](src/ipc/mod.rs) | IPC 模块导出与平台条件编译选择 |
 | [`src/ipc/endpoint.rs`](src/ipc/endpoint.rs) | `AdminEndpoint` 端点解析与显示，含 3 项单元测试 |
 | [`src/ipc/error.rs`](src/ipc/error.rs) | `IpcError` 定义与显示文本 |
@@ -96,7 +96,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 本机 IPC 监听/连接字节流，支持超时接受（Unix）、就绪等待（Unix）、非阻塞设置与读写。
 - Linux 权限与生命周期防护：socket `0600`、父目录 `0700`、属主/`SO_PEERCRED` 校验、非 socket 占用拒绝、活动端点不覆盖、陈旧 socket 清理、Drop 按 device/inode 清理。
 - Windows 安全基础：拒绝远程客户端、显式按当前用户 SID 的受保护 DACL、首实例标记、占用/忙碌错误分类、句柄自动清理；Windows 真机已实测属主往返与同机非属主访问被拒（`UnauthorizedAccessException`/Win32 5），见 CAB-008-WIN 报告。
-- Windows 目录/文件权限：新建受管目录（含 home 根）使用显式受保护且可继承的仅属主 DACL（`CreateDirectoryW` + `SECURITY_ATTRIBUTES`），子目录、临时文件与 `node_key` 继承同一 DACL；已有目录与文件（`verify_private_file`）用 `GetNamedSecurityInfoW` + ACE 枚举校验，仅允许当前用户、`SYSTEM`、`Administrators`；不可信或无法判定一律拒绝启动。
+- 新建目录使用显式受保护且可继承的用户 DACL。临时密钥显式指定用户属主和私有 DACL。复用时按句柄检查有效允许项（跳过仅继承项，不以拒绝项抵消允许项），仅接受普通允许和拒绝 ACE。身份对象须授权当前用户，其他允许项限 SYSTEM 和 Administrators。旧版提升令牌生成的 Administrators 属主对象仅在当前令牌默认属主也为该组、且权限检查通过时兼容。
 - home 路径优先级（显式 > `NEXCAB_HOME` > 平台默认）、完整目录布局、`0700` 创建与私有权限校验（含符号链接拒绝）。
 
 ## 部分实现 / 原型 / 未实现项
@@ -105,7 +105,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 管理 IPC 仅提供字节流与端点生命周期；协议版本、请求分派、错误响应由 `nexcab-protocol` 与 `nexcab-daemon::admin` 实现。
 - Windows 目录/文件权限不再依赖默认 profile ACL：新建对象使用显式受保护仅属主 DACL，既有对象按 DACL 校验并在不可信时拒绝（不修复、不替换身份）；允许 `SYSTEM` 与 `Administrators` 受托人（本地管理员/SYSTEM 在 Windows 上本就具备完全访问能力）。非 Windows/非 Unix 平台仍跳过权限检查。
 - 未实现跨平台文件锁；不提供网络监听、TLS 或管理面令牌鉴权。
-- `nexcab-platform` 的 `ipc/windows.rs` 在 Linux 宿主上不参与编译，仅在 Windows 目标交叉编译链接中验证。
+- Windows IPC 已在 Windows Server 2022 MSVC 原生构建和运行。
 
 ## 测试方式与平台验证现状
 
@@ -113,10 +113,10 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 cargo test -p nexcab-platform --locked
 ```
 
-- 单元测试：Linux 10 项（`paths.rs` 7 项：解析优先级、空值回退、布局创建与权限、目录策略等；`ipc/endpoint.rs` 3 项：Unix 端点推导、缺失 runtime dir、显示）；Windows 另增 `paths.rs` 4 项（受保护 DACL 创建与重复校验、非属主 ACE 拒绝身份目录、非属主可写根拒绝、密钥文件权限过宽拒绝），Windows 共 14 项。
+- 基线 092bcf6 的 Linux 单测 10 项，Windows 8 项（paths 既有 4 项与新增 DACL 4 项）。
 - 跨平台集成行为主要由 `nexcab-daemon` 的 `admin_ipc`（23 项）、`admin_ipc_local`（2 项，Unix + Windows 条件测试）、`admin_daemon_e2e`（16 项 Unix）和 `nexcab-cli` 测试间接覆盖。
 - Linux：CAB-008 基线 `4404bd2` 上全部通过（workspace 316/316，见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 原生（`x86_64-pc-windows-msvc`，Windows Server 2022，CAB-008-WIN）：构建、单元测试与真机 ACL 已验证（14/14 单元测试与受保护 DACL 取证）；Windows 常驻信号仍未实现。
+- Windows 原生（`x86_64-pc-windows-msvc`，Windows Server 2022，CAB-008-WIN）：构建、单元测试与真机 ACL 已验证（092bcf6 基线 8/8 单元测试与受保护 DACL 取证）；Windows 常驻信号仍未实现。
 - GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证。
 
 ## 已知限制
@@ -124,7 +124,7 @@ cargo test -p nexcab-platform --locked
 - Unix 端点路径长度受 `sun_path` 限制；短 `TMPDIR`/非默认 `XDG_RUNTIME_DIR` 下建端点可能失败（`EndpointPathTooLong`）。
 - 默认端点解析（`AdminEndpoint::default_for_user`）依赖 `XDG_RUNTIME_DIR`；显式测试端点可通过 `AdminEndpoint::from_path` 指定。
 - Windows 上端点名基于 `USERNAME` 环境变量，空值回退为 `default`；同名管道冲突返回 `EndpointInUse`，不共享实例。
-- 目录/文件权限校验：Unix 用权限位，Windows 用显式受保护 DACL 与 DACL 校验；其他平台跳过。既有宽权限目录/文件不会被修复，只会被拒绝；用户自定义父目录不被递归改动。
+- Windows 祖先链拒绝非可信方删除、改权或接管，目录属主限当前用户、SYSTEM、Administrators、TrustedInstaller。普通目录允许只读共享。身份对象的更严格策略见上文。遇不可信对象拒绝，不修复。
 - `HomeLayout::prepare` 不创建 `config.toml` 或日志/SQLite 文件，文件创建由 `nexcab-daemon::runtime` 负责。
 - 平台层不做请求大小限制、协议版本检查或超时重试；调用方需自行实现。
 

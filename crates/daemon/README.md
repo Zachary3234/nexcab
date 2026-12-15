@@ -40,7 +40,7 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 | 路径 | 用途 |
 |---|---|
 | `config.toml` | 静态配置；不存在时创建占位文件，永不覆盖既有文件 |
-| `identity/node_key` | Ed25519 节点私钥（OpenSSH PEM，Unix 权限 `0600`，目录 `0700`；Windows 身份目录以受保护仅属主 DACL 创建，`node_key` 继承该 DACL 并在复用时校验） |
+| `identity/node_key` | Ed25519 节点私钥（OpenSSH PEM，Unix 权限 `0600`，目录 `0700`；Windows 身份目录以受保护仅属主 DACL 创建，密钥临时文件显式指定用户属主和 DACL，提交后不撤销，复用由同一文件句柄检查并读取） |
 | `services/<group_id>.toml` | 本机服务组定义（唯一权威来源） |
 | `data/nexcab.sqlite` | SQLite 动态状态库（当前 schema v1，仅 `directory_snapshots` 表） |
 | `logs/nexcabd.log` | 运行日志（单行 `<unix-seconds> <LEVEL> <message>`，PEM 块替换为 `[redacted]`） |
@@ -167,7 +167,7 @@ shutdown: closing storage and log
 | [`src/admin.rs`](src/admin.rs) | `AdminServer`、请求分派、服务视图响应、64 KiB 统一响应出口与超短错误回退，含 13 项单元测试 |
 | [`src/config.rs`](src/config.rs) | `config.toml` 解析与 `[gateway] listen` 校验（未知根键兼容、gateway 未知键拒绝），含 3 项单元测试 |
 | [`src/runtime.rs`](src/runtime.rs) | `DaemonRuntime` 初始化顺序（布局→配置→日志→身份→存储→服务）与 `shutdown` 清理顺序 |
-| [`src/identity.rs`](src/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限位与 Windows DACL 校验（经 `nexcab_platform::paths::verify_private_file`）、`Debug` 脱敏 |
+| [`src/identity.rs`](src/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限位与 Windows DACL 校验（经 `windows_acl::verify_key` 按句柄校验和无覆盖重命名，发布者关闭前遇共享冲突最多重试 2 秒，超时报 IdentityBusy）、`Debug` 脱敏 |
 | [`src/logging.rs`](src/logging.rs) | 追加日志、PEM 块脱敏、单行化清洗 |
 | [`src/atomic_file.rs`](src/atomic_file.rs) | 同目录短临时文件 + `sync_all` + 硬链接（新建）/rename（替换）原子写入；Unix 目录同步尽力而为 |
 | [`src/storage.rs`](src/storage.rs) | SQLite 连接设置、版本化迁移引擎、v1 schema 契约校验，含 2 项单元测试 |
@@ -230,7 +230,7 @@ cargo test -p nexcab-daemon --locked --test admin_daemon_e2e -- --test-threads=1
 - 集成测试 **131 项**：`admin_daemon_e2e` 16、`admin_ipc` 23、`admin_ipc_local` 2、`admin_services` 5、`directory_store` 7、`gateway_daemon_e2e` 9、`gateway_service` 4、`identity` 9、`runtime_lifecycle` 8、`service_registry` 21、`shutdown_resources` 1、`storage_migrations` 26。
 - 本 crate 合计 **174 项**；workspace 合计 **316/316**（其余：core 16、protocol 40、platform 10、transport 17、gateway 44、cli 15、client 0）。
 - Linux（`Linux 7.0.0-48-generic x86_64`、`rustc/cargo 1.100.0`）：CAB-008 实现基线 `4404bd2` 上 `fmt`、`check`、`clippy -D warnings`、`test`、`build` 五项退出 0、316/316 通过；项目负责人独立 R05 复跑 100/100，独立 QA 真实进程 25/25（16+9），同实现 Linux 五项 316/316（见 R05 复审（本机工作记录，不随仓库发布） 与 独立 QA（本机工作记录，不随仓库发布））。
-- Windows 目标（`x86_64-pc-windows-gnu`、容器 `nexcab-win-cross:local`、离线）：`cargo build` 与 `cargo test --no-run` 退出 0，八个包与 27 个测试程序 + 2 个产品程序（`nexcab.exe`、`nexcabd.exe`）编译链接通过；Windows 真机运行未执行，`gateway_daemon_e2e`/`admin_daemon_e2e` 等 Unix 测试在 Windows 为空测试。
+- Windows 目标（`x86_64-pc-windows-gnu`、容器 `nexcab-win-cross:local`、离线）：`cargo build` 与 `cargo test --no-run` 退出 0，八个包与 27 个测试程序 + 2 个产品程序（`nexcab.exe`、`nexcabd.exe`）编译链接通过；CAB-008 交叉编译轮未运行真机，CAB-008-WIN 在 092bcf6 独立原生测试 237 项，Linux 316 项为复用开发日志，`gateway_daemon_e2e`/`admin_daemon_e2e` 等 Unix 测试在 Windows 为空测试。
 - GitHub CI 实际执行与最低 Rust 1.85 实跑仍未验证；`rust-version = "1.85"` 为声明值。
 
 ## 已知限制

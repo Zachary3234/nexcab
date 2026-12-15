@@ -15,18 +15,23 @@
 //! insecure instead of being silently repaired or replaced.
 
 use std::fmt;
+#[cfg(not(windows))]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nexcab_platform::paths::{DirectoryPolicy, HomeError, ensure_directory, verify_private_file};
+#[cfg(not(windows))]
+use nexcab_platform::paths::verify_private_file;
+use nexcab_platform::paths::{DirectoryPolicy, HomeError, ensure_directory};
 use nexcab_transport::{NodeKeypair, TransportError};
 
+#[cfg(not(windows))]
 use crate::atomic_file::write_new_file;
 
 /// File name of the private key inside the identity directory.
 pub const NODE_KEY_FILE_NAME: &str = "node_key";
 
+#[cfg(not(windows))]
 const KEY_FILE_MODE: u32 = 0o600;
 
 /// Failures while loading or creating the local identity.
@@ -120,6 +125,11 @@ impl Identity {
     pub fn load_or_create(identity_dir: &Path) -> Result<Self, IdentityError> {
         ensure_directory(identity_dir, DirectoryPolicy::OwnerOnly)?;
         let key_path = identity_dir.join(NODE_KEY_FILE_NAME);
+        #[cfg(windows)]
+        {
+            windows::load(identity_dir, &key_path)
+        }
+        #[cfg(not(windows))]
         match fs::symlink_metadata(&key_path) {
             Ok(metadata) => {
                 let keypair = read_key_file(&key_path, &metadata)?;
@@ -130,6 +140,7 @@ impl Identity {
         }
     }
 
+    #[cfg(not(windows))]
     fn create_new(key_path: &Path) -> Result<Self, IdentityError> {
         let keypair = NodeKeypair::generate().map_err(IdentityError::Key)?;
         let created = write_new_file::<IdentityError>(key_path, KEY_FILE_MODE, |file| {
@@ -176,6 +187,7 @@ impl Identity {
     }
 }
 
+#[cfg(not(windows))]
 fn read_key_file(key_path: &Path, metadata: &fs::Metadata) -> Result<NodeKeypair, IdentityError> {
     if !metadata.file_type().is_file() {
         return Err(IdentityError::NotAFile(key_path.to_path_buf()));
@@ -185,4 +197,208 @@ fn read_key_file(key_path: &Path, metadata: &fs::Metadata) -> Result<NodeKeypair
     }
     let pem = fs::read(key_path).map_err(IdentityError::Io)?;
     NodeKeypair::from_openssh(&pem).map_err(IdentityError::Key)
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use nexcab_platform::paths::windows_acl as acl;
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    #[cfg(test)]
+    type Hook = Box<dyn Fn(&str) -> io::Result<()>>;
+    #[cfg(test)]
+    thread_local! {
+        static HOOK: std::cell::RefCell<Option<Hook>>=const {std::cell::RefCell::new(None)};
+    }
+    #[cfg(test)]
+    fn observe(stage: &str) -> io::Result<()> {
+        HOOK.with(|hook| hook.borrow().as_ref().map_or(Ok(()), |f| f(stage)))
+    }
+
+    pub(super) fn load(dir: &Path, key: &Path) -> Result<Identity, IdentityError> {
+        let _chain = acl::ancestors(dir)?;
+        let _pin = acl::pin(dir, DirectoryPolicy::OwnerOnly)?;
+        let mut deadline = None;
+        loop {
+            match acl::existing(key) {
+                Ok(mut file) => {
+                    acl::verify_key(&file, false)
+                        .map_err(|_| IdentityError::InsecurePermissions(key.to_owned()))?;
+                    #[cfg(test)]
+                    observe("verified")?;
+                    let mut pem = Vec::new();
+                    file.read_to_end(&mut pem)?;
+                    return Ok(Identity::from_existing(NodeKeypair::from_openssh(&pem)?));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && deadline.is_none() => {
+                    if let Some(result) = install(dir, key)? {
+                        return Ok(result);
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(32) || e.kind() == io::ErrorKind::NotFound => {
+                    #[cfg(test)]
+                    observe("busy")?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let end = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+            std::thread::sleep(
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            );
+            if Instant::now() >= end {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "IdentityBusy").into());
+            }
+        }
+    }
+
+    fn install(dir: &Path, key: &Path) -> Result<Option<Identity>, IdentityError> {
+        let pair = NodeKeypair::generate()?;
+        let mut file = acl::create_key(&crate::atomic_file::next_temp_path(dir))?;
+        let before = (|| -> Result<_, IdentityError> {
+            let id = acl::verify_key(&file, true)?;
+            #[cfg(test)]
+            observe("before_write")?;
+            pair.write_openssh(&mut file)?;
+            file.flush()?;
+            file.sync_all()?;
+            if acl::verify_key(&file, true)? != id {
+                return Err(io::Error::other("ObjectIdentityMismatch").into());
+            }
+            #[cfg(test)]
+            observe("prepared")?;
+            Ok(id)
+        })();
+        let id = match before {
+            Ok(id) => id,
+            Err(e) => {
+                acl::discard(&file)?;
+                return Err(e);
+            }
+        };
+        if let Err(e) = acl::publish(&file, key) {
+            acl::discard(&file)?;
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
+        // Publication is irreversible, even if post-commit verification fails.
+        #[cfg(test)]
+        observe("published")?;
+        if acl::verify_key(&file, true).ok() != Some(id) {
+            return Err(io::Error::other("PostCommitVerifyFailed").into());
+        }
+        drop(file);
+        Ok(Some(Identity {
+            node_id: pair.node_id(),
+            keypair: pair,
+            created: true,
+        }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::{Arc, Barrier, mpsc};
+        fn hook(f: impl Fn(&str) -> io::Result<()> + 'static) {
+            HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)))
+        }
+        #[test]
+        fn collision_then_read_after_close() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("id");
+            let barrier = Arc::new(Barrier::new(2));
+            let (tx, rx) = mpsc::channel();
+            let rx = Arc::new(std::sync::Mutex::new(rx));
+            let results = std::thread::scope(|s| {
+                let jobs: Vec<_> = (0..2)
+                    .map(|_| {
+                        let (b, t, r, d) = (barrier.clone(), tx.clone(), rx.clone(), dir.clone());
+                        s.spawn(move || {
+                            hook(move |stage| {
+                                match stage {
+                                    "prepared" => {
+                                        b.wait();
+                                    }
+                                    "published" => {
+                                        r.lock()
+                                            .unwrap()
+                                            .recv_timeout(Duration::from_secs(5))
+                                            .unwrap();
+                                    }
+                                    "busy" => {
+                                        t.send(()).unwrap();
+                                    }
+                                    _ => (),
+                                }
+                                Ok(())
+                            });
+                            Identity::load_or_create(&d).unwrap()
+                        })
+                    })
+                    .collect();
+                jobs.into_iter()
+                    .map(|j| j.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(results[0].node_id(), results[1].node_id());
+            assert_ne!(results[0].created(), results[1].created());
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+        }
+        #[test]
+        fn busy_is_bounded() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("id");
+            ensure_directory(&dir, DirectoryPolicy::OwnerOnly).unwrap();
+            let f = acl::create_key(&dir.join(NODE_KEY_FILE_NAME)).unwrap();
+            let start = Instant::now();
+            let e = Identity::load_or_create(&dir).unwrap_err();
+            assert!(e.to_string().contains("IdentityBusy"));
+            assert!((2000..5000).contains(&start.elapsed().as_millis()));
+            drop(f);
+        }
+        #[test]
+        fn publication_is_irreversible_and_reader_pins_object() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("id");
+            for at in ["before_write", "published"] {
+                hook(move |s| {
+                    if s == at {
+                        Err(io::Error::other("injected"))
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(
+                    Identity::load_or_create(&dir)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("injected")
+                );
+                assert_eq!(
+                    dir.read_dir().unwrap().count(),
+                    usize::from(at == "published")
+                );
+            }
+            let path = dir.join(NODE_KEY_FILE_NAME);
+            let expected = NodeKeypair::from_openssh(std::fs::read(&path).unwrap())
+                .unwrap()
+                .node_id();
+            hook(move |s| {
+                if s == "verified" {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let e = std::fs::OpenOptions::new()
+                        .access_mode(0x10000)
+                        .open(&path)
+                        .unwrap_err();
+                    assert_eq!(e.raw_os_error(), Some(32));
+                }
+                Ok(())
+            });
+            assert_eq!(Identity::load_or_create(&dir).unwrap().node_id(), expected);
+        }
+    }
 }
