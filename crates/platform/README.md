@@ -41,7 +41,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 | `CancelableServerStream`（Windows） | `accept_cancelable` 返回的服务端流；实现 `Read`/`Write`，每次操作使用独立事件与 `OVERLAPPED`，按停止谓词轮询并在停止时对指定操作 `CancelIoEx` 后核实最终结果；Drop 只关闭服务端句柄，不调用阻塞的 `FlushFileBuffers`/`DisconnectNamedPipe` |
 | `IpcError` | `NotRunning`、`EndpointInUse`、`AccessDenied`、`EndpointOccupied`、`EndpointPathTooLong`、`MissingRuntimeDir`、`InsecureDirectory`、`InvalidEndpoint`、`Busy`、`Io` |
 | 停止/异常标记 | `ShutdownCancelled`/`shutdown_cancelled_error`/`is_shutdown_cancelled`（停止触发的取消，不是 `Interrupted`，不会被 framing 重试）；`FatalIpcError`/`fatal_ipc_error`/`is_fatal_ipc`（必须上报的等待/取消/回收异常） |
-| `PendingEvent`/`PendingObserver`/`PendingOperationKind`（Windows） | 可选测试观测接口：仅当调用方显式传入 observer 时，守卫先构造持有 pending 操作再发出 `Issued{id,kind,requested}`，在 `GetOverlappedResult` 确认后发出 `Confirmed{id,kind,final_code,transferred}`，在事件/OVERLAPPED 释放后发出 `Released{id,kind}`，同一 pending 操作共享唯一 id；三阶段回调均以 `catch_unwind` 隔离，回调 panic 后标记观察失败并抑制后续事件（不会伪造完整序列），`pending_observer_failures()` 统计被隔离的回调异常；析构/展开路径上的回调异常不会向外抛出。正式 `nexcabd` 不传 observer，仅 cfg(test) 测试驱动接线 |
+| `PendingEvent`/`PendingObserver`/`PendingOperationKind`（Windows） | 可选测试观测接口：仅当调用方显式传入 observer 时，守卫先构造持有 pending 操作再发出 `Issued{id,kind,requested}`，在 `GetOverlappedResult` 确认后发出 `Confirmed{id,kind,final_code,transferred}`，在事件/OVERLAPPED 释放后发出 `Released{id,kind}`，同一 pending 操作共享唯一 id；三阶段回调均以 `catch_unwind` 隔离，回调 panic 后标记观察失败并抑制后续事件。`pending_observer_failures()` 为进程累计值，须隔离采样。Released 写出后仍可能 panic，完整序列还须核对计数未增加。仅支持可展开的 panic，字符串载荷正常释放，其他载荷刻意遗忘以避免析构再次 panic，代价为该载荷及所持资源无法回收。无法隔离 abort、panic hook 终止或回调外部副作用。正式 `nexcabd` 不传 observer，仅 cfg(test) 测试驱动接线 |
 
 ### 路径与 home 布局（`paths` 模块）
 
