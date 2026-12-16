@@ -26,6 +26,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
+pub mod preflight;
+
 use nexcab_transport::{
     ClientConfig, NodeKeypair, ServerConfig, TransportError, TransportListener, TransportSession,
     TransportStream,
