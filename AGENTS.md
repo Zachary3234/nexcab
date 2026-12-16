@@ -22,6 +22,7 @@
 - 使用 Conventional Commits：`<type>(<scope>): <summary>`；`type` 限 `feat`、`fix`、`docs`、`test`、`refactor`、`chore`、`build`、`ci`、`perf`、`style`、`revert`；`scope` 可选，使用小写的仓库内模块或 crate 名。
 - summary 使用英文祈使句，`type` 小写，纯 ASCII，无句尾句号，不超过 72 字符；禁止纯中文或空泛标题。
 - 一个提交只做一个逻辑变更，一句话说清即可，普通提交不得带 body。只有 merge 或其他大型聚合变更才可带 body，且必须在 body 中用 `- ` 逐条列出改动项（实际 merge 提交可用 `Merge ...` subject，聚合提交可用 `(merge)` scope）；subject 与 body 之间使用标准空行，body 每行英文且不超过 72 字符；破坏性变更可使用 `BREAKING CHANGE:` footer。
+- 同一逻辑变更中反复修改同一文件（包括文档修订、补漏和评审整改），须合入同一个提交。原提交是本人尚未共享的 HEAD 时，核对暂存差异后用 `git commit --amend`，保留原说明可加 `--no-edit`。不同逻辑变更分开提交。目标非 HEAD 时不得误改最新提交，未经授权不得改写他人或已共享的历史。改写后重新验证并更新交接与评审所用 SHA。
 - 提交信息必须自包含：subject 与 body 不得包含外部追踪编号、外部 issue 引用（如 `#123`）、mention 链接或任何外部 URL；仓库文档可追溯的内部编号仅允许 `CAB-<数字>`形式。
 - 校验器必须区分编辑器注释模板与已提交正文：已存正文中以 `#` 开头的行是真实内容，不得按编辑注释丢弃；校验 Git 范围无效时必须非零失败，合法空范围才可通过。
 - 本地通过 `git config core.hooksPath .githooks` 启用校验，CI 使用同一规则；不得绕过或伪造通过。
