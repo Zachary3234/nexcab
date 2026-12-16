@@ -20,11 +20,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install documentation dependencies
+        run: npm ci
+
       - name: Validate documentation and test the staged snapshot hook
         run: |
-          python3 -m pip install -r scripts/docs-requirements.txt
-          python3 scripts/check-docs.py
-          python3 scripts/test-docs.py
+          node scripts/check-docs.js
+          node --test scripts/test-docs.js
 
       - name: Test commit message validator
         shell: bash

@@ -1,0 +1,16 @@
+{
+  "name": "nexcab-scripts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Node.js tooling for repository checks",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check-docs": "node scripts/check-docs.js",
+    "test-docs": "node --test scripts/test-docs.js"
+  },
+  "devDependencies": {
+    "markdown-it": "14.3.4"
+  }
+}

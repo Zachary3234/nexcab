@@ -34,14 +34,14 @@
 
 根页只介绍产品目标、可用功能和快速开始。模块说明放在对应 crate，协议与目标设计按主题维护。实现过程和版本差异用 `git log` 查询，文档与代码注释不嵌入提交号或验收流水。
 
-在仓库根目录准备 Python 3 和 [Markdown 解析依赖](../scripts/docs-requirements.txt)，为当前克隆启用 [提交前检查](../.githooks/pre-commit) 和 [提交消息检查](../.githooks/commit-msg)。
+在仓库根目录准备 Node.js 20 或更高版本和 [文档检查依赖](../package.json)，为当前克隆启用 [提交前检查](../.githooks/pre-commit) 和 [提交消息检查](../.githooks/commit-msg)。
 
 ```sh
-python3 -m pip install -r scripts/docs-requirements.txt
+npm ci
 git config --local core.hooksPath .githooks
-python3 scripts/check-docs.py
+node scripts/check-docs.js
 ```
 
-[引用检查器](../scripts/check-docs.py) 读取整个 Git 暂存区。引用文档、源码和图片请使用仓内相对链接；文件名大小写需要一致。可链接 Markdown 标题或源码行号。文件名和各级标题禁用阶段、工单和评审轮次编号。仅在确需关联阶段时，在正文写明“阶段编号来自[2026-12-14-NexCab开发计划.md](development/2026-12-14-NexCab开发计划.md)”。引用目标和引用者可以一同暂存。未跟踪的文件不能作为依据。命令示例、运行时路径和设计论断仍需人工核实。
+[引用检查器](../scripts/check-docs.js) 读取整个 Git 暂存区。引用文档、源码和图片请使用仓内相对链接；文件名大小写需要一致。可链接 Markdown 标题或源码行号。文件名和各级标题禁用阶段、工单和评审轮次编号。仅在确需关联阶段时，在正文写明“阶段编号来自[2026-12-14-NexCab开发计划.md](development/2026-12-14-NexCab开发计划.md)”。引用目标和引用者可以一同暂存。未跟踪的文件不能作为依据。命令示例、运行时路径和设计论断仍需人工核实。
 
 [跨节点协议与实现边界提案](architecture/2026-12-15-跨节点协议与实现边界.md)
