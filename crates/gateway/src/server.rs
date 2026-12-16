@@ -6,16 +6,23 @@
 //! cancellation or framing errors.
 
 use std::collections::BTreeSet;
+use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, Incoming};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use nexcab_core::RouteSnapshot;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -26,6 +33,7 @@ use crate::lifecycle::{
     StopCoordinator, deadline_exceeded, drain_deadline_for, task_collection_deadline_for,
 };
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
+use crate::protocol::{self, BoxBody, PreflightOptions};
 
 /// Maximum bytes accepted for one request line plus request headers.
 pub const MAX_REQUEST_HEAD_BYTES: usize = 32 * 1024;
@@ -375,227 +383,32 @@ impl GatewayServer {
         &self,
         stream: TcpStream,
         _guard: ActiveConnection,
-        mut stop: watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
     ) {
         let _ = stream.set_nodelay(true);
-        let (read_half, mut write_half) = stream.into_split();
-        let mut reader =
-            ConnReader::with_buffer_limit(read_half, self.limits.max_connection_buffer_bytes);
-        loop {
-            let head = match read_request_head_controlled(&mut reader, &mut stop).await {
-                ControlledHead::Head(head) => head,
-                ControlledHead::CleanEof | ControlledHead::Stopped => break,
-                ControlledHead::Error(error) => {
-                    let (status, reason) = match error {
-                        HeadError::TooLarge => (431, "Request Header Fields Too Large"),
-                        HeadError::UnsupportedVersion => (505, "HTTP Version Not Supported"),
-                        HeadError::Invalid => (400, "Bad Request"),
-                        HeadError::Io(error) => {
-                            let _ = error.kind();
-                            break;
-                        }
-                    };
-                    let _ = write_simple_response(
-                        &mut write_half,
-                        status,
-                        reason,
-                        "text/plain; charset=utf-8",
-                        &[],
-                        b"bad request\n",
-                    )
-                    .await;
-                    break;
-                }
-            };
-            let outcome = self
-                .handle_request(&mut reader, &mut write_half, head)
-                .await;
-            match outcome {
-                RequestOutcome::KeepAlive if !*stop.borrow() => {}
-                _ => break,
-            }
-        }
-        let _ = write_half.shutdown().await;
-    }
-
-    async fn handle_request(
-        &self,
-        reader: &mut ConnReader,
-        writer: &mut OwnedWriteHalf,
-        head: RequestHead,
-    ) -> RequestOutcome {
-        let snapshot = self.source.snapshot();
-        match route_request(&snapshot, &head.method, &head.target) {
-            GatewayResolution::BadRequest(_) => {
-                let _ = write_simple_response(
-                    writer,
-                    400,
-                    "Bad Request",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"invalid request target\n",
-                )
-                .await;
-                RequestOutcome::Close
-            }
-            GatewayResolution::NotFound => {
-                let _ = write_simple_response(
-                    writer,
-                    404,
-                    "Not Found",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"not found\n",
-                )
-                .await;
-                RequestOutcome::Close
-            }
-            GatewayResolution::NodeReserved => {
-                let _ = write_simple_response(
-                    writer,
-                    501,
-                    "Not Implemented",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"cross-node routing is not implemented\n",
-                )
-                .await;
-                RequestOutcome::Close
-            }
-            GatewayResolution::DirectoryNotFound => {
-                let _ = write_simple_response(
-                    writer,
-                    404,
-                    "Not Found",
-                    "application/json",
-                    &[],
-                    b"{\"error\":\"not_found\"}\n",
-                )
-                .await;
-                RequestOutcome::Close
-            }
-            GatewayResolution::MethodNotAllowed => {
-                let _ = write_simple_response(
-                    writer,
-                    405,
-                    "Method Not Allowed",
-                    "application/json",
-                    &[("Allow", "GET")],
-                    b"{\"error\":\"method_not_allowed\"}\n",
-                )
-                .await;
-                RequestOutcome::Close
-            }
-            GatewayResolution::LocalDirectory { json } => {
-                match write_json_response(writer, 200, "OK", json.as_bytes(), head.keep_alive, &[])
-                    .await
-                {
-                    Ok(()) if head.keep_alive => RequestOutcome::KeepAlive,
-                    _ => RequestOutcome::Close,
-                }
-            }
-            GatewayResolution::Service(route) => {
-                self.proxy_service(reader, writer, &head, &route).await
-            }
-        }
-    }
-
-    async fn proxy_service(
-        &self,
-        client_reader: &mut ConnReader,
-        client_writer: &mut OwnedWriteHalf,
-        head: &RequestHead,
-        route: &ServiceRoute,
-    ) -> RequestOutcome {
-        let upstream = match connect_upstream(&route.host, route.port).await {
-            Ok(stream) => stream,
-            Err(_) => {
-                let _ = write_simple_response(
-                    client_writer,
-                    502,
-                    "Bad Gateway",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"bad gateway\n",
-                )
-                .await;
-                return RequestOutcome::Close;
-            }
-        };
-        let _ = upstream.set_nodelay(true);
-        let (upstream_read, mut upstream_write) = upstream.into_split();
-
-        if write_upstream_request(&mut upstream_write, head, route)
-            .await
-            .is_err()
-        {
-            let _ = write_simple_response(
-                client_writer,
-                502,
-                "Bad Gateway",
-                "text/plain; charset=utf-8",
-                &[],
-                b"bad gateway\n",
-            )
-            .await;
-            return RequestOutcome::Close;
-        }
-
-        if head.expect_continue
-            && (client_writer
-                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                .await
-                .is_err()
-                || client_writer.flush().await.is_err())
-        {
-            return RequestOutcome::Close;
-        }
-
-        let mut upstream_reader =
-            ConnReader::with_buffer_limit(upstream_read, self.limits.max_connection_buffer_bytes);
-        let response_started = AtomicBool::new(false);
-        let outcome = run_upload_and_response(
-            client_reader,
-            client_writer,
-            &mut upstream_reader,
-            &mut upstream_write,
-            head,
-            &response_started,
+        let source = Arc::clone(&self.source);
+        let limits = self.limits;
+        let options = preflight_options(limits);
+        let _ = protocol::serve_connection(
+            stream,
+            move |request| {
+                let source = Arc::clone(&source);
+                async move { handle_hyper_request(source, limits, request).await }
+            },
+            options,
+            stop,
         )
         .await;
-        match outcome {
-            DuplexOutcome::Response(outcome) => outcome,
-            DuplexOutcome::ClientClosed => RequestOutcome::Close,
-            DuplexOutcome::UploadFailed(error, started) => {
-                if !started && !response_started.swap(true, Ordering::SeqCst) {
-                    match error {
-                        CopyError::Read => {
-                            let _ = write_simple_response(
-                                client_writer,
-                                400,
-                                "Bad Request",
-                                "text/plain; charset=utf-8",
-                                &[],
-                                b"invalid request body\n",
-                            )
-                            .await;
-                        }
-                        CopyError::Write => {
-                            let _ = write_simple_response(
-                                client_writer,
-                                502,
-                                "Bad Gateway",
-                                "text/plain; charset=utf-8",
-                                &[],
-                                b"bad gateway\n",
-                            )
-                            .await;
-                        }
-                    }
-                }
-                RequestOutcome::Close
-            }
-        }
+    }
+}
+
+fn preflight_options(limits: GatewayLimits) -> PreflightOptions {
+    PreflightOptions {
+        http10_chunked: protocol::Http10ChunkedPolicy::NormalizeToHttp11,
+        max_buf_size: Some(40 * 1024),
+        max_header_size: MAX_REQUEST_HEAD_BYTES,
+        max_headers: MAX_HEADER_COUNT,
+        max_line_bytes: MAX_HEADER_LINE_BYTES.min(limits.max_connection_buffer_bytes),
     }
 }
 
@@ -914,600 +727,123 @@ impl GatewayListener {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequestOutcome {
-    KeepAlive,
-    Close,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyFraming {
-    None,
-    ContentLength(u64),
-    Chunked,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResponseFrame {
-    None,
-    ContentLength(u64),
-    Chunked,
-    UntilEof,
-}
-
-struct RequestHead {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    framing: BodyFraming,
-    keep_alive: bool,
-    expect_continue: bool,
-}
-
-struct ResponseHead {
-    code: u16,
-    reason: String,
-    headers: Vec<(String, String)>,
-    frame: ResponseFrame,
-}
-
-enum HeadError {
-    Invalid,
-    TooLarge,
-    UnsupportedVersion,
-    Io(io::Error),
-}
-
-enum StreamError {
-    Io(io::Error),
-    Truncated,
-    LineTooLong,
-    InvalidFormat,
-}
-
-impl From<io::Error> for StreamError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-enum CopyError {
-    Read,
-    Write,
-}
-
-impl From<StreamError> for CopyError {
-    fn from(_error: StreamError) -> Self {
-        Self::Read
-    }
-}
-
-/// Buffered reader that preserves leftover bytes across sequential requests.
-struct ConnReader {
-    stream: OwnedReadHalf,
-    buffer: Vec<u8>,
-    pos: usize,
-    max_buffer_bytes: usize,
-}
-
-impl ConnReader {
-    fn with_buffer_limit(stream: OwnedReadHalf, max_buffer_bytes: usize) -> Self {
-        Self {
-            stream,
-            buffer: Vec::with_capacity(8192.min(max_buffer_bytes)),
-            pos: 0,
-            max_buffer_bytes,
-        }
-    }
-
-    fn available_len(&self) -> usize {
-        self.buffer.len() - self.pos
-    }
-
-    fn consume(&mut self, count: usize) {
-        self.pos += count;
-        if self.pos == self.buffer.len() {
-            self.buffer.clear();
-            self.pos = 0;
-        } else if self.pos > 4096 {
-            self.buffer.drain(..self.pos);
-            self.pos = 0;
-        }
-    }
-
-    async fn fill(&mut self) -> Result<usize, StreamError> {
-        if self.pos == self.buffer.len() {
-            self.buffer.clear();
-            self.pos = 0;
-        } else if self.pos > 0 {
-            self.buffer.drain(..self.pos);
-            self.pos = 0;
-        }
-        if self.buffer.len() >= self.max_buffer_bytes {
-            return Err(StreamError::LineTooLong);
-        }
-        let capacity = (self.max_buffer_bytes - self.buffer.len()).min(8192);
-        let mut chunk = [0u8; 8192];
-        let read = self
-            .stream
-            .read(&mut chunk[..capacity])
-            .await
-            .map_err(StreamError::Io)?;
-        self.buffer.extend_from_slice(&chunk[..read]);
-        Ok(read)
-    }
-
-    async fn read_line(&mut self, limit: usize) -> Result<Option<Vec<u8>>, StreamError> {
-        loop {
-            let available_len = self.available_len();
-            let newline = {
-                let slice = &self.buffer[self.pos..];
-                slice.iter().position(|byte| *byte == b'\n')
-            };
-            if let Some(index) = newline {
-                let total = index + 1;
-                if total > limit {
-                    return Err(StreamError::LineTooLong);
-                }
-                let slice = &self.buffer[self.pos..self.pos + total];
-                if index == 0 || slice[index - 1] != b'\r' {
-                    return Err(StreamError::InvalidFormat);
-                }
-                let line = slice[..index - 1].to_vec();
-                self.consume(total);
-                return Ok(Some(line));
-            }
-            if available_len >= limit {
-                return Err(StreamError::LineTooLong);
-            }
-            match self.fill().await {
-                Ok(0) => {
-                    if self.available_len() == 0 {
-                        return Ok(None);
-                    }
-                    return Err(StreamError::Truncated);
-                }
-                Ok(_) => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    async fn read_exact_bytes(&mut self, count: usize) -> Result<Vec<u8>, StreamError> {
-        let mut output = vec![0u8; count];
-        let mut filled = 0usize;
-        while filled < count {
-            let available_len = self.available_len();
-            if available_len == 0 {
-                match self.fill().await {
-                    Ok(0) => return Err(StreamError::Truncated),
-                    Ok(_) => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            let take = (count - filled).min(available_len);
-            output[filled..filled + take].copy_from_slice(&self.buffer[self.pos..self.pos + take]);
-            self.consume(take);
-            filled += take;
-        }
-        Ok(output)
-    }
-}
-
-enum DuplexOutcome {
-    Response(RequestOutcome),
-    ClientClosed,
-    UploadFailed(CopyError, bool),
-}
-
-async fn run_upload_and_response(
-    client_reader: &mut ConnReader,
-    client_writer: &mut OwnedWriteHalf,
-    upstream_reader: &mut ConnReader,
-    upstream_write: &mut OwnedWriteHalf,
-    head: &RequestHead,
-    response_started: &AtomicBool,
-) -> DuplexOutcome {
-    let mut response_future = Some(Box::pin(proxy_upstream_response(
-        upstream_reader,
-        client_writer,
-        head,
-        response_started,
-    )));
-    let mut upload_error: Option<CopyError> = None;
-
-    if head.framing != BodyFraming::None {
-        let mut upload_future = Box::pin(stream_request_body(
-            client_reader,
-            upstream_write,
-            head.framing,
-        ));
-        let response_ref = response_future.as_mut().expect("response future active");
-        let upload_result = tokio::select! {
-            result = upload_future.as_mut() => result,
-            result = response_ref.as_mut() => {
-                let _ = result;
-                return DuplexOutcome::Response(RequestOutcome::Close);
-            }
-        };
-        if let Err(error) = upload_result {
-            upload_error = Some(error);
-        }
-    }
-
-    if let Some(error) = upload_error {
-        let started = response_started.load(Ordering::SeqCst);
-        return DuplexOutcome::UploadFailed(error, started);
-    }
-
-    let response_ref = response_future.as_mut().expect("response future active");
-    let phase = {
-        tokio::select! {
-            result = response_ref.as_mut() => ResponsePhase::Response(result),
-            _ = wait_for_client_close(client_reader) => ResponsePhase::ClientClosed,
-        }
+async fn handle_hyper_request(
+    source: Arc<dyn SnapshotProvider>,
+    limits: GatewayLimits,
+    request: Request<Incoming>,
+) -> Result<Response<BoxBody>, Infallible> {
+    let (method, target) = match request.extensions().get::<protocol::RequestMeta>() {
+        Some(meta) => (meta.method.clone(), meta.target.clone()),
+        None => (
+            request.method().as_str().to_owned(),
+            request.uri().to_string(),
+        ),
     };
-    match phase {
-        ResponsePhase::Response(outcome) => DuplexOutcome::Response(outcome),
-        ResponsePhase::ClientClosed => DuplexOutcome::ClientClosed,
+    let keep_alive = request_keep_alive(&request);
+    let snapshot = source.snapshot();
+    match route_request(&snapshot, &method, &target) {
+        GatewayResolution::BadRequest(_) => Ok(local_error_response(
+            400,
+            "Bad Request",
+            "text/plain; charset=utf-8",
+            &[],
+            b"invalid request target\n",
+        )),
+        GatewayResolution::NotFound => Ok(local_error_response(
+            404,
+            "Not Found",
+            "text/plain; charset=utf-8",
+            &[],
+            b"not found\n",
+        )),
+        GatewayResolution::NodeReserved => Ok(local_error_response(
+            501,
+            "Not Implemented",
+            "text/plain; charset=utf-8",
+            &[],
+            b"cross-node routing is not implemented\n",
+        )),
+        GatewayResolution::DirectoryNotFound => Ok(local_error_response(
+            404,
+            "Not Found",
+            "application/json",
+            &[],
+            b"{\"error\":\"not_found\"}\n",
+        )),
+        GatewayResolution::MethodNotAllowed => Ok(local_error_response(
+            405,
+            "Method Not Allowed",
+            "application/json",
+            &[("allow", "GET")],
+            b"{\"error\":\"method_not_allowed\"}\n",
+        )),
+        GatewayResolution::LocalDirectory { json } => Ok(directory_response(&json, keep_alive)),
+        GatewayResolution::Service(route) => Ok(proxy_service_hyper(request, route, limits).await),
     }
 }
 
-enum ResponsePhase {
-    Response(RequestOutcome),
-    ClientClosed,
-}
-
-async fn proxy_upstream_response(
-    upstream_reader: &mut ConnReader,
-    client_writer: &mut OwnedWriteHalf,
-    head: &RequestHead,
-    response_started: &AtomicBool,
-) -> RequestOutcome {
-    let response = match read_response_head(upstream_reader).await {
-        Ok(response) => response,
-        Err(_) => {
-            if !response_started.swap(true, Ordering::SeqCst) {
-                let _ = write_simple_response(
-                    client_writer,
-                    502,
-                    "Bad Gateway",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"bad upstream response\n",
-                )
-                .await;
-            }
-            return RequestOutcome::Close;
-        }
-    };
-    let bodyless = head.method == "HEAD"
-        || response.code == 204
-        || response.code == 304
-        || (100..200).contains(&response.code);
-    let header_frame = if response.code == 204 {
-        ResponseFrame::None
-    } else if bodyless {
-        match response.frame {
-            ResponseFrame::ContentLength(length) => ResponseFrame::ContentLength(length),
-            _ => ResponseFrame::None,
-        }
-    } else {
-        response.frame
-    };
-    let keep_alive = head.keep_alive && !matches!(header_frame, ResponseFrame::UntilEof);
-    response_started.store(true, Ordering::SeqCst);
-    if write_client_response_head(client_writer, &response, header_frame, keep_alive)
-        .await
-        .is_err()
-    {
-        return RequestOutcome::Close;
-    }
-
-    if !bodyless {
-        match response.frame {
-            ResponseFrame::None => {}
-            ResponseFrame::ContentLength(length) => {
-                if copy_exact_to(upstream_reader, client_writer, length, true)
-                    .await
-                    .is_err()
-                {
-                    return RequestOutcome::Close;
-                }
-            }
-            ResponseFrame::Chunked => {
-                if relay_chunked(upstream_reader, client_writer).await.is_err() {
-                    return RequestOutcome::Close;
-                }
-            }
-            ResponseFrame::UntilEof => {
-                let _ = relay_until_eof(upstream_reader, client_writer).await;
-                let _ = client_writer.flush().await;
-                return RequestOutcome::Close;
-            }
-        }
-    }
-    if keep_alive {
-        RequestOutcome::KeepAlive
-    } else {
-        RequestOutcome::Close
-    }
-}
-
-async fn stream_request_body(
-    reader: &mut ConnReader,
-    writer: &mut OwnedWriteHalf,
-    framing: BodyFraming,
-) -> Result<(), CopyError> {
-    match framing {
-        BodyFraming::None => {}
-        BodyFraming::ContentLength(length) => copy_exact_to(reader, writer, length, true).await?,
-        BodyFraming::Chunked => relay_chunked(reader, writer).await?,
-    }
-    writer.flush().await.map_err(|_| CopyError::Write)
-}
-
-async fn wait_for_client_close(reader: &mut ConnReader) {
-    // Buffer any bytes the client sends early so sequential/pipelined
-    // requests are not lost, and stop when the peer closes or exceeds the
-    // bounded connection buffer budget.
-    loop {
-        match reader.fill().await {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(_) => return,
-        }
-    }
-}
-
-enum ControlledHead {
-    Head(RequestHead),
-    CleanEof,
-    Stopped,
-    Error(HeadError),
-}
-
-async fn read_request_head_controlled(
-    reader: &mut ConnReader,
-    stop: &mut watch::Receiver<bool>,
-) -> ControlledHead {
-    loop {
-        if *stop.borrow() {
-            return ControlledHead::Stopped;
-        }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    return ControlledHead::Stopped;
-                }
-            }
-            result = read_request_head(reader) => {
-                return match result {
-                    Ok(Some(head)) => ControlledHead::Head(head),
-                    Ok(None) => ControlledHead::CleanEof,
-                    Err(error) => ControlledHead::Error(error),
-                };
-            }
-        }
-    }
-}
-
-async fn read_request_head(reader: &mut ConnReader) -> Result<Option<RequestHead>, HeadError> {
-    let first = match reader.read_line(MAX_HEADER_LINE_BYTES).await {
-        Ok(Some(line)) => line,
-        Ok(None) => return Ok(None),
-        Err(StreamError::LineTooLong) => return Err(HeadError::TooLarge),
-        Err(StreamError::Io(error)) => return Err(HeadError::Io(error)),
-        Err(_) => return Err(HeadError::Invalid),
-    };
-    let mut total = first.len() + 2;
-    if total > MAX_REQUEST_HEAD_BYTES {
-        return Err(HeadError::TooLarge);
-    }
-    let request_line = std::str::from_utf8(&first).map_err(|_| HeadError::Invalid)?;
-    let mut parts = request_line.split(' ');
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("");
-    if parts.next().is_some()
-        || method.is_empty()
-        || target.is_empty()
-        || !method.bytes().all(is_token_byte)
-    {
-        return Err(HeadError::Invalid);
-    }
-    let http_1_1 = match version {
-        "HTTP/1.1" => true,
-        "HTTP/1.0" => false,
-        _ => return Err(HeadError::UnsupportedVersion),
-    };
-    let mut headers = Vec::new();
-    loop {
-        let line = match reader.read_line(MAX_HEADER_LINE_BYTES).await {
-            Ok(Some(line)) => line,
-            Ok(None) => return Err(HeadError::Invalid),
-            Err(StreamError::LineTooLong) => return Err(HeadError::TooLarge),
-            Err(StreamError::Io(error)) => return Err(HeadError::Io(error)),
-            Err(_) => return Err(HeadError::Invalid),
-        };
-        total += line.len() + 2;
-        if total > MAX_REQUEST_HEAD_BYTES {
-            return Err(HeadError::TooLarge);
-        }
-        if line.is_empty() {
-            break;
-        }
-        if headers.len() >= MAX_HEADER_COUNT {
-            return Err(HeadError::TooLarge);
-        }
-        headers.push(parse_header_line(&line).map_err(|_| HeadError::Invalid)?);
-    }
-    let analysis = analyze_request_headers(&headers, http_1_1).map_err(|_| HeadError::Invalid)?;
-    Ok(Some(RequestHead {
-        method: method.to_owned(),
-        target: target.to_owned(),
-        headers,
-        framing: analysis.framing,
-        keep_alive: analysis.keep_alive,
-        expect_continue: analysis.expect_continue,
-    }))
-}
-
-struct RequestHeaderAnalysis {
-    framing: BodyFraming,
-    keep_alive: bool,
-    expect_continue: bool,
-}
-
-fn analyze_request_headers(
-    headers: &[(String, String)],
-    http_1_1: bool,
-) -> Result<RequestHeaderAnalysis, ()> {
-    let connection_tokens = connection_tokens(headers);
-    let mut content_length: Option<u64> = None;
-    let mut transfer_chunked = false;
-    let mut transfer_seen = false;
-    let mut expect_continue = false;
-    for (name, value) in headers {
-        let lower = name.to_ascii_lowercase();
-        match lower.as_str() {
-            "content-length" => {
-                if content_length.is_some() {
-                    return Err(());
-                }
-                content_length = Some(parse_content_length(value).ok_or(())?);
-            }
-            "transfer-encoding" => {
-                if transfer_seen {
-                    return Err(());
-                }
-                transfer_seen = true;
-                if !value.eq_ignore_ascii_case("chunked") {
-                    return Err(());
-                }
-                transfer_chunked = true;
-            }
-            "expect" if value.eq_ignore_ascii_case("100-continue") => {
-                expect_continue = true;
-            }
-            _ => {}
-        }
-    }
-    let framing = if transfer_chunked {
-        if content_length.is_some() {
-            return Err(());
-        }
-        BodyFraming::Chunked
-    } else if let Some(length) = content_length {
-        BodyFraming::ContentLength(length)
-    } else {
-        BodyFraming::None
-    };
-    let keep_alive = if http_1_1 {
-        !connection_tokens.contains("close")
-    } else {
-        connection_tokens.contains("keep-alive")
-    };
-    Ok(RequestHeaderAnalysis {
-        framing,
-        keep_alive,
-        expect_continue,
-    })
-}
-
-fn analyze_response_headers(headers: &[(String, String)]) -> Result<ResponseFrame, ()> {
-    let mut content_length: Option<u64> = None;
-    let mut transfer_seen = false;
-    let mut transfer_chunked = false;
-    for (name, value) in headers {
-        let lower = name.to_ascii_lowercase();
-        match lower.as_str() {
-            "content-length" => {
-                if content_length.is_some() {
-                    return Err(());
-                }
-                content_length = Some(parse_content_length(value).ok_or(())?);
-            }
-            "transfer-encoding" => {
-                if transfer_seen {
-                    return Err(());
-                }
-                transfer_seen = true;
-                if !value.eq_ignore_ascii_case("chunked") {
-                    return Err(());
-                }
-                transfer_chunked = true;
-            }
-            _ => {}
-        }
-    }
-    if transfer_chunked {
-        if content_length.is_some() {
-            return Err(());
-        }
-        Ok(ResponseFrame::Chunked)
-    } else if let Some(length) = content_length {
-        Ok(ResponseFrame::ContentLength(length))
-    } else {
-        Ok(ResponseFrame::UntilEof)
-    }
-}
-
-fn parse_content_length(value: &str) -> Option<u64> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse::<u64>().ok()
-}
-
-fn parse_header_line(line: &[u8]) -> Result<(String, String), ()> {
-    let text = std::str::from_utf8(line).map_err(|_| ())?;
-    if text.starts_with(' ') || text.starts_with('\t') {
-        return Err(());
-    }
-    let (name, value) = text.split_once(':').ok_or(())?;
-    if name.is_empty() || !name.bytes().all(is_token_byte) {
-        return Err(());
-    }
-    let value = value.trim_matches([' ', '\t']);
-    if value
-        .chars()
-        .any(|character| character.is_control() && character != '\t')
-    {
-        return Err(());
-    }
-    Ok((name.to_owned(), value.to_owned()))
-}
-
-fn is_token_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
-}
-
-fn connection_tokens(headers: &[(String, String)]) -> BTreeSet<String> {
+fn request_keep_alive(request: &Request<Incoming>) -> bool {
     let mut tokens = BTreeSet::new();
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("connection") {
-            for token in value.split(',') {
+    for value in request.headers().get_all(hyper::header::CONNECTION) {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
+                tokens.insert(token.trim().to_ascii_lowercase());
+            }
+        }
+    }
+    if request.version() == hyper::Version::HTTP_11 {
+        !tokens.contains("close")
+    } else {
+        tokens.contains("keep-alive")
+    }
+}
+
+fn local_error_response(
+    status: u16,
+    reason: &'static str,
+    content_type: &'static str,
+    extra_headers: &[(&'static str, &'static str)],
+    body: &'static [u8],
+) -> Response<BoxBody> {
+    let mut response = Response::new(protocol::full_body(body));
+    *response.status_mut() = StatusCode::from_u16(status).expect("valid status");
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type),
+    );
+    response
+        .headers_mut()
+        .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    for (name, value) in extra_headers {
+        if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
+            if let Ok(value) = HeaderValue::from_str(value) {
+                response.headers_mut().append(name, value);
+            }
+        }
+    }
+    let _ = reason;
+    response
+}
+
+fn directory_response(json: &str, keep_alive: bool) -> Response<BoxBody> {
+    let mut response = Response::new(protocol::full_body(json.as_bytes().to_vec()));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        hyper::header::CONNECTION,
+        HeaderValue::from_static(if keep_alive { "keep-alive" } else { "close" }),
+    );
+    response
+}
+
+fn connection_tokens_hyper(headers: &HeaderMap) -> BTreeSet<String> {
+    let mut tokens = BTreeSet::new();
+    for value in headers.get_all(hyper::header::CONNECTION) {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
                 let token = token.trim().to_ascii_lowercase();
                 if !token.is_empty() {
                     tokens.insert(token);
@@ -1518,7 +854,7 @@ fn connection_tokens(headers: &[(String, String)]) -> BTreeSet<String> {
     tokens
 }
 
-fn is_hop_by_hop(name_lower: &str, connection_tokens: &BTreeSet<String>) -> bool {
+fn is_hop_by_hop_lower(name_lower: &str, connection_tokens: &BTreeSet<String>) -> bool {
     matches!(
         name_lower,
         "connection"
@@ -1532,340 +868,425 @@ fn is_hop_by_hop(name_lower: &str, connection_tokens: &BTreeSet<String>) -> bool
     ) || connection_tokens.contains(name_lower)
 }
 
-async fn write_upstream_request(
-    writer: &mut OwnedWriteHalf,
-    head: &RequestHead,
-    route: &ServiceRoute,
-) -> io::Result<()> {
-    let connection_tokens = connection_tokens(&head.headers);
-    let mut output = format!("{} {} HTTP/1.1\r\n", head.method, route.target);
-    output.push_str(&format!("Host: {}\r\n", route.authority));
-    for (name, value) in &head.headers {
-        let lower = name.to_ascii_lowercase();
+struct TrackedRequestState {
+    finished: AtomicBool,
+    read_error: AtomicBool,
+}
+
+struct BufferedTrailerBody {
+    data: Option<Bytes>,
+    trailers: Option<HeaderMap>,
+}
+
+impl Body for BufferedTrailerBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(data) = self.data.take() {
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        }
+        if let Some(trailers) = self.trailers.take() {
+            return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+        }
+        Poll::Ready(None)
+    }
+}
+
+async fn collect_request_trailers(mut body: TrackedBody) -> Result<(Bytes, Option<HeaderMap>), ()> {
+    let mut data = Vec::new();
+    let mut trailers = None;
+    loop {
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        match frame {
+            None => break,
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(chunk) => data.extend_from_slice(&chunk),
+                Err(frame) => {
+                    if let Ok(trailer_map) = frame.into_trailers() {
+                        trailers = Some(trailer_map);
+                    }
+                }
+            },
+            Some(Err(_)) => return Err(()),
+        }
+    }
+    Ok((Bytes::from(data), trailers))
+}
+
+struct TrackedBody {
+    inner: BoxBody,
+    state: Arc<TrackedRequestState>,
+}
+
+impl Body for TrackedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_frame(cx);
+        match &result {
+            Poll::Ready(None) => this.state.finished.store(true, Ordering::SeqCst),
+            Poll::Ready(Some(Err(_))) => {
+                this.state.read_error.store(true, Ordering::SeqCst);
+                this.state.finished.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+struct UpstreamTaskGuard(Option<tokio::task::JoinHandle<Result<(), hyper::Error>>>);
+
+impl Drop for UpstreamTaskGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+struct GuardedBody {
+    inner: BoxBody,
+    _guard: UpstreamTaskGuard,
+    delayed_error: Option<io::Error>,
+    delayed: bool,
+}
+
+impl Body for GuardedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(error) = this.delayed_error.take() {
+            return Poll::Ready(Some(Err(error)));
+        }
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Err(error))) if !this.delayed => {
+                // Give Hyper's server dispatcher one turn to flush the
+                // response head before surfacing a mid-body framing failure.
+                this.delayed = true;
+                this.delayed_error = Some(error);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn proxy_service_hyper(
+    request: Request<Incoming>,
+    route: ServiceRoute,
+    _limits: GatewayLimits,
+) -> Response<BoxBody> {
+    let upstream = match connect_upstream(&route.host, route.port).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            return local_error_response(
+                502,
+                "Bad Gateway",
+                "text/plain; charset=utf-8",
+                &[],
+                b"bad gateway\n",
+            );
+        }
+    };
+    let _ = upstream.set_nodelay(true);
+    let client = match protocol::http_client_validated(upstream).await {
+        Ok(client) => client,
+        Err(_) => {
+            return local_error_response(
+                502,
+                "Bad Gateway",
+                "text/plain; charset=utf-8",
+                &[],
+                b"bad upstream response\n",
+            );
+        }
+    };
+    let protocol::ValidatedHttpClient { mut sender, task } = client;
+    let guard = UpstreamTaskGuard(Some(task));
+
+    let method = match request.extensions().get::<protocol::RequestMeta>() {
+        Some(meta) => {
+            Method::from_bytes(meta.method.as_bytes()).unwrap_or_else(|_| request.method().clone())
+        }
+        None => request.method().clone(),
+    };
+    let keep_alive = request_keep_alive(&request);
+    let is_head = method == Method::HEAD;
+    let request_tokens = connection_tokens_hyper(request.headers());
+    let has_body = request
+        .headers()
+        .contains_key(hyper::header::CONTENT_LENGTH)
+        || request
+            .headers()
+            .contains_key(hyper::header::TRANSFER_ENCODING);
+    let body_state = Arc::new(TrackedRequestState {
+        finished: AtomicBool::new(!has_body),
+        read_error: AtomicBool::new(false),
+    });
+    let upstream_uri = match route.target.parse::<Uri>() {
+        Ok(uri) => uri,
+        Err(_) => {
+            return local_error_response(
+                502,
+                "Bad Gateway",
+                "text/plain; charset=utf-8",
+                &[],
+                b"bad gateway\n",
+            );
+        }
+    };
+    let mut upstream_headers = HeaderMap::new();
+    for (name, value) in request.headers() {
+        let lower = name.as_str();
         if lower == "host"
             || lower == "content-length"
             || lower == "expect"
-            || is_hop_by_hop(&lower, &connection_tokens)
+            || is_hop_by_hop_lower(lower, &request_tokens)
         {
             continue;
         }
-        output.push_str(name);
-        output.push_str(": ");
-        output.push_str(value);
-        output.push_str("\r\n");
+        upstream_headers.append(name.clone(), value.clone());
     }
-    match head.framing {
-        BodyFraming::None => {}
-        BodyFraming::ContentLength(length) => {
-            output.push_str(&format!("Content-Length: {length}\r\n"));
-        }
-        BodyFraming::Chunked => output.push_str("Transfer-Encoding: chunked\r\n"),
+    if let Ok(value) = HeaderValue::from_str(&route.authority) {
+        upstream_headers.insert(hyper::header::HOST, value);
     }
-    output.push_str("Connection: close\r\n\r\n");
-    writer.write_all(output.as_bytes()).await?;
-    writer.flush().await
-}
-
-async fn read_response_head(reader: &mut ConnReader) -> Result<ResponseHead, StreamError> {
-    for _ in 0..4 {
-        let line = reader
-            .read_line(MAX_HEADER_LINE_BYTES)
-            .await?
-            .ok_or(StreamError::Truncated)?;
-        let text = std::str::from_utf8(&line).map_err(|_| StreamError::InvalidFormat)?;
-        let (version, rest) = text.split_once(' ').ok_or(StreamError::InvalidFormat)?;
-        if version != "HTTP/1.1" && version != "HTTP/1.0" {
-            return Err(StreamError::InvalidFormat);
+    if let Some(value) = request.headers().get(hyper::header::CONTENT_LENGTH) {
+        upstream_headers.insert(hyper::header::CONTENT_LENGTH, value.clone());
+    }
+    let mut request_trailer_names = Vec::new();
+    for value in request.headers().get_all(hyper::header::TRAILER) {
+        if let Ok(text) = value.to_str() {
+            for name in text.split(',') {
+                let name = name.trim();
+                if !name.is_empty() {
+                    request_trailer_names.push(name.to_ascii_lowercase());
+                }
+            }
         }
-        let (code_text, reason) = match rest.split_once(' ') {
-            Some((code, reason)) => (code, reason),
-            None => (rest, ""),
+    }
+    let has_request_trailer = request.headers().contains_key(hyper::header::TRAILER);
+    upstream_headers.insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    let tracked = TrackedBody {
+        inner: protocol::incoming_body(request.into_body()),
+        state: Arc::clone(&body_state),
+    };
+    let upstream_body = if has_request_trailer {
+        // Hyper's client encoder only emits trailer fields listed in the
+        // request's `Trailer` header. Buffer a trailer-bearing request so
+        // undeclared trailer names observed on the body can be declared to the
+        // encoder; ordinary streaming requests remain untouched.
+        let (data, trailers) = match collect_request_trailers(tracked).await {
+            Ok(collected) => collected,
+            Err(()) => {
+                return local_error_response(
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"invalid request body\n",
+                );
+            }
         };
-        if code_text.len() != 3 || !code_text.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(StreamError::InvalidFormat);
-        }
-        let code: u16 = code_text.parse().map_err(|_| StreamError::InvalidFormat)?;
-        if !(100..=599).contains(&code) {
-            return Err(StreamError::InvalidFormat);
-        }
-        if reason.chars().any(char::is_control) {
-            return Err(StreamError::InvalidFormat);
-        }
-        let mut total = line.len() + 2;
-        let mut headers = Vec::new();
-        loop {
-            let header_line = reader
-                .read_line(MAX_HEADER_LINE_BYTES)
-                .await?
-                .ok_or(StreamError::Truncated)?;
-            total += header_line.len() + 2;
-            if total > MAX_RESPONSE_HEAD_BYTES {
-                return Err(StreamError::LineTooLong);
+        if let Some(ref trailers) = trailers {
+            for name in trailers.keys() {
+                let name = name.as_str().to_ascii_lowercase();
+                if !request_trailer_names.contains(&name) {
+                    request_trailer_names.push(name);
+                }
             }
-            if header_line.is_empty() {
-                break;
-            }
-            if headers.len() >= MAX_HEADER_COUNT {
-                return Err(StreamError::LineTooLong);
-            }
-            headers.push(parse_header_line(&header_line).map_err(|_| StreamError::InvalidFormat)?);
         }
-        if code == 101 {
-            return Err(StreamError::InvalidFormat);
+        BufferedTrailerBody {
+            data: Some(data),
+            trailers,
         }
-        if (100..200).contains(&code) {
-            continue;
+        .boxed_unsync()
+    } else {
+        tracked.boxed_unsync()
+    };
+    if !request_trailer_names.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&request_trailer_names.join(", ")) {
+            upstream_headers.insert(hyper::header::TRAILER, value);
         }
-        let frame = analyze_response_headers(&headers).map_err(|_| StreamError::InvalidFormat)?;
-        return Ok(ResponseHead {
-            code,
-            reason: reason.to_owned(),
-            headers,
-            frame,
-        });
     }
-    Err(StreamError::InvalidFormat)
-}
+    let mut upstream_request = Request::builder()
+        .method(method.clone())
+        .uri(upstream_uri)
+        .body(upstream_body)
+        .expect("valid upstream request");
+    *upstream_request.headers_mut() = upstream_headers;
 
-async fn write_client_response_head(
-    writer: &mut OwnedWriteHalf,
-    response: &ResponseHead,
-    frame: ResponseFrame,
-    keep_alive: bool,
-) -> io::Result<()> {
-    let connection_tokens = connection_tokens(&response.headers);
-    let mut output = format!("HTTP/1.1 {} {}\r\n", response.code, response.reason);
-    output.push_str("Server: nexcab-gateway\r\n");
-    for (name, value) in &response.headers {
-        let lower = name.to_ascii_lowercase();
+    let upstream_response = match sender.send_request(upstream_request).await {
+        Ok(response) => response,
+        Err(_) => {
+            if body_state.read_error.load(Ordering::SeqCst) {
+                return local_error_response(
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"invalid request body\n",
+                );
+            }
+            return local_error_response(
+                502,
+                "Bad Gateway",
+                "text/plain; charset=utf-8",
+                &[],
+                b"bad upstream response\n",
+            );
+        }
+    };
+
+    let status = upstream_response.status();
+    let frame = upstream_response_frame(&upstream_response);
+    let upstream_tokens = connection_tokens_hyper(upstream_response.headers());
+    let mut trailer_names: Vec<String> = Vec::new();
+    for value in upstream_response.headers().get_all(hyper::header::TRAILER) {
+        if let Ok(text) = value.to_str() {
+            for name in text.split(',') {
+                let name = name.trim();
+                if HeaderName::from_bytes(name.as_bytes()).is_ok() {
+                    trailer_names.push(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let status_code = status.as_u16();
+    let bodyless =
+        is_head || status_code == 204 || status_code == 304 || (100..200).contains(&status_code);
+    let header_frame = if status_code == 204 {
+        None
+    } else if bodyless {
+        match frame {
+            UpstreamFrame::ContentLength(length) => Some(UpstreamFrame::ContentLength(length)),
+            _ => None,
+        }
+    } else {
+        Some(frame)
+    };
+    let response_keep_alive = keep_alive && !matches!(header_frame, Some(UpstreamFrame::UntilEof));
+    let until_eof_response = !bodyless && matches!(frame, UpstreamFrame::UntilEof);
+    let mut builder = Response::builder().status(status);
+    if until_eof_response {
+        // Hyper's HTTP/1.1 server encoder only emits close-delimited bodies
+        // for HTTP/1.0 responses. An upstream without length markers must
+        // stay close-delimited on the client wire rather than gaining a
+        // synthesized chunked encoding.
+        builder = builder.version(hyper::Version::HTTP_10);
+    }
+    builder = builder.header("server", "nexcab-gateway");
+    for (name, value) in upstream_response.headers() {
+        let lower = name.as_str();
         if lower == "content-length"
             || lower == "transfer-encoding"
             || lower == "connection"
-            || is_hop_by_hop(&lower, &connection_tokens)
+            || is_hop_by_hop_lower(lower, &upstream_tokens)
         {
             continue;
         }
-        output.push_str(name);
-        output.push_str(": ");
-        output.push_str(value);
-        output.push_str("\r\n");
+        builder = builder.header(name, value);
     }
-    match frame {
-        ResponseFrame::None | ResponseFrame::UntilEof => {}
-        ResponseFrame::ContentLength(length) => {
-            output.push_str(&format!("Content-Length: {length}\r\n"));
+    match header_frame {
+        Some(UpstreamFrame::ContentLength(length)) => {
+            builder = builder.header("content-length", length.to_string());
         }
-        ResponseFrame::Chunked => output.push_str("Transfer-Encoding: chunked\r\n"),
+        Some(UpstreamFrame::Chunked) => {
+            builder = builder.header("transfer-encoding", "chunked");
+            if !trailer_names.is_empty() {
+                builder = builder.header("trailer", trailer_names.join(", "));
+            }
+        }
+        Some(UpstreamFrame::UntilEof) | None => {}
     }
-    if keep_alive {
-        output.push_str("Connection: keep-alive\r\n");
+    builder = builder.header(
+        "connection",
+        if response_keep_alive {
+            "keep-alive"
+        } else {
+            "close"
+        },
+    );
+    let response_body = if bodyless {
+        drop(upstream_response);
+        protocol::empty_body()
     } else {
-        output.push_str("Connection: close\r\n");
-    }
-    output.push_str("\r\n");
-    writer.write_all(output.as_bytes()).await?;
-    writer.flush().await
+        GuardedBody {
+            inner: protocol::incoming_body(upstream_response.into_body()),
+            _guard: guard,
+            delayed_error: None,
+            delayed: false,
+        }
+        .boxed_unsync()
+    };
+    builder.body(response_body).unwrap_or_else(|_| {
+        local_error_response(
+            502,
+            "Bad Gateway",
+            "text/plain; charset=utf-8",
+            &[],
+            b"bad upstream response\n",
+        )
+    })
 }
 
-async fn write_simple_response(
-    writer: &mut OwnedWriteHalf,
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-) -> io::Result<()> {
-    let mut output = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (name, value) in extra_headers {
-        output.push_str(name);
-        output.push_str(": ");
-        output.push_str(value);
-        output.push_str("\r\n");
-    }
-    output.push_str("\r\n");
-    writer.write_all(output.as_bytes()).await?;
-    if !body.is_empty() {
-        writer.write_all(body).await?;
-    }
-    writer.flush().await
+#[derive(Clone, Copy)]
+enum UpstreamFrame {
+    ContentLength(u64),
+    Chunked,
+    UntilEof,
 }
 
-async fn write_json_response(
-    writer: &mut OwnedWriteHalf,
-    status: u16,
-    reason: &str,
-    body: &[u8],
-    keep_alive: bool,
-    extra_headers: &[(&str, &str)],
-) -> io::Result<()> {
-    let connection = if keep_alive { "keep-alive" } else { "close" };
-    let mut output = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n",
-        body.len()
-    );
-    for (name, value) in extra_headers {
-        output.push_str(name);
-        output.push_str(": ");
-        output.push_str(value);
-        output.push_str("\r\n");
-    }
-    output.push_str("\r\n");
-    writer.write_all(output.as_bytes()).await?;
-    if !body.is_empty() {
-        writer.write_all(body).await?;
-    }
-    writer.flush().await
-}
-
-async fn copy_exact_to<W: AsyncWriteExt + Unpin>(
-    reader: &mut ConnReader,
-    writer: &mut W,
-    mut remaining: u64,
-    flush_each: bool,
-) -> Result<(), CopyError> {
-    let mut temp = [0u8; COPY_BUFFER_BYTES];
-    while remaining > 0 {
-        let available_len = reader.available_len();
-        if available_len > 0 {
-            let take = usize::try_from(remaining.min(available_len as u64)).unwrap_or(usize::MAX);
-            let start = reader.pos;
-            let end = start + take;
-            writer
-                .write_all(&reader.buffer[start..end])
-                .await
-                .map_err(|_error| CopyError::Write)?;
-            reader.consume(take);
-            remaining -= take as u64;
-            if flush_each {
-                writer.flush().await.map_err(|_error| CopyError::Write)?;
+fn upstream_response_frame(response: &Response<Incoming>) -> UpstreamFrame {
+    if let Some(value) = response.headers().get(hyper::header::TRANSFER_ENCODING) {
+        if let Ok(text) = value.to_str() {
+            if text
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+            {
+                return UpstreamFrame::Chunked;
             }
-            continue;
-        }
-        let take = usize::try_from(remaining.min(temp.len() as u64)).unwrap_or(temp.len());
-        let read = reader
-            .stream
-            .read(&mut temp[..take])
-            .await
-            .map_err(|_error| CopyError::Read)?;
-        if read == 0 {
-            return Err(CopyError::Read);
-        }
-        writer
-            .write_all(&temp[..read])
-            .await
-            .map_err(|_error| CopyError::Write)?;
-        remaining -= read as u64;
-        if flush_each {
-            writer.flush().await.map_err(|_error| CopyError::Write)?;
         }
     }
-    Ok(())
-}
-
-async fn relay_chunked<W: AsyncWriteExt + Unpin>(
-    reader: &mut ConnReader,
-    writer: &mut W,
-) -> Result<(), CopyError> {
-    loop {
-        let line = reader
-            .read_line(MAX_CHUNK_LINE_BYTES)
-            .await?
-            .ok_or(StreamError::Truncated)?;
-        if line.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
-            return Err(CopyError::Read);
-        }
-        let text = std::str::from_utf8(&line).map_err(|_| CopyError::Read)?;
-        let size_text = text.split(';').next().unwrap_or("");
-        if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(CopyError::Read);
-        }
-        let size = u64::from_str_radix(size_text, 16).map_err(|_| CopyError::Read)?;
-        writer
-            .write_all(&line)
-            .await
-            .map_err(|_error| CopyError::Write)?;
-        writer
-            .write_all(b"\r\n")
-            .await
-            .map_err(|_error| CopyError::Write)?;
-        if size == 0 {
-            let mut trailer_budget = MAX_CHUNK_TRAILER_BYTES;
-            loop {
-                let trailer = reader
-                    .read_line(MAX_HEADER_LINE_BYTES)
-                    .await?
-                    .ok_or(StreamError::Truncated)?;
-                trailer_budget = trailer_budget
-                    .checked_sub(trailer.len() + 2)
-                    .ok_or(StreamError::LineTooLong)?;
-                if trailer.is_empty() {
-                    writer
-                        .write_all(b"\r\n")
-                        .await
-                        .map_err(|_error| CopyError::Write)?;
-                    break;
-                }
-                parse_header_line(&trailer).map_err(|_| CopyError::Read)?;
-                writer
-                    .write_all(&trailer)
-                    .await
-                    .map_err(|_error| CopyError::Write)?;
-                writer
-                    .write_all(b"\r\n")
-                    .await
-                    .map_err(|_error| CopyError::Write)?;
+    if let Some(value) = response.headers().get(hyper::header::CONTENT_LENGTH) {
+        if let Ok(text) = value.to_str() {
+            if let Ok(length) = text.trim().parse::<u64>() {
+                return UpstreamFrame::ContentLength(length);
             }
-            writer.flush().await.map_err(|_error| CopyError::Write)?;
-            return Ok(());
         }
-        copy_exact_to(reader, writer, size, true).await?;
-        let crlf = reader.read_exact_bytes(2).await?;
-        if crlf != b"\r\n" {
-            return Err(CopyError::Read);
-        }
-        writer
-            .write_all(b"\r\n")
-            .await
-            .map_err(|_error| CopyError::Write)?;
-        writer.flush().await.map_err(|_error| CopyError::Write)?;
     }
-}
-
-async fn relay_until_eof<W: AsyncWriteExt + Unpin>(
-    reader: &mut ConnReader,
-    writer: &mut W,
-) -> Result<(), CopyError> {
-    loop {
-        if reader.available_len() > 0 {
-            let start = reader.pos;
-            let end = reader.buffer.len();
-            writer
-                .write_all(&reader.buffer[start..end])
-                .await
-                .map_err(|_error| CopyError::Write)?;
-            let count = end - start;
-            reader.consume(count);
-            writer.flush().await.map_err(|_error| CopyError::Write)?;
-            continue;
-        }
-        let mut temp = [0u8; COPY_BUFFER_BYTES];
-        let read = reader
-            .stream
-            .read(&mut temp)
-            .await
-            .map_err(|_error| CopyError::Read)?;
-        if read == 0 {
-            return Ok(());
-        }
-        writer
-            .write_all(&temp[..read])
-            .await
-            .map_err(|_error| CopyError::Write)?;
-        writer.flush().await.map_err(|_error| CopyError::Write)?;
-    }
+    UpstreamFrame::UntilEof
 }
 
 async fn connect_upstream(host: &str, port: u16) -> io::Result<TcpStream> {

@@ -12,6 +12,7 @@
 
 pub mod lifecycle;
 pub mod mapping;
+mod protocol;
 pub mod server;
 
 pub use lifecycle::{
