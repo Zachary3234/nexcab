@@ -81,7 +81,7 @@ fn sample_status() -> DaemonStatus {
     DaemonStatus {
         software_version: "0.1.0".to_owned(),
         node_id: "a".repeat(64),
-        schema_version: 1,
+        schema_version: 2,
     }
 }
 
@@ -347,7 +347,7 @@ fn protocol_minor_zero_service_request_is_rejected_and_connection_recovers() {
 
 #[test]
 fn current_protocol_version_is_negotiated_for_service_requests() {
-    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 1));
+    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 2));
 }
 
 #[test]
@@ -519,7 +519,7 @@ fn oversized_error_diagnostics_keep_connection_and_state_intact() {
         match response.body {
             AdminResponseBody::Error { code, message } => {
                 assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-                assert!(message.contains("daemon 1.1"));
+                assert!(message.contains("daemon 1.2"));
             }
             other => panic!("unexpected incompatible response: {other:?}"),
         }

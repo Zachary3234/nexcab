@@ -8,13 +8,13 @@
 
 `nexcab-daemon` 生成唯一常驻进程 `nexcabd`，并暴露 daemon 库供进程测试与嵌入调用使用。它负责组装并管理：
 
-- **本机运行时**：home 目录解析与私有目录布局、`config.toml` 占位/解析（`[gateway] listen`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与版本化迁移（schema v1）、服务配置加载与通知队列；
+- **本机运行时**：home 目录解析与私有目录布局、`config.toml` 占位/解析（`[gateway] listen` 与可选 `[node] listen`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与版本化迁移（schema v2：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones`）、服务配置加载与通知队列、受限 SSH 入网监听（默认回环临时端口）与节点邀请/入网/有向关系管理；
 - **管理面**：本机管理端点绑定、管理协议 1.1 服务端（`ping`/`status`/服务注册/`reload`）、64 KiB 响应统一出口与超长错误短消息回退、Unix 中断感知的管理连接包装；
 - **服务注册表**：`services/<group_id>.toml` 严格解析与校验、串行提交、原子文件持久化、不可变路由快照发布与有界通知；
 - **本机 HTTP 网关接入**：`RegistryRouteSource` 消费路由快照、专用线程运行 `GatewayServer`/`GatewayListener`、启动握手（真实监听地址）、统一停止协调器与分阶段关闭预算；
 - **错误与停止收尾**：启动失败与运行失败共用 `finalize_daemon`，单次 join 网关线程，校验任务归零/预算超限，按序释放管理端点、SQLite 与日志并决定退出码。
 
-边界之外：节点入网/关系（CAB-009）、`hello` 协商（CAB-010）、对端状态机与重连（CAB-011）、远程目录同步（CAB-012）、健康探测（CAB-013）、跨节点调用与撤销宽限期（CAB-014/015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输原型在 `nexcab-transport`。
+边界之外：`hello` 协商（CAB-010）、对端状态机与重连（CAB-011）、远程目录同步（CAB-012）、健康探测（CAB-013）、跨节点调用与撤销宽限期（CAB-014/015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输原型在 `nexcab-transport`。
 
 ## 二进制入口与用法
 
@@ -43,7 +43,7 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 | `config.toml` | 静态配置；不存在时创建占位文件，永不覆盖既有文件 |
 | `identity/node_key` | Ed25519 节点私钥（OpenSSH PEM，Unix 权限 `0600`，目录 `0700`；Windows 身份目录以受保护仅属主 DACL 创建，密钥临时文件显式指定用户属主和 DACL，提交后不撤销，复用由同一文件句柄检查并读取） |
 | `services/<group_id>.toml` | 本机服务组定义（唯一权威来源） |
-| `data/nexcab.sqlite` | SQLite 动态状态库（当前 schema v1，仅 `directory_snapshots` 表） |
+| `data/nexcab.sqlite` | SQLite 动态状态库（schema v2：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones`） |
 | `logs/nexcabd.log` | 运行日志（单行 `<unix-seconds> <LEVEL> <message>`，PEM 块替换为 `[redacted]`） |
 | `cache/` | 可重建缓存目录（当前无生产写入方） |
 
@@ -142,12 +142,12 @@ shutdown: closing storage and log
 |---|---|
 | `gateway::RegistryRouteSource` | 实现 `nexcab_gateway::SnapshotProvider`；`new(registry, consumer)`、`registry()`、`has_consumer()`、`cached_snapshot()`、`refresh()`；首次读取 `sync_latest`，后续消费提示恢复 `queue_full`，接收端缺失/关闭时直读 `registry.current_snapshot()` |
 | `gateway::GatewayService` | `spawn(listen_addr, routes, coordinator)` 启动专用 `nexcab-gateway` tokio 线程并绑定监听、`wait_ready(timeout)` 返回实际 `SocketAddr`、`join_thread()` 返回 `GatewayThreadResult { outcome, startup_error, panicked, runtime_dropped_at }`、`coordinator()`、`is_finished()`、Startup 超时 `GATEWAY_STARTUP_TIMEOUT = 10s` |
-| `config` | `DEFAULT_GATEWAY_LISTEN = 127.0.0.1:8787`、`DaemonConfig { gateway_listen }`、`load_config(path)`、`parse_config(content)`、`ConfigError` |
+| `config` | `DEFAULT_GATEWAY_LISTEN = 127.0.0.1:8787`、`DEFAULT_NODE_LISTEN = 127.0.0.1:0`、`DaemonConfig { gateway_listen, node_listen }`、`load_config(path)`、`parse_config(content)`、`ConfigError` |
 | `runtime::DaemonRuntime` | `initialize(explicit_home)`、`initialize_in(home)`、`home()`、`identity()`、`node_id()`、`schema_version()`、`config()`、`gateway_listen()`、`status()`、`log_info`/`log_warn`/`log_error`/`*_flush`、`store`/`store_mut`、`services()`、`gateway_routes()`、`is_shutdown()`、`shutdown()`；Drop 兜底清理 |
 | `identity::Identity` | `load_or_create(identity_dir)`、`node_id()`、`created()`、`keypair()`；首次写入采用不覆盖的原子创建（并发初始化时后到者加载已有身份）；损坏/不安全/非普通文件拒绝而非重新生成 |
 | `logging::Logger` | `open`、`info`/`warn`/`error`/`log`、`flush`、`close`；`redact_secrets`、`sanitize_log_message`；`REDACTED_PLACEHOLDER` |
 | `directory_store::DirectoryStore` | `open`、`schema_version`、`close`、`replace_snapshot(&DirectoryUpdate)`、`load_snapshot(node_id)`、`load_all()`、`remove_snapshot(node_id)`；读取时校验编码消息类型与行元数据一致性 |
-| `storage` | `SCHEMA_VERSION = 1`、`Migration`/`MigrationContract`、`MIGRATIONS`、`open_database`、`schema_version`、`migrate`；连接前置检查（外键启用、无活动事务、无附加库、无临时 schema）、v1 `directory_snapshots` 结构契约校验（三种已批准表模板与列/索引/语句核对） |
+| `storage` | `SCHEMA_VERSION = 2`、`Migration`/`MigrationContract`、`MIGRATIONS`、`open_database`、`schema_version`、`migrate`；连接前置检查（外键启用、无活动事务、无附加库、无临时 schema）、v1 `directory_snapshots` 结构契约校验与 v2 五表契约校验；v2 迁移失败整事务回滚、旧库数据保留 |
 | `shutdown_stream::ShutdownAwareStream` | 包装管理连接字节流，在每次读/写尝试前（含 `Interrupted`/`WouldBlock` 重试）检查共享停止/失败/线程退出状态；`WaitableStream` 抽象供测试驱动 |
 
 ### 关闭与退出码
@@ -198,7 +198,8 @@ shutdown: closing storage and log
 
 ## 已实现功能
 
-- CAB-005 运行时初始化：home 解析/私有目录布局、`config.toml` 占位与校验、日志、身份加载/首次创建、SQLite 打开与迁移、`services/` 加载与路由源创建；启动失败清理自有资源并保留既有数据。
+- CAB-005 运行时初始化：home 解析/私有目录布局、`config.toml` 占位与校验、日志、身份加载/首次创建、SQLite 打开与迁移、`services/` 加载与路由源创建、节点入网监听启动与停止释放；启动失败（含入网端口冲突）清理自有资源并保留既有数据。
+- CAB-009 节点邀请与入网：申请端正常换新在同一 SQLite 事务保存逐边替换历史（旧操作/边 superseded+墓碑、关系切换新 grant/operation 与 epoch 递增，仅重叠方向替换，反向边不变；保留已有 revoked/expired 墓碑及终态；事务失败整体回滚可由同邀请恢复重试）；申请端未绑定操作首次发送前持久化（operation ID、不可重放邀请摘要、mode/offered grant id/address/pin）；同邀请摘要有效期内重试复用原 ID（prepared 丢应答可续办），已绑定过期走受限恢复，未绑定过期终止 expired 不激活，不同邀请摘要（同模式/跨模式）新建操作且禁止旧结果顶替，参数冲突/终态重放返回冲突；单边撤销/重建与旧结果隔离（撤销边 revoked+墓碑、反向边 active；重建用新 grant_id 不影响反向边/epoch；旧结果对墓碑 grant 或终态操作声明 committed 时原子拒绝 Conflict，旧授权不复活并跨重启保持，矩阵 R2 本地持久化/恢复）；受限恢复错误 ID/公钥统一拒绝（`identity_mismatch`）与按公钥固定窗口限流（默认 5 次/60 秒，成功清零、窗口恢复、其他公钥不受牵连、失败无授权残留）；`enrollment` 引擎（邀请哈希、绑定、准备/确认、恢复、单边/双向 unlink、墓碑、并发绑定单事务）、`node` 管理器与受限 SSH 入网监听（初始 keyboard-interactive 绑定、过期后 bound-key publickey 恢复、单受限通道隔离）、管理协议 `invite/link/unlink`（1.2）、双平台/双机自检及迁移/并发/丢应答重启恢复测试。
 - CAB-006 管理面：本机端点绑定、管理协议 1.1 请求分派（`ping`/`status`）、未知/畸形/版本不兼容错误响应、单连接多请求、64 KiB 响应出口与错误短消息回退。
 - CAB-007 服务注册：严格 TOML 导入、组/条目/上游/健康检查校验、组 ID 跨平台规则、提交锁串行化、候选完整快照校验（含 `service_list`/`service_show` 真实编码 ≤64 KiB 预校验）、原子文件持久化、版本推进、不可变快照发布、有界通知队列（容量 32）、`reload_required` 外部修改检测、`reload` 全量校验、重启恢复（版本从 0 重新计数）。
 - CAB-004/CAB-005 SQLite 持久化基础：`directory_snapshots` 表、目录快照事务替换/读取/删除、schema v1 契约校验与版本化迁移。
@@ -208,8 +209,8 @@ shutdown: closing storage and log
 
 ## 部分实现 / 原型 / 未实现项
 
-- **节点侧能力未实现**：没有 invite/link/unlink 持久化与有向关系（CAB-009）、`hello` 会话与能力协商（CAB-010）、对端地址状态机/重连（CAB-011）、远程目录缓存/下发/拉取（CAB-012）、健康探测与过期（CAB-013）、`service.invoke`/`/api/node:` 跨节点转发（CAB-014）、撤销宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
-- **SQLite 当前只有 schema v1 `directory_snapshots`**；关系、远程目录缓存、TCP 端口表等后续表尚未迁移。
+- **节点侧能力未实现**：`hello` 会话与能力协商（CAB-010）、对端地址状态机/重连（CAB-011）、远程目录缓存/下发/拉取（CAB-012）、健康探测与过期（CAB-013）、`service.invoke`/`/api/node:` 跨节点转发（CAB-014）、撤销宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
+- **SQLite 为 schema v2**：包含目录快照与入网/关系五表；远程目录缓存、TCP 端口表等后续表尚未迁移；远端撤销通知与宽限期属 CAB-015。
 - **网关范围**：`nexcabd` 仅绑定回环明文 HTTP/1.0/1.1 监听；无 TLS、HTTP/2、WebSocket/Upgrade、健康状态拦截、代理认证或压缩变换；`/api/node:` 返回 501、`/api/directory/{node_ref}` 返回 404；不按请求做 SQLite 查询（转发只读快照）。
 - **通知队列**：`enqueued` 仅表示提示进入有界队列，不承诺逐条消费；当前生产消费方是 `RegistryRouteSource`，其他模块尚未接入；`queue_full`/`receiver_closed` 不阻塞提交、不回滚。
 - **Windows**：控制台信号驱动的优雅停止依赖已附加的控制台；无控制台启动明确报错并非零退出，需附加控制台运行；关闭窗口/注销/关机事件不提供优雅停止保证；部分 Unix 专属集成测试在 Windows 为空测试，管理/停止矩阵由原生探针覆盖；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。
@@ -227,7 +228,7 @@ shutdown: closing storage and log
 - **HTTP 网关边界**：本机默认回环 `127.0.0.1:8787`（可配数值回环/端口 0）、仅明文 HTTP/1.0/1.1；无 TLS/HTTP2/WebSocket/Upgrade/健康拦截/远程目录/跨节点路由/TCP 转发/吞吐或长稳测量。
 - **生命周期与资源**：阻塞的同步 I/O、DNS、日志、SQLite 操作或 join 可能超出关闭预算；不承诺 panic=abort/双 panic/强杀下优雅退出；排空截止后未完成任务会被 abort（记录诊断且退出 1），不保证其副作用回滚。
 - **认证与信任**：管理面仅依赖本机 IPC 用户边界，无管理令牌；节点身份私钥以 OpenSSH PEM 明文存储，依赖文件/目录权限（Unix `0600`/`0700`；Windows 身份目录受保护仅属主 DACL，`SYSTEM`/`Administrators` 可信）；无节点间会话/授权实现。
-- **配置与通知**：`config.toml` 仅解析 `[gateway] listen`，未知根键被忽略且不回写；服务配置无自动热加载；通知为有界尽力提示；快照版本重启归零，不代表跨节点目录同步版本。
+- **配置与通知**：`config.toml` 解析 `[gateway] listen` 与可选 `[node] listen`（旧配置兼容，node 默认回环临时端口），未知根键被忽略且不回写；服务配置无自动热加载；通知为有界尽力提示；快照版本重启归零，不代表跨节点目录同步版本。
 - **服务边界**：本地服务不写 SQLite；`health_check` 仅解析不探测；`tcp_port` 可登记但无监听/转发；单帧 64 KiB 限制约束服务 TOML 与查询响应大小；超长错误诊断仅保留错误码与固定短消息。
 
 ## 相关文档

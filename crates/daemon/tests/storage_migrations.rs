@@ -340,8 +340,8 @@ fn fresh_database_applies_initial_migration_and_enables_foreign_keys() {
     let path = temp.path().join("fresh.sqlite");
 
     let (connection, version) = open_database(&path).expect("open fresh database");
-    assert_eq!(version, 1);
-    assert_eq!(schema_version(&connection).expect("read schema version"), 1);
+    assert_eq!(version, 2);
+    assert_eq!(schema_version(&connection).expect("read schema version"), 2);
     assert_eq!(
         foreign_keys(&connection),
         1,
@@ -360,21 +360,25 @@ fn fresh_database_applies_initial_migration_and_enables_foreign_keys() {
         .expect("query catalog")
         .collect::<Result<Vec<_>, _>>()
         .expect("collect catalog");
-    assert_eq!(
-        catalog,
-        vec![
-            (
-                "index".to_owned(),
-                "sqlite_autoindex_directory_snapshots_1".to_owned(),
-                "directory_snapshots".to_owned()
-            ),
-            (
-                "table".to_owned(),
-                "directory_snapshots".to_owned(),
-                "directory_snapshots".to_owned()
-            ),
-        ]
-    );
+    assert!(catalog.contains(&(
+        "index".to_owned(),
+        "sqlite_autoindex_directory_snapshots_1".to_owned(),
+        "directory_snapshots".to_owned()
+    )));
+    assert!(catalog.contains(&(
+        "table".to_owned(),
+        "directory_snapshots".to_owned(),
+        "directory_snapshots".to_owned()
+    )));
+    for table in [
+        "peers",
+        "relations",
+        "invites",
+        "enrollment_operations",
+        "grant_tombstones",
+    ] {
+        assert!(catalog.contains(&("table".to_owned(), table.to_owned(), table.to_owned())));
+    }
 }
 
 #[test]
@@ -385,13 +389,13 @@ fn directory_store_open_applies_migrations_and_is_idempotent() {
 
     {
         let mut store = DirectoryStore::open(&path).expect("open store");
-        assert_eq!(store.schema_version(), 1);
+        assert_eq!(store.schema_version(), 2);
         store.replace_snapshot(&update).expect("store snapshot");
         store.close().expect("close store");
     }
 
     let reopened = DirectoryStore::open(&path).expect("reopen store");
-    assert_eq!(reopened.schema_version(), 1);
+    assert_eq!(reopened.schema_version(), 2);
     assert_eq!(
         reopened
             .load_snapshot(&update.node_id)
@@ -433,7 +437,7 @@ fn legacy_cab004_database_is_adopted_and_roundtrips_snapshots_across_restart() {
 
     {
         let mut store = DirectoryStore::open(&path).expect("adopt historical database");
-        assert_eq!(store.schema_version(), 1);
+        assert_eq!(store.schema_version(), 2);
         assert_eq!(
             store
                 .load_snapshot(&original.node_id)
@@ -447,7 +451,7 @@ fn legacy_cab004_database_is_adopted_and_roundtrips_snapshots_across_restart() {
     }
 
     let reopened = DirectoryStore::open(&path).expect("reopen adopted database");
-    assert_eq!(reopened.schema_version(), 1);
+    assert_eq!(reopened.schema_version(), 2);
     assert_eq!(
         reopened
             .load_snapshot(&original.node_id)
@@ -481,7 +485,7 @@ fn standard_and_unique_node_id_tables_allow_independent_same_version_writes() {
             create_database(&path, sql, i64::from(version));
 
             let mut store = DirectoryStore::open(&path).expect("open compatible table");
-            assert_eq!(store.schema_version(), 1);
+            assert_eq!(store.schema_version(), 2);
             store
                 .replace_snapshot(&base)
                 .expect("write first node snapshot");
@@ -494,7 +498,7 @@ fn standard_and_unique_node_id_tables_allow_independent_same_version_writes() {
             store.close().expect("close store");
 
             let reopened = DirectoryStore::open(&path).expect("restart compatible table");
-            assert_eq!(reopened.schema_version(), 1);
+            assert_eq!(reopened.schema_version(), 2);
             assert_eq!(
                 reopened
                     .load_snapshot(&base.node_id)
@@ -526,14 +530,14 @@ fn unique_index_on_node_id_without_primary_key_is_accepted_and_roundtrips() {
     create_database(&path, INLINE_UNIQUE_DDL, 0);
     let update = sample_update();
     let mut store = DirectoryStore::open(&path).expect("adopt inline unique table");
-    assert_eq!(store.schema_version(), 1);
+    assert_eq!(store.schema_version(), 2);
     store.replace_snapshot(&update).expect("write snapshot");
     store.close().expect("close store");
 
     let reopened = DirectoryStore::open(&path).expect("reopen store");
     assert_eq!(
         schema_version(&Connection::open(&path).expect("reopen")).expect("version"),
-        1
+        2
     );
     assert_eq!(
         reopened
@@ -553,11 +557,11 @@ fn compatible_versioned_database_is_validated_and_remains_usable() {
     }
     let connection = Connection::open(&path).expect("reopen database");
     connection
-        .execute_batch("PRAGMA user_version = 1;")
-        .expect("keep version 1");
+        .execute_batch("PRAGMA user_version = 2;")
+        .expect("keep current version 2");
     drop(connection);
     let mut store = DirectoryStore::open(&path).expect("open compatible versioned database");
-    assert_eq!(store.schema_version(), 1);
+    assert_eq!(store.schema_version(), 2);
     let update = sample_update();
     store
         .replace_snapshot(&update)
@@ -591,7 +595,7 @@ fn template_accepts_named_constraints_quotes_and_comment_markers() {
             let mut store = DirectoryStore::open(&path).unwrap_or_else(|error| {
                 panic!("accepted DDL {index} v{version} rejected: {error:?}")
             });
-            assert_eq!(store.schema_version(), 1);
+            assert_eq!(store.schema_version(), 2);
             store.replace_snapshot(&update).expect("write snapshot");
             store.close().expect("close store");
             let reopened = DirectoryStore::open(&path).expect("reopen accepted database");
@@ -1169,7 +1173,7 @@ fn connection_preconditions_are_enforced() {
     // open_database explicitly enables and reads back foreign_keys=1.
     let configured_path = temp.path().join("configured.sqlite");
     let (connection, version) = open_database(&configured_path).expect("open configured");
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     assert_eq!(foreign_keys(&connection), 1);
     connection.close().expect("close configured connection");
 
@@ -1194,7 +1198,7 @@ fn connection_preconditions_are_enforced() {
         .expect("enable foreign keys");
     assert_eq!(
         migrate(&mut connection, MIGRATIONS).expect("migrate after enabling foreign keys"),
-        1
+        2
     );
     connection.close().expect("close enabled connection");
 
@@ -1232,7 +1236,7 @@ fn connection_preconditions_are_enforced() {
         .expect("detach database");
     assert_eq!(
         migrate(&mut connection, MIGRATIONS).expect("migrate after detaching"),
-        1
+        2
     );
     connection.close().expect("close attached connection");
 
@@ -1253,7 +1257,7 @@ fn connection_preconditions_are_enforced() {
         .expect("drop temporary table");
     assert_eq!(
         migrate(&mut connection, MIGRATIONS).expect("migrate after dropping temporary table"),
-        1
+        2
     );
     connection.close().expect("close temporary connection");
 }
@@ -1379,21 +1383,21 @@ fn table_exists(connection: &Connection, name: &str) -> bool {
 fn newer_schema_version_is_rejected_without_changes() {
     let temp = tempfile::tempdir().expect("temp directory");
     let path = temp.path().join("newer.sqlite");
-    create_database(&path, "", 2);
+    create_database(&path, "", 3);
     let before = capture_snapshot(&path);
 
     let error = DirectoryStore::open(&path).expect_err("newer schema must be rejected");
     assert!(matches!(
         error,
         StoreError::Storage(StorageError::UnsupportedSchemaVersion {
-            found: 2,
-            supported: 1
+            found: 3,
+            supported: 2
         })
     ));
     assert_eq!(capture_snapshot(&path), before);
 
     let connection = Connection::open(&path).expect("reopen database");
-    assert_eq!(schema_version(&connection).expect("read version"), 2);
+    assert_eq!(schema_version(&connection).expect("read version"), 3);
     assert!(!table_exists(&connection, "directory_snapshots"));
 }
 

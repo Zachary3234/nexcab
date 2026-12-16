@@ -47,7 +47,7 @@ fn sample_status() -> DaemonStatus {
     DaemonStatus {
         software_version: "0.1.0".to_owned(),
         node_id: "0123456789abcdef".repeat(4),
-        schema_version: 1,
+        schema_version: 2,
     }
 }
 

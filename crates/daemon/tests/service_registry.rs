@@ -1105,7 +1105,7 @@ fn boundary_exact_limit_group_is_queryable_and_one_more_byte_rejected() {
             nexcab_protocol::admin::DaemonStatus {
                 software_version: "0.1.0".to_owned(),
                 node_id: "a".repeat(64),
-                schema_version: 1,
+                schema_version: 2,
             },
             Arc::clone(&registry),
         )

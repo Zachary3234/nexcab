@@ -2,10 +2,272 @@
 
 use std::io::Write;
 
-use russh::keys::ssh_key::LineEnding;
+use russh::keys::ssh_key::rand_core::RngCore;
+use russh::keys::ssh_key::{LineEnding, SshSig};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
+use sha2::{Digest, Sha256};
 
 use crate::TransportError;
+
+/// Signature namespace for signed invite tokens.
+pub const INVITE_TOKEN_NAMESPACE: &str = "nexcab-enroll-token";
+/// Signature namespace for enrollment public-key possession proofs.
+pub const ENROLLMENT_PROOF_NAMESPACE: &str = "nexcab-enroll-proof";
+/// Maximum accepted signed token length in bytes (8 KiB as designed).
+pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
+
+/// Verified claims carried by a signed invite token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteTokenClaims {
+    /// Issuer node id (64 lowercase hex characters).
+    pub issuer: String,
+    /// Invite nonce (32 lowercase hex characters).
+    pub nonce: String,
+    /// Invite mode (`outbound` or `mutual`).
+    pub mode: String,
+    /// Unix expiry timestamp in seconds.
+    pub expires_at: u64,
+}
+
+/// Returns the lowercase SHA-256 hex digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Returns the SHA-256 hex digest of an invite nonce for storage as nonce hash.
+pub fn invite_nonce_hash(nonce: &str) -> String {
+    sha256_hex(nonce.as_bytes())
+}
+
+/// Generates `bytes` cryptographically random bytes encoded as lowercase hex.
+pub fn random_hex(bytes: usize) -> String {
+    let mut rng = russh::keys::key::safe_rng();
+    let mut buf = vec![0u8; bytes];
+    rng.fill_bytes(&mut buf);
+    let mut out = String::with_capacity(bytes * 2);
+    for byte in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Returns the node id (SHA-256 fingerprint digest, 64 hex characters) of a key.
+pub fn node_id_for_public_key(pubkey: &PublicKey) -> String {
+    let fingerprint = pubkey.fingerprint(HashAlg::Sha256);
+    let digest = fingerprint
+        .sha256()
+        .expect("SHA-256 fingerprint always has a 32-byte digest");
+    let mut node_id = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut node_id, "{byte:02x}");
+    }
+    node_id
+}
+
+/// Parses one OpenSSH public key line.
+pub fn parse_public_key(openssh: &str) -> Result<PublicKey, TransportError> {
+    PublicKey::from_openssh(openssh.trim()).map_err(TransportError::Key)
+}
+
+/// Encodes a public key as one OpenSSH public key line.
+pub fn public_key_openssh(pubkey: &PublicKey) -> Result<String, TransportError> {
+    pubkey.to_openssh().map_err(TransportError::Key)
+}
+
+fn hex_decode(text: &str) -> Result<Vec<u8>, TransportError> {
+    if text.len() % 2 != 0 {
+        return Err(TransportError::InvalidInput("odd hex length".to_owned()));
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| TransportError::InvalidInput("invalid hex digit".to_owned()))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| TransportError::InvalidInput("invalid hex digit".to_owned()))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Creates a signed invite token bound to issuer node id, nonce, mode and expiry.
+pub fn sign_invite_token(
+    issuer: &NodeKeypair,
+    nonce: &str,
+    mode: &str,
+    expires_at: u64,
+) -> Result<String, TransportError> {
+    if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TransportError::InvalidInput(
+            "nonce must be 32 hex".to_owned(),
+        ));
+    }
+    if mode != "outbound" && mode != "mutual" {
+        return Err(TransportError::InvalidInput(
+            "invalid invite mode".to_owned(),
+        ));
+    }
+    let issuer_id = issuer.node_id();
+    let payload = format!("v1:{issuer_id}:{nonce}:{mode}:{expires_at}");
+    let signature = issuer
+        .private_key()
+        .sign(INVITE_TOKEN_NAMESPACE, HashAlg::Sha256, payload.as_bytes())
+        .map_err(TransportError::Key)?;
+    let sig_pem = signature
+        .to_pem(LineEnding::LF)
+        .map_err(TransportError::Key)?;
+    let token = format!("{payload}:{}", hex_encode(sig_pem.as_bytes()));
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(TransportError::InvalidInput(
+            "token exceeds 8 KiB".to_owned(),
+        ));
+    }
+    Ok(token)
+}
+
+/// Returns the OpenSSH SHA-256 fingerprint string of a public key.
+pub fn public_key_fingerprint(pubkey: &PublicKey) -> String {
+    pubkey.fingerprint(HashAlg::Sha256).to_string()
+}
+
+/// Unverified token claims parsed from the wire format (signature still must be
+/// verified by the issuer; used by the applicant to select invite mode).
+pub fn parse_invite_token_claims(token: &str) -> Result<InviteTokenClaims, TransportError> {
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(TransportError::InvalidInput(
+            "token exceeds 8 KiB".to_owned(),
+        ));
+    }
+    let parts: Vec<&str> = token.splitn(6, ':').collect();
+    if parts.len() != 6 || parts[0] != "v1" {
+        return Err(TransportError::InvalidInput("bad token shape".to_owned()));
+    }
+    let nonce = parts[2];
+    if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TransportError::InvalidInput("bad nonce".to_owned()));
+    }
+    let mode = parts[3];
+    if mode != "outbound" && mode != "mutual" {
+        return Err(TransportError::InvalidInput("bad mode".to_owned()));
+    }
+    let expires_at: u64 = parts[4]
+        .parse()
+        .map_err(|_| TransportError::InvalidInput("bad expiry".to_owned()))?;
+    Ok(InviteTokenClaims {
+        issuer: parts[1].to_owned(),
+        nonce: nonce.to_owned(),
+        mode: mode.to_owned(),
+        expires_at,
+    })
+}
+
+/// Verifies a signed invite token at `now` (Unix seconds).
+pub fn verify_invite_token(
+    issuer: &NodeKeypair,
+    token: &str,
+    now: u64,
+) -> Result<InviteTokenClaims, TransportError> {
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(TransportError::InvalidInput(
+            "token exceeds 8 KiB".to_owned(),
+        ));
+    }
+    let parts: Vec<&str> = token.splitn(6, ':').collect();
+    if parts.len() != 6 || parts[0] != "v1" {
+        return Err(TransportError::InvalidInput("bad token shape".to_owned()));
+    }
+    let issuer_id = parts[1];
+    let nonce = parts[2];
+    let mode = parts[3];
+    let expires_at: u64 = parts[4]
+        .parse()
+        .map_err(|_| TransportError::InvalidInput("bad expiry".to_owned()))?;
+    if issuer_id != issuer.node_id() {
+        return Err(TransportError::InvalidInput("issuer mismatch".to_owned()));
+    }
+    if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TransportError::InvalidInput("bad nonce".to_owned()));
+    }
+    if mode != "outbound" && mode != "mutual" {
+        return Err(TransportError::InvalidInput("bad mode".to_owned()));
+    }
+    if now >= expires_at {
+        return Err(TransportError::InvalidInput("token expired".to_owned()));
+    }
+    let sig_bytes = hex_decode(parts[5])?;
+    let sig = SshSig::from_pem(&sig_bytes).map_err(TransportError::Key)?;
+    let payload = format!("v1:{issuer_id}:{nonce}:{mode}:{expires_at}");
+    issuer
+        .public_key()
+        .verify(INVITE_TOKEN_NAMESPACE, payload.as_bytes(), &sig)
+        .map_err(TransportError::Key)?;
+    Ok(InviteTokenClaims {
+        issuer: issuer_id.to_owned(),
+        nonce: nonce.to_owned(),
+        mode: mode.to_owned(),
+        expires_at,
+    })
+}
+
+/// Signs an enrollment proof binding challenge, token and operation id.
+pub fn sign_enrollment_proof(
+    applicant: &NodeKeypair,
+    challenge: &str,
+    token: &str,
+    operation_id: &str,
+) -> Result<String, TransportError> {
+    let message = format!("nexcab-enroll-proof-v1|{challenge}|{token}|{operation_id}");
+    let signature = applicant
+        .private_key()
+        .sign(
+            ENROLLMENT_PROOF_NAMESPACE,
+            HashAlg::Sha256,
+            message.as_bytes(),
+        )
+        .map_err(TransportError::Key)?;
+    let pem = signature
+        .to_pem(LineEnding::LF)
+        .map_err(TransportError::Key)?;
+    Ok(hex_encode(pem.as_bytes()))
+}
+
+/// Verifies an applicant public-key possession proof.
+pub fn verify_enrollment_proof(
+    applicant_public_key: &PublicKey,
+    challenge: &str,
+    token: &str,
+    operation_id: &str,
+    proof_hex: &str,
+) -> Result<(), TransportError> {
+    if proof_hex.len() > MAX_TOKEN_BYTES * 2 {
+        return Err(TransportError::InvalidInput("proof too large".to_owned()));
+    }
+    let bytes = hex_decode(proof_hex)?;
+    let sig = SshSig::from_pem(&bytes).map_err(TransportError::Key)?;
+    let message = format!("nexcab-enroll-proof-v1|{challenge}|{token}|{operation_id}");
+    applicant_public_key
+        .verify(ENROLLMENT_PROOF_NAMESPACE, message.as_bytes(), &sig)
+        .map_err(TransportError::Key)
+}
 
 /// Ed25519 node key pair used as SSH host key and client authentication key.
 #[derive(Clone)]

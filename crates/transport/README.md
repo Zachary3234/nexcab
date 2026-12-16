@@ -9,7 +9,7 @@
 边界之外：
 
 - 业务流内的 `service.invoke` 元数据、`hello` 握手、协议版本/能力协商与错误帧属于 CAB-004 `nexcab-protocol` 和 CAB-010，尚未接入本 crate；
-- 节点关系/授权管理（invite/link/unlink、撤销）属于 CAB-009/CAB-015；本 crate 只按配置的授权公钥列表或固定 host key 做 SSH 认证；
+- CAB-009 在本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 绑定签名 token 与申请者公钥持有证明，过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流；正常 Ready 业务认证仍沿用静态授权公钥原型。远端撤销通知/宽限期属 CAB-015。
 - 对端状态机、地址重解析、退避与重连属于 CAB-011；本 crate 不保存会话状态或自动重连；
 - 网关 HTTP 转发、TCP 监听转发与目录同步分别属于 `nexcab-gateway`、CAB-016、CAB-012。
 
@@ -90,11 +90,11 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | [`src/session.rs`](src/session.rs) | `TransportSession`、`TransportStream`、`SessionHandle`：双向按需开流、接收队列、关闭与会话状态 |
 | [`src/connection.rs`](src/connection.rs) | TCP 连接关闭句柄 `ConnectionCloser`，保证取消/超时/释放时有界关闭连接 |
 | [`tests/ssh_transport.rs`](tests/ssh_transport.rs) | Tokio 集成测试：双端并发流、单流关闭隔离、通道时序、大负载、未授权密钥、未固定 host key、握手超时、版本交换后拨号超时、取消拨号/接受、释放会话对端 EOF、重复失败拨号不积累描述符（Linux）、双向满队列隔离与恢复 |
-| [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.52.1`、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；开发依赖 tokio 额外特性 |
+| [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.52.1`、`nexcab-protocol`、`sha2 0.10`、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；开发依赖 tokio 额外特性 |
 
 ## 上下游依赖关系
 
-- **依赖**：`russh 0.52.1`（SSH 协议、密钥与通道实现）与 `tokio 1.54`（异步 I/O、时间、通道）。不依赖任何工作区 crate。
+- **依赖**：`russh 0.52.1`（SSH 协议、密钥与通道实现）、`nexcab-protocol`（入网控制消息）、`sha2 0.10`（nonce 哈希）与 `tokio 1.54`（异步 I/O、时间、通道）。
 - **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；后续 CAB-010 会话层将直接使用本 crate 的会话/流类型。
 - **不依赖**：`nexcab-protocol`、`nexcab-core`、`nexcab-platform`、`nexcab-gateway`。目前 daemon 尚未创建 `TransportListener` 或发起 `dial`，节点间网络会话流程属于后续任务。
 
@@ -111,7 +111,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 ## 部分实现 / 原型 / 未实现项
 
 - 本 crate 是 CAB-003 的**传输原型**，不是完整节点协议栈：不包含 `hello` 握手、协议版本/能力协商（CAB-010）、业务流内 `service.invoke` 元数据（CAB-014）、控制通道消息格式或通道初始化状态机；这些由 `nexcab-protocol` 与后续会话层组合。
-- 节点关系授权（invite/link/unlink、撤销、宽限期）未实现；认证仅基于静态配置授权公钥列表。
+- 节点关系持久化/管理面在 `nexcab-daemon` 与 `nexcab-protocol`；本 crate 负责受限 SSH 认证与入网控制通道、token/proof 原语及恢复失败统一拒绝/按公钥限流（`DEFAULT_RECOVERY_MAX_FAILURES=5`、`DEFAULT_RECOVERY_FAILURE_WINDOW=60s`，可经 `EnrollmentServerConfig::with_recovery_rate_limit` 测试配置）。远端撤销通知/宽限期（CAB-015）未实现；Ready 业务通道仍为 CAB-003 原型（CAB-010 接入）。
 - 对端地址解析、被动/主动状态机、断线检测后的合并重连与退避（CAB-011）未实现。
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。

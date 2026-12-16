@@ -293,19 +293,21 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     if startup_stop_observed(&coordinator) {
         return startup_abort(coordinator, Some(runtime), None, None, "before_bind", None);
     }
-    let server =
-        match AdminServer::bind_with_services(&endpoint, runtime.status(), runtime.services()) {
-            Ok(server) => server,
-            Err(error) => {
-                return finalize_daemon(
-                    coordinator,
-                    Some(runtime),
-                    None,
-                    None,
-                    Some(error.to_string()),
-                );
-            }
-        };
+    let bind_result =
+        AdminServer::bind_with_services(&endpoint, runtime.status(), runtime.services())
+            .map(|server| server.with_nodes(runtime.nodes()));
+    let server = match bind_result {
+        Ok(server) => server,
+        Err(error) => {
+            return finalize_daemon(
+                coordinator,
+                Some(runtime),
+                None,
+                None,
+                Some(error.to_string()),
+            );
+        }
+    };
     #[cfg(test)]
     test_hooks::barrier("bound");
     if startup_stop_observed(&coordinator) {

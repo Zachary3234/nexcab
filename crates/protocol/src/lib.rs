@@ -8,6 +8,7 @@
 //! defines the versioned request/response messages.
 
 pub mod admin;
+pub mod enrollment;
 pub mod frame;
 pub mod node_frame;
 pub mod node_message;

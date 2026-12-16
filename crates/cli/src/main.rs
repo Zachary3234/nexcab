@@ -15,7 +15,8 @@ use std::process::ExitCode;
 use nexcab_client::{AdminClient, AdminError};
 use nexcab_platform::{AdminEndpoint, IpcError};
 use nexcab_protocol::admin::{
-    DaemonStatus, ServiceChange, ServiceGroupView, ServiceHealthCheck, ServiceListResult,
+    DaemonStatus, NodeInviteResult, NodeOperationView, NodeRelationView, ServiceChange,
+    ServiceGroupView, ServiceHealthCheck, ServiceListResult,
 };
 
 const EXIT_OK: u8 = 0;
@@ -34,6 +35,9 @@ Usage: nexcab status
        nexcab service show <GROUP>
        nexcab service list
        nexcab reload
+       nexcab invite --mode <outbound|mutual> [--ttl <SECONDS>]
+       nexcab link <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
+       nexcab unlink <PEER> [--direction <outbound|inbound>]
        nexcab --version
        nexcab --help
 
@@ -47,6 +51,10 @@ Commands:
   service show <GROUP>         Show one service group from the current snapshot
   service list                 List service groups from the current snapshot
   reload                       Reload service files from disk
+  invite --mode <MODE>         Create a node invitation token (default ttl 600s)
+  link <ADDRESS> --token <T> --pin <P>
+                               Join a peer using an invitation token
+  unlink <PEER> [--direction D] Revoke one or both directed relation edges
 
 Options:
   --version      Print the software version and exit
@@ -70,6 +78,19 @@ enum Command {
     ServiceShow(String),
     ServiceList,
     Reload,
+    Invite {
+        mode: String,
+        ttl_secs: u64,
+    },
+    Link {
+        address: String,
+        token: String,
+        pin: String,
+    },
+    Unlink {
+        peer: String,
+        direction: Option<String>,
+    },
     Version,
     Help,
 }
@@ -84,6 +105,9 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             Ok(Command::Status)
         }
         "service" => parse_service_args(&args[1..]),
+        "invite" => parse_invite_args(&args[1..]),
+        "link" => parse_link_args(&args[1..]),
+        "unlink" => parse_unlink_args(&args[1..]),
         "reload" => {
             reject_extra(args)?;
             Ok(Command::Reload)
@@ -106,6 +130,120 @@ fn reject_extra(args: &[OsString]) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
+    let mut mode: Option<String> = None;
+    let mut ttl_secs = 600u64;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].to_string_lossy();
+        match flag.as_ref() {
+            "--mode" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("invite --mode requires a value".to_owned());
+                };
+                mode = Some(value.to_string_lossy().into_owned());
+                index += 2;
+            }
+            "--ttl" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("invite --ttl requires a value".to_owned());
+                };
+                ttl_secs = value
+                    .to_string_lossy()
+                    .parse::<u64>()
+                    .map_err(|_| "invite --ttl must be a positive integer".to_owned())?;
+                index += 2;
+            }
+            other => return Err(format!("unknown invite argument: {other}")),
+        }
+    }
+    let Some(mode) = mode else {
+        return Err("invite requires --mode outbound|mutual".to_owned());
+    };
+    if mode != "outbound" && mode != "mutual" {
+        return Err("invite --mode must be outbound or mutual".to_owned());
+    }
+    Ok(Command::Invite { mode, ttl_secs })
+}
+
+fn parse_link_args(args: &[OsString]) -> Result<Command, String> {
+    let mut address: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut pin: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].to_string_lossy().into_owned();
+        match arg.as_str() {
+            "--token" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("link --token requires a value".to_owned());
+                };
+                token = Some(value.to_string_lossy().into_owned());
+                index += 2;
+            }
+            "--pin" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("link --pin requires a value".to_owned());
+                };
+                pin = Some(value.to_string_lossy().into_owned());
+                index += 2;
+            }
+            _ if arg.starts_with("--") => return Err(format!("unknown link argument: {arg}")),
+            _ => {
+                if address.is_some() {
+                    return Err("link accepts exactly one address".to_owned());
+                }
+                address = Some(arg);
+                index += 1;
+            }
+        }
+    }
+    let (Some(address), Some(token), Some(pin)) = (address, token, pin) else {
+        return Err(
+            "link requires <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>".to_owned(),
+        );
+    };
+    Ok(Command::Link {
+        address,
+        token,
+        pin,
+    })
+}
+
+fn parse_unlink_args(args: &[OsString]) -> Result<Command, String> {
+    let mut peer: Option<String> = None;
+    let mut direction: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].to_string_lossy().into_owned();
+        match arg.as_str() {
+            "--direction" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("unlink --direction requires a value".to_owned());
+                };
+                let value = value.to_string_lossy().into_owned();
+                if value != "outbound" && value != "inbound" {
+                    return Err("unlink --direction must be outbound or inbound".to_owned());
+                }
+                direction = Some(value);
+                index += 2;
+            }
+            _ if arg.starts_with("--") => return Err(format!("unknown unlink argument: {arg}")),
+            _ => {
+                if peer.is_some() {
+                    return Err("unlink accepts exactly one peer".to_owned());
+                }
+                peer = Some(arg);
+                index += 1;
+            }
+        }
+    }
+    let Some(peer) = peer else {
+        return Err("unlink requires <PEER>".to_owned());
+    };
+    Ok(Command::Unlink { peer, direction })
 }
 
 fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
@@ -244,6 +382,33 @@ fn run_command(command: Command) -> ExitCode {
             Err(error) => report_error(error),
         },
         Command::Reload => print_change_result(client.reload()),
+        Command::Invite { mode, ttl_secs } => match client.invite(&mode, ttl_secs) {
+            Ok(invite) => {
+                print_invite(&invite);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_error(error),
+        },
+        Command::Link {
+            address,
+            token,
+            pin,
+        } => match client.link(&address, &token, &pin) {
+            Ok(operation) => {
+                print_operation(&operation);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_error(error),
+        },
+        Command::Unlink { peer, direction } => match client.unlink(&peer, direction.as_deref()) {
+            Ok(revoked) => {
+                for relation in &revoked {
+                    print_relation(relation);
+                }
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_error(error),
+        },
         Command::Version | Command::Help => unreachable!("handled before connecting"),
     }
 }
@@ -348,6 +513,37 @@ fn report_error(error: AdminError) -> ExitCode {
             ExitCode::from(EXIT_REQUEST_FAILED)
         }
     }
+}
+
+fn print_invite(invite: &NodeInviteResult) {
+    println!("token: {}", invite.token);
+    println!("mode: {}", invite.mode);
+    println!("expires_at: {}", invite.expires_at);
+    println!("issuer: {}", invite.issuer);
+}
+
+fn print_operation(operation: &NodeOperationView) {
+    println!("operation_id: {}", operation.operation_id);
+    println!("mode: {}", operation.mode);
+    println!("state: {}", operation.state);
+    for grant in &operation.grants {
+        println!(
+            "grant: caller={} owner={} grant_id={} state={}",
+            grant.caller, grant.owner, grant.grant_id, grant.state
+        );
+    }
+}
+
+fn print_relation(relation: &NodeRelationView) {
+    println!(
+        "relation: peer={} direction={} state={} epoch={} grant_id={} operation_id={}",
+        relation.peer,
+        relation.direction,
+        relation.state,
+        relation.epoch,
+        relation.grant_id,
+        relation.operation_id
+    );
 }
 
 fn print_status(status: &DaemonStatus) {

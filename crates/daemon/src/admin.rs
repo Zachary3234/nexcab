@@ -21,6 +21,7 @@ use nexcab_protocol::admin::{
 };
 use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, write_frame};
 
+use crate::node::{NodeError, NodeManager};
 use crate::services::view::{group_view, groups_views};
 use crate::services::{CommitOutcome, NotificationOutcome, ServiceError, ServiceRegistry};
 
@@ -107,6 +108,7 @@ pub struct AdminServer {
     listener: IpcListener,
     status: DaemonStatus,
     services: Option<Arc<ServiceRegistry>>,
+    nodes: Option<Arc<NodeManager>>,
 }
 
 impl AdminServer {
@@ -121,6 +123,7 @@ impl AdminServer {
             listener: IpcListener::bind(endpoint)?,
             status,
             services: None,
+            nodes: None,
         })
     }
 
@@ -135,7 +138,14 @@ impl AdminServer {
             listener: IpcListener::bind(endpoint)?,
             status,
             services: Some(services),
+            nodes: None,
         })
+    }
+
+    /// Attaches the node enrollment manager to this server.
+    pub fn with_nodes(mut self, nodes: Arc<NodeManager>) -> Self {
+        self.nodes = Some(nodes);
+        self
     }
 
     /// Returns the endpoint this server is bound to.
@@ -213,7 +223,12 @@ impl AdminServer {
             match read_frame(stream).map_err(ServeError::Frame)? {
                 None => return Ok(answered),
                 Some(payload) => {
-                    let response = respond_to(&self.status, self.services.as_deref(), &payload);
+                    let response = respond_to_with_nodes(
+                        &self.status,
+                        self.services.as_deref(),
+                        self.nodes.as_deref(),
+                        &payload,
+                    );
                     let encoded = encode_bounded_response(&response)?;
                     write_frame(stream, &encoded).map_err(ServeError::Frame)?;
                     answered += 1;
@@ -224,9 +239,19 @@ impl AdminServer {
 }
 
 /// Builds the response for one request payload without performing I/O.
+#[cfg(test)]
 fn respond_to(
     status: &DaemonStatus,
     services: Option<&ServiceRegistry>,
+    payload: &[u8],
+) -> AdminResponse {
+    respond_to_with_nodes(status, services, None, payload)
+}
+
+fn respond_to_with_nodes(
+    status: &DaemonStatus,
+    services: Option<&ServiceRegistry>,
+    nodes: Option<&NodeManager>,
     payload: &[u8],
 ) -> AdminResponse {
     let server_version = ADMIN_PROTOCOL_VERSION;
@@ -342,7 +367,66 @@ fn respond_to(
         AdminRequestBody::Reload => {
             with_services(negotiated, services, |registry| registry.reload())
         }
+        AdminRequestBody::Invite { mode, ttl_secs } => match nodes {
+            Some(nodes) => match nodes.invite(&mode, ttl_secs) {
+                Ok(invite) => AdminResponse {
+                    protocol: negotiated,
+                    body: AdminResponseBody::Invite { invite },
+                },
+                Err(error) => node_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
+        AdminRequestBody::Link {
+            address,
+            token,
+            pin,
+        } => match nodes {
+            Some(nodes) => match nodes.link(&address, &token, &pin) {
+                Ok(operation) => AdminResponse {
+                    protocol: negotiated,
+                    body: AdminResponseBody::Linked { operation },
+                },
+                Err(error) => node_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
+        AdminRequestBody::Unlink { peer, direction } => match nodes {
+            Some(nodes) => match nodes.unlink(&peer, direction.as_deref()) {
+                Ok(revoked) => AdminResponse {
+                    protocol: negotiated,
+                    body: AdminResponseBody::Unlinked { revoked },
+                },
+                Err(error) => node_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
     }
+}
+
+fn missing_nodes(protocol: nexcab_protocol::admin::AdminProtocolVersion) -> AdminResponse {
+    AdminResponse::error(
+        protocol,
+        AdminErrorCode::Internal,
+        "node enrollment manager is unavailable",
+    )
+}
+
+fn node_error_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    error: NodeError,
+) -> AdminResponse {
+    let code = match &error {
+        NodeError::InvalidRequest(_) => AdminErrorCode::InvalidNodeRequest,
+        NodeError::Conflict(_) => AdminErrorCode::NodeConflict,
+        NodeError::Expired => AdminErrorCode::NodeExpired,
+        NodeError::TokenInvalid(_) => AdminErrorCode::NodeTokenInvalid,
+        NodeError::IdentityMismatch(_) => AdminErrorCode::NodeIdentityMismatch,
+        NodeError::NotFound(_) => AdminErrorCode::NodeNotFound,
+        NodeError::Network(_) => AdminErrorCode::NodeNetwork,
+        NodeError::Internal(_) => AdminErrorCode::Internal,
+    };
+    AdminResponse::error(protocol, code, error.to_string())
 }
 
 /// Encodes one management response for the bounded administration frame.
@@ -452,7 +536,7 @@ mod tests {
         DaemonStatus {
             software_version: "0.1.0".to_owned(),
             node_id: "a".repeat(64),
-            schema_version: 1,
+            schema_version: 2,
         }
     }
 
@@ -484,12 +568,12 @@ mod tests {
     #[test]
     fn compatible_minor_negotiates_the_lower_minor() {
         let payload = encode_request(&AdminRequest {
-            protocol: AdminProtocolVersion::new(1, 2),
+            protocol: AdminProtocolVersion::new(1, 3),
             body: AdminRequestBody::Status,
         })
         .expect("encode status");
         let response = respond_to(&sample_status(), None, &payload);
-        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 1));
+        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 2));
         assert!(matches!(response.body, AdminResponseBody::Status { .. }));
     }
 
@@ -540,7 +624,7 @@ mod tests {
         match response.body {
             AdminResponseBody::Error { code, message } => {
                 assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-                assert!(message.contains("daemon 1.1"));
+                assert!(message.contains("daemon 1.2"));
                 assert!(message.contains("client 2.0"));
             }
             other => panic!("unexpected response body: {other:?}"),

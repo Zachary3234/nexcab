@@ -18,9 +18,11 @@ use nexcab_protocol::admin::DaemonStatus;
 use crate::atomic_file::write_new_file;
 use crate::config::{ConfigError, DaemonConfig, load_config};
 use crate::directory_store::{DirectoryStore, StoreError};
+use crate::enrollment::{EnrollmentError, EnrollmentStore};
 use crate::gateway::RegistryRouteSource;
 use crate::identity::{Identity, IdentityError};
 use crate::logging::{LogError, Logger};
+use crate::node::{EnrollmentService, NodeError, NodeManager};
 use crate::services::{ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceRegistry};
 
 /// Initial content of a new static configuration file.
@@ -41,6 +43,12 @@ pub enum RuntimeError {
     Identity(IdentityError),
     /// SQLite open, migration, or shutdown failed.
     Storage(StoreError),
+    /// Enrollment storage initialization failed.
+    Enrollment(EnrollmentError),
+    /// Node manager initialization failed.
+    Node(NodeError),
+    /// Node enrollment listener failed to start or stop.
+    NodeService(String),
     /// Service configuration loading or validation failed.
     Services(ServiceError),
     /// Static config.toml loading or validation failed.
@@ -61,6 +69,11 @@ impl fmt::Display for RuntimeError {
             Self::Home(error) => write!(formatter, "daemon home error: {error}"),
             Self::Identity(error) => write!(formatter, "daemon identity error: {error}"),
             Self::Storage(error) => write!(formatter, "daemon storage error: {error}"),
+            Self::Enrollment(error) => write!(formatter, "daemon enrollment error: {error}"),
+            Self::Node(error) => write!(formatter, "daemon node error: {error}"),
+            Self::NodeService(message) => {
+                write!(formatter, "daemon node listener error: {message}")
+            }
             Self::Services(error) => write!(formatter, "daemon services error: {error}"),
             Self::Config(error) => write!(formatter, "daemon config error: {error}"),
             Self::Log(error) => write!(formatter, "daemon log error: {error}"),
@@ -81,6 +94,9 @@ impl std::error::Error for RuntimeError {
             Self::Home(error) => Some(error),
             Self::Identity(error) => Some(error),
             Self::Storage(error) => Some(error),
+            Self::Enrollment(error) => Some(error),
+            Self::Node(error) => Some(error),
+            Self::NodeService(_) => None,
             Self::Services(error) => Some(error),
             Self::Config(error) => Some(error),
             Self::Log(error) => Some(error),
@@ -114,6 +130,18 @@ impl From<StoreError> for RuntimeError {
     }
 }
 
+impl From<EnrollmentError> for RuntimeError {
+    fn from(error: EnrollmentError) -> Self {
+        Self::Enrollment(error)
+    }
+}
+
+impl From<NodeError> for RuntimeError {
+    fn from(error: NodeError) -> Self {
+        Self::Node(error)
+    }
+}
+
 impl From<ServiceError> for RuntimeError {
     fn from(error: ServiceError) -> Self {
         Self::Services(error)
@@ -143,6 +171,8 @@ pub struct DaemonRuntime {
     config: DaemonConfig,
     services: Arc<ServiceRegistry>,
     gateway_routes: Arc<RegistryRouteSource>,
+    nodes: Arc<NodeManager>,
+    node_service: Option<EnrollmentService>,
 }
 
 impl DaemonRuntime {
@@ -178,6 +208,22 @@ impl DaemonRuntime {
         let store = DirectoryStore::open(&home.database_path())?;
         let schema_version = store.schema_version();
         logger.info(&format!("storage ready: schema_version={schema_version}"))?;
+        let enrollment_store = Arc::new(std::sync::Mutex::new(EnrollmentStore::open(
+            &home.database_path(),
+        )?));
+        let nodes = Arc::new(NodeManager::new(enrollment_store, &identity)?);
+        let node_service = EnrollmentService::spawn(
+            config.node_listen,
+            &nodes,
+            &identity,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(RuntimeError::NodeService)?;
+        logger.info(&format!(
+            "node enrollment listening: {} node_id={}",
+            node_service.local_addr(),
+            node_service.node_id()
+        ))?;
 
         let (services, route_changes) =
             ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
@@ -203,6 +249,8 @@ impl DaemonRuntime {
             config,
             services,
             gateway_routes,
+            nodes,
+            node_service: Some(node_service),
         })
     }
 
@@ -324,6 +372,23 @@ impl DaemonRuntime {
         Arc::clone(&self.services)
     }
 
+    /// Returns the shared node enrollment manager.
+    pub fn nodes(&self) -> Arc<NodeManager> {
+        Arc::clone(&self.nodes)
+    }
+
+    /// Returns the configured restricted enrollment node listen address.
+    pub fn node_listen(&self) -> std::net::SocketAddr {
+        self.config.node_listen
+    }
+
+    /// Returns the actual bound enrollment listener address, if running.
+    pub fn node_service_addr(&self) -> Option<std::net::SocketAddr> {
+        self.node_service
+            .as_ref()
+            .map(EnrollmentService::local_addr)
+    }
+
     /// Returns the gateway route source connected to the registry and the
     /// bounded route-change hint queue.
     ///
@@ -344,6 +409,12 @@ impl DaemonRuntime {
             return Ok(());
         }
 
+        let node_stop = match self.node_service.take() {
+            Some(service) => service.stop_and_join().map_err(RuntimeError::NodeService),
+            None => Ok(()),
+        };
+        let node_store_close = self.nodes.close_store().map_err(RuntimeError::Enrollment);
+
         let log_note = match self.logger.as_mut() {
             Some(logger) => logger
                 .info("shutdown: closing storage and log")
@@ -361,6 +432,8 @@ impl DaemonRuntime {
             None => Ok(()),
         };
 
+        node_stop?;
+        node_store_close?;
         log_note?;
         store_close?;
         logger_close?;

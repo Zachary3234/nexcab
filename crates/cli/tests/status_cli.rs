@@ -21,7 +21,7 @@ fn sample_status() -> DaemonStatus {
     DaemonStatus {
         software_version: "0.1.0".to_owned(),
         node_id: "0123456789abcdef".repeat(4),
-        schema_version: 1,
+        schema_version: 2,
     }
 }
 
@@ -153,7 +153,7 @@ fn status_reports_incompatible_version_from_error_response() {
             let response = AdminResponse::error(
                 AdminProtocolVersion::new(2, 0),
                 AdminErrorCode::IncompatibleVersion,
-                "incompatible management protocol version: daemon 2.0, client 1.1",
+                "incompatible management protocol version: daemon 2.0, client 1.2",
             );
             respond(stream, &response);
         },
@@ -163,7 +163,7 @@ fn status_reports_incompatible_version_from_error_response() {
     assert_eq!(run.stdout, "");
     assert!(
         run.stderr
-            .contains("incompatible management protocol version (client 1.1, daemon 2.0)"),
+            .contains("incompatible management protocol version (client 1.2, daemon 2.0)"),
         "unexpected stderr: {}",
         run.stderr
     );
@@ -188,7 +188,7 @@ fn status_reports_incompatible_version_from_response_envelope() {
     assert_eq!(run.stdout, "");
     assert!(
         run.stderr
-            .contains("incompatible management protocol version (client 1.1, daemon 2.1)"),
+            .contains("incompatible management protocol version (client 1.2, daemon 2.1)"),
         "unexpected stderr: {}",
         run.stderr
     );

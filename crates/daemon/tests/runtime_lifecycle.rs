@@ -68,7 +68,7 @@ fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     let home = runtime.home();
     assert_eq!(home.root(), home_path.as_path());
     assert_eq!(home.config_path(), home_path.join("config.toml"));
-    assert_eq!(runtime.schema_version(), 1);
+    assert_eq!(runtime.schema_version(), 2);
     assert!(home.identity_dir().is_dir());
     assert!(home.services_dir().is_dir());
     assert!(home.data_dir().is_dir());
@@ -90,7 +90,7 @@ fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     let log = read_log(&home_path);
     assert!(log.contains(&format!("node_id={node_id}")));
     assert!(log.contains("identity created"));
-    assert!(log.contains("schema_version=1"));
+    assert!(log.contains("schema_version=2"));
     assert_log_has_no_key_material(&log, &key_pem);
 
     #[cfg(unix)]
@@ -153,7 +153,7 @@ fn restart_restores_identity_and_directory_state() {
     let mut restarted = DaemonRuntime::initialize(Some(&home_path)).expect("second initialize");
     assert_eq!(restarted.node_id(), node_id);
     assert!(!restarted.identity().created());
-    assert_eq!(restarted.schema_version(), 1);
+    assert_eq!(restarted.schema_version(), 2);
     assert_eq!(
         std::fs::read(&key_path).expect("read key after restart"),
         key_before
@@ -246,7 +246,7 @@ fn shutdown_is_idempotent_and_releases_store_access() {
 
     let mut restarted =
         DaemonRuntime::initialize(Some(&home_path)).expect("restart after shutdown");
-    assert_eq!(restarted.schema_version(), 1);
+    assert_eq!(restarted.schema_version(), 2);
     restarted.shutdown().expect("shutdown restarted runtime");
 }
 
@@ -340,6 +340,11 @@ fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
         connection
             .execute_batch(
                 "DROP TABLE directory_snapshots;
+                 DROP TABLE IF EXISTS peers;
+                 DROP TABLE IF EXISTS relations;
+                 DROP TABLE IF EXISTS invites;
+                 DROP TABLE IF EXISTS enrollment_operations;
+                 DROP TABLE IF EXISTS grant_tombstones;
                  CREATE TABLE directory_snapshots (
                      node_id TEXT PRIMARY KEY NOT NULL,
                      node_name TEXT NOT NULL,
@@ -354,7 +359,7 @@ fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
     let mut recovered =
         DaemonRuntime::initialize(Some(&home_path)).expect("initialize after schema repair");
     assert_eq!(recovered.node_id(), node_id);
-    assert_eq!(recovered.schema_version(), 1);
+    assert_eq!(recovered.schema_version(), 2);
     recovered
         .store()
         .expect("open store after repair")
@@ -385,7 +390,7 @@ fn initialize_rejects_invalid_service_file_and_recovers_without_modifying_it() {
 
     std::fs::remove_file(&invalid_path).expect("remove invalid services file");
     let mut recovered = DaemonRuntime::initialize(Some(&home_path)).expect("initialize after fix");
-    assert_eq!(recovered.schema_version(), 1);
+    assert_eq!(recovered.schema_version(), 2);
     assert_eq!(recovered.services().snapshot_version(), 0);
     recovered.shutdown().expect("shutdown recovered runtime");
 }

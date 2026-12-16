@@ -76,4 +76,25 @@
 | `reject_relation_revoke_empty_grants.frame.hex` | 拒绝 / 撤销 | `relation.revoke` 的 `grants=[]` | 拒绝：默认双向也必须逐边带 ID |
 | `reject_directory_sync_bad_grant_id.frame.hex` | 拒绝 / 目录 | `directory.sync` 的 `grant_id` 长度非法 | 拒绝：授权 ID 必须为 64 位十六进制 |
 
-受限入网控制消息的具体类型名与字段未在已批准设计中固定，由 CAB-009 在受限认证微测后定义并补齐正反例；本目录不编造未获批的入网消息样本。
+入网控制消息样本由 CAB-009 按 `crates/protocol/src/enrollment.rs` 固定并纳入 `crates/protocol/tests/enrollment_protocol.rs`：7 个正例样本要求解码/重编码字节一致且帧字节一致；7 个反例样本分别验证协议 1.0、mutual 无申请者边、确认重复 grant、非法 grant_id、未知错误码、未知消息类型与位置信封拒绝。入网消息与 Ready `NodeMessage` 分属独立模块，不得混用。
+
+## 入网控制样本
+
+以下样本为完整节点帧（4 字节大端长度 + 命名 MessagePack 负载），由 `crates/protocol/src/enrollment.rs` 定义并由 `crates/protocol/tests/enrollment_protocol.rs` 验证；正例要求解码/重编码与帧字节一致，反例要求对应错误类别。
+
+| 文件 | 类型 | 说明 | 预期 |
+|---|---|---|---|
+| `enroll_request.frame.hex` | 正向 / 入网 | `enroll.request`，mutual，提供 issuer→applicant 申请者自有边 | 解码/重编码一致；服务端校验后进入 pending 准备 |
+| `enroll_response.frame.hex` | 正向 / 入网 | `enroll.response`，pending，完整两条边（按边排序） | 解码/重编码一致；申请者据此确认 |
+| `enroll_confirm.frame.hex` | 正向 / 入网 | `enroll.confirm`，完整两条边 | 解码/重编码一致；必须与 response 完全一致 |
+| `enroll_committed.frame.hex` | 正向 / 入网 | `enroll.committed`，committed，两条 GrantResult | 解码/重编码一致；committed 才可激活本地关系 |
+| `enroll_recover.frame.hex` | 正向 / 入网恢复 | `enroll.recover`，已绑定操作查询 | 解码/重编码一致；仅已绑定公钥可用 |
+| `enroll_status.frame.hex` | 正向 / 入网恢复 | `enroll.status`，committed，两条 GrantResult | 解码/重编码一致；返回当前状态不重放旧成功 |
+| `enroll_error.frame.hex` | 正向 / 入网错误 | `enroll.error`，`invalid_token` | 解码/重编码一致 |
+| `reject_enroll_bad_version.frame.hex` | 拒绝 / 入网 | `enroll.request` 使用协议 1.0 | 拒绝：入网消息要求协议 ≥1.1 |
+| `reject_enroll_mutual_no_offer.frame.hex` | 拒绝 / 入网 | mutual `enroll.request` 的 `grants=[]` | 拒绝：必须恰好提供一条申请者边 |
+| `reject_enroll_confirm_duplicate_grant.frame.hex` | 拒绝 / 入网 | `enroll.confirm` 重复同一 grant | 拒绝：重复 grant/边 |
+| `reject_enroll_bad_grant_id.frame.hex` | 拒绝 / 入网 | 申请者边 `grant_id=abcd` | 拒绝：grant_id 必须 64 位小写 hex |
+| `reject_enroll_unknown_error_code.frame.hex` | 拒绝 / 入网 | `enroll.error.code=unknown_code` | 拒绝：未知错误码 |
+| `reject_enroll_unknown_type.frame.hex` | 拒绝 / 入网 | 未知入网类型 `enroll.future` | 拒绝：未知消息类型 |
+| `reject_enroll_positional_envelope.frame.hex` | 拒绝 / 入网 | 顶层信封编码为位置数组 | 拒绝：必须为命名映射信封 |

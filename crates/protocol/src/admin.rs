@@ -25,9 +25,10 @@ use serde::{Deserialize, Serialize};
 /// Management protocol version implemented by this build.
 ///
 /// Minor 0 is the baseline (`ping`, `status`); minor 1 supports
-/// service registration requests and responses within the same major.
+/// service registration requests and responses; minor 2 adds node invitation,
+/// enrollment and directed relation revocation requests within the same major.
 pub const ADMIN_PROTOCOL_VERSION: AdminProtocolVersion =
-    AdminProtocolVersion { major: 1, minor: 1 };
+    AdminProtocolVersion { major: 1, minor: 2 };
 
 /// Management protocol version exchanged by local administration messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -163,6 +164,29 @@ pub enum AdminRequestBody {
     },
     /// Reload all service files from disk (minor >= 1).
     Reload,
+    /// Create a signed node invitation token (minor >= 2).
+    Invite {
+        /// Invite mode: `outbound` or `mutual`.
+        mode: String,
+        /// Token validity in seconds (1..=3600).
+        ttl_secs: u64,
+    },
+    /// Consume an invitation and establish directed relations (minor >= 2).
+    Link {
+        /// Issuer numeric socket address (`IP:port`).
+        address: String,
+        /// Signed invitation token.
+        token: String,
+        /// Pinned issuer SSH SHA-256 fingerprint (`SHA256:...`).
+        pin: String,
+    },
+    /// Revoke one or both directions for a peer (minor >= 2).
+    Unlink {
+        /// Peer node id (64 lowercase hex characters).
+        peer: String,
+        /// Optional direction (`outbound` or `inbound`); absent revokes both.
+        direction: Option<String>,
+    },
 }
 
 impl AdminRequestBody {
@@ -178,6 +202,7 @@ impl AdminRequestBody {
             | Self::ServiceList
             | Self::ServiceShow { .. }
             | Self::Reload => 1,
+            Self::Invite { .. } | Self::Link { .. } | Self::Unlink { .. } => 2,
         }
     }
 }
@@ -352,6 +377,62 @@ pub struct ServiceShowResult {
     pub group: ServiceGroupView,
 }
 
+/// One directed grant in a node operation view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeGrantView {
+    /// Calling node id.
+    pub caller: String,
+    /// Service-owning node id.
+    pub owner: String,
+    /// 256-bit grant id (64 lowercase hex characters).
+    pub grant_id: String,
+    /// Current grant state (`pending`, `committed`, `revoked`, `expired`, `superseded`).
+    pub state: String,
+}
+
+/// Result of a successful `link` operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeOperationView {
+    /// Durable operation id.
+    pub operation_id: String,
+    /// Invite mode (`outbound` or `mutual`).
+    pub mode: String,
+    /// Overall operation state.
+    pub state: String,
+    /// Per-edge grants and states in deterministic order.
+    pub grants: Vec<NodeGrantView>,
+}
+
+/// Result of a successful `invite` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInviteResult {
+    /// Signed bearer token (must be handled as a secret).
+    pub token: String,
+    /// Invite mode.
+    pub mode: String,
+    /// Unix expiry timestamp in seconds.
+    pub expires_at: u64,
+    /// Issuer node id.
+    pub issuer: String,
+}
+
+/// One revoked directed relation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRelationView {
+    /// Peer node id.
+    pub peer: String,
+    /// Direction relative to the local node.
+    pub direction: String,
+    /// Relation state after the request.
+    pub state: String,
+    /// Local persistent epoch.
+    pub epoch: u64,
+    /// Grant id bound to this edge.
+    pub grant_id: String,
+    /// Operation that created this relation.
+    pub operation_id: String,
+}
+
 /// Machine-readable error codes returned by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -376,6 +457,20 @@ pub enum AdminErrorCode {
     ReloadRequired,
     /// A committed service could not be represented by a bounded query response.
     ResponseTooLarge,
+    /// A node enrollment request had invalid parameters or shape.
+    InvalidNodeRequest,
+    /// Enrollment invite/operation conflict or duplicate binding.
+    NodeConflict,
+    /// Invitation or uncommitted operation expired.
+    NodeExpired,
+    /// Invite token format/signature was invalid.
+    NodeTokenInvalid,
+    /// Caller identity does not own the operation or key pin mismatch.
+    NodeIdentityMismatch,
+    /// Bound operation or relation was not found.
+    NodeNotFound,
+    /// Dialing or exchanging with the issuer failed.
+    NodeNetwork,
 }
 
 impl fmt::Display for AdminErrorCode {
@@ -391,6 +486,13 @@ impl fmt::Display for AdminErrorCode {
             Self::CommitFailed => "commit_failed",
             Self::ReloadRequired => "reload_required",
             Self::ResponseTooLarge => "response_too_large",
+            Self::InvalidNodeRequest => "invalid_node_request",
+            Self::NodeConflict => "node_conflict",
+            Self::NodeExpired => "node_expired",
+            Self::NodeTokenInvalid => "node_token_invalid",
+            Self::NodeIdentityMismatch => "node_identity_mismatch",
+            Self::NodeNotFound => "node_not_found",
+            Self::NodeNetwork => "node_network",
         };
         formatter.write_str(text)
     }
@@ -427,6 +529,21 @@ pub enum AdminResponseBody {
         snapshot_version: u64,
         /// Requested service group.
         group: ServiceGroupView,
+    },
+    /// Response to a successful invite request.
+    Invite {
+        /// Invitation token metadata.
+        invite: NodeInviteResult,
+    },
+    /// Response to a successful link request.
+    Linked {
+        /// Committed operation view.
+        operation: NodeOperationView,
+    },
+    /// Response to a successful unlink request.
+    Unlinked {
+        /// Revoked relation edges.
+        revoked: Vec<NodeRelationView>,
     },
     /// Error response carrying a stable code and a human-readable message.
     Error {
@@ -541,7 +658,7 @@ mod tests {
         DaemonStatus {
             software_version: "0.1.0".to_owned(),
             node_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-            schema_version: 1,
+            schema_version: 2,
         }
     }
 
@@ -563,7 +680,7 @@ mod tests {
             v20.negotiate(v10),
             Err(super::AdminVersionError::IncompatibleMajor { .. })
         ));
-        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 1));
+        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 2));
         assert_eq!(
             ADMIN_PROTOCOL_VERSION.negotiate(v10),
             Ok(v10),

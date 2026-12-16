@@ -11,8 +11,8 @@ use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminDecodeError, AdminEncodeError, AdminErrorCode,
     AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponse, AdminResponseBody,
-    DaemonStatus, ServiceChange, ServiceListResult, ServiceShowResult, decode_response,
-    encode_request,
+    DaemonStatus, NodeInviteResult, NodeOperationView, NodeRelationView, ServiceChange,
+    ServiceListResult, ServiceShowResult, decode_response, encode_request,
 };
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
@@ -236,6 +236,49 @@ impl AdminClient {
                 snapshot_version,
                 group,
             }),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Creates a signed node invitation token.
+    pub fn invite(&mut self, mode: &str, ttl_secs: u64) -> Result<NodeInviteResult, AdminError> {
+        match self.request(AdminRequestBody::Invite {
+            mode: mode.to_owned(),
+            ttl_secs,
+        })? {
+            AdminResponseBody::Invite { invite } => Ok(invite),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Consumes an invitation token and commits directed relations.
+    pub fn link(
+        &mut self,
+        address: &str,
+        token: &str,
+        pin: &str,
+    ) -> Result<NodeOperationView, AdminError> {
+        match self.request(AdminRequestBody::Link {
+            address: address.to_owned(),
+            token: token.to_owned(),
+            pin: pin.to_owned(),
+        })? {
+            AdminResponseBody::Linked { operation } => Ok(operation),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Revokes one or both directions for a peer.
+    pub fn unlink(
+        &mut self,
+        peer: &str,
+        direction: Option<&str>,
+    ) -> Result<Vec<NodeRelationView>, AdminError> {
+        match self.request(AdminRequestBody::Unlink {
+            peer: peer.to_owned(),
+            direction: direction.map(str::to_owned),
+        })? {
+            AdminResponseBody::Unlinked { revoked } => Ok(revoked),
             _ => Err(AdminError::UnexpectedResponse),
         }
     }

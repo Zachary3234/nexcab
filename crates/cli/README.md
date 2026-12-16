@@ -6,7 +6,7 @@
 
 `nexcab-cli` 生成按需启动的命令行可执行文件 `nexcab`，负责命令解析、读取服务 TOML 文件、调用本机管理客户端并呈现结果。它通过本机管理 IPC 与常驻进程 `nexcabd` 通信，不是网络客户端，也不直接访问 SQLite、服务文件（除读取待导入文件）或 HTTP 网关。
 
-当前实现的命令覆盖 CAB-006 状态查询与 CAB-007 本机服务注册；CAB-008 的 HTTP 网关监听地址来自 `nexcabd` 的启动日志与 `config.toml`，CLI 不提供网关配置/端口命令。节点入网、对端关系、目录同步、健康查询、TCP 端口映射等能力属于后续任务，尚未提供对应命令。
+当前实现的命令覆盖状态查询、本机服务注册及 CAB-009 节点邀请/入网/撤销（`invite`/`link`/`unlink`）；HTTP 网关监听地址来自 `nexcabd` 启动日志与 `config.toml`，CLI 不提供网关配置/端口命令。对端会话/目录同步/健康查询/TCP 端口映射等能力属于后续任务。
 
 ## 主要公开接口与二进制入口
 
@@ -22,6 +22,9 @@ Usage: nexcab status
        nexcab service show <GROUP>
        nexcab service list
        nexcab reload
+       nexcab invite --mode <outbound|mutual> [--ttl <SECONDS>]
+       nexcab link <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
+       nexcab unlink <PEER> [--direction <outbound|inbound>]
        nexcab --version
        nexcab --help
 ```
@@ -51,7 +54,7 @@ cargo run --bin nexcab -- reload
 daemon: running
 software_version: 0.1.0
 node_id: <64 lowercase hex characters>
-schema_version: 1
+schema_version: 2
 ```
 
 变更类命令输出：
@@ -97,14 +100,14 @@ notification: enqueued|queue_full|receiver_closed
 ## 已实现功能
 
 - `--version`（输出 `nexcab 0.1.0`）与 `--help`/`-h`。
-- `status` 查询守护进程状态四行输出。
+- `status` 查询守护进程状态四行输出；`invite` 输出 token/mode/expires_at/issuer；`link` 输出 operation_id/mode/state 与逐边 grant；`unlink` 逐行输出被撤销 relation。
 - `service add|update|remove|enable|disable|show|list` 与 `reload` 全部管理命令。
 - 文件读取、组 ID 从 `.toml` 文件名推导、TOML 内容经管理帧发送。
 - 成功/用法/未启动/版本不兼容/请求失败五类退出码映射与 stderr 诊断。
 
 ## 部分实现 / 原型 / 未实现项
 
-- 仅提供本机管理命令；没有 `nexcab init`、身份显示、关系管理（CAB-009）、`hello`/对端状态（CAB-010/011）、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。
+- 仅提供本机管理命令；没有 `nexcab init`、身份显示、远端撤销通知（CAB-015 以上）、`hello`/对端状态（CAB-010/011）、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。
 - 不提供 `--home` 或端点覆盖选项；`nexcabd --home` 仅改变守护进程 home，CLI 仍使用当前用户默认管理端点（测试通过设置 `XDG_RUNTIME_DIR` 控制端点）。
 - 无机器可读输出格式（如 JSON）、无交互式 shell、无批量导入命令。
 

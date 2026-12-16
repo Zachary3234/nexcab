@@ -27,7 +27,7 @@ fn repeated_initialize_and_shutdown_releases_descriptors() {
     for _ in 0..25 {
         let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
         assert_eq!(runtime.node_id().len(), 64);
-        assert_eq!(runtime.schema_version(), 1);
+        assert_eq!(runtime.schema_version(), 2);
         runtime.shutdown().expect("shutdown runtime");
         assert!(runtime.is_shutdown());
     }
@@ -93,6 +93,11 @@ fn repeated_initialize_and_shutdown_releases_descriptors() {
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
                  DROP TABLE directory_snapshots;
+                 DROP TABLE IF EXISTS peers;
+                 DROP TABLE IF EXISTS relations;
+                 DROP TABLE IF EXISTS invites;
+                 DROP TABLE IF EXISTS enrollment_operations;
+                 DROP TABLE IF EXISTS grant_tombstones;
                  CREATE TABLE directory_snapshots (
                      node_id TEXT PRIMARY KEY NOT NULL,
                      node_name TEXT NOT NULL,
@@ -106,7 +111,7 @@ fn repeated_initialize_and_shutdown_releases_descriptors() {
     let mut recovered =
         DaemonRuntime::initialize(Some(&fail_home)).expect("recover after fixture repair");
     assert_eq!(recovered.node_id(), node_id);
-    assert_eq!(recovered.schema_version(), 1);
+    assert_eq!(recovered.schema_version(), 2);
     let update = DirectoryUpdate {
         node_id: "a".repeat(64),
         node_name: "recovered-node".to_owned(),

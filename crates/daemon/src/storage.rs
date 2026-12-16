@@ -31,7 +31,7 @@ use std::path::Path;
 use rusqlite::{Connection, TransactionBehavior};
 
 /// Schema version this build expects after running all migrations.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const DIRECTORY_SNAPSHOTS_TABLE: &str = "directory_snapshots";
 const MAIN_SCHEMA: &str = "main";
@@ -82,6 +82,9 @@ pub enum MigrationContract {
     None,
     /// v1 dedicated database contract for `directory_snapshots`.
     DirectorySnapshotsV1,
+    /// v2 contract adding enrollment, relation, invite, operation and
+    /// tombstone tables while keeping the v1 directory snapshot contract.
+    EnrollmentV2,
 }
 
 const INITIAL_SCHEMA_SQL: &str = "\
@@ -92,13 +95,67 @@ CREATE TABLE IF NOT EXISTS directory_snapshots (
     snapshot BLOB NOT NULL
 )";
 
+/// v2 DDL adding directed relations, invites, enrollment operations and
+/// authorization tombstones. It is additive and leaves v1 directory data
+/// untouched.
+const ENROLLMENT_V2_SQL: &str = "\
+CREATE TABLE peers (
+    node_id TEXT PRIMARY KEY NOT NULL,
+    key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    addresses TEXT NOT NULL
+);
+CREATE TABLE relations (
+    peer TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('outbound', 'inbound')),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'active', 'offline', 'revoked', 'expired', 'superseded')),
+    epoch INTEGER NOT NULL CHECK (epoch >= 0),
+    grant_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    PRIMARY KEY (peer, direction)
+);
+CREATE TABLE invites (
+    nonce_hash TEXT PRIMARY KEY NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('outbound', 'mutual')),
+    expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'consumed', 'expired')),
+    applicant TEXT,
+    operation_id TEXT
+);
+CREATE TABLE enrollment_operations (
+    id TEXT PRIMARY KEY NOT NULL,
+    applicant TEXT NOT NULL,
+    applicant_key TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'committed', 'revoked', 'expired', 'superseded')),
+    mode TEXT NOT NULL CHECK (mode IN ('outbound', 'mutual')),
+    grants TEXT NOT NULL,
+    result TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE grant_tombstones (
+    grant_id TEXT PRIMARY KEY NOT NULL,
+    caller TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('revoked', 'expired', 'superseded'))
+)";
+
 /// Ordered migrations applied to every daemon database.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_directory_snapshots",
-    sql: INITIAL_SCHEMA_SQL,
-    contract: MigrationContract::DirectorySnapshotsV1,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_directory_snapshots",
+        sql: INITIAL_SCHEMA_SQL,
+        contract: MigrationContract::DirectorySnapshotsV1,
+    },
+    Migration {
+        version: 2,
+        name: "enrollment_relations_v2",
+        sql: ENROLLMENT_V2_SQL,
+        contract: MigrationContract::EnrollmentV2,
+    },
+];
 
 /// Failures while opening, migrating, or reading the schema version.
 #[derive(Debug)]
@@ -347,7 +404,177 @@ fn run_contract(connection: &Connection, contract: MigrationContract) -> Result<
     match contract {
         MigrationContract::None => Ok(()),
         MigrationContract::DirectorySnapshotsV1 => validate_directory_snapshots_v1(connection),
+        MigrationContract::EnrollmentV2 => validate_enrollment_v2(connection),
     }
+}
+
+const V2_TABLES: [&str; 5] = [
+    "peers",
+    "relations",
+    "invites",
+    "enrollment_operations",
+    "grant_tombstones",
+];
+
+fn is_v2_schema_object(row: &CatalogRow) -> bool {
+    if row.object_type == "table" && V2_TABLES.contains(&row.name.as_str()) {
+        return row.table_name == row.name;
+    }
+    if row.object_type == "index" && row.sql.is_none() {
+        return V2_TABLES.iter().any(|table| {
+            row.table_name == *table && row.name.starts_with(&format!("sqlite_autoindex_{table}_"))
+        });
+    }
+    false
+}
+
+fn validate_enrollment_v2(connection: &Connection) -> Result<(), StorageError> {
+    validate_directory_snapshots_v1(connection)?;
+    let catalog = load_catalog(connection)?;
+    let mut seen_tables = Vec::new();
+    for row in &catalog {
+        if row.object_type == "table" && V2_TABLES.contains(&row.name.as_str()) {
+            if row.table_name != row.name || row.sql.is_none() {
+                return Err(incompatible(format!(
+                    "v2 table {} has an invalid catalog entry",
+                    row.name
+                )));
+            }
+            seen_tables.push(row.name.clone());
+        } else if is_v2_schema_object(row) {
+            continue;
+        }
+    }
+    for table in V2_TABLES {
+        if !seen_tables.iter().any(|name| name == table) {
+            return Err(incompatible(format!("v2 table {table} is missing")));
+        }
+    }
+
+    validate_v2_table(
+        connection,
+        "peers",
+        &[
+            ("node_id", "TEXT", true, 1),
+            ("key", "TEXT", true, 0),
+            ("name", "TEXT", true, 0),
+            ("addresses", "TEXT", true, 0),
+        ],
+    )?;
+    validate_v2_table(
+        connection,
+        "relations",
+        &[
+            ("peer", "TEXT", true, 1),
+            ("direction", "TEXT", true, 2),
+            ("state", "TEXT", true, 0),
+            ("epoch", "INTEGER", true, 0),
+            ("grant_id", "TEXT", true, 0),
+            ("operation_id", "TEXT", true, 0),
+        ],
+    )?;
+    validate_v2_table(
+        connection,
+        "invites",
+        &[
+            ("nonce_hash", "TEXT", true, 1),
+            ("mode", "TEXT", true, 0),
+            ("expires_at", "INTEGER", true, 0),
+            ("state", "TEXT", true, 0),
+            ("applicant", "TEXT", false, 0),
+            ("operation_id", "TEXT", false, 0),
+        ],
+    )?;
+    validate_v2_table(
+        connection,
+        "enrollment_operations",
+        &[
+            ("id", "TEXT", true, 1),
+            ("applicant", "TEXT", true, 0),
+            ("applicant_key", "TEXT", true, 0),
+            ("state", "TEXT", true, 0),
+            ("mode", "TEXT", true, 0),
+            ("grants", "TEXT", true, 0),
+            ("result", "TEXT", true, 0),
+            ("created_at", "INTEGER", true, 0),
+            ("updated_at", "INTEGER", true, 0),
+        ],
+    )?;
+    validate_v2_table(
+        connection,
+        "grant_tombstones",
+        &[
+            ("grant_id", "TEXT", true, 1),
+            ("caller", "TEXT", true, 0),
+            ("owner", "TEXT", true, 0),
+            ("operation_id", "TEXT", true, 0),
+            ("state", "TEXT", true, 0),
+        ],
+    )?;
+    Ok(())
+}
+
+fn validate_v2_table(
+    connection: &Connection,
+    table: &'static str,
+    expected: &[(&str, &str, bool, i64)],
+) -> Result<(), StorageError> {
+    let mut statement = connection.prepare(
+        "SELECT cid, name, type, \"notnull\", pk, hidden \
+         FROM pragma_table_xinfo(?1, ?2) ORDER BY cid",
+    )?;
+    let columns = statement
+        .query_map([table, MAIN_SCHEMA], |row| {
+            Ok(TableColumn {
+                cid: row.get(0)?,
+                name: row.get(1)?,
+                declared_type: row.get(2)?,
+                not_null: row.get::<_, i64>(3)? != 0,
+                pk: row.get::<_, i64>(4)?,
+                hidden: row.get::<_, i64>(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if columns.len() != expected.len() {
+        return Err(StorageError::IncompatibleSchema {
+            table,
+            reason: format!(
+                "expected {} columns, found {}",
+                expected.len(),
+                columns.len()
+            ),
+        });
+    }
+    for (index, (name, declared_type, not_null, pk)) in expected.iter().enumerate() {
+        let column = &columns[index];
+        if column.cid != index as i64
+            || column.name != *name
+            || !column
+                .declared_type
+                .trim()
+                .eq_ignore_ascii_case(declared_type)
+            || column.not_null != *not_null
+            || column.pk != *pk
+            || column.hidden != 0
+        {
+            return Err(StorageError::IncompatibleSchema {
+                table,
+                reason: format!("column {} does not match the v2 contract", column.name),
+            });
+        }
+    }
+    let foreign_key_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_list(?1, ?2)",
+        [table, MAIN_SCHEMA],
+        |row| row.get(0),
+    )?;
+    if foreign_key_count != 0 {
+        return Err(StorageError::IncompatibleSchema {
+            table,
+            reason: "table has unexpected foreign key constraints".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,7 +626,7 @@ fn validate_directory_snapshots_v1(connection: &Connection) -> Result<(), Storag
             implicit_indexes.push(row.name);
             continue;
         }
-        if is_confirmed_sqlite_statistics_table(&row) {
+        if is_confirmed_sqlite_statistics_table(&row) || is_v2_schema_object(&row) {
             continue;
         }
         return Err(incompatible(format!(

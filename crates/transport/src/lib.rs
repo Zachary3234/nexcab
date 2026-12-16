@@ -34,12 +34,18 @@
 
 mod client;
 mod connection;
+pub mod enrollment;
 mod keys;
 mod server;
 mod session;
 
 pub use client::{ClientConfig, dial};
-pub use keys::NodeKeypair;
+pub use keys::{
+    ENROLLMENT_PROOF_NAMESPACE, INVITE_TOKEN_NAMESPACE, InviteTokenClaims, MAX_TOKEN_BYTES,
+    NodeKeypair, invite_nonce_hash, node_id_for_public_key, parse_invite_token_claims,
+    parse_public_key, public_key_fingerprint, public_key_openssh, random_hex, sha256_hex,
+    sign_enrollment_proof, sign_invite_token, verify_enrollment_proof, verify_invite_token,
+};
 pub use server::{ServerConfig, TransportListener};
 pub use session::{TransportSession, TransportStream};
 
@@ -70,6 +76,8 @@ pub enum TransportError {
     HandshakeFailed,
     /// The peer did not complete a handshake phase within the configured timeout.
     HandshakeTimeout,
+    /// Enrollment input was malformed or failed cryptographic verification.
+    InvalidInput(String),
     /// The session is no longer able to carry streams.
     SessionClosed,
 }
@@ -87,6 +95,7 @@ impl std::fmt::Display for TransportError {
             Self::HandshakeFailed => write!(f, "connection ended before authentication completed"),
             Self::HandshakeTimeout => write!(f, "peer did not complete handshake in time"),
             Self::SessionClosed => write!(f, "transport session is closed"),
+            Self::InvalidInput(message) => write!(f, "invalid enrollment input: {message}"),
         }
     }
 }
@@ -102,6 +111,7 @@ impl std::error::Error for TransportError {
             | Self::HandshakeFailed
             | Self::HandshakeTimeout
             | Self::SessionClosed => None,
+            Self::InvalidInput(_) => None,
         }
     }
 }
