@@ -566,6 +566,7 @@ fn parse_response(raw: &[u8]) -> HttpResponse {
     let head = std::str::from_utf8(&raw[..header_end]).expect("UTF-8 response head");
     let mut lines = head.split("\r\n");
     let status_line = lines.next().expect("status line");
+    assert!(status_line.starts_with("HTTP/1.1 "), "{status_line}");
     let status: u16 = status_line
         .split(' ')
         .nth(1)
@@ -862,6 +863,7 @@ async fn streaming_request_body_reaches_upstream_before_client_finishes() {
             }
         }
         let mut body = Vec::new();
+        let mut trailers = Vec::new();
         loop {
             let line = reader
                 .read_line()
@@ -877,6 +879,11 @@ async fn streaming_request_body_reaches_upstream_before_client_finishes() {
                     if trailer.is_empty() {
                         break;
                     }
+                    trailers.push(
+                        String::from_utf8_lossy(&trailer)
+                            .trim_end_matches("\r\n")
+                            .to_owned(),
+                    );
                 }
                 break;
             }
@@ -886,7 +893,10 @@ async fn streaming_request_body_reaches_upstream_before_client_finishes() {
             assert_eq!(crlf, b"\r\n");
             let _ = first_chunk_tx.send(data);
         }
-        recorded_clone.lock().expect("lock").push((target, body));
+        recorded_clone
+            .lock()
+            .expect("lock")
+            .push((target, body, trailers));
         let mut stream = reader.stream;
         let response_body = b"done";
         let head = format!(
@@ -906,7 +916,7 @@ async fn streaming_request_body_reaches_upstream_before_client_finishes() {
     .await;
 
     let mut stream = TcpStream::connect(gateway.addr()).await.expect("connect");
-    let head = "POST /api/upload/data HTTP/1.1\r\nHost: gateway.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let head = "POST /api/upload/data HTTP/1.1\r\nHost: gateway.test\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\nConnection: close\r\n\r\n";
     stream.write_all(head.as_bytes()).await.expect("write head");
     stream
         .write_all(b"5\r\nfirst\r\n")
@@ -919,7 +929,7 @@ async fn streaming_request_body_reaches_upstream_before_client_finishes() {
         .expect("first chunk data");
     assert_eq!(first, b"first");
     stream
-        .write_all(b"6\r\nsecond\r\n0\r\n\r\n")
+        .write_all(b"6\r\nsecond\r\n0\r\nX-End: done\r\nX-Second: two\r\n\r\n")
         .await
         .expect("write rest");
     stream.flush().await.expect("flush rest");
@@ -935,6 +945,10 @@ async fn streaming_request_body_reaches_upstream_before_client_finishes() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].0, "/data");
     assert_eq!(recorded[0].1, b"firstsecond");
+    assert_eq!(
+        recorded[0].2,
+        vec!["X-End: done".to_owned(), "X-Second: two".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -1635,7 +1649,7 @@ async fn full_duplex_forwards_early_upstream_response_while_upload_is_in_progres
     .await;
 
     let mut client = TcpStream::connect(gateway.addr()).await.expect("connect");
-    let head = "POST /api/up/x HTTP/1.1\r\nHost: t\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\npartial";
+    let head = "POST /api/up/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\nConnection: close\r\n\r\n5\r\nparti\r\n";
     client.write_all(head.as_bytes()).await.expect("write head");
     client.flush().await.expect("flush head");
     assert!(
@@ -1921,6 +1935,22 @@ async fn client_cancel_while_upstream_is_silent_releases_upstream_connection() {
     timeout(Duration::from_secs(2), closed_rx.recv())
         .await
         .expect("POST cancel did not release upstream in time")
+        .expect("closed");
+
+    let mut chunked_client = TcpStream::connect(gateway.addr()).await.expect("connect");
+    chunked_client
+        .write_all(b"POST /api/silent/c HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\nConnection: close\r\n\r\n3\r\nabc\r\n")
+        .await
+        .expect("write chunked POST");
+    chunked_client.flush().await.expect("flush chunked POST");
+    timeout(Duration::from_secs(2), accepted_rx.recv())
+        .await
+        .expect("third upstream accept timeout")
+        .expect("accepted");
+    drop(chunked_client);
+    timeout(Duration::from_secs(2), closed_rx.recv())
+        .await
+        .expect("chunked POST cancel did not release upstream in time")
         .expect("closed");
 
     let directory = send_request(gateway.addr(), "GET", "/api/directory", &[], None).await;
@@ -2439,4 +2469,232 @@ async fn mixed_public_and_listener_entries_share_connection_budget_and_release()
         .expect("join gateway task");
     assert!(outcome.listener_error.is_none());
     assert!(!outcome.join_timed_out);
+}
+
+#[tokio::test]
+async fn slow_upstream_request_consumer_with_trailer_header_still_applies_backpressure() {
+    const TOTAL: usize = 32 * 1024 * 1024;
+    const CHUNK: usize = 64 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let (release_tx, mut release_rx) = mpsc::unbounded_channel::<()>();
+    let (result_tx, mut result_rx) = mpsc::unbounded_channel::<(usize, u64, Vec<String>)>();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept upstream");
+        let mut reader = TestReader::new(stream);
+        let _ = read_request_head_metadata(&mut reader)
+            .await
+            .expect("read request head");
+        let _ = release_rx.recv().await;
+        let mut received = 0usize;
+        let mut checksum = 0u64;
+        let mut trailers = Vec::new();
+        loop {
+            let line = reader
+                .read_line()
+                .await
+                .expect("chunk line")
+                .expect("chunk line");
+            let text = String::from_utf8_lossy(&line);
+            let size = usize::from_str_radix(text.split(';').next().unwrap_or("").trim(), 16)
+                .expect("chunk size");
+            if size == 0 {
+                loop {
+                    let trailer = reader.read_line().await.expect("trailer").expect("trailer");
+                    if trailer.is_empty() {
+                        break;
+                    }
+                    trailers.push(
+                        String::from_utf8_lossy(&trailer)
+                            .trim_end_matches("\r\n")
+                            .to_owned(),
+                    );
+                }
+                break;
+            }
+            let data = reader.read_exact(size).await.expect("chunk data");
+            checksum += data.iter().map(|byte| u64::from(*byte)).sum::<u64>();
+            received += data.len();
+            let crlf = reader.read_exact(2).await.expect("crlf");
+            assert_eq!(crlf, b"\r\n");
+        }
+        let mut stream = reader.stream;
+        let _ = result_tx.send((received, checksum, trailers));
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    });
+    let gateway = start_gateway(single_route(
+        "m",
+        "/upbpt/",
+        &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+    ))
+    .await;
+
+    let written = Arc::new(AtomicUsize::new(0));
+    let written_client = Arc::clone(&written);
+    let gateway_addr = gateway.addr();
+    let client_task = tokio::spawn(async move {
+        let mut stream = TcpStream::connect(gateway_addr).await.expect("connect");
+        let head = "POST /api/upbpt/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\nConnection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).await.expect("write head");
+        stream.flush().await.expect("flush head");
+        let chunk = vec![b'z'; CHUNK];
+        let mut sent = 0usize;
+        while sent < TOTAL {
+            let take = (TOTAL - sent).min(CHUNK);
+            stream
+                .write_all(format!("{take:x}\r\n").as_bytes())
+                .await
+                .expect("write chunk size");
+            stream
+                .write_all(&chunk[..take])
+                .await
+                .expect("write body chunk");
+            stream.write_all(b"\r\n").await.expect("write chunk crlf");
+            stream.flush().await.expect("flush body chunk");
+            sent += take;
+            written_client.store(sent, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        }
+        stream
+            .write_all(b"0\r\nX-End: done\r\nX-Undeclared: two\r\n\r\n")
+            .await
+            .expect("write trailers");
+        stream.flush().await.expect("flush trailers");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        (sent, response)
+    });
+
+    sleep(Duration::from_millis(300)).await;
+    let written_while_blocked = written.load(Ordering::SeqCst);
+    assert!(
+        written_while_blocked < TOTAL / 2,
+        "trailer streaming upload was not backpressured: wrote {written_while_blocked} of {TOTAL}"
+    );
+    let _ = release_tx.send(());
+    let (written_total, response) = timeout(Duration::from_secs(10), client_task)
+        .await
+        .expect("client timeout")
+        .expect("client task");
+    assert_eq!(written_total, TOTAL);
+    let response = parse_response(&response);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+    let (received, checksum, trailers) = timeout(Duration::from_secs(2), result_rx.recv())
+        .await
+        .expect("upstream result timeout")
+        .expect("upstream result");
+    assert_eq!(received, TOTAL);
+    assert_eq!(checksum, TOTAL as u64 * u64::from(b'z'));
+    assert_eq!(
+        trailers,
+        vec!["X-End: done".to_owned(), "X-Undeclared: two".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn stop_during_trailer_streaming_closes_bounded_without_extra_error() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind silent upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel::<()>();
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept upstream");
+        let mut reader = TestReader::new(stream);
+        let _ = read_request_head_metadata(&mut reader)
+            .await
+            .expect("read request head");
+        let _ = accepted_tx.send(());
+        let mut probe = [0u8; 1];
+        loop {
+            match reader.stream.read(&mut probe).await {
+                Ok(0) | Err(_) => {
+                    let _ = closed_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+    let gateway = start_gateway(single_route(
+        "m",
+        "/stop-trailer/",
+        &format!("http://127.0.0.1:{}/", upstream_addr.port()),
+    ))
+    .await;
+    let mut client = TcpStream::connect(gateway.addr()).await.expect("connect");
+    client
+        .write_all(b"POST /api/stop-trailer/x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\nConnection: close\r\n\r\n5\r\nfirst\r\n")
+        .await
+        .expect("write partial chunked request");
+    client.flush().await.expect("flush partial request");
+    timeout(Duration::from_secs(2), accepted_rx.recv())
+        .await
+        .expect("upstream accept timeout")
+        .expect("accepted");
+    let started = Instant::now();
+    let _ = gateway.shutdown.send(true);
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+        .await
+        .expect("client close timeout")
+        .expect("read shutdown close");
+    assert!(started.elapsed() <= Duration::from_secs(2));
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        !text.contains("HTTP/1.1 400"),
+        "stop during trailer streaming must not emit an extra error: {text}"
+    );
+    timeout(Duration::from_secs(2), closed_rx.recv())
+        .await
+        .expect("upstream close timeout")
+        .expect("closed");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while gateway.active_connections() != 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(gateway.active_connections(), 0);
+}
+
+#[tokio::test]
+async fn header_count_boundary_and_internal_te_trailer_flags_do_not_leak() {
+    let upstream = TestUpstream::start(Plan::ok("ok")).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/limits/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+
+    let mut request =
+        b"GET /api/limits/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTE: trailers\r\n".to_vec();
+    for index in 0..125 {
+        request.extend_from_slice(format!("X-H{index}: v\r\n").as_bytes());
+    }
+    request.extend_from_slice(b"\r\n");
+    let response = send_raw(gateway.addr(), &request).await;
+    assert_eq!(parse_response(&response).status, 200);
+    let recorded = upstream.requests().last().expect("recorded").clone();
+    assert_eq!(recorded.header("te"), None);
+    assert_eq!(recorded.header("trailer"), None);
+
+    let mut oversized = b"GET /api/limits/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n".to_vec();
+    for index in 0..127 {
+        oversized.extend_from_slice(format!("X-H{index}: v\r\n").as_bytes());
+    }
+    oversized.extend_from_slice(b"\r\n");
+    let response = send_raw(gateway.addr(), &oversized).await;
+    assert_eq!(parse_response(&response).status, 431);
+    assert_eq!(upstream.accepts(), 1);
 }

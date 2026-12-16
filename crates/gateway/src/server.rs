@@ -873,50 +873,6 @@ struct TrackedRequestState {
     read_error: AtomicBool,
 }
 
-struct BufferedTrailerBody {
-    data: Option<Bytes>,
-    trailers: Option<HeaderMap>,
-}
-
-impl Body for BufferedTrailerBody {
-    type Data = Bytes;
-    type Error = io::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if let Some(data) = self.data.take() {
-            return Poll::Ready(Some(Ok(Frame::data(data))));
-        }
-        if let Some(trailers) = self.trailers.take() {
-            return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
-        }
-        Poll::Ready(None)
-    }
-}
-
-async fn collect_request_trailers(mut body: TrackedBody) -> Result<(Bytes, Option<HeaderMap>), ()> {
-    let mut data = Vec::new();
-    let mut trailers = None;
-    loop {
-        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
-        match frame {
-            None => break,
-            Some(Ok(frame)) => match frame.into_data() {
-                Ok(chunk) => data.extend_from_slice(&chunk),
-                Err(frame) => {
-                    if let Ok(trailer_map) = frame.into_trailers() {
-                        trailers = Some(trailer_map);
-                    }
-                }
-            },
-            Some(Err(_)) => return Err(()),
-        }
-    }
-    Ok((Bytes::from(data), trailers))
-}
-
 struct TrackedBody {
     inner: BoxBody,
     state: Arc<TrackedRequestState>,
@@ -1008,6 +964,10 @@ async fn proxy_service_hyper(
     route: ServiceRoute,
     _limits: GatewayLimits,
 ) -> Response<BoxBody> {
+    let raw_trailers = request
+        .extensions()
+        .get::<protocol::RequestMeta>()
+        .map(|meta| Arc::clone(&meta.raw_trailers));
     let upstream = match connect_upstream(&route.host, route.port).await {
         Ok(stream) => stream,
         Err(_) => {
@@ -1021,7 +981,7 @@ async fn proxy_service_hyper(
         }
     };
     let _ = upstream.set_nodelay(true);
-    let client = match protocol::http_client_validated(upstream).await {
+    let client = match protocol::http_client_validated(upstream, raw_trailers).await {
         Ok(client) => client,
         Err(_) => {
             return local_error_response(
@@ -1073,6 +1033,7 @@ async fn proxy_service_hyper(
         if lower == "host"
             || lower == "content-length"
             || lower == "expect"
+            || lower == "trailer"
             || is_hop_by_hop_lower(lower, &request_tokens)
         {
             continue;
@@ -1085,61 +1046,12 @@ async fn proxy_service_hyper(
     if let Some(value) = request.headers().get(hyper::header::CONTENT_LENGTH) {
         upstream_headers.insert(hyper::header::CONTENT_LENGTH, value.clone());
     }
-    let mut request_trailer_names = Vec::new();
-    for value in request.headers().get_all(hyper::header::TRAILER) {
-        if let Ok(text) = value.to_str() {
-            for name in text.split(',') {
-                let name = name.trim();
-                if !name.is_empty() {
-                    request_trailer_names.push(name.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    let has_request_trailer = request.headers().contains_key(hyper::header::TRAILER);
     upstream_headers.insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
-    let tracked = TrackedBody {
+    let upstream_body = TrackedBody {
         inner: protocol::incoming_body(request.into_body()),
         state: Arc::clone(&body_state),
-    };
-    let upstream_body = if has_request_trailer {
-        // Hyper's client encoder only emits trailer fields listed in the
-        // request's `Trailer` header. Buffer a trailer-bearing request so
-        // undeclared trailer names observed on the body can be declared to the
-        // encoder; ordinary streaming requests remain untouched.
-        let (data, trailers) = match collect_request_trailers(tracked).await {
-            Ok(collected) => collected,
-            Err(()) => {
-                return local_error_response(
-                    400,
-                    "Bad Request",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"invalid request body\n",
-                );
-            }
-        };
-        if let Some(ref trailers) = trailers {
-            for name in trailers.keys() {
-                let name = name.as_str().to_ascii_lowercase();
-                if !request_trailer_names.contains(&name) {
-                    request_trailer_names.push(name);
-                }
-            }
-        }
-        BufferedTrailerBody {
-            data: Some(data),
-            trailers,
-        }
-        .boxed_unsync()
-    } else {
-        tracked.boxed_unsync()
-    };
-    if !request_trailer_names.is_empty() {
-        if let Ok(value) = HeaderValue::from_str(&request_trailer_names.join(", ")) {
-            upstream_headers.insert(hyper::header::TRAILER, value);
-        }
     }
+    .boxed_unsync();
     let mut upstream_request = Request::builder()
         .method(method.clone())
         .uri(upstream_uri)
