@@ -13,6 +13,8 @@ hyper-util = { version = "=0.1.22", features = ["tokio"] }
 http-body-util = "=0.1.5"
 httparse = "=1.10.1"
 bytes = "=1.12.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "=1.0.154"
 
 [dev-dependencies]
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

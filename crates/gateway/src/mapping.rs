@@ -8,6 +8,7 @@
 use std::fmt;
 
 use nexcab_core::{EndpointType, RouteMatch, RouteSnapshot, Upstream, validate_http_path};
+use serde::Serialize;
 
 /// Public gateway route prefix.
 pub const GATEWAY_PREFIX: &str = "/api";
@@ -250,66 +251,67 @@ pub fn route_request(snapshot: &RouteSnapshot, method: &str, target: &str) -> Ga
     }
 }
 
+/// Serialized local directory payload.
+///
+/// Field order matches the published directory contract; entries are appended
+/// in snapshot order (groups and entries sorted by id) and only enabled groups
+/// contribute. Upstream addresses are deliberately not represented.
+#[derive(Debug, Serialize)]
+struct DirectoryOutput<'a> {
+    snapshot_version: u64,
+    services: Vec<DirectoryServiceEntry<'a>>,
+}
+
+/// One service entry in the local directory payload.
+///
+/// `endpoint` is present only for HTTP path entries that declare one; TCP port
+/// entries omit the field entirely rather than serializing `null`.
+#[derive(Debug, Serialize)]
+struct DirectoryServiceEntry<'a> {
+    entry_id: &'a str,
+    name: &'a str,
+    endpoint_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<&'a str>,
+    group_id: &'a str,
+    group_name: &'a str,
+}
+
 /// Renders the local directory JSON for enabled service groups.
 ///
 /// The output is deterministic (groups sorted by id, entries sorted by id),
 /// includes HTTP and TCP service summaries, and never includes upstream
-/// addresses.
+/// addresses. Serialization uses `serde_json` with the dedicated output
+/// structs above, so escaping of quotes, backslashes and control characters
+/// follows the JSON serializer instead of a hand-written writer.
 pub fn render_directory_json(snapshot: &RouteSnapshot) -> String {
-    let mut output = String::from("{\"snapshot_version\":");
-    output.push_str(&snapshot.version().to_string());
-    output.push_str(",\"services\":[");
-    let mut first = true;
+    let mut services = Vec::new();
     for group in snapshot.groups() {
         if !group.enabled {
             continue;
         }
         for entry in &group.entries {
-            if !first {
-                output.push(',');
-            }
-            first = false;
-            output.push_str("{\"entry_id\":");
-            push_json_string(&mut output, &entry.entry_id);
-            output.push_str(",\"name\":");
-            push_json_string(&mut output, &entry.name);
-            output.push_str(",\"endpoint_type\":");
-            push_json_string(&mut output, entry.endpoint_type.as_str());
-            if entry.endpoint_type == EndpointType::HttpPath {
-                if let Some(endpoint) = &entry.endpoint {
-                    output.push_str(",\"endpoint\":");
-                    push_json_string(&mut output, endpoint);
-                }
-            }
-            output.push_str(",\"group_id\":");
-            push_json_string(&mut output, &group.group_id);
-            output.push_str(",\"group_name\":");
-            push_json_string(&mut output, &group.name);
-            output.push('}');
+            let endpoint = if entry.endpoint_type == EndpointType::HttpPath {
+                entry.endpoint.as_deref()
+            } else {
+                None
+            };
+            services.push(DirectoryServiceEntry {
+                entry_id: &entry.entry_id,
+                name: &entry.name,
+                endpoint_type: entry.endpoint_type.as_str(),
+                endpoint,
+                group_id: &group.group_id,
+                group_name: &group.name,
+            });
         }
     }
-    output.push_str("]}");
-    output
-}
-
-fn push_json_string(output: &mut String, value: &str) {
-    output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            '\u{08}' => output.push_str("\\b"),
-            '\u{0c}' => output.push_str("\\f"),
-            character if (character as u32) < 0x20 => {
-                output.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => output.push(character),
-        }
-    }
-    output.push('"');
+    let output = DirectoryOutput {
+        snapshot_version: snapshot.version(),
+        services,
+    };
+    serde_json::to_string(&output)
+        .expect("directory output contains only strings and integers and cannot fail to serialize")
 }
 
 /// Parses an upstream declaration (used by tests and adapters).
@@ -581,5 +583,120 @@ mod tests {
         assert!(json.contains("\"endpoint\":\"/web/\""));
         assert!(json.contains("\"entry_id\":\"ssh\""));
         assert!(!json.contains("\"endpoint_type\":\"tcp_port\",\"endpoint\""));
+    }
+
+    #[test]
+    fn directory_json_matches_golden_compact_output() {
+        // Golden outputs captured from the pre-serde_json implementation; the
+        // serialized bytes must stay identical (field names, field order,
+        // compact separators, enabled filtering, tcp omitting endpoint).
+        let empty = RouteSnapshot::build(0, Vec::new()).expect("empty snapshot");
+        assert_eq!(
+            render_directory_json(&empty),
+            "{\"snapshot_version\":0,\"services\":[]}"
+        );
+
+        let disabled = RouteSnapshot::build(
+            1,
+            vec![ServiceGroup {
+                group_id: "off".to_owned(),
+                name: "Off".to_owned(),
+                visibility: Visibility::Local,
+                enabled: false,
+                health_check: None,
+                entries: vec![http_entry("a", "/a/", "127.0.0.1:80")],
+            }],
+        )
+        .expect("disabled snapshot");
+        assert_eq!(
+            render_directory_json(&disabled),
+            "{\"snapshot_version\":1,\"services\":[]}"
+        );
+
+        let rich = RouteSnapshot::build(
+            7,
+            vec![
+                ServiceGroup {
+                    group_id: "zeta".to_owned(),
+                    name: "Zeta <unsafe> & \"quoted\" \\slash中文😀".to_owned(),
+                    visibility: Visibility::Shared,
+                    enabled: true,
+                    health_check: None,
+                    entries: vec![
+                        http_entry("b-api", "/中文/", "127.0.0.1:8080"),
+                        ServiceEntry {
+                            entry_id: "a-ssh".to_owned(),
+                            name: "SSH 22".to_owned(),
+                            endpoint_type: EndpointType::TcpPort,
+                            endpoint: None,
+                            upstream: Upstream::parse(
+                                "127.0.0.1:22",
+                                EndpointType::TcpPort,
+                                "a-ssh",
+                            )
+                            .expect("valid tcp upstream"),
+                            visibility: None,
+                            auth: false,
+                            health_check: None,
+                        },
+                    ],
+                },
+                ServiceGroup {
+                    group_id: "alpha".to_owned(),
+                    name: "Alpha 'single' / 中文".to_owned(),
+                    visibility: Visibility::Local,
+                    enabled: true,
+                    health_check: None,
+                    entries: vec![http_entry("z", "/z/", "http://127.0.0.1:9000/base/")],
+                },
+            ],
+        )
+        .expect("rich snapshot");
+        assert_eq!(
+            render_directory_json(&rich),
+            "{\"snapshot_version\":7,\"services\":[{\"entry_id\":\"z\",\"name\":\"Entry z\",\"endpoint_type\":\"http_path\",\"endpoint\":\"/z/\",\"group_id\":\"alpha\",\"group_name\":\"Alpha 'single' / 中文\"},{\"entry_id\":\"a-ssh\",\"name\":\"SSH 22\",\"endpoint_type\":\"tcp_port\",\"group_id\":\"zeta\",\"group_name\":\"Zeta <unsafe> & \\\"quoted\\\" \\\\slash中文😀\"},{\"entry_id\":\"b-api\",\"name\":\"Entry b-api\",\"endpoint_type\":\"http_path\",\"endpoint\":\"/中文/\",\"group_id\":\"zeta\",\"group_name\":\"Zeta <unsafe> & \\\"quoted\\\" \\\\slash中文😀\"}]}"
+        );
+    }
+
+    #[test]
+    fn directory_json_escapes_quotes_backslashes_controls_and_unicode() {
+        use super::{DirectoryOutput, DirectoryServiceEntry};
+        let output = DirectoryOutput {
+            snapshot_version: 2,
+            services: vec![DirectoryServiceEntry {
+                entry_id: "e",
+                name: "a\"b\\c/d\n\r\t\u{08}\u{0c}\u{01}\u{7f}中文😀",
+                endpoint_type: "tcp_port",
+                endpoint: None,
+                group_id: "g",
+                group_name: "n",
+            }],
+        };
+        let json = serde_json::to_string(&output).expect("serialize directory output");
+        assert_eq!(
+            json,
+            "{\"snapshot_version\":2,\"services\":[{\"entry_id\":\"e\",\"name\":\"a\\\"b\\\\c/d\\n\\r\\t\\b\\f\\u0001\u{7f}中文😀\",\"endpoint_type\":\"tcp_port\",\"group_id\":\"g\",\"group_name\":\"n\"}]}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("output parses as JSON");
+        assert_eq!(parsed["services"][0]["name"], output.services[0].name);
+        assert!(parsed["services"][0].get("endpoint").is_none());
+    }
+
+    #[test]
+    fn raw_target_preserves_percent_case_slashes_and_query_order() {
+        let snapshot = snapshot_with(&[("ollama", "/v1/", "http://127.0.0.1:8080/base/")]);
+        assert_eq!(
+            service_target(&snapshot, "GET", "/api/v1/a%2fb?b=2&a=1&b=1"),
+            "/base/a%2fb?b=2&a=1&b=1"
+        );
+        assert_eq!(
+            service_target(&snapshot, "GET", "/api/v1/a%2Fb"),
+            "/base/a%2Fb"
+        );
+        assert_eq!(
+            service_target(&snapshot, "GET", "/api/v1//a?k=%zz"),
+            "/base//a?k=%zz"
+        );
+        assert_eq!(service_target(&snapshot, "GET", "/api/v1/x?"), "/base/x?");
     }
 }
