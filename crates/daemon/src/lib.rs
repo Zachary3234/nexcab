@@ -15,5 +15,6 @@ pub mod logging;
 pub mod node;
 pub mod runtime;
 pub mod services;
+pub mod session;
 pub mod shutdown_stream;
 pub mod storage;

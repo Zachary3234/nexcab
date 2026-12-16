@@ -6,11 +6,11 @@
 
 规范与字段定义见[节点协议帧规范](../2026-12-14-NexCab节点协议帧规范.md)，版本与能力协商见[协议版本兼容表](../2026-12-14-协议版本兼容表.md)，1.0 自动化测试位于 `crates/protocol/tests/node_protocol.rs` 与 `crates/daemon/tests/directory_store.rs`。
 
-**验证边界**：1.1 样本是待 CAB-010～015 实现的契约 fixture，必须区分三类验证：
+**验证边界**：1.1 样本中 `session.ready`/`session.heartbeat` 正反例已由 CAB-010 加入仓库 codec 测试（`crates/protocol/tests/session_protocol.rs`），其余仍是待 CAB-012～015 实现的契约 fixture；必须区分三类验证：
 
 - **字节往返检查**：16/16 帧十六进制、4 字节大端长度及独立 MessagePack 解码/重编码字节往返通过；这是格式检查，不是仓库 codec 或协议实现验证。
 - **契约检查**：10 个正例的字段与方向、6 个反例分别命中零序号、session.ready 选 1.0、未知拒绝码、缺失/空 grants、非法 grant_id 等约束；反例结论来自契约核对，不是仓库 codec 拒绝。
-- **仓库 codec 能力（当前 `nexcab-protocol` 1.0 codec 实测）**：11 帧因包含 1.1 新消息类型返回 `UnknownMessageType`（6 个新消息正例加 5 个新消息反例）；5 帧解码成功但 `encode_message` 重编码会丢失新增字段，后者为 `directory_sync_v1_1.frame.hex`、`directory_update_v1_1.frame.hex`、`service_invoke_v1_1.frame.hex`、`health_report_v1_1.frame.hex`、`reject_directory_sync_bad_grant_id.frame.hex`。旧 codec 把 `grant_id`/`report_seq` 当作未知字段忽略，不校验其存在、格式或授权绑定，连 `grant_id: "abcd"` 的非法值也被忽略；因此解码成功或非法值被忽略均不证明 1.1 授权、握手、目录绑定或拒绝条件生效。现有 `cargo test` 40 项仅覆盖 1.0 样本，不验证 1.1 样本。
+- **仓库 codec 现状（CAB-010 后）**：`session_ready.frame.hex`、`session_heartbeat.frame.hex` 解码/重编码字节一致，`reject_session_ready_protocol_1_0.frame.hex`、`reject_session_heartbeat_zero_seq.frame.hex` 按校验错误拒绝（`session_protocol` 9 项）；7 帧因包含尚未实现的 1.1 新消息类型返回 `UnknownMessageType`（`service_accept`、`service_reject`、`relation_revoke`、`relation_revoke_dual` 与 `reject_service_reject_unknown_code`、`reject_relation_revoke_missing_grants`、`reject_relation_revoke_empty_grants`）；5 帧解码成功但 `encode_message` 重编码丢失新增字段：`directory_sync_v1_1.frame.hex`、`directory_update_v1_1.frame.hex`、`service_invoke_v1_1.frame.hex`、`health_report_v1_1.frame.hex`、`reject_directory_sync_bad_grant_id.frame.hex`。codec 仍把 `grant_id`/`report_seq` 当作未知字段忽略，不校验其存在、格式或授权绑定，连 `grant_id: "abcd"` 的非法值也被忽略；解码成功或非法值被忽略不证明 1.1 授权、目录绑定或拒绝条件生效。
 
 | 文件 | 类型 | 说明 | 预期 |
 |---|---|---|---|
@@ -55,12 +55,12 @@
 
 ## 1.1 契约样本
 
-以下样本覆盖已批准协议 1.1 的新消息、新增字段、握手与错误边界，均为完整帧（含 4 字节大端长度头）的 MessagePack 映射编码；未实现前不得当作代码验收证据。其独立字节往返、契约检查与仓库 1.0 codec 能力分流见上文“验证边界”；仓库 1.0 codec 对 11 帧返回 `UnknownMessageType`，对上述 5 帧解码成功但重编码丢新增字段且不校验 `grant_id`/`report_seq`。
+以下样本覆盖已批准协议 1.1 的新消息、新增字段、握手与错误边界，均为完整帧（含 4 字节大端长度头）的 MessagePack 映射编码；`session.ready`/`session.heartbeat` 正反例已由 CAB-010 验证，其余未实现前不得当作代码验收证据。其独立字节往返、契约检查与仓库 codec 现状见上文“验证边界”。
 
 | 文件 | 类型 | 说明 | 预期 |
 |---|---|---|---|
-| `session_ready.frame.hex` | 正向 / 握手 | `session.ready`，选定协议 1.1，能力 `file.transfer:2`、`tcp:2` | 解码/重编码一致；与双方协商结果一致后进入 Ready |
-| `session_heartbeat.frame.hex` | 正向 / 心跳 | `session.heartbeat`，会话首个 `seq=1` | 解码/重编码一致；有效心跳刷新节点 TTL |
+| `session_ready.frame.hex` | 正向 / 握手 | `session.ready`，选定协议 1.1，能力 `file.transfer:2`、`tcp:2` | 已实现（CAB-010）：解码/重编码字节一致；与双方协商结果一致后进入 Ready |
+| `session_heartbeat.frame.hex` | 正向 / 心跳 | `session.heartbeat`，会话首个 `seq=1` | 已实现（CAB-010）：解码/重编码字节一致；有效心跳交由 CAB-011 刷新节点 TTL |
 | `directory_sync_v1_1.frame.hex` | 正向 / 目录 | 1.1 `directory.sync` 带 `grant_id` | 解码/重编码一致；绑定同一 grant 的响应 |
 | `directory_update_v1_1.frame.hex` | 正向 / 目录 | 1.1 `directory.update`，来源 `gpu-01` 版本 7 加 `grant_id` | 解码/重编码一致；水位与同版语义；不含 `upstream` |
 | `service_invoke_v1_1.frame.hex` | 正向 / 调用 | 1.1 `service.invoke`，登记路径 `/v1/chat/completions` 加 `grant_id` | 解码/重编码一致；`service_path` 保持登记路径 |
@@ -69,8 +69,8 @@
 | `service_reject.frame.hex` | 正向 / 应答 | `service.reject`，`code=unauthorized` | 解码/重编码一致；映射 HTTP 403 |
 | `relation_revoke.frame.hex` | 正向 / 撤销 | `relation.revoke`，发送者 B 撤销 B→A 的 `grant_id` | 解码/重编码一致；仅匹配边生效 |
 | `relation_revoke_dual.frame.hex` | 正向 / 撤销 | `relation.revoke` 默认双向，两条边各自 `grant_id` | 解码/重编码一致；逐边处理，不按 peer 全删 |
-| `reject_session_heartbeat_zero_seq.frame.hex` | 拒绝 / 心跳 | `session.heartbeat` 的 `seq=0` | 拒绝：`seq` 必须为正整数 |
-| `reject_session_ready_protocol_1_0.frame.hex` | 拒绝 / 握手 | `session.ready` 选定协议 1.0 | 拒绝：1.1 握手不得用 1.0 进入 Ready |
+| `reject_session_heartbeat_zero_seq.frame.hex` | 拒绝 / 心跳 | `session.heartbeat` 的 `seq=0` | 已实现（CAB-010）：`ValidationError::NonPositiveHeartbeatSeq` |
+| `reject_session_ready_protocol_1_0.frame.hex` | 拒绝 / 握手 | `session.ready` 选定协议 1.0 | 已实现（CAB-010）：`ValidationError::UnsupportedProtocolVersion` |
 | `reject_service_reject_unknown_code.frame.hex` | 拒绝 / 应答 | `service.reject` 未知拒绝码 `teapot` | 拒绝：未知拒绝码按协议错误 |
 | `reject_relation_revoke_missing_grants.frame.hex` | 拒绝 / 撤销 | `relation.revoke` 缺 `grants` | 拒绝：缺少必需字段/协议错误 |
 | `reject_relation_revoke_empty_grants.frame.hex` | 拒绝 / 撤销 | `relation.revoke` 的 `grants=[]` | 拒绝：默认双向也必须逐边带 ID |

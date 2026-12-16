@@ -170,6 +170,34 @@ pub fn validate_capabilities(capabilities: &CapabilityMap) -> Result<(), Capabil
     Ok(())
 }
 
+/// Validates a negotiated capability map (`name -> selected version`).
+///
+/// Every capability name must follow the same rules as [`CapabilityMap`] and
+/// every selected version must be positive.
+pub fn validate_negotiated_capabilities(
+    capabilities: &NegotiatedCapabilities,
+) -> Result<(), CapabilityError> {
+    for (name, version) in capabilities {
+        let valid_name = !name.is_empty()
+            && name.len() <= 64
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'-' | b'_')
+            });
+        if !valid_name {
+            return Err(CapabilityError::InvalidName { name: name.clone() });
+        }
+        if *version == 0 {
+            return Err(CapabilityError::NonPositiveVersion {
+                capability: name.clone(),
+                version: *version,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Negotiates optional capabilities for one session.
 ///
 /// Unknown capabilities are ignored unless both sides explicitly list them.

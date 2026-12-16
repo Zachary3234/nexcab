@@ -27,8 +27,8 @@ use nexcab_transport::enrollment::{
     EnrollmentServerConfig, EnrollmentView, enroll_link, enroll_recover,
 };
 use nexcab_transport::{
-    InviteTokenClaims, NodeKeypair, node_id_for_public_key, public_key_openssh,
-    sign_enrollment_proof, sign_invite_token,
+    ClientConfig, InviteTokenClaims, NodeKeypair, TransportError, dial, node_id_for_public_key,
+    public_key_openssh, sign_enrollment_proof, sign_invite_token,
 };
 
 const ENROLL_USER: &str = "nexcab-enroll";
@@ -484,6 +484,152 @@ async fn recovery_uniform_rejection_rate_limit_window_and_isolation() {
     // 6. Failed recovery attempts never prepare/confirm or grant authorization.
     assert_eq!(authority.prepare_calls.load(Ordering::SeqCst), 0);
     assert_eq!(authority.confirm_calls.load(Ordering::SeqCst), 0);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+struct ReadyOnlyAuthority {
+    ready_key: String,
+}
+
+impl EnrollmentAuthority for ReadyOnlyAuthority {
+    fn bind(
+        &self,
+        _claims: &InviteTokenClaims,
+        _applicant_key_openssh: &str,
+        _operation_id: &str,
+        _now: u64,
+    ) -> Result<String, EnrollmentErrorCode> {
+        Err(EnrollmentErrorCode::InvalidToken)
+    }
+
+    fn prepare(
+        &self,
+        _applicant_node: &str,
+        _operation_id: &str,
+        _mode: InviteMode,
+        _offered: &[GrantRef],
+        _now: u64,
+    ) -> Result<EnrollmentView, EnrollmentErrorCode> {
+        Err(EnrollmentErrorCode::Internal)
+    }
+
+    fn confirm(
+        &self,
+        _applicant_node: &str,
+        _operation_id: &str,
+        _grants: &[GrantRef],
+        _applicant_addresses: &str,
+        _now: u64,
+    ) -> Result<EnrollmentView, EnrollmentErrorCode> {
+        Err(EnrollmentErrorCode::Internal)
+    }
+
+    fn recover(
+        &self,
+        _applicant_node: &str,
+        _operation_id: &str,
+        _now: u64,
+    ) -> Result<EnrollmentView, EnrollmentErrorCode> {
+        Err(EnrollmentErrorCode::Internal)
+    }
+
+    fn bound_applicant(&self, _applicant_key_openssh: &str) -> Option<String> {
+        None
+    }
+
+    fn ready_key_authorized(&self, key_openssh: &str) -> bool {
+        key_openssh == self.ready_key
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ready_role_handoff_is_isolated_from_enrollment_and_recovery() {
+    let issuer = NodeKeypair::generate().expect("issuer");
+    let ready_key = NodeKeypair::generate().expect("ready key");
+    let other_key = NodeKeypair::generate().expect("other key");
+    let ready_openssh = public_key_openssh(ready_key.public_key()).expect("ready key openssh");
+    let authority = Arc::new(ReadyOnlyAuthority {
+        ready_key: ready_openssh.clone(),
+    });
+    let (session_tx, mut session_rx) = tokio::sync::mpsc::channel(4);
+    let server = EnrollmentServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        EnrollmentServerConfig::new(issuer.clone(), authority).with_ready_sessions(session_tx),
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(server.serve_until(shutdown_rx));
+
+    // 1. Authorized Ready key authenticates and is handed to the Ready queue
+    // with its authenticated identity; streams on the session flow normally.
+    let peer_session = dial(
+        addr,
+        ClientConfig::new(ready_key.private_key().clone(), issuer.public_key().clone()),
+    )
+    .await
+    .expect("ready dial");
+    let mut handed = tokio::time::timeout(Duration::from_secs(3), session_rx.recv())
+        .await
+        .expect("handoff timeout")
+        .expect("handoff session");
+    assert_eq!(handed.peer().node_id(), ready_key.node_id());
+    assert_eq!(handed.peer().public_key_openssh(), ready_openssh);
+    let mut peer_stream = peer_session.open_stream().await.expect("open stream");
+    let mut server_stream = tokio::time::timeout(Duration::from_secs(3), handed.accept_stream())
+        .await
+        .expect("accept timeout")
+        .expect("stream");
+    peer_stream.write_all(b"ping").await.expect("write ping");
+    peer_stream.flush().await.expect("flush ping");
+    let mut buffer = [0u8; 4];
+    server_stream
+        .read_exact(&mut buffer)
+        .await
+        .expect("read ping");
+    assert_eq!(&buffer, b"ping");
+    drop(peer_stream);
+    drop(server_stream);
+    drop(handed);
+
+    // 2. A key that is not authorized for Ready is rejected at authentication.
+    match dial(
+        addr,
+        ClientConfig::new(other_key.private_key().clone(), issuer.public_key().clone()),
+    )
+    .await
+    {
+        Ok(_) => panic!("unregistered key must not enter the Ready path"),
+        Err(TransportError::AuthenticationRejected) => {}
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
+
+    // 3. Ready keys cannot use the enrollment keyboard-interactive path.
+    let mut handle = connect_raw(addr, issuer.public_key().clone()).await;
+    let start = handle
+        .authenticate_keyboard_interactive_start(ENROLL_USER, None::<String>)
+        .await
+        .expect("kbi start");
+    assert!(matches!(
+        start,
+        KeyboardInteractiveAuthResponse::InfoRequest { .. }
+    ));
+    let bogus = format!("enroll|bogus|op-ready|{ready_openssh}|00");
+    let auth = handle
+        .authenticate_keyboard_interactive_respond(vec![bogus])
+        .await
+        .expect("kbi respond");
+    assert!(
+        matches!(auth, KeyboardInteractiveAuthResponse::Failure { .. }),
+        "enrollment path must reject unbound keys: {auth:?}"
+    );
+    assert!(
+        session_rx.try_recv().is_err(),
+        "enrollment session must never yield a Ready session"
+    );
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;

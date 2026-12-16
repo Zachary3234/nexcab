@@ -22,13 +22,14 @@ use nexcab_transport::{
     parse_invite_token_claims, parse_public_key, public_key_fingerprint, public_key_openssh,
     random_hex, sha256_hex, sign_invite_token,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::enrollment::{
     ApplicantOperationRecord, Direction, EnrollmentError, EnrollmentStore, GrantRef, GrantResult,
     GrantState, InviteMode, OperationView,
 };
 use crate::identity::Identity;
+use crate::session::{HandshakeConfig, SessionHub};
 
 /// Daemon node-operation error mapped to stable admin error codes.
 #[derive(Debug)]
@@ -798,6 +799,7 @@ pub struct EnrollmentService {
     shutdown_tx: watch::Sender<bool>,
     addr: SocketAddr,
     node_id: String,
+    sessions: Arc<SessionHub>,
 }
 
 impl EnrollmentService {
@@ -813,6 +815,8 @@ impl EnrollmentService {
             .into_trait();
         let host_key = manager.host_key().clone();
         let node_id = manager.node_id().to_owned();
+        let sessions = Arc::new(SessionHub::new(HandshakeConfig::new(node_id.clone())));
+        let sessions_thread = Arc::clone(&sessions);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let join = std::thread::Builder::new()
@@ -822,9 +826,14 @@ impl EnrollmentService {
                     .enable_all()
                     .build()
                     .map_err(|error| format!("node listener runtime: {error}"))?;
+                let (session_tx, mut session_rx) = mpsc::channel(16);
                 let server = runtime.block_on(async move {
-                    EnrollmentServer::bind(listen, EnrollmentServerConfig::new(host_key, authority))
-                        .await
+                    EnrollmentServer::bind(
+                        listen,
+                        EnrollmentServerConfig::new(host_key, authority)
+                            .with_ready_sessions(session_tx),
+                    )
+                    .await
                 });
                 let server = match server {
                     Ok(server) => server,
@@ -839,6 +848,14 @@ impl EnrollmentService {
                 if ready_tx.send(Ok(addr)).is_err() {
                     return Ok(());
                 }
+                runtime.spawn(async move {
+                    while let Some(session) = session_rx.recv().await {
+                        let hub = Arc::clone(&sessions_thread);
+                        tokio::spawn(async move {
+                            let _ = hub.serve_session(session).await;
+                        });
+                    }
+                });
                 runtime.block_on(server.serve_until(shutdown_rx));
                 Ok(())
             })
@@ -849,6 +866,7 @@ impl EnrollmentService {
                 shutdown_tx,
                 addr,
                 node_id,
+                sessions,
             }),
             Ok(Err(error)) => {
                 let _ = join.join();
@@ -870,6 +888,11 @@ impl EnrollmentService {
     /// Returns the local node id served by this listener.
     pub fn node_id(&self) -> &str {
         &self.node_id
+    }
+
+    /// Returns the session registry receiving authenticated Ready sessions.
+    pub fn sessions(&self) -> Arc<SessionHub> {
+        Arc::clone(&self.sessions)
     }
 
     /// Signals shutdown and joins the listener thread.

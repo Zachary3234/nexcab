@@ -553,6 +553,8 @@ fn all_positive_samples_decode_and_reencode_canonically() {
                 NodeMessage::ServiceInvoke(_) => "service.invoke",
                 NodeMessage::HealthReport(_) => "health.report",
                 NodeMessage::UnlinkNotify(_) => "unlink.notify",
+                NodeMessage::SessionReady(_) => "session.ready",
+                NodeMessage::SessionHeartbeat(_) => "session.heartbeat",
             }
         );
         let reencoded = encode_message(&decoded).expect("re-encode sample");

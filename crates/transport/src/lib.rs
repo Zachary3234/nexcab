@@ -47,7 +47,7 @@ pub use keys::{
     sign_enrollment_proof, sign_invite_token, verify_enrollment_proof, verify_invite_token,
 };
 pub use server::{ServerConfig, TransportListener};
-pub use session::{TransportSession, TransportStream};
+pub use session::{AuthenticatedPeer, TransportSession, TransportStream};
 
 /// SSH user name used by the prototype for public-key authentication.
 pub(crate) const AUTH_USER: &str = "nexcab";

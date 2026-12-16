@@ -29,12 +29,16 @@ use russh::server::{
 use russh::{Channel, ChannelStream, MethodKind, MethodSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::connection::ConnectionCloser;
 use crate::keys::{
     InviteTokenClaims, NodeKeypair, node_id_for_public_key, parse_public_key,
     public_key_fingerprint, random_hex, sign_enrollment_proof, verify_enrollment_proof,
     verify_invite_token,
+};
+use crate::session::{
+    AuthenticatedPeer, SessionHandle, StreamOrder, TransportSession, TransportStream,
 };
 use crate::{INCOMING_STREAM_QUEUE, TransportError};
 
@@ -204,6 +208,7 @@ pub struct EnrollmentServerConfig {
     host_key: NodeKeypair,
     authority: Arc<dyn EnrollmentAuthority>,
     recovery_limiter: Arc<RecoveryRateLimiter>,
+    ready_sessions: Option<mpsc::Sender<TransportSession>>,
 }
 
 impl EnrollmentServerConfig {
@@ -216,7 +221,17 @@ impl EnrollmentServerConfig {
                 DEFAULT_RECOVERY_MAX_FAILURES,
                 DEFAULT_RECOVERY_FAILURE_WINDOW,
             )),
+            ready_sessions: None,
         }
+    }
+
+    /// Sets the queue that receives authenticated Ready-role sessions.
+    ///
+    /// Without a configured queue the Ready authentication path is rejected;
+    /// enrollment and recovery sessions stay isolated and are never handed off.
+    pub fn with_ready_sessions(mut self, ready_sessions: mpsc::Sender<TransportSession>) -> Self {
+        self.ready_sessions = Some(ready_sessions);
+        self
     }
 
     /// Overrides the per-key recovery failure limit and fixed window duration.
@@ -272,7 +287,16 @@ impl EnrollmentServer {
                     let _ = stream.set_nodelay(true);
                     let config = Arc::clone(&self.config);
                     tokio::spawn(async move {
-                        let handler = ServerHandlerImpl::new(config.clone());
+                        let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_STREAM_QUEUE);
+                        let (established_tx, established_rx) = oneshot::channel();
+                        let (closed_tx, closed_rx) = watch::channel(false);
+                        let order = Arc::new(StreamOrder::new());
+                        let handler = ServerHandlerImpl::new(
+                            config.clone(),
+                            Some(incoming_tx),
+                            Some(established_tx),
+                            Arc::clone(&order),
+                        );
                         let mut methods = MethodSet::empty();
                         methods.push(MethodKind::PublicKey);
                         methods.push(MethodKind::KeyboardInteractive);
@@ -281,9 +305,37 @@ impl EnrollmentServer {
                             methods,
                             ..Default::default()
                         });
-                        if let Ok(running) = russh::server::run_stream(ssh_config, stream, handler).await {
+                        let Ok(running) = russh::server::run_stream(ssh_config, stream, handler).await else {
+                            return;
+                        };
+                        let running = tokio::spawn(async move {
                             let _ = running.await;
+                            let _ = closed_tx.send(true);
+                        });
+                        // Ready sessions are handed to the dispatcher queue; other
+                        // roles stay inside the enrollment handler and never yield a
+                        // transport session.
+                        if let Ok((handle, peer)) = established_rx.await {
+                            let session = TransportSession::new(
+                                SessionHandle::Server(handle),
+                                incoming_rx,
+                                Some(closed_rx),
+                                ConnectionCloser::none(),
+                                peer,
+                                order,
+                            );
+                            match &config.ready_sessions {
+                                Some(ready) => {
+                                    if let Err(rejected) = ready.send(session).await {
+                                        let _ = rejected.0.disconnect().await;
+                                    }
+                                }
+                                None => {
+                                    let _ = session.disconnect().await;
+                                }
+                            }
                         }
+                        let _ = running.await;
                     });
                 }
             }
@@ -311,16 +363,29 @@ struct ServerHandlerImpl {
     challenge: Option<String>,
     control_open: bool,
     auth_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    incoming: Option<mpsc::Sender<TransportStream>>,
+    established: Option<oneshot::Sender<(russh::server::Handle, AuthenticatedPeer)>>,
+    authenticated: Option<PublicKey>,
+    order: Arc<StreamOrder>,
 }
 
 impl ServerHandlerImpl {
-    fn new(config: Arc<EnrollmentServerConfig>) -> Self {
+    fn new(
+        config: Arc<EnrollmentServerConfig>,
+        incoming: Option<mpsc::Sender<TransportStream>>,
+        established: Option<oneshot::Sender<(russh::server::Handle, AuthenticatedPeer)>>,
+        order: Arc<StreamOrder>,
+    ) -> Self {
         Self {
             config,
             role: Role::Pending,
             challenge: None,
             control_open: false,
             auth_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            incoming,
+            established,
+            authenticated: None,
+            order,
         }
     }
 }
@@ -411,7 +476,12 @@ impl ServerHandlerTrait for ServerHandlerImpl {
                     Ok(Auth::reject())
                 }
             }
-            READY_USER if self.config.authority.ready_key_authorized(&key) => Ok(Auth::Accept),
+            READY_USER
+                if self.config.ready_sessions.is_some()
+                    && self.config.authority.ready_key_authorized(&key) =>
+            {
+                Ok(Auth::Accept)
+            }
             READY_USER | ENROLL_USER => Ok(Auth::reject()),
             _ => Ok(Auth::reject()),
         }
@@ -442,12 +512,39 @@ impl ServerHandlerTrait for ServerHandlerImpl {
                     }
                 }
             }
-            READY_USER if self.config.authority.ready_key_authorized(&key) => {
+            READY_USER
+                if self.config.ready_sessions.is_some()
+                    && self.config.authority.ready_key_authorized(&key) =>
+            {
                 self.role = Role::Ready;
+                self.authenticated = Some(public_key.clone());
                 Ok(Auth::Accept)
             }
             _ => Ok(Auth::reject()),
         }
+    }
+
+    async fn auth_succeeded(&mut self, session: &mut ServerSession) -> Result<(), Self::Error> {
+        if matches!(self.role, Role::Ready) {
+            if let (Some(established), Some(key)) =
+                (self.established.take(), self.authenticated.as_ref())
+            {
+                if let Ok(peer) = AuthenticatedPeer::from_public_key(key) {
+                    let _ = established.send((session.handle(), peer));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.order.on_data(channel, data.len());
+        Ok(())
     }
 
     async fn channel_open_session(
@@ -493,11 +590,20 @@ impl ServerHandlerTrait for ServerHandlerImpl {
                 Ok(true)
             }
             Role::Ready => {
-                // CAB-010 integrates Ready business streams. CAB-009 never
-                // exposes enrollment/recovery sessions to business consumers;
-                // Ready streams are queued through the existing prototype API.
-                let _ = INCOMING_STREAM_QUEUE;
-                Ok(false)
+                // Ready-role channels belong to CAB-010; enrollment and recovery
+                // roles never expose streams to business consumers.
+                match &self.incoming {
+                    Some(incoming) => {
+                        let open_seq = self.order.register_peer_channel(channel.id());
+                        match incoming
+                            .try_send(TransportStream::from_server(channel, Some(open_seq)))
+                        {
+                            Ok(()) => Ok(true),
+                            Err(_) => Ok(false),
+                        }
+                    }
+                    None => Ok(false),
+                }
             }
             Role::Pending => Ok(false),
         }

@@ -32,6 +32,11 @@ pub(crate) struct ConnectionCloser {
 }
 
 impl ConnectionCloser {
+    /// Creates an inactive closer for a connection owned elsewhere.
+    pub(crate) fn none() -> Self {
+        Self { socket: None }
+    }
+
     /// Shuts down the connection now. Calling this more than once is harmless.
     pub(crate) fn shutdown(&mut self) {
         if let Some(socket) = self.socket.take() {

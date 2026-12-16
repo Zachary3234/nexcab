@@ -8,8 +8,8 @@
 
 边界之外：
 
-- 业务流内的 `service.invoke` 元数据、`hello` 握手、协议版本/能力协商与错误帧属于 CAB-004 `nexcab-protocol` 和 CAB-010，尚未接入本 crate；
-- CAB-009 在本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 绑定签名 token 与申请者公钥持有证明，过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流；正常 Ready 业务认证仍沿用静态授权公钥原型。远端撤销通知/宽限期属 CAB-015。
+- 业务流内的 `service.invoke` 元数据、`hello` 握手、协议版本/能力协商与错误帧属于 CAB-004 `nexcab-protocol` 和 CAB-010 的 `nexcab-daemon::session` dispatcher；本 crate 只提供认证上下文（`AuthenticatedPeer`）与会话/流类型；
+- CAB-009 在本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 绑定签名 token 与申请者公钥持有证明，过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流。CAB-010 在同一监听上接入 Ready 角色：`EnrollmentServerConfig::with_ready_sessions(sender)` 配置后，通过 `ready_key_authorized` 的节点以 `READY_USER`（用户名 `nexcab`）公钥认证成功并打开控制/业务通道时，服务器以 `TransportSession`（含认证身份 `AuthenticatedPeer`）交给 daemon 会话 dispatcher；未配置 sink 时 Ready 认证被拒绝，入网/恢复隔离不变。远端撤销通知/宽限期属 CAB-015。
 - 对端状态机、地址重解析、退避与重连属于 CAB-011；本 crate 不保存会话状态或自动重连；
 - 网关 HTTP 转发、TCP 监听转发与目录同步分别属于 `nexcab-gateway`、CAB-016、CAB-012。
 
@@ -66,7 +66,9 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | `TransportListener` | `bind(addr, config)`、`local_addr()`、`accepted_connections()`、`accept()`（先等待 TCP 连接接入，再等待 SSH 握手与认证完成返回 `TransportSession`；接入前的等待不受默认 10 秒握手超时限制） |
 | `ClientConfig` | `new(client_key, expected_server_key)`、`with_handshake_timeout(Duration)` |
 | `dial(addr, config)` | 建立 TCP 连接、执行 SSH 握手、校验固定 host key、以节点密钥认证并返回 `TransportSession`；从发起 TCP 连接起共享同一绝对截止时间（默认 10 秒） |
-| `TransportSession` | `open_stream()`、`accept_stream()`、`is_closed()`、`close()`；Drop 时关闭底层 TCP 连接 |
+| `AuthenticatedPeer` | SSH 认证成功后由对端公钥导出的不可伪造身份：`node_id()`（64 位小写 hex）、`public_key_openssh()`；`from_public_key(&PublicKey)` |
+| `TransportSession` | `peer()`、`open_stream()`、`accept_stream()`、`try_accept_stream()`、`close_streams_opened_before_ready_control_bytes(control_bytes_read)`、`is_closed()`、`disconnect()`、`close()`；Drop 时关闭底层 TCP 连接 |
+| `TransportStream::open_event_seq()` | 对端开流时记录的 SSH 包序事件序号（本端打开的流为 `None`），供分发器按线序区分握手期违规流与 Ready 后立即打开的业务流 |
 | `TransportStream` | `AsyncRead + AsyncWrite`；关闭/释放只影响对应通道 |
 | `TransportError` | `Io`、`Ssh`、`Key`、`UnsupportedKeyAlgorithm`、`AuthenticationRejected`、`HandshakeFailed`、`HandshakeTimeout`、`SessionClosed` |
 | 常量 | `INCOMING_STREAM_QUEUE = 64`；`DEFAULT_HANDSHAKE_TIMEOUT = 10s`；认证用户名固定为 `nexcab`（内部常量） |
@@ -87,15 +89,16 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | [`src/keys.rs`](src/keys.rs) | `NodeKeypair`：Ed25519 生成/解析/导出、指纹与 node_id |
 | [`src/client.rs`](src/client.rs) | `ClientConfig`、`dial`、`ClientHandler`：主动拨号、阶段超时、固定 host key 校验、被动端开流回调 |
 | [`src/server.rs`](src/server.rs) | `ServerConfig`、`TransportListener`、`ServerHandlerImpl`：监听、握手超时、授权公钥校验、认证完成信号、通道开流/拒绝 |
-| [`src/session.rs`](src/session.rs) | `TransportSession`、`TransportStream`、`SessionHandle`：双向按需开流、接收队列、关闭与会话状态 |
+| [`src/session.rs`](src/session.rs) | `AuthenticatedPeer`、`TransportSession`、`TransportStream`、`SessionHandle`、`StreamOrder`：认证身份、双向按需开流、接收队列、包序违规流清理、关闭与会话状态 |
 | [`src/connection.rs`](src/connection.rs) | TCP 连接关闭句柄 `ConnectionCloser`，保证取消/超时/释放时有界关闭连接 |
 | [`tests/ssh_transport.rs`](tests/ssh_transport.rs) | Tokio 集成测试：双端并发流、单流关闭隔离、通道时序、大负载、未授权密钥、未固定 host key、握手超时、版本交换后拨号超时、取消拨号/接受、释放会话对端 EOF、重复失败拨号不积累描述符（Linux）、双向满队列隔离与恢复 |
+| [`tests/enrollment_isolation.rs`](tests/enrollment_isolation.rs) | 入网/恢复通道隔离、恢复限流与 Ready 角色移交隔离（`ready_role_handoff_is_isolated_from_enrollment_and_recovery`） |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.52.1`、`nexcab-protocol`、`sha2 0.10`、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；开发依赖 tokio 额外特性 |
 
 ## 上下游依赖关系
 
 - **依赖**：`russh 0.52.1`（SSH 协议、密钥与通道实现）、`nexcab-protocol`（入网控制消息）、`sha2 0.10`（nonce 哈希）与 `tokio 1.54`（异步 I/O、时间、通道）。
-- **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；后续 CAB-010 会话层将直接使用本 crate 的会话/流类型。
+- **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；`crates/daemon/src/node.rs` 为监听配置 Ready 会话 sink 并在 `crates/daemon/src/session.rs` 使用本 crate 的 `AuthenticatedPeer`、`TransportSession`/`TransportStream` 执行 hello 握手、heartbeat 收发与业务流分类。
 - **不依赖**：`nexcab-protocol`、`nexcab-core`、`nexcab-platform`、`nexcab-gateway`。目前 daemon 尚未创建 `TransportListener` 或发起 `dial`，节点间网络会话流程属于后续任务。
 
 ## 已实现功能
@@ -103,6 +106,9 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 单条 TCP 连接上的 SSH 会话建立、Ed25519 `publickey` 双向认证与固定 host key 校验。
 - 仅授权公钥列表可认证；用户名为固定的 `nexcab`。
 - 会话内任一端按需开通 `session` 通道作为业务流；`TransportStream` 读写与关闭隔离。
+- `AuthenticatedPeer` 认证身份与 `TransportSession::peer()`；`try_accept_stream()`/`close_streams_opened_before_ready_control_bytes()` 供 dispatcher 按 SSH 包序关闭对端 `session.ready` 之前打开的违规流（不误关 Ready 后立即打开的流）；`disconnect()` 供 dispatcher 关闭协议错误会话。
+- 连接级 `StreamOrder`：handler 的 `channel_open_session` 与 `data` 回调按 SSH 包序记录事件序号及控制流累计字节；会话首选本地或对端打开的通道视为控制流；分发器读取对端 `session.ready` 帧后以对应控制数据事件为界。
+- Ready 角色监听移交：`EnrollmentServerConfig::with_ready_sessions` 将认证成功的 Ready 会话（含认证身份与通道队列）交给 daemon；入网/恢复路径不产生 Ready 会话。
 - 单会话多维并发流、超过初始窗口的大负载传输。
 - 主动拨号自 TCP 连接起、被动端自 TCP 接入后起的握手/认证共享截止时间超时处理；超时/取消/释放时有界关闭底层连接并用同步关闭句柄使对端观察到 EOF。
 - 有界待接收流队列（64）与满队列行为：被动端拒绝超额通道，主动端立即关闭超额通道，不阻塞事件循环，排空后恢复。
@@ -110,8 +116,8 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 
 ## 部分实现 / 原型 / 未实现项
 
-- 本 crate 是 CAB-003 的**传输原型**，不是完整节点协议栈：不包含 `hello` 握手、协议版本/能力协商（CAB-010）、业务流内 `service.invoke` 元数据（CAB-014）、控制通道消息格式或通道初始化状态机；这些由 `nexcab-protocol` 与后续会话层组合。
-- 节点关系持久化/管理面在 `nexcab-daemon` 与 `nexcab-protocol`；本 crate 负责受限 SSH 认证与入网控制通道、token/proof 原语及恢复失败统一拒绝/按公钥限流（`DEFAULT_RECOVERY_MAX_FAILURES=5`、`DEFAULT_RECOVERY_FAILURE_WINDOW=60s`，可经 `EnrollmentServerConfig::with_recovery_rate_limit` 测试配置）。远端撤销通知/宽限期（CAB-015）未实现；Ready 业务通道仍为 CAB-003 原型（CAB-010 接入）。
+- 本 crate 是 **SSH 传输层**，不是完整节点协议栈：不包含 `hello`/`session.ready` 握手、协议版本/能力协商与心跳分发（CAB-010 的 `nexcab-daemon::session`）、业务流内 `service.invoke` 准入（CAB-014）或对端状态机（CAB-011）；这些由 `nexcab-protocol` 与 `nexcab-daemon::session` 组合。
+- 节点关系持久化/管理面在 `nexcab-daemon` 与 `nexcab-protocol`；本 crate 负责受限 SSH 认证与入网控制通道、token/proof 原语及恢复失败统一拒绝/按公钥限流（`DEFAULT_RECOVERY_MAX_FAILURES=5`、`DEFAULT_RECOVERY_FAILURE_WINDOW=60s`，可经 `EnrollmentServerConfig::with_recovery_rate_limit` 测试配置）。远端撤销通知/宽限期（CAB-015）未实现；Ready 角色已由 CAB-010 移交 daemon 会话 dispatcher，业务准入与应答仍待 CAB-014。
 - 对端地址解析、被动/主动状态机、断线检测后的合并重连与退避（CAB-011）未实现。
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。

@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::raw_value::{RawParseError, RawValue, parse_exact};
 use crate::version::{
-    CapabilityError, CapabilityMap, ProtocolVersion, VersionError, validate_capabilities,
+    CapabilityError, CapabilityMap, NegotiatedCapabilities, ProtocolVersion, VersionError,
+    validate_capabilities, validate_negotiated_capabilities,
 };
 
 /// Canonical length of a node public-key fingerprint in hex characters.
@@ -49,6 +50,12 @@ pub enum NodeMessage {
     /// Best-effort notification that a relation was removed.
     #[serde(rename = "unlink.notify")]
     UnlinkNotify(UnlinkNotify),
+    /// Protocol 1.1 handshake confirmation of the negotiated protocol and capabilities.
+    #[serde(rename = "session.ready")]
+    SessionReady(SessionReady),
+    /// Protocol 1.1 authenticated session liveness heartbeat.
+    #[serde(rename = "session.heartbeat")]
+    SessionHeartbeat(SessionHeartbeat),
 }
 
 impl NodeMessage {
@@ -61,6 +68,8 @@ impl NodeMessage {
             Self::ServiceInvoke(_) => "service.invoke",
             Self::HealthReport(_) => "health.report",
             Self::UnlinkNotify(_) => "unlink.notify",
+            Self::SessionReady(_) => "session.ready",
+            Self::SessionHeartbeat(_) => "session.heartbeat",
         }
     }
 
@@ -73,6 +82,8 @@ impl NodeMessage {
             Self::ServiceInvoke(invoke) => invoke.validate(),
             Self::HealthReport(report) => report.validate(),
             Self::UnlinkNotify(notify) => notify.validate(),
+            Self::SessionReady(ready) => ready.validate(),
+            Self::SessionHeartbeat(heartbeat) => heartbeat.validate(),
         }
     }
 }
@@ -297,6 +308,51 @@ impl UnlinkNotify {
     }
 }
 
+/// Protocol 1.1 handshake confirmation sent by both sides after negotiating.
+///
+/// Both sides must send the negotiated protocol version (at least 1.1) and the
+/// negotiated single-version capability map; the two messages must be equal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReady {
+    /// Negotiated protocol version for this session; must be at least 1.1.
+    pub protocol: ProtocolVersion,
+    /// Negotiated capability name to single selected version.
+    pub capabilities: NegotiatedCapabilities,
+}
+
+impl SessionReady {
+    fn validate(&self) -> Result<(), ValidationError> {
+        self.protocol.validate().map_err(ValidationError::Version)?;
+        if self.protocol.major != 1 || self.protocol.minor < 1 {
+            return Err(ValidationError::UnsupportedProtocolVersion {
+                version: self.protocol,
+            });
+        }
+        validate_negotiated_capabilities(&self.capabilities)
+            .map_err(ValidationError::Capability)?;
+        Ok(())
+    }
+}
+
+/// Protocol 1.1 authenticated session heartbeat.
+///
+/// `seq` is a positive integer that strictly increases per sender within one
+/// session generation; duplicates and out-of-order values never refresh TTL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHeartbeat {
+    /// Strictly increasing positive sequence number starting at 1.
+    pub seq: u64,
+}
+
+impl SessionHeartbeat {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if self.seq == 0 {
+            return Err(ValidationError::NonPositiveHeartbeatSeq);
+        }
+        Ok(())
+    }
+}
+
 /// Message encoding, decoding, or validation failure.
 #[derive(Debug)]
 pub enum MessageError {
@@ -405,6 +461,10 @@ pub enum ValidationError {
     InvalidHttpEndpoint { entry_id: String },
     /// Service entry id appears more than once.
     DuplicateEntryId { entry_id: String },
+    /// Protocol 1.1 handshake message selected a version below 1.1.
+    UnsupportedProtocolVersion { version: ProtocolVersion },
+    /// Session heartbeat sequence number must be positive.
+    NonPositiveHeartbeatSeq,
 }
 
 impl fmt::Display for ValidationError {
@@ -444,6 +504,16 @@ impl fmt::Display for ValidationError {
             ),
             Self::DuplicateEntryId { entry_id } => {
                 write!(formatter, "duplicate service entry id: {entry_id:?}")
+            }
+            Self::UnsupportedProtocolVersion { version } => write!(
+                formatter,
+                "session.ready protocol version {version} must be at least 1.1"
+            ),
+            Self::NonPositiveHeartbeatSeq => {
+                write!(
+                    formatter,
+                    "session.heartbeat.seq must be a positive integer"
+                )
             }
         }
     }
@@ -514,6 +584,8 @@ pub fn decode_message(bytes: &[u8]) -> Result<NodeMessage, MessageError> {
             | "service.invoke"
             | "health.report"
             | "unlink.notify"
+            | "session.ready"
+            | "session.heartbeat"
     );
     if !known {
         return Err(MessageError::UnknownMessageType(kind.to_string()));
@@ -572,6 +644,8 @@ fn validate_message_shape(kind: &str, body: &RawValue) -> Result<(), MessageErro
         "service.invoke" => validate_service_invoke_shape(body),
         "health.report" => validate_health_report_shape(body),
         "unlink.notify" => validate_unlink_notify_shape(body),
+        "session.ready" => validate_session_ready_shape(body),
+        "session.heartbeat" => validate_session_heartbeat_shape(body),
         _ => unreachable!("unknown message kind is rejected before shape validation"),
     }
 }
@@ -789,6 +863,42 @@ fn validate_unlink_notify_shape(body: &RawValue) -> Result<(), MessageError> {
     for (key, value) in expect_string_map(body, "unlink.notify.body")? {
         if key == "node_id" {
             expect_str(value, "unlink.notify.node_id")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_session_ready_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "session.ready.body")? {
+        match key {
+            "protocol" => {
+                for (protocol_key, protocol_value) in
+                    expect_string_map(value, "session.ready.protocol")?
+                {
+                    match protocol_key {
+                        "major" => expect_integer(protocol_value, "session.ready.protocol.major")?,
+                        "minor" => expect_integer(protocol_value, "session.ready.protocol.minor")?,
+                        _ => {}
+                    }
+                }
+            }
+            "capabilities" => {
+                for (_capability, version) in
+                    expect_string_map(value, "session.ready.capabilities")?
+                {
+                    expect_integer(version, "session.ready.capabilities[]")?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_session_heartbeat_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "session.heartbeat.body")? {
+        if key == "seq" {
+            expect_integer(value, "session.heartbeat.seq")?;
         }
     }
     Ok(())

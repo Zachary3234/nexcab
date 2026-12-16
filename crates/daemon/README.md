@@ -9,12 +9,13 @@
 `nexcab-daemon` 生成唯一常驻进程 `nexcabd`，并暴露 daemon 库供进程测试与嵌入调用使用。它负责组装并管理：
 
 - **本机运行时**：home 目录解析与私有目录布局、`config.toml` 占位/解析（`[gateway] listen` 与可选 `[node] listen`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与版本化迁移（schema v2：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones`）、服务配置加载与通知队列、受限 SSH 入网监听（默认回环临时端口）与节点邀请/入网/有向关系管理；
+- **节点会话协商（CAB-010）**：在同一 `[node] listen` 监听上把认证成功的 Ready 会话交给会话 dispatcher：控制流 `hello` 双向交换并校验 `hello.node_id` 等于认证 key 指纹、Major/Minor 与能力协商（协商 <1.1 记录 `unsupported_protocol` 并不发 1.1 消息关闭）、双方 `session.ready` 一致才 Ready、`hello`+`session.ready` 总限时 10 秒、本地 generation 递增、`session.heartbeat` 正例校验并按代际过滤重复/乱序后分发、业务流按首个 `service.invoke` 帧分类（准入与调用应答留 CAB-014）；双端（`accept`/`dial`）均按 SSH 包序只关闭对端 `session.ready` 之前打开的违规流，Ready 后立即打开的合法流保留在队列照常分类；
 - **管理面**：本机管理端点绑定、管理协议 1.1 服务端（`ping`/`status`/服务注册/`reload`）、64 KiB 响应统一出口与超长错误短消息回退、Unix 中断感知的管理连接包装；
 - **服务注册表**：`services/<group_id>.toml` 严格解析与校验、串行提交、原子文件持久化、不可变路由快照发布与有界通知；
 - **本机 HTTP 网关接入**：`RegistryRouteSource` 消费路由快照、专用线程运行 `GatewayServer`/`GatewayListener`、启动握手（真实监听地址）、统一停止协调器与分阶段关闭预算；
 - **错误与停止收尾**：启动失败与运行失败共用 `finalize_daemon`，单次 join 网关线程，校验任务归零/预算超限，按序释放管理端点、SQLite 与日志并决定退出码。
 
-边界之外：`hello` 协商（CAB-010）、对端状态机与重连（CAB-011）、远程目录同步（CAB-012）、健康探测（CAB-013）、跨节点调用与撤销宽限期（CAB-014/015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输原型在 `nexcab-transport`。
+边界之外：对端连接状态机、地址重解析、退避重连、心跳定时收发与 90 秒 TTL/offline（CAB-011）、远程目录同步（CAB-012）、健康探测（CAB-013）、跨节点调用准入与应答（CAB-014）、撤销协调与宽限期（CAB-015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
 
 ## 二进制入口与用法
 
@@ -181,6 +182,8 @@ shutdown: closing storage and log
 | [`src/services/view.rs`](src/services/view.rs) | 管理视图转换与提交前查询响应 64 KiB 预校验 |
 | [`src/gateway.rs`](src/gateway.rs) | `RegistryRouteSource`、`GatewayService` 专用线程、启动握手、`ThreadExitGuard`、受控 panic 捕获、`GatewayThreadResult` |
 | [`src/shutdown_stream.rs`](src/shutdown_stream.rs) | 中断感知管理流包装 |
+| [`src/node.rs`](src/node.rs) | CAB-009 邀请/入网/关系仓储、受限入网监听 `EnrollmentService`；CAB-010 为同一监听配置 Ready 会话队列并交给 `SessionHub` |
+| [`src/session.rs`](src/session.rs) | CAB-010 会话 dispatcher：`HandshakeConfig`、`SessionDispatcher`（`accept`/`dial`）、`perform_handshake`（hello/ready/1.1 门禁/身份校验，返回对端 ready 累计字节）、`DispatchedSession`（generation、心跳过滤分发、业务流分类、`send_heartbeat`、`open_business_stream`、任务回收）、`SessionHub`（Ready 登记与最后心跳记录）；双端按 SSH 包序关闭握手期违规流（`close_streams_opened_before_ready_control_bytes`） |
 | [`tests/`](tests) | 12 个集成测试文件，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务与真实进程 E2E（计数见下） |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.37`（`bundled`）、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.22.27`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
 
@@ -209,7 +212,8 @@ shutdown: closing storage and log
 
 ## 部分实现 / 原型 / 未实现项
 
-- **节点侧能力未实现**：`hello` 会话与能力协商（CAB-010）、对端地址状态机/重连（CAB-011）、远程目录缓存/下发/拉取（CAB-012）、健康探测与过期（CAB-013）、`service.invoke`/`/api/node:` 跨节点转发（CAB-014）、撤销宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
+- **节点侧已实现（CAB-010）**：复用现有 `[node] listen` 监听的受限入网/恢复隔离与 Ready 角色移交；控制流 `hello` + `session.ready` 协议 1.1 握手、身份与版本校验、1.0 降级拒绝（`unsupported_protocol`）、10 秒总限时、generation 代际围栏、重复/乱序心跳丢弃并按代际记录、Ready 后业务流按 `service.invoke` 分类（违反流仅关闭该流）。
+- **节点侧未实现**：对端状态机、定时心跳收发、90 秒 TTL/offline 与重连退避（CAB-011）、远程目录缓存/下发/拉取（CAB-012）、健康探测与过期（CAB-013）、`service.invoke` 准入、`service.accept/reject` 应答与 `/api/node:` 跨节点转发（CAB-014）、撤销协调/宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
 - **SQLite 为 schema v2**：包含目录快照与入网/关系五表；远程目录缓存、TCP 端口表等后续表尚未迁移；远端撤销通知与宽限期属 CAB-015。
 - **网关范围**：`nexcabd` 仅绑定回环明文 HTTP/1.0/1.1 监听；无 TLS、HTTP/2、WebSocket/Upgrade、健康状态拦截、代理认证或压缩变换；`/api/node:` 返回 501、`/api/directory/{node_ref}` 返回 404；不按请求做 SQLite 查询（转发只读快照）。
 - **通知队列**：`enqueued` 仅表示提示进入有界队列，不承诺逐条消费；当前生产消费方是 `RegistryRouteSource`，其他模块尚未接入；`queue_full`/`receiver_closed` 不阻塞提交、不回滚。

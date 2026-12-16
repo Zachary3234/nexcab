@@ -15,7 +15,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::connection::split_shutdown_handle;
-use crate::session::{SessionHandle, TransportSession, TransportStream};
+use crate::session::{
+    AuthenticatedPeer, SessionHandle, StreamOrder, TransportSession, TransportStream,
+};
 use crate::{AUTH_USER, INCOMING_STREAM_QUEUE, TransportError};
 
 /// Default deadline covering key exchange and authentication together.
@@ -95,6 +97,7 @@ impl TransportListener {
         let deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
 
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_STREAM_QUEUE);
+        let order = Arc::new(StreamOrder::new());
         let (established_tx, established_rx) = oneshot::channel();
         let (closed_tx, closed_rx) = watch::channel(false);
 
@@ -102,6 +105,8 @@ impl TransportListener {
             authorized_keys: self.config.authorized_client_keys.clone(),
             incoming: incoming_tx,
             established: Some(established_tx),
+            authenticated: None,
+            order: Arc::clone(&order),
         };
         let ssh_config = Arc::new(self.config.ssh_config());
         let running = tokio::time::timeout_at(
@@ -116,11 +121,13 @@ impl TransportListener {
         });
 
         match tokio::time::timeout_at(deadline, established_rx).await {
-            Ok(Ok(handle)) => Ok(TransportSession::new(
+            Ok(Ok((handle, peer))) => Ok(TransportSession::new(
                 SessionHandle::Server(handle),
                 incoming_rx,
                 Some(closed_rx),
                 closer.take(),
+                peer,
+                order,
             )),
             Ok(Err(_)) => Err(TransportError::HandshakeFailed),
             Err(_) => Err(TransportError::HandshakeTimeout),
@@ -131,7 +138,9 @@ impl TransportListener {
 struct ServerHandlerImpl {
     authorized_keys: Vec<PublicKey>,
     incoming: mpsc::Sender<TransportStream>,
-    established: Option<oneshot::Sender<russh::server::Handle>>,
+    established: Option<oneshot::Sender<(russh::server::Handle, AuthenticatedPeer)>>,
+    authenticated: Option<PublicKey>,
+    order: Arc<StreamOrder>,
 }
 
 impl ServerHandlerImpl {
@@ -161,6 +170,7 @@ impl ServerHandler for ServerHandlerImpl {
         public_key: &PublicKey,
     ) -> Result<Auth, Self::Error> {
         if user == AUTH_USER && self.is_authorized(public_key) {
+            self.authenticated = Some(public_key.clone());
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -169,7 +179,11 @@ impl ServerHandler for ServerHandlerImpl {
 
     async fn auth_succeeded(&mut self, session: &mut ServerSession) -> Result<(), Self::Error> {
         if let Some(established) = self.established.take() {
-            let _ = established.send(session.handle());
+            let Some(key) = self.authenticated.as_ref() else {
+                return Err(TransportError::AuthenticationRejected);
+            };
+            let peer = AuthenticatedPeer::from_public_key(key)?;
+            let _ = established.send((session.handle(), peer));
         }
         Ok(())
     }
@@ -183,12 +197,23 @@ impl ServerHandler for ServerHandlerImpl {
         // queue would stall the session event loop and all existing streams.
         // Reject the excess channel instead so the opener gets
         // CHANNEL_OPEN_FAILURE and the session keeps running.
+        let open_seq = self.order.register_peer_channel(channel.id());
         match self
             .incoming
-            .try_send(TransportStream::from_server(channel))
+            .try_send(TransportStream::from_server(channel, Some(open_seq)))
         {
             Ok(()) => Ok(true),
             Err(_) => Ok(false),
         }
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.order.on_data(channel, data.len());
+        Ok(())
     }
 }

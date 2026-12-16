@@ -7,6 +7,7 @@
 `nexcab-protocol` 定义 NexCab 的两套消息协议及其编码、版本与错误类型：
 
 - **节点协议基线（CAB-004，协议版本 1.0）**：4 字节大端长度前缀 + MessagePack 负载的有界节点帧、六类节点消息（`hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`）、协议版本协商与能力协商。
+- **协议 1.1 握手与心跳消息（CAB-010）**：`session.ready`（协商协议 ≥1.1 + 单版本能力映射）与 `session.heartbeat { seq }`（正整数递增序号）编解码、映射形状校验与正反例样本测试（`tests/session_protocol.rs`）；1.1 其余消息（目录/健康/调用应答/撤销）仍待 CAB-012～015。
 - **入网控制消息（CAB-009，协议 1.1 入网专用）**：独立 `enrollment` 模块的 `enroll.request/response/confirm/committed/recover/status/error` 命名映射编解码、字段/版本/grant 形状校验与正反例样本测试，与 Ready `NodeMessage` 隔离。
 - **本机管理协议（1.0 / 1.1 / 1.2）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status`、`service_*`/`reload` 与 CAB-009 `invite`/`link`/`unlink` 请求、服务/节点视图、错误码和版本协商。
 
@@ -59,8 +60,8 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 
 | 接口 | 说明 |
 |---|---|
-| `NodeMessage` 枚举 | `Hello`、`DirectorySync`、`DirectoryUpdate`、`ServiceInvoke`、`HealthReport`、`UnlinkNotify`；`kind()` 返回线上类型名，`validate()` 校验消息不变量 |
-| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync {}`、`DirectoryUpdate { node_id, node_name, version, entries }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path }`、`HealthReport { node_id, directory_version, services }`、`ServiceHealth`、`UnlinkNotify { node_id }` |
+| `NodeMessage` 枚举 | `Hello`、`DirectorySync`、`DirectoryUpdate`、`ServiceInvoke`、`HealthReport`、`UnlinkNotify`、`SessionReady`、`SessionHeartbeat`；`kind()` 返回线上类型名，`validate()` 校验消息不变量 |
+| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync {}`、`DirectoryUpdate { node_id, node_name, version, entries }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path }`、`HealthReport { node_id, directory_version, services }`、`ServiceHealth`、`UnlinkNotify { node_id }`、`SessionReady { protocol, capabilities }`、`SessionHeartbeat { seq }` |
 | `encode_message` / `decode_message` | 命名映射（`rmp_serde::to_vec_named`）编码；解码前先用私有 `raw_value` 解析原始 MessagePack，验证信封与各层结构均为映射、拒绝已知结构重复键、拒绝未知类型/缺失字段/尾随字节，再经 serde 解码并校验 |
 | `MessageError` / `ValidationError` | 编解码、形状、重复键、未知类型、尾随字节与字段校验失败 |
 | `NODE_ID_HEX_LEN` | 节点 ID 为 64 位 ASCII 十六进制字符 |
@@ -72,7 +73,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | `ProtocolVersion { major, minor }` | `new`、`validate`（拒绝 major 0）、`negotiate(peer)`（major 不同拒绝，同 major 取较小 minor） |
 | `PROTOCOL_VERSION` | 节点协议基线 `1.0` |
 | `CapabilityMap` / `NegotiatedCapabilities` | 能力名到显式正整数版本列表的映射及协商结果 |
-| `validate_capabilities` / `negotiate_capabilities` | 校验名称（≤64 字节小写 ASCII 字母数字及 `.-_`）、版本为正且不重复；逐项选最高共同版本，无共同版本则禁用，能力结果不授予服务权限 |
+| `validate_capabilities` / `validate_negotiated_capabilities` / `negotiate_capabilities` | 校验名称（≤64 字节小写 ASCII 字母数字及 `.-_`）、版本为正且不重复（协商结果要求单版本为正）；逐项选最高共同版本，无共同版本则禁用，能力结果不授予服务权限 |
 | `VersionError` / `CapabilityError` | 版本与能力错误 |
 
 ### `admin`（本机管理协议）
@@ -128,7 +129,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 
 ## 部分实现 / 原型 / 未实现项
 
-- 节点协议目前固定消息与帧基线，包含 CAB-009 入网控制消息；不包含 `hello` 会话流程、连接建立后的消息驱动、不兼容关闭动作（CAB-010）与关系持久化（在 daemon `enrollment` 模块）。
+- 节点协议包含 1.0 基线、CAB-009 入网控制消息与 CAB-010 的 `session.ready`/`session.heartbeat` 消息；不包含 `hello` 会话流程、连接建立后的消息分发与不兼容关闭动作（在 daemon `session` 模块），也不包含 1.1 目录/健康/调用应答/撤销消息（CAB-012～015）与关系持久化（在 daemon `enrollment` 模块）。
 - `service.invoke`、`health.report`、`unlink.notify`、`directory.sync` 仅有消息结构与校验，不包含转发语义（CAB-014）、健康探测与过期处理（CAB-013）、撤销宽限期（CAB-015）或远程目录同步实现（CAB-012）。
 - `DirectoryUpdate` 的 SQLite 持久化由 `nexcab-daemon::directory_store` 使用本 crate 的编解码实现；版本化迁移与关闭流程属于 CAB-005/`nexcab-daemon::storage`，不在本 crate。
 - 管理服务分派、单连接多请求循环与 64 KiB 响应出口回退策略由 `nexcab-daemon::admin` 实现，本 crate 只提供消息类型和错误码。

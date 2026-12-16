@@ -16,7 +16,9 @@ use tokio::time::timeout_at;
 
 use crate::connection::split_shutdown_handle;
 use crate::server::DEFAULT_HANDSHAKE_TIMEOUT;
-use crate::session::{SessionHandle, TransportSession, TransportStream};
+use crate::session::{
+    AuthenticatedPeer, SessionHandle, StreamOrder, TransportSession, TransportStream,
+};
 use crate::{AUTH_USER, INCOMING_STREAM_QUEUE, TransportError};
 
 /// Configuration for dialing a peer transport endpoint with a node key.
@@ -52,9 +54,12 @@ pub async fn dial(
     config: ClientConfig,
 ) -> Result<TransportSession, TransportError> {
     let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_STREAM_QUEUE);
+    let peer = AuthenticatedPeer::from_public_key(&config.expected_server_key)?;
+    let order = Arc::new(StreamOrder::new());
     let handler = ClientHandler {
         expected_server_key: config.expected_server_key.clone(),
         incoming: incoming_tx,
+        order: Arc::clone(&order),
     };
     let ssh_config = Arc::new(ClientSshConfig::default());
 
@@ -86,12 +91,15 @@ pub async fn dial(
         incoming_rx,
         None,
         closer.take(),
+        peer,
+        order,
     ))
 }
 
 pub(crate) struct ClientHandler {
     expected_server_key: PublicKey,
     incoming: mpsc::Sender<TransportStream>,
+    order: Arc<StreamOrder>,
 }
 
 impl ClientHandlerTrait for ClientHandler {
@@ -114,9 +122,20 @@ impl ClientHandlerTrait for ClientHandler {
         // immediately instead of awaiting capacity in the session event loop.
         // On `Err`, the rejected stream is dropped here and sends
         // CHANNEL_CLOSE for this channel only.
+        let open_seq = self.order.register_peer_channel(channel.id());
         let _ = self
             .incoming
-            .try_send(TransportStream::from_client(channel));
+            .try_send(TransportStream::from_client(channel, Some(open_seq)));
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        _session: &mut ClientSession,
+    ) -> Result<(), Self::Error> {
+        self.order.on_data(channel, data.len());
         Ok(())
     }
 }
