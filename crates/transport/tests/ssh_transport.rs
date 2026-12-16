@@ -455,7 +455,7 @@ async fn rejects_server_key_not_pinned_by_client() {
         timeout(IO_TIMEOUT, listener.accept()),
     );
     match dial_result.unwrap() {
-        Err(TransportError::Ssh(russh::Error::UnknownKey)) => {}
+        Err(TransportError::PinMismatch) => {}
         Err(other) => panic!("expected pinned host key rejection, got {other:?}"),
         Ok(_) => panic!("expected pinned host key rejection, got a session"),
     }

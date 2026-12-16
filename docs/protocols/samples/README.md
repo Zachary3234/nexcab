@@ -60,7 +60,7 @@
 | 文件 | 类型 | 说明 | 预期 |
 |---|---|---|---|
 | `session_ready.frame.hex` | 正向 / 握手 | `session.ready`，选定协议 1.1，能力 `file.transfer:2`、`tcp:2` | 已实现（CAB-010）：解码/重编码字节一致；与双方协商结果一致后进入 Ready |
-| `session_heartbeat.frame.hex` | 正向 / 心跳 | `session.heartbeat`，会话首个 `seq=1` | 已实现（CAB-010）：解码/重编码字节一致；有效心跳交由 CAB-011 刷新节点 TTL |
+| `session_heartbeat.frame.hex` | 正向 / 心跳 | `session.heartbeat`，会话首个 `seq=1` | 已实现（CAB-010）：解码/重编码字节一致；CAB-011 `daemon::peer` 每 30 秒发送、接收有效心跳刷新 90 秒 TTL |
 | `directory_sync_v1_1.frame.hex` | 正向 / 目录 | 1.1 `directory.sync` 带 `grant_id` | 解码/重编码一致；绑定同一 grant 的响应 |
 | `directory_update_v1_1.frame.hex` | 正向 / 目录 | 1.1 `directory.update`，来源 `gpu-01` 版本 7 加 `grant_id` | 解码/重编码一致；水位与同版语义；不含 `upstream` |
 | `service_invoke_v1_1.frame.hex` | 正向 / 调用 | 1.1 `service.invoke`，登记路径 `/v1/chat/completions` 加 `grant_id` | 解码/重编码一致；`service_path` 保持登记路径 |

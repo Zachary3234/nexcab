@@ -5,8 +5,11 @@
 //! compatibility with existing custom config files; unknown fields inside the
 //! known tables are rejected. `[gateway].listen` remains restricted to numeric
 //! loopback addresses; `[node].listen` accepts any numeric IP:port socket
-//! address and defaults to loopback with an ephemeral port.
+//! address and defaults to loopback with an ephemeral port. `[node].mode`
+//! defaults to `passive`; `[node.peers]` maps a peer node id to numeric
+//! IP:port dial addresses for active connections and never grants trust.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -22,6 +25,31 @@ pub const DEFAULT_GATEWAY_LISTEN: SocketAddr =
 /// Default restricted enrollment node listener: loopback with an ephemeral port.
 pub const DEFAULT_NODE_LISTEN: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 0));
+
+/// Maximum configured dial addresses per peer.
+pub const MAX_PEER_ADDRESSES: usize = 8;
+
+/// Maximum configured peer entries in `[node.peers]`.
+pub const MAX_CONFIGURED_PEERS: usize = 64;
+
+/// Peer connection mode selected by `[node].mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeMode {
+    /// Listen only; accepted sessions are used, no outbound dialing.
+    Passive,
+    /// Listen and dial peers that have an active relation.
+    Active,
+}
+
+impl NodeMode {
+    /// Returns the configuration text for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passive => "passive",
+            Self::Active => "active",
+        }
+    }
+}
 
 /// Failures while reading or validating `config.toml`.
 #[derive(Debug)]
@@ -70,12 +98,16 @@ impl From<io::Error> for ConfigError {
 }
 
 /// Validated static daemon configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonConfig {
     /// Loopback HTTP gateway listener address; port 0 requests an ephemeral port.
     pub gateway_listen: SocketAddr,
     /// Restricted enrollment node listener address; port 0 is ephemeral.
     pub node_listen: SocketAddr,
+    /// Peer connection mode; defaults to passive.
+    pub node_mode: NodeMode,
+    /// Configured dial addresses per peer node id (numeric IP:port only).
+    pub node_peers: BTreeMap<String, Vec<SocketAddr>>,
 }
 
 impl Default for DaemonConfig {
@@ -83,6 +115,8 @@ impl Default for DaemonConfig {
         Self {
             gateway_listen: DEFAULT_GATEWAY_LISTEN,
             node_listen: DEFAULT_NODE_LISTEN,
+            node_mode: NodeMode::Passive,
+            node_peers: BTreeMap::new(),
         }
     }
 }
@@ -114,7 +148,7 @@ pub fn parse_config(content: &str) -> Result<DaemonConfig, ConfigError> {
         }
     }
     if let Some(item) = document.as_table().get("node") {
-        let listen = match item {
+        let table = match item {
             Item::Table(table) => parse_node_table(table)?,
             Item::Value(Value::InlineTable(table)) => parse_node_inline(table)?,
             _ => {
@@ -123,48 +157,173 @@ pub fn parse_config(content: &str) -> Result<DaemonConfig, ConfigError> {
                 ));
             }
         };
-        if let Some(listen) = listen {
+        if let Some(listen) = table.listen {
             config.node_listen = parse_node_listen(&listen)?;
+        }
+        if let Some(mode) = table.mode {
+            config.node_mode = parse_node_mode(&mode)?;
+        }
+        if let Some(peers) = table.peers {
+            config.node_peers = peers;
         }
     }
     Ok(config)
 }
 
-fn parse_node_table(table: &toml_edit::Table) -> Result<Option<String>, ConfigError> {
-    for key in table.iter().map(|(key, _)| key) {
-        if key != "listen" {
-            return Err(ConfigError::InvalidNode(format!(
-                "unknown field {key:?} in [node]"
-            )));
-        }
-    }
-    let Some(item) = table.get("listen") else {
-        return Ok(None);
-    };
-    let value = item
-        .as_value()
-        .ok_or_else(|| ConfigError::InvalidNode("node.listen must be a string".to_owned()))?;
-    let text = value
-        .as_str()
-        .ok_or_else(|| ConfigError::InvalidNode("node.listen must be a string".to_owned()))?;
-    Ok(Some(text.to_owned()))
+struct ParsedNodeTable {
+    listen: Option<String>,
+    mode: Option<String>,
+    peers: Option<BTreeMap<String, Vec<SocketAddr>>>,
 }
 
-fn parse_node_inline(table: &toml_edit::InlineTable) -> Result<Option<String>, ConfigError> {
-    for key in table.iter().map(|(key, _)| key) {
-        if key != "listen" {
-            return Err(ConfigError::InvalidNode(format!(
-                "unknown field {key:?} in [node]"
-            )));
+fn parse_node_table(table: &toml_edit::Table) -> Result<ParsedNodeTable, ConfigError> {
+    let mut parsed = ParsedNodeTable {
+        listen: None,
+        mode: None,
+        peers: None,
+    };
+    for (key, item) in table.iter() {
+        match key {
+            "listen" | "mode" => {
+                let value = item.as_value().ok_or_else(|| {
+                    ConfigError::InvalidNode(format!("node.{key} must be a string"))
+                })?;
+                let text = value.as_str().ok_or_else(|| {
+                    ConfigError::InvalidNode(format!("node.{key} must be a string"))
+                })?;
+                if key == "listen" {
+                    parsed.listen = Some(text.to_owned());
+                } else {
+                    parsed.mode = Some(text.to_owned());
+                }
+            }
+            "peers" => {
+                let Item::Table(peers_table) = item else {
+                    return Err(ConfigError::InvalidNode(
+                        "node.peers must be a table of peer node id to address list".to_owned(),
+                    ));
+                };
+                parsed.peers = Some(parse_peers_table(
+                    peers_table.iter().map(|(key, item)| (key, item.as_value())),
+                )?);
+            }
+            other => {
+                return Err(ConfigError::InvalidNode(format!(
+                    "unknown field {other:?} in [node]"
+                )));
+            }
         }
     }
-    let Some(value) = table.get("listen") else {
-        return Ok(None);
+    Ok(parsed)
+}
+
+fn parse_node_inline(table: &toml_edit::InlineTable) -> Result<ParsedNodeTable, ConfigError> {
+    let mut parsed = ParsedNodeTable {
+        listen: None,
+        mode: None,
+        peers: None,
     };
-    let text = value
-        .as_str()
-        .ok_or_else(|| ConfigError::InvalidNode("node.listen must be a string".to_owned()))?;
-    Ok(Some(text.to_owned()))
+    for (key, value) in table.iter() {
+        match key {
+            "listen" | "mode" => {
+                let text = value.as_str().ok_or_else(|| {
+                    ConfigError::InvalidNode(format!("node.{key} must be a string"))
+                })?;
+                if key == "listen" {
+                    parsed.listen = Some(text.to_owned());
+                } else {
+                    parsed.mode = Some(text.to_owned());
+                }
+            }
+            "peers" => {
+                let peers_table = value.as_inline_table().ok_or_else(|| {
+                    ConfigError::InvalidNode(
+                        "node.peers must be a table of peer node id to address list".to_owned(),
+                    )
+                })?;
+                parsed.peers = Some(parse_peers_table(
+                    peers_table.iter().map(|(key, value)| (key, Some(value))),
+                )?);
+            }
+            other => {
+                return Err(ConfigError::InvalidNode(format!(
+                    "unknown field {other:?} in [node]"
+                )));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_peers_table<'a>(
+    entries: impl Iterator<Item = (&'a str, Option<&'a Value>)>,
+) -> Result<BTreeMap<String, Vec<SocketAddr>>, ConfigError> {
+    let mut peers = BTreeMap::new();
+    for (node_id, value) in entries {
+        if node_id.len() != 64
+            || !node_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ConfigError::InvalidNode(format!(
+                "node.peers key {node_id:?} must be a 64-character lowercase hex node id"
+            )));
+        }
+        let value = value.ok_or_else(|| {
+            ConfigError::InvalidNode(format!(
+                "node.peers.{node_id} must be an array of address strings"
+            ))
+        })?;
+        let array = value.as_array().ok_or_else(|| {
+            ConfigError::InvalidNode(format!(
+                "node.peers.{node_id} must be an array of address strings"
+            ))
+        })?;
+        if array.is_empty() {
+            return Err(ConfigError::InvalidNode(format!(
+                "node.peers.{node_id} must list at least one IP:port address"
+            )));
+        }
+        if array.len() > MAX_PEER_ADDRESSES {
+            return Err(ConfigError::InvalidNode(format!(
+                "node.peers.{node_id} lists more than {MAX_PEER_ADDRESSES} addresses"
+            )));
+        }
+        if peers.len() >= MAX_CONFIGURED_PEERS {
+            return Err(ConfigError::InvalidNode(format!(
+                "[node.peers] lists more than {MAX_CONFIGURED_PEERS} peers"
+            )));
+        }
+        let mut addresses = Vec::with_capacity(array.len());
+        for item in array.iter() {
+            let text = item.as_str().ok_or_else(|| {
+                ConfigError::InvalidNode(format!("node.peers.{node_id} addresses must be strings"))
+            })?;
+            let address = text.parse::<SocketAddr>().map_err(|_| {
+                ConfigError::InvalidNode(format!(
+                    "node.peers.{node_id} address {text:?} must be a numeric IP:port address"
+                ))
+            })?;
+            if addresses.contains(&address) {
+                return Err(ConfigError::InvalidNode(format!(
+                    "node.peers.{node_id} lists duplicate address {text:?}"
+                )));
+            }
+            addresses.push(address);
+        }
+        peers.insert(node_id.to_owned(), addresses);
+    }
+    Ok(peers)
+}
+
+fn parse_node_mode(value: &str) -> Result<NodeMode, ConfigError> {
+    match value {
+        "passive" => Ok(NodeMode::Passive),
+        "active" => Ok(NodeMode::Active),
+        other => Err(ConfigError::InvalidNode(format!(
+            "node.mode {other:?} must be \"passive\" or \"active\""
+        ))),
+    }
 }
 
 fn parse_node_listen(value: &str) -> Result<SocketAddr, ConfigError> {
@@ -227,7 +386,7 @@ fn parse_loopback_listen(value: &str) -> Result<SocketAddr, ConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, DEFAULT_GATEWAY_LISTEN, DEFAULT_NODE_LISTEN, parse_config};
+    use super::{ConfigError, DEFAULT_GATEWAY_LISTEN, DEFAULT_NODE_LISTEN, NodeMode, parse_config};
 
     #[test]
     fn defaults_apply_for_empty_placeholder_and_legacy_custom_configs() {
@@ -274,6 +433,39 @@ mod tests {
     }
 
     #[test]
+    fn node_mode_defaults_to_passive_and_parses_active_with_peer_addresses() {
+        let default = parse_config("").expect("default");
+        assert_eq!(default.node_mode, NodeMode::Passive);
+        assert!(default.node_peers.is_empty());
+
+        let peer = "0123456789abcdef".repeat(4);
+        let content = format!(
+            "[node]\nlisten = \"192.168.1.20:5022\"\nmode = \"active\"\n\n[node.peers]\n\"{peer}\" = [\"192.168.1.10:5022\", \"192.168.1.10:5023\"]\n"
+        );
+        let config = parse_config(&content).expect("active node config");
+        assert_eq!(config.node_mode, NodeMode::Active);
+        assert_eq!(config.node_listen.to_string(), "192.168.1.20:5022");
+        let addresses = config.node_peers.get(&peer).expect("peer addresses");
+        assert_eq!(
+            addresses,
+            &vec![
+                "192.168.1.10:5022".parse().expect("addr"),
+                "192.168.1.10:5023".parse().expect("addr"),
+            ]
+        );
+
+        let inline = format!(
+            "node = {{ listen = \"127.0.0.1:0\", mode = \"active\", peers = {{ \"{peer}\" = [\"192.168.1.10:5022\"] }} }}\n"
+        );
+        let config = parse_config(&inline).expect("inline node config");
+        assert_eq!(config.node_mode, NodeMode::Active);
+        assert_eq!(
+            config.node_peers.get(&peer),
+            Some(&vec!["192.168.1.10:5022".parse().expect("addr")])
+        );
+    }
+
+    #[test]
     fn rejects_invalid_node_config() {
         for content in [
             "[node]\nlisten = \"example.com:5022\"\n",
@@ -286,6 +478,34 @@ mod tests {
                 error,
                 ConfigError::InvalidNode(_) | ConfigError::Parse(_)
             ));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_node_mode_and_peer_entries() {
+        let peer = "0123456789abcdef".repeat(4);
+        let upper = "0123456789ABCDEF".repeat(4);
+        let short = "abcd";
+        for content in [
+            "[node]\nmode = \"dial\"\n".to_owned(),
+            "[node]\nmode = 1\n".to_owned(),
+            format!("[node.peers]\n\"{upper}\" = [\"192.168.1.10:5022\"]\n"),
+            format!("[node.peers]\n\"{short}\" = [\"192.168.1.10:5022\"]\n"),
+            format!("[node.peers]\n\"{peer}\" = []\n"),
+            format!("[node.peers]\n\"{peer}\" = \"192.168.1.10:5022\"\n"),
+            format!("[node.peers]\n\"{peer}\" = [\"example.com:5023\"]\n"),
+            format!("[node.peers]\n\"{peer}\" = [\"192.168.1.10:1\", \"192.168.1.10:1\"]\n"),
+            format!(
+                "[node.peers]\n\"{peer}\" = [\"192.168.1.10:1\", \"192.168.1.10:2\", \"192.168.1.10:3\", \"192.168.1.10:4\", \"192.168.1.10:5\", \"192.168.1.10:6\", \"192.168.1.10:7\", \"192.168.1.10:8\", \"192.168.1.10:9\"]\n"
+            ),
+            "node = { mode = \"active\", peers = 1 }\n".to_owned(),
+        ] {
+            let error =
+                parse_config(&content).expect_err("invalid node mode or peers must be rejected");
+            assert!(
+                matches!(error, ConfigError::InvalidNode(_) | ConfigError::Parse(_)),
+                "content {content:?}: {error:?}"
+            );
         }
     }
 

@@ -13,6 +13,7 @@ pub mod gateway;
 pub mod identity;
 pub mod logging;
 pub mod node;
+pub mod peer;
 pub mod runtime;
 pub mod services;
 pub mod session;

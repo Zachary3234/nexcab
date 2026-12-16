@@ -1354,6 +1354,78 @@ impl EnrollmentStore {
         self.bind_invite(&claims, applicant_key, operation_id, now)
     }
 
+    /// Enrollment-derived dial hints for `peer`.
+    ///
+    /// Reads the issuer-side `peers` row (key and any stored addresses) and
+    /// the applicant-side committed operation metadata (issuer key, issuer
+    /// address and fingerprint pin). Hints never grant trust: callers must
+    /// still verify an active relation before dialing.
+    pub fn peer_dial_hints(
+        &mut self,
+        local_node: &str,
+        peer: &str,
+    ) -> Result<PeerDialHints, EnrollmentError> {
+        let mut hints = PeerDialHints::default();
+        let peer_row: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT key, addresses FROM peers WHERE node_id = ?1",
+                params![peer],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((key, addresses)) = peer_row {
+            if !key.trim().is_empty() {
+                hints.public_key_openssh = Some(key);
+            }
+            push_address_hints(&mut hints.addresses, &addresses);
+        }
+        let results: Vec<String> = {
+            let mut statement = self.connection.prepare(
+                "SELECT result FROM enrollment_operations WHERE applicant = ?1 AND state = 'committed' ORDER BY updated_at DESC",
+            )?;
+            let rows = statement.query_map(params![local_node], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for result in results {
+            let metadata = parse_metadata(&result);
+            if metadata.get("issuer").map(String::as_str) != Some(peer) {
+                continue;
+            }
+            if let Some(address) = metadata.get("address") {
+                push_address_hints(&mut hints.addresses, address);
+            }
+            if hints.public_key_openssh.is_none() {
+                if let Some(key) = metadata.get("issuer_key") {
+                    if !key.trim().is_empty() {
+                        hints.public_key_openssh = Some(key.clone());
+                    }
+                }
+            }
+            if hints.fingerprint_pin.is_none() {
+                if let Some(pin) = metadata.get("pin") {
+                    if !pin.is_empty() {
+                        hints.fingerprint_pin = Some(pin.clone());
+                    }
+                }
+            }
+        }
+        Ok(hints)
+    }
+
+    /// Returns peers that currently have at least one active relation.
+    pub fn active_relation_peers(&mut self) -> Result<Vec<String>, EnrollmentError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT DISTINCT peer FROM relations WHERE state = 'active' ORDER BY peer")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut peers = Vec::new();
+        for row in rows {
+            peers.push(row?);
+        }
+        Ok(peers)
+    }
+
     /// Returns the stored peer public key for `node_id`, if any.
     pub fn peer_key(&mut self, node_id: &str) -> Result<Option<String>, EnrollmentError> {
         Ok(self
@@ -2156,6 +2228,26 @@ pub struct ApplicantOperationRecord {
     pub offered_grant_id: Option<String>,
     /// Stored grants.
     pub grants: Vec<GrantRef>,
+}
+
+/// Dial hints persisted by enrollment for one peer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerDialHints {
+    /// Addresses recorded during enrollment (numeric IP:port strings).
+    pub addresses: Vec<String>,
+    /// Public key line recorded for the peer, if any.
+    pub public_key_openssh: Option<String>,
+    /// OpenSSH SHA-256 fingerprint pin recorded for the peer, if any.
+    pub fingerprint_pin: Option<String>,
+}
+
+fn push_address_hints(target: &mut Vec<String>, text: &str) {
+    for part in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        let part = part.trim();
+        if !part.is_empty() && !target.iter().any(|existing| existing == part) {
+            target.push(part.to_owned());
+        }
+    }
 }
 
 fn parse_metadata(text: &str) -> std::collections::HashMap<String, String> {

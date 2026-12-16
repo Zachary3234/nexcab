@@ -1,7 +1,8 @@
 //! Active SSH transport dialer.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::Channel;
@@ -15,16 +16,41 @@ use tokio::sync::mpsc;
 use tokio::time::timeout_at;
 
 use crate::connection::split_shutdown_handle;
+use crate::keys::public_key_fingerprint;
 use crate::server::DEFAULT_HANDSHAKE_TIMEOUT;
 use crate::session::{
     AuthenticatedPeer, SessionHandle, StreamOrder, TransportSession, TransportStream,
 };
 use crate::{AUTH_USER, INCOMING_STREAM_QUEUE, TransportError};
 
+/// Expected identity of the peer host key before a dial completes.
+#[derive(Clone)]
+pub enum ServerKeyPin {
+    /// Exact public key pinned for the peer.
+    PublicKey(PublicKey),
+    /// OpenSSH SHA-256 fingerprint (`SHA256:...`) pinned for the peer.
+    Fingerprint(String),
+}
+
+impl std::fmt::Debug for ServerKeyPin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PublicKey(key) => formatter
+                .debug_tuple("ServerKeyPin::PublicKey")
+                .field(&public_key_fingerprint(key))
+                .finish(),
+            Self::Fingerprint(pin) => formatter
+                .debug_tuple("ServerKeyPin::Fingerprint")
+                .field(pin)
+                .finish(),
+        }
+    }
+}
+
 /// Configuration for dialing a peer transport endpoint with a node key.
 pub struct ClientConfig {
     client_key: PrivateKey,
-    expected_server_key: PublicKey,
+    pin: ServerKeyPin,
     handshake_timeout: Duration,
 }
 
@@ -33,9 +59,29 @@ impl ClientConfig {
     pub fn new(client_key: PrivateKey, expected_server_key: PublicKey) -> Self {
         Self {
             client_key,
-            expected_server_key,
+            pin: ServerKeyPin::PublicKey(expected_server_key),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
+    }
+
+    /// Creates a configuration pinned to a peer host key SHA-256 fingerprint.
+    ///
+    /// The fingerprint must be an OpenSSH `SHA256:...` fingerprint; an empty
+    /// or malformed pin is rejected before any connection is attempted.
+    pub fn with_fingerprint(
+        client_key: PrivateKey,
+        fingerprint: &str,
+    ) -> Result<Self, TransportError> {
+        if !fingerprint.starts_with("SHA256:") || fingerprint.len() > 256 {
+            return Err(TransportError::InvalidInput(
+                "fingerprint pin must be an OpenSSH SHA256: fingerprint".to_owned(),
+            ));
+        }
+        Ok(Self {
+            client_key,
+            pin: ServerKeyPin::Fingerprint(fingerprint.to_owned()),
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+        })
     }
 
     /// Overrides the timeout applied to key exchange and authentication.
@@ -54,10 +100,13 @@ pub async fn dial(
     config: ClientConfig,
 ) -> Result<TransportSession, TransportError> {
     let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_STREAM_QUEUE);
-    let peer = AuthenticatedPeer::from_public_key(&config.expected_server_key)?;
     let order = Arc::new(StreamOrder::new());
+    let observed_server_key = Arc::new(Mutex::new(None));
+    let pin_mismatch = Arc::new(AtomicBool::new(false));
     let handler = ClientHandler {
-        expected_server_key: config.expected_server_key.clone(),
+        pin: config.pin.clone(),
+        observed_server_key: Arc::clone(&observed_server_key),
+        pin_mismatch: Arc::clone(&pin_mismatch),
         incoming: incoming_tx,
         order: Arc::clone(&order),
     };
@@ -71,12 +120,21 @@ pub async fn dial(
     // `closer` closes the TCP connection on every error, timeout, or when the
     // dial future is cancelled, including after russh spawned its session task.
     let (connection, mut closer) = split_shutdown_handle(connection)?;
-    let mut handle = timeout_at(
+    let mut handle = match timeout_at(
         deadline,
         russh::client::connect_stream(ssh_config, connection, handler),
     )
     .await
-    .map_err(|_| TransportError::HandshakeTimeout)??;
+    {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(error)) => {
+            if pin_mismatch.load(Ordering::SeqCst) {
+                return Err(TransportError::PinMismatch);
+            }
+            return Err(error);
+        }
+        Err(_) => return Err(TransportError::HandshakeTimeout),
+    };
 
     let key = PrivateKeyWithHashAlg::new(Arc::new(config.client_key), None);
     let result = timeout_at(deadline, handle.authenticate_publickey(AUTH_USER, key))
@@ -85,6 +143,15 @@ pub async fn dial(
     if !result.success() {
         return Err(TransportError::AuthenticationRejected);
     }
+
+    // Derive the peer identity from the host key actually verified during the
+    // key exchange, never from an unverified expectation supplied by a caller.
+    let server_key = observed_server_key
+        .lock()
+        .expect("observed server key")
+        .take()
+        .ok_or(TransportError::HandshakeFailed)?;
+    let peer = AuthenticatedPeer::from_public_key(&server_key)?;
 
     Ok(TransportSession::new(
         SessionHandle::Client(handle),
@@ -97,7 +164,9 @@ pub async fn dial(
 }
 
 pub(crate) struct ClientHandler {
-    expected_server_key: PublicKey,
+    pin: ServerKeyPin,
+    observed_server_key: Arc<Mutex<Option<PublicKey>>>,
+    pin_mismatch: Arc<AtomicBool>,
     incoming: mpsc::Sender<TransportStream>,
     order: Arc<StreamOrder>,
 }
@@ -109,7 +178,20 @@ impl ClientHandlerTrait for ClientHandler {
         &mut self,
         server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        Ok(server_public_key == &self.expected_server_key)
+        let matches = match &self.pin {
+            ServerKeyPin::PublicKey(expected) => server_public_key == expected,
+            ServerKeyPin::Fingerprint(pin) => &public_key_fingerprint(server_public_key) == pin,
+        };
+        if matches {
+            *self
+                .observed_server_key
+                .lock()
+                .expect("observed server key") = Some(server_public_key.clone());
+            Ok(true)
+        } else {
+            self.pin_mismatch.store(true, Ordering::SeqCst);
+            Ok(false)
+        }
     }
 
     async fn server_channel_open_session(

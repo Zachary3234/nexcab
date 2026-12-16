@@ -8,14 +8,15 @@
 
 `nexcab-daemon` 生成唯一常驻进程 `nexcabd`，并暴露 daemon 库供进程测试与嵌入调用使用。它负责组装并管理：
 
-- **本机运行时**：home 目录解析与私有目录布局、`config.toml` 占位/解析（`[gateway] listen` 与可选 `[node] listen`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与版本化迁移（schema v2：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones`）、服务配置加载与通知队列、受限 SSH 入网监听（默认回环临时端口）与节点邀请/入网/有向关系管理；
+- **本机运行时**：home 目录解析与私有目录布局、`config.toml` 占位/解析（`[gateway] listen` 与可选 `[node] listen`/`mode`/`peers`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与版本化迁移（schema v2：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones`）、服务配置加载与通知队列、受限 SSH 入网监听（默认回环临时端口）与节点邀请/入网/有向关系管理；
 - **节点会话协商（CAB-010）**：在同一 `[node] listen` 监听上把认证成功的 Ready 会话交给会话 dispatcher：控制流 `hello` 双向交换并校验 `hello.node_id` 等于认证 key 指纹、Major/Minor 与能力协商（协商 <1.1 记录 `unsupported_protocol` 并不发 1.1 消息关闭）、双方 `session.ready` 一致才 Ready、`hello`+`session.ready` 总限时 10 秒、本地 generation 递增、`session.heartbeat` 正例校验并按代际过滤重复/乱序后分发、业务流按首个 `service.invoke` 帧分类（准入与调用应答留 CAB-014）；双端（`accept`/`dial`）均按 SSH 包序只关闭对端 `session.ready` 之前打开的违规流，Ready 后立即打开的合法流保留在队列照常分类；
+- **对端连接状态机（CAB-011）**：节点监听运行时的 `peer::PeerManager` 按 peer 维护单一 worker 与单一重试任务：`[node].mode` 默认 `passive`（仅监听，不拨号），`active` 时有活跃关系即按地址列表拨号并用绑定公钥或 `SHA256:` 指纹校验对端；拨号地址每轮重读自 `[node.peers]` 配置与入网记录的地址（配置地址不授予信任，无活跃关系即拒绝拨号，缺地址/凭据/活跃关系显示明确离线原因）；发布 `ready` 后每 30 秒发送 `session.heartbeat`，重复/乱序/旧代际心跳不刷新 90 秒 TTL，过期关闭失活会话、置 offline 并退避重连；退避 1/2/4/8/16/30 秒（+0～20% 抖动，截断 30 秒，逐次轮换地址），并发请求合并为单一重试任务；双 active 时以 node_id 字典序较小端发起的会话为准，同向重复保留已 Ready 会话，旧代际事件与已退役驱动事件不生效；停止与撤销最后一条边取消拨号/退避/握手并在预算内 join，停止后迟到会话一律关闭；
 - **管理面**：本机管理端点绑定、管理协议 1.1 服务端（`ping`/`status`/服务注册/`reload`）、64 KiB 响应统一出口与超长错误短消息回退、Unix 中断感知的管理连接包装；
 - **服务注册表**：`services/<group_id>.toml` 严格解析与校验、串行提交、原子文件持久化、不可变路由快照发布与有界通知；
 - **本机 HTTP 网关接入**：`RegistryRouteSource` 消费路由快照、专用线程运行 `GatewayServer`/`GatewayListener`、启动握手（真实监听地址）、统一停止协调器与分阶段关闭预算；
 - **错误与停止收尾**：启动失败与运行失败共用 `finalize_daemon`，单次 join 网关线程，校验任务归零/预算超限，按序释放管理端点、SQLite 与日志并决定退出码。
 
-边界之外：对端连接状态机、地址重解析、退避重连、心跳定时收发与 90 秒 TTL/offline（CAB-011）、远程目录同步（CAB-012）、健康探测（CAB-013）、跨节点调用准入与应答（CAB-014）、撤销协调与宽限期（CAB-015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
+边界之外：远程目录同步（CAB-012）、健康探测（CAB-013）、跨节点调用准入与应答（CAB-014）、撤销协调与宽限期（CAB-015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
 
 ## 二进制入口与用法
 
@@ -53,9 +54,16 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 ```toml
 [gateway]
 listen = "127.0.0.1:8787"
+
+[node]
+listen = "192.168.1.20:5022"
+mode = "active"
+
+[node.peers]
+"<peer node id: 64 lowercase hex>" = ["192.168.1.10:5022"]
 ```
 
-`[gateway]` 表（或内联 `gateway = { ... }`）仅允许 `listen` 字段；`listen` 必须是数值回环 `IP:port`（`127.0.0.0/8`、`[::1]`，允许端口 `0` 请求临时端口）。缺省、空占位文件、含未知根键或其他表的历史自定义配置保持兼容并忽略未知根键；`[gateway]` 内未知字段、非字符串、通配/非回环地址、主机名、非法端口或坏 TOML 在绑定前拒绝并使启动失败退出 1。
+`[gateway]` 表（或内联 `gateway = { ... }`）仅允许 `listen` 字段；`listen` 必须是数值回环 `IP:port`（`127.0.0.0/8`、`[::1]`，允许端口 `0` 请求临时端口）。`[node]` 允许 `listen`（任意数值 `IP:port`，默认回环临时端口）、`mode`（`"passive"` 默认 / `"active"`）与 `peers`（表或内联表：64 位小写 hex 节点 ID → 非空数值 `IP:port` 地址数组，最多 8 项且不重复，最多 64 个 peer）；`[node.peers]` 地址仅作为主动拨号的首连来源，不授予信任，信任仍由活跃关系 + 已绑定公钥/指纹决定。缺省、空占位文件、含未知根键或其他表的历史自定义配置保持兼容并忽略未知根键；`[gateway]`/`[node]` 内未知字段、非法值（含非 `active`/`passive` 模式、域名地址、重复或过长地址列表）或坏 TOML 在绑定前拒绝并使启动失败退出 1。
 
 ### 服务文件示例
 
@@ -143,13 +151,26 @@ shutdown: closing storage and log
 |---|---|
 | `gateway::RegistryRouteSource` | 实现 `nexcab_gateway::SnapshotProvider`；`new(registry, consumer)`、`registry()`、`has_consumer()`、`cached_snapshot()`、`refresh()`；首次读取 `sync_latest`，后续消费提示恢复 `queue_full`，接收端缺失/关闭时直读 `registry.current_snapshot()` |
 | `gateway::GatewayService` | `spawn(listen_addr, routes, coordinator)` 启动专用 `nexcab-gateway` tokio 线程并绑定监听、`wait_ready(timeout)` 返回实际 `SocketAddr`、`join_thread()` 返回 `GatewayThreadResult { outcome, startup_error, panicked, runtime_dropped_at }`、`coordinator()`、`is_finished()`、Startup 超时 `GATEWAY_STARTUP_TIMEOUT = 10s` |
-| `config` | `DEFAULT_GATEWAY_LISTEN = 127.0.0.1:8787`、`DEFAULT_NODE_LISTEN = 127.0.0.1:0`、`DaemonConfig { gateway_listen, node_listen }`、`load_config(path)`、`parse_config(content)`、`ConfigError` |
+| `config` | `DEFAULT_GATEWAY_LISTEN = 127.0.0.1:8787`、`DEFAULT_NODE_LISTEN = 127.0.0.1:0`、`MAX_PEER_ADDRESSES = 8`、`MAX_CONFIGURED_PEERS = 64`、`NodeMode::{Passive, Active}`、`DaemonConfig { gateway_listen, node_listen, node_mode, node_peers }`、`load_config(path)`、`parse_config(content)`、`ConfigError` |
 | `runtime::DaemonRuntime` | `initialize(explicit_home)`、`initialize_in(home)`、`home()`、`identity()`、`node_id()`、`schema_version()`、`config()`、`gateway_listen()`、`status()`、`log_info`/`log_warn`/`log_error`/`*_flush`、`store`/`store_mut`、`services()`、`gateway_routes()`、`is_shutdown()`、`shutdown()`；Drop 兜底清理 |
 | `identity::Identity` | `load_or_create(identity_dir)`、`node_id()`、`created()`、`keypair()`；首次写入采用不覆盖的原子创建（并发初始化时后到者加载已有身份）；损坏/不安全/非普通文件拒绝而非重新生成 |
 | `logging::Logger` | `open`、`info`/`warn`/`error`/`log`、`flush`、`close`；`redact_secrets`、`sanitize_log_message`；`REDACTED_PLACEHOLDER` |
 | `directory_store::DirectoryStore` | `open`、`schema_version`、`close`、`replace_snapshot(&DirectoryUpdate)`、`load_snapshot(node_id)`、`load_all()`、`remove_snapshot(node_id)`；读取时校验编码消息类型与行元数据一致性 |
 | `storage` | `SCHEMA_VERSION = 2`、`Migration`/`MigrationContract`、`MIGRATIONS`、`open_database`、`schema_version`、`migrate`；连接前置检查（外键启用、无活动事务、无附加库、无临时 schema）、v1 `directory_snapshots` 结构契约校验与 v2 五表契约校验；v2 迁移失败整事务回滚、旧库数据保留 |
 | `shutdown_stream::ShutdownAwareStream` | 包装管理连接字节流，在每次读/写尝试前（含 `Interrupted`/`WouldBlock` 重试）检查共享停止/失败/线程退出状态；`WaitableStream` 抽象供测试驱动 |
+
+### 节点对端连接
+
+| 接口/模块 | 说明 |
+|---|---|
+| `peer::PeerManager` | `new(local_node_id, local_key, dispatcher, directory, cfg)`、`start()`、`offer_accepted(TransportSession)`（原 `SessionHub` 消费方，按认证对端路由到 worker）、`refresh_peer(peer)`（link/unlink 后重读关系与配置；显式刷新以粘性信号合并并必达，不受普通请求队列满影响）、`ensure_connected(peer)`（普通连接请求，合并为单次评估；不重置退避/永久失败，不提前拨号）、`status(peer)`/`statuses()`、`transitions()`（有界状态迁移记录）、`shutdown()`（停止门控先于待处理刷新/到期重试/队列命令；停 worker、取消拨号/退避/握手并 join；worker 创建/join 注册与停止状态同锁，停机开始后不新建 worker）；`shutdown` 后 `offer_accepted` 直接断开迟到会话 |
+| `peer::PeerDirectory` / `StorePeerDirectory` | 每轮重读 `[node].mode`、`[node.peers]` 与 SQLite：活跃关系门禁（`relations`）、issuer 侧 `peers` 行（公钥/地址）、applicant 侧已提交入网操作的 `result` 元数据（issuer 公钥、地址、`pin`）；无凭据/地址时给出 `MissingCredential`/`MissingAddress` 原因 |
+| `peer::PeerCore` | 纯状态机：`plan`（拨号/取消/关闭指令）、`on_dial_failed`（瞬时退避 vs 永久凭据/协议失败）、`on_ready`（`Accepted`/`Replaced`/`DuplicateKept`/`Stopped`）、`on_heartbeat`（仅当前代际严格递增）、`on_ttl_expired`、`on_session_closed`、`on_refresh`、`on_stop`、`status()` |
+| `peer::PeerRuntimeConfig` | 默认 `heartbeat_interval = 30s`、`heartbeat_ttl = 90s`、`backoff_base = 1s`、`backoff_max = 30s`、`jitter_percent = 20`（测试可注入短间隔） |
+| `peer::DialCredential` | `PublicKey(PublicKey)`（入网记录的完整公钥）或 `Fingerprint(SHA256:...)`；缺失/不匹配（`PinMismatch`）拒绝连接 |
+| 状态与原因 | `PeerConnectionState::{Offline(OfflineReason), Connecting, Ready{generation, initiated_by_local}}`；`OfflineReason`：`Stopped`、`PassiveOnly`、`NoActiveGrant`、`MissingAddress`、`MissingCredential`、`DialFailed`、`HandshakeFailed`、`CredentialRejected`、`ProtocolIncompatible`、`HeartbeatExpired`、`SessionClosed` |
+| 配置常量 | `NodeMode::{Passive, Active}`、`MAX_PEER_ADDRESSES = 8`、`MAX_CONFIGURED_PEERS = 64` |
+| 对端日志 | 每次状态迁移、拨号尝试、失败原因/重试间隔与恢复都会向 `logs/nexcabd.log` 追加一行 `peer <node_id> state=<connecting|offline:<reason>|ready generation=N initiated_by_local=bool> attempt=N dial_attempts=N retry_ms=<ms|-> address=<ip:port|-> last_heartbeat_seq=N`；纯心跳刷新不重复记行，日志经统一 PEM 脱敏且不含私钥或指纹 pin |
 
 ### 关闭与退出码
 
@@ -169,7 +190,7 @@ shutdown: closing storage and log
 | [`src/app.rs`](src/app.rs) | 启动顺序、管理端点绑定、网关线程握手、管理服务循环、信号处理、统一资源收尾与退出码判定 |
 | [`src/lib.rs`](src/lib.rs) | daemon 库模块导出 |
 | [`src/admin.rs`](src/admin.rs) | `AdminServer`、请求分派、服务视图响应、64 KiB 统一响应出口与超短错误回退 |
-| [`src/config.rs`](src/config.rs) | `config.toml` 解析与 `[gateway] listen` 校验（未知根键兼容、gateway 未知键拒绝） |
+| [`src/config.rs`](src/config.rs) | `config.toml` 解析与 `[gateway] listen`、`[node] listen/mode/peers` 校验（未知根键兼容，gateway/node 未知键与非法值拒绝） |
 | [`src/runtime.rs`](src/runtime.rs) | `DaemonRuntime` 初始化顺序（布局→配置→日志→身份→存储→服务）与 `shutdown` 清理顺序 |
 | [`src/identity.rs`](src/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限位与 Windows DACL 校验（经 `windows_acl::verify_key` 按句柄校验和无覆盖重命名，发布者关闭前遇共享冲突最多重试 2 秒，超时报 IdentityBusy）、`Debug` 脱敏 |
 | [`src/logging.rs`](src/logging.rs) | 追加日志、PEM 块脱敏、单行化清洗 |
@@ -182,9 +203,10 @@ shutdown: closing storage and log
 | [`src/services/view.rs`](src/services/view.rs) | 管理视图转换与提交前查询响应 64 KiB 预校验 |
 | [`src/gateway.rs`](src/gateway.rs) | `RegistryRouteSource`、`GatewayService` 专用线程、启动握手、`ThreadExitGuard`、受控 panic 捕获、`GatewayThreadResult` |
 | [`src/shutdown_stream.rs`](src/shutdown_stream.rs) | 中断感知管理流包装 |
-| [`src/node.rs`](src/node.rs) | CAB-009 邀请/入网/关系仓储、受限入网监听 `EnrollmentService`；CAB-010 为同一监听配置 Ready 会话队列并交给 `SessionHub` |
+| [`src/node.rs`](src/node.rs) | CAB-009 邀请/入网/关系仓储、受限入网监听 `EnrollmentService`；CAB-010 Ready 会话队列；CAB-011 在监听运行时启动 `PeerManager`、把接受的 Ready 会话交由 `PeerManager::offer_accepted`，并在 `link`/`unlink` 后刷新对应对端；停机先 join 监听再 `PeerManager::shutdown` |
+| [`src/peer.rs`](src/peer.rs) | CAB-011 `PeerManager`/`PeerCore`/`StorePeerDirectory`/`PeerRuntimeConfig`/`PeerDirectory`：每 peer 单 worker 状态机（active/passive、地址重读与轮换、退避与抖动、双 active 收敛、同向重复保留已 Ready、旧代际/旧驱动事件隔离、心跳定时收发与 TTL 过期、撤销与停止取消及迟到连接关闭）、状态快照与迁移记录 |
 | [`src/session.rs`](src/session.rs) | CAB-010 会话 dispatcher：`HandshakeConfig`、`SessionDispatcher`（`accept`/`dial`）、`perform_handshake`（hello/ready/1.1 门禁/身份校验，返回对端 ready 累计字节）、`DispatchedSession`（generation、心跳过滤分发、业务流分类、`send_heartbeat`、`open_business_stream`、任务回收）、`SessionHub`（Ready 登记与最后心跳记录）；双端按 SSH 包序关闭握手期违规流（`close_streams_opened_before_ready_control_bytes`） |
-| [`tests/`](tests) | 12 个集成测试文件，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务与真实进程 E2E（计数见下） |
+| [`tests/`](tests) | 20 个集成测试文件，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务、入网/会话与真实进程 E2E；`peer_lifecycle` 覆盖 CAB-011 双平台对端状态机（真实 SSH 传输、回环端口、可注入目录与短间隔） |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.37`（`bundled`）、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.22.27`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
 
 ## 上下游依赖关系
@@ -193,14 +215,15 @@ shutdown: closing storage and log
   - `nexcab-core`：服务领域校验、`RouteSnapshot`、路由匹配；
   - `nexcab-platform`：home 布局、IPC 监听/流、Unix 非阻塞等待；
   - `nexcab-protocol`：管理协议 1.1、管理帧、节点消息与目录快照编解码；
-  - `nexcab-transport`：`NodeKeypair` 身份密钥编码与 node_id 派生；
+  - `nexcab-transport`：`NodeKeypair` 身份密钥编码与 node_id 派生、`ClientConfig`/`dial`（公钥/指纹 pin）、`TransportSession`/`TransportStream`；
   - `nexcab-gateway`：HTTP 数据面、`GatewayListener`/`GatewayServer`、`StopCoordinator`；
   - 外部依赖：`rusqlite`（bundled SQLite）、`tokio`、`toml_edit`、Unix `libc`。
 - **上游调用方**：`nexcab` CLI 连接其管理端点；`nexcab-client` 被 daemon 开发测试使用；真实进程测试由本 crate 集成测试驱动。
-- **不依赖**：`nexcab-cli`（生产依赖中没有 CLI，避免循环）。与 `nexcab-transport` 目前仅使用密钥类型，尚未启动节点间监听/拨号。
+- **不依赖**：`nexcab-cli`（生产依赖中没有 CLI，避免循环）。节点监听与主动拨号均由本 crate 的 `node`/`peer` 模块驱动 `nexcab-transport` 完成。
 
 ## 已实现功能
 
+- CAB-011 对端连接状态机：每 peer 单 worker 与单重试任务；默认 passive 不拨号（`[node].mode`），active 按每轮重读的 `[node.peers]` 配置地址与入网地址/公钥/指纹拨号（缺活跃关系/地址/凭据明确离线，配置地址不授予信任）；退避 1/2/4/8/16/30 秒 + 0～20% 抖动并截断 30 秒、轮换失败地址；双 active 以 node_id 字典序较小端发起会话为准，同向重复保留已 Ready 会话，旧代际与已退役驱动事件隔离；Ready 后每 30 秒发送 `session.heartbeat`，重复/乱序/旧代际不刷新 90 秒 TTL，过期关闭失活会话、置 offline 并按退避重连；停止、撤销最后一条边及永久协议不兼容取消拨号/退避/握手，停机预算内 join，停止后迟到会话被关闭且无新拨号；`peer_lifecycle` 覆盖真实 SSH 传输下的 active/passive、TTL 过期重连、双 active 收敛、同向重复、停止迟到连接与指纹 pin 正反例。
 - CAB-005 运行时初始化：home 解析/私有目录布局、`config.toml` 占位与校验、日志、身份加载/首次创建、SQLite 打开与迁移、`services/` 加载与路由源创建、节点入网监听启动与停止释放；启动失败（含入网端口冲突）清理自有资源并保留既有数据。
 - CAB-009 节点邀请与入网：申请端正常换新在同一 SQLite 事务保存逐边替换历史（旧操作/边 superseded+墓碑、关系切换新 grant/operation 与 epoch 递增，仅重叠方向替换，反向边不变；保留已有 revoked/expired 墓碑及终态；事务失败整体回滚可由同邀请恢复重试）；申请端未绑定操作首次发送前持久化（operation ID、不可重放邀请摘要、mode/offered grant id/address/pin）；同邀请摘要有效期内重试复用原 ID（prepared 丢应答可续办），已绑定过期走受限恢复，未绑定过期终止 expired 不激活，不同邀请摘要（同模式/跨模式）新建操作且禁止旧结果顶替，参数冲突/终态重放返回冲突；单边撤销/重建与旧结果隔离（撤销边 revoked+墓碑、反向边 active；重建用新 grant_id 不影响反向边/epoch；旧结果对墓碑 grant 或终态操作声明 committed 时原子拒绝 Conflict，旧授权不复活并跨重启保持，矩阵 R2 本地持久化/恢复）；受限恢复错误 ID/公钥统一拒绝（`identity_mismatch`）与按公钥固定窗口限流（默认 5 次/60 秒，成功清零、窗口恢复、其他公钥不受牵连、失败无授权残留）；`enrollment` 引擎（邀请哈希、绑定、准备/确认、恢复、单边/双向 unlink、墓碑、并发绑定单事务）、`node` 管理器与受限 SSH 入网监听（初始 keyboard-interactive 绑定、过期后 bound-key publickey 恢复、单受限通道隔离）、管理协议 `invite/link/unlink`（1.2）、双平台/双机自检及迁移/并发/丢应答重启恢复测试。
 - CAB-006 管理面：本机端点绑定、管理协议 1.1 请求分派（`ping`/`status`）、未知/畸形/版本不兼容错误响应、单连接多请求、64 KiB 响应出口与错误短消息回退。
@@ -213,7 +236,8 @@ shutdown: closing storage and log
 ## 部分实现 / 原型 / 未实现项
 
 - **节点侧已实现（CAB-010）**：复用现有 `[node] listen` 监听的受限入网/恢复隔离与 Ready 角色移交；控制流 `hello` + `session.ready` 协议 1.1 握手、身份与版本校验、1.0 降级拒绝（`unsupported_protocol`）、10 秒总限时、generation 代际围栏、重复/乱序心跳丢弃并按代际记录、Ready 后业务流按 `service.invoke` 分类（违反流仅关闭该流）。
-- **节点侧未实现**：对端状态机、定时心跳收发、90 秒 TTL/offline 与重连退避（CAB-011）、远程目录缓存/下发/拉取（CAB-012）、健康探测与过期（CAB-013）、`service.invoke` 准入、`service.accept/reject` 应答与 `/api/node:` 跨节点转发（CAB-014）、撤销协调/宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
+- **节点侧已实现（CAB-011）**：`peer` 模块按 peer 管理连接（见“节点对端连接”）；`SessionHub` 保留为 CAB-010 测试用占位消费者，daemon 监听路径已改为 `PeerManager`。离线状态仅以 `PeerManager::status` 暴露，HTTP 503 与业务准入/应答、目录同步、健康管理、撤销宽限期仍属后续任务；状态迁移写入 daemon 日志（见“节点对端连接”），未提供管理面查询命令。
+- **节点侧未实现**：远程目录缓存/下发/拉取（CAB-012）、健康探测与过期（CAB-013）、`service.invoke` 准入、`service.accept/reject` 应答与 `/api/node:` 跨节点转发（CAB-014）、撤销协调/宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
 - **SQLite 为 schema v2**：包含目录快照与入网/关系五表；远程目录缓存、TCP 端口表等后续表尚未迁移；远端撤销通知与宽限期属 CAB-015。
 - **网关范围**：`nexcabd` 仅绑定回环明文 HTTP/1.0/1.1 监听；无 TLS、HTTP/2、WebSocket/Upgrade、健康状态拦截、代理认证或压缩变换；`/api/node:` 返回 501、`/api/directory/{node_ref}` 返回 404；不按请求做 SQLite 查询（转发只读快照）。
 - **通知队列**：`enqueued` 仅表示提示进入有界队列，不承诺逐条消费；当前生产消费方是 `RegistryRouteSource`，其他模块尚未接入；`queue_full`/`receiver_closed` 不阻塞提交、不回滚。
@@ -231,8 +255,8 @@ shutdown: closing storage and log
 - **文件系统与路径**：短 `TMPDIR`/107 字节 Unix socket 路径限制、断电/目录同步未验证、外部编辑与文件安装竞态未锁、临时 `.tmp` 残留不导入、Windows 无目录同步。
 - **HTTP 网关边界**：本机默认回环 `127.0.0.1:8787`（可配数值回环/端口 0）、仅明文 HTTP/1.0/1.1；无 TLS/HTTP2/WebSocket/Upgrade/健康拦截/远程目录/跨节点路由/TCP 转发/吞吐或长稳测量。
 - **生命周期与资源**：阻塞的同步 I/O、DNS、日志、SQLite 操作或 join 可能超出关闭预算；不承诺 panic=abort/双 panic/强杀下优雅退出；排空截止后未完成任务会被 abort（记录诊断且退出 1），不保证其副作用回滚。
-- **认证与信任**：管理面仅依赖本机 IPC 用户边界，无管理令牌；节点身份私钥以 OpenSSH PEM 明文存储，依赖文件/目录权限（Unix `0600`/`0700`；Windows 身份目录受保护仅属主 DACL，`SYSTEM`/`Administrators` 可信）；无节点间会话/授权实现。
-- **配置与通知**：`config.toml` 解析 `[gateway] listen` 与可选 `[node] listen`（旧配置兼容，node 默认回环临时端口），未知根键被忽略且不回写；服务配置无自动热加载；通知为有界尽力提示；快照版本重启归零，不代表跨节点目录同步版本。
+- **认证与信任**：管理面仅依赖本机 IPC 用户边界，无管理令牌；节点身份私钥以 OpenSSH PEM 明文存储，依赖文件/目录权限（Unix `0600`/`0700`；Windows 身份目录受保护仅属主 DACL，`SYSTEM`/`Administrators` 可信）；节点会话使用 Ed25519 公钥认证与已绑定公钥/指纹 pin，`[node.peers]` 配置地址不授予信任；不提供 TLS 之上的额外节点加密。
+- **配置与通知**：`config.toml` 解析 `[gateway] listen` 与可选 `[node] listen`/`mode`/`peers`（旧配置兼容，node 默认回环临时端口且默认 passive），未知根键被忽略且不回写；对端连接时序（30s/90s、退避 1/2/4/8/16/30s）当前为内置默认值，未开放 `config.toml` 配置；服务配置无自动热加载；通知为有界尽力提示；快照版本重启归零，不代表跨节点目录同步版本。
 - **服务边界**：本地服务不写 SQLite；`health_check` 仅解析不探测；`tcp_port` 可登记但无监听/转发；单帧 64 KiB 限制约束服务 TOML 与查询响应大小；超长错误诊断仅保留错误码与固定短消息。
 
 ## 相关文档

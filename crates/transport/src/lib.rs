@@ -39,13 +39,14 @@ mod keys;
 mod server;
 mod session;
 
-pub use client::{ClientConfig, dial};
+pub use client::{ClientConfig, ServerKeyPin, dial};
 pub use keys::{
     ENROLLMENT_PROOF_NAMESPACE, INVITE_TOKEN_NAMESPACE, InviteTokenClaims, MAX_TOKEN_BYTES,
     NodeKeypair, invite_nonce_hash, node_id_for_public_key, parse_invite_token_claims,
     parse_public_key, public_key_fingerprint, public_key_openssh, random_hex, sha256_hex,
     sign_enrollment_proof, sign_invite_token, verify_enrollment_proof, verify_invite_token,
 };
+pub use russh::keys::PublicKey;
 pub use server::{ServerConfig, TransportListener};
 pub use session::{AuthenticatedPeer, TransportSession, TransportStream};
 
@@ -72,6 +73,8 @@ pub enum TransportError {
     UnsupportedKeyAlgorithm,
     /// The server rejected the client node key.
     AuthenticationRejected,
+    /// The peer host key did not match the configured public key or pin.
+    PinMismatch,
     /// The connection ended before the session was authenticated.
     HandshakeFailed,
     /// The peer did not complete a handshake phase within the configured timeout.
@@ -92,6 +95,7 @@ impl std::fmt::Display for TransportError {
                 write!(f, "node identity keys must use the Ed25519 algorithm")
             }
             Self::AuthenticationRejected => write!(f, "peer rejected node key authentication"),
+            Self::PinMismatch => write!(f, "peer host key did not match the pinned key or pin"),
             Self::HandshakeFailed => write!(f, "connection ended before authentication completed"),
             Self::HandshakeTimeout => write!(f, "peer did not complete handshake in time"),
             Self::SessionClosed => write!(f, "transport session is closed"),
@@ -108,6 +112,7 @@ impl std::error::Error for TransportError {
             Self::Key(error) => Some(error),
             Self::UnsupportedKeyAlgorithm
             | Self::AuthenticationRejected
+            | Self::PinMismatch
             | Self::HandshakeFailed
             | Self::HandshakeTimeout
             | Self::SessionClosed => None,

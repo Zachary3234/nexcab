@@ -212,11 +212,12 @@ impl DaemonRuntime {
             &home.database_path(),
         )?));
         let nodes = Arc::new(NodeManager::new(enrollment_store, &identity)?);
-        let node_service = EnrollmentService::spawn(
-            config.node_listen,
+        let node_service = EnrollmentService::spawn_with_config(
+            &config,
             &nodes,
             &identity,
             std::time::Duration::from_secs(5),
+            Some(home.log_path()),
         )
         .map_err(RuntimeError::NodeService)?;
         logger.info(&format!(
@@ -276,7 +277,7 @@ impl DaemonRuntime {
 
     /// Returns the validated static configuration.
     pub fn config(&self) -> DaemonConfig {
-        self.config
+        self.config.clone()
     }
 
     /// Returns the configured loopback HTTP gateway listen address.

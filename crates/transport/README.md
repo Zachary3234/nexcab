@@ -64,18 +64,18 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | `NodeKeypair` | `generate()` 生成随机 Ed25519 密钥；`from_private_key`、`public_key`、`private_key`、`fingerprint()`（OpenSSH `SHA256:` 指纹）、`from_openssh(pem)`（只接受 Ed25519）、`write_openssh(writer)`、`is_ed25519()`、`node_id()`（公钥 SHA-256 指纹的 64 位小写 hex）；`Debug` 不输出私钥材料 |
 | `ServerConfig` | `new(host_key, authorized_client_keys)`、`with_handshake_timeout(Duration)`；默认握手超时 10 秒（`DEFAULT_HANDSHAKE_TIMEOUT`），只对已接入 TCP 连接后的 SSH 握手与认证计时 |
 | `TransportListener` | `bind(addr, config)`、`local_addr()`、`accepted_connections()`、`accept()`（先等待 TCP 连接接入，再等待 SSH 握手与认证完成返回 `TransportSession`；接入前的等待不受默认 10 秒握手超时限制） |
-| `ClientConfig` | `new(client_key, expected_server_key)`、`with_handshake_timeout(Duration)` |
-| `dial(addr, config)` | 建立 TCP 连接、执行 SSH 握手、校验固定 host key、以节点密钥认证并返回 `TransportSession`；从发起 TCP 连接起共享同一绝对截止时间（默认 10 秒） |
+| `ClientConfig` | `new(client_key, expected_server_key)`、`with_fingerprint(client_key, fingerprint) -> Result<Self, TransportError>`（OpenSSH `SHA256:` 指纹 pin，空/非 `SHA256:`/超 256 字节预检拒绝）、`with_handshake_timeout(Duration)`；pin 类型的 Debug 只输出指纹 |
+| `dial(addr, config)` | 建立 TCP 连接、执行 SSH 握手、按公钥或指纹 pin 校验对端 host key、以节点密钥认证并返回 `TransportSession`；`AuthenticatedPeer` 身份始终由握手校验通过的实际 host key 导出，不取自调用方预期值；从发起 TCP 连接起共享同一绝对截止时间（默认 10 秒） |
 | `AuthenticatedPeer` | SSH 认证成功后由对端公钥导出的不可伪造身份：`node_id()`（64 位小写 hex）、`public_key_openssh()`；`from_public_key(&PublicKey)` |
 | `TransportSession` | `peer()`、`open_stream()`、`accept_stream()`、`try_accept_stream()`、`close_streams_opened_before_ready_control_bytes(control_bytes_read)`、`is_closed()`、`disconnect()`、`close()`；Drop 时关闭底层 TCP 连接 |
 | `TransportStream::open_event_seq()` | 对端开流时记录的 SSH 包序事件序号（本端打开的流为 `None`），供分发器按线序区分握手期违规流与 Ready 后立即打开的业务流 |
 | `TransportStream` | `AsyncRead + AsyncWrite`；关闭/释放只影响对应通道 |
-| `TransportError` | `Io`、`Ssh`、`Key`、`UnsupportedKeyAlgorithm`、`AuthenticationRejected`、`HandshakeFailed`、`HandshakeTimeout`、`SessionClosed` |
+| `TransportError` | `Io`、`Ssh`、`Key`、`UnsupportedKeyAlgorithm`、`AuthenticationRejected`、`PinMismatch`、`HandshakeFailed`、`HandshakeTimeout`、`SessionClosed`、`InvalidInput` |
 | 常量 | `INCOMING_STREAM_QUEUE = 64`；`DEFAULT_HANDSHAKE_TIMEOUT = 10s`；认证用户名固定为 `nexcab`（内部常量） |
 
 认证与连接语义：
 
-- 认证只接受 `publickey` 方法；服务端只接受配置列表中精确匹配的公钥；客户端通过 `check_server_key` 校验固定的对端 host key；
+- 认证只接受 `publickey` 方法；服务端只接受配置列表中精确匹配的公钥；客户端通过 `check_server_key` 校验固定公钥或 `SHA256:` 指纹 pin，不匹配返回 `PinMismatch` 且不建立会话；
 - `dial` 从发起 TCP 连接起计时，TCP 连接、SSH 握手、host key 校验与认证共享同一绝对截止时间（默认 10 秒，可配置）；任一阶段超时返回 `HandshakeTimeout` 并关闭底层连接；
 - `TransportListener::accept` 先等待来客 TCP 连接接入，该等待**本身没有默认 10 秒超时**（无连接时可一直等待）；TCP 接入之后才创建握手截止时间，对 SSH 握手与认证应用默认 10 秒（可通过 `ServerConfig::with_handshake_timeout` 配置）预算，接入后超时返回 `HandshakeTimeout` 并关闭底层连接；
 - 每端待接收流队列容量为 64。队列满时被动端拒绝超额通道（对端收到 `CHANNEL_OPEN_FAILURE`），主动端立即关闭超额通道（对端读到 EOF），两种情况都不阻塞 SSH 事件循环，既有流可继续读写；队列排空后新通道恢复可用；
@@ -87,7 +87,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出、公开类型重导出、`AUTH_USER`、`INCOMING_STREAM_QUEUE`、`TransportError` |
 | [`src/keys.rs`](src/keys.rs) | `NodeKeypair`：Ed25519 生成/解析/导出、指纹与 node_id |
-| [`src/client.rs`](src/client.rs) | `ClientConfig`、`dial`、`ClientHandler`：主动拨号、阶段超时、固定 host key 校验、被动端开流回调 |
+| [`src/client.rs`](src/client.rs) | `ClientConfig`、`ServerKeyPin`、`dial`、`ClientHandler`：主动拨号、阶段超时、公钥/指纹 host key pin 校验、认证身份取自实际校验的 host key、被动端开流回调 |
 | [`src/server.rs`](src/server.rs) | `ServerConfig`、`TransportListener`、`ServerHandlerImpl`：监听、握手超时、授权公钥校验、认证完成信号、通道开流/拒绝 |
 | [`src/session.rs`](src/session.rs) | `AuthenticatedPeer`、`TransportSession`、`TransportStream`、`SessionHandle`、`StreamOrder`：认证身份、双向按需开流、接收队列、包序违规流清理、关闭与会话状态 |
 | [`src/connection.rs`](src/connection.rs) | TCP 连接关闭句柄 `ConnectionCloser`，保证取消/超时/释放时有界关闭连接 |
@@ -98,12 +98,12 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 ## 上下游依赖关系
 
 - **依赖**：`russh 0.52.1`（SSH 协议、密钥与通道实现）、`nexcab-protocol`（入网控制消息）、`sha2 0.10`（nonce 哈希）与 `tokio 1.54`（异步 I/O、时间、通道）。
-- **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；`crates/daemon/src/node.rs` 为监听配置 Ready 会话 sink 并在 `crates/daemon/src/session.rs` 使用本 crate 的 `AuthenticatedPeer`、`TransportSession`/`TransportStream` 执行 hello 握手、heartbeat 收发与业务流分类。
-- **不依赖**：`nexcab-protocol`、`nexcab-core`、`nexcab-platform`、`nexcab-gateway`。目前 daemon 尚未创建 `TransportListener` 或发起 `dial`，节点间网络会话流程属于后续任务。
+- **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；`crates/daemon/src/node.rs` 为监听配置 Ready 会话 sink 并在 `crates/daemon/src/session.rs` 使用本 crate 的 `AuthenticatedPeer`、`TransportSession`/`TransportStream` 执行 hello 握手、heartbeat 收发与业务流分类；`crates/daemon/src/peer.rs` 使用 `ClientConfig`/`dial`（含指纹 pin）发起主动拨号。
+- **不依赖**：本 crate 不依赖 `nexcab-core`、`nexcab-platform`、`nexcab-gateway`；协议编解码在 `nexcab-protocol`，连接状态机/重连属于 `nexcab-daemon::peer`。
 
 ## 已实现功能
 
-- 单条 TCP 连接上的 SSH 会话建立、Ed25519 `publickey` 双向认证与固定 host key 校验。
+- 单条 TCP 连接上的 SSH 会话建立、Ed25519 `publickey` 双向认证与固定 host key 校验（支持完整公钥或 OpenSSH `SHA256:` 指纹 pin，认证身份始终由实际校验的 host key 导出）。
 - 仅授权公钥列表可认证；用户名为固定的 `nexcab`。
 - 会话内任一端按需开通 `session` 通道作为业务流；`TransportStream` 读写与关闭隔离。
 - `AuthenticatedPeer` 认证身份与 `TransportSession::peer()`；`try_accept_stream()`/`close_streams_opened_before_ready_control_bytes()` 供 dispatcher 按 SSH 包序关闭对端 `session.ready` 之前打开的违规流（不误关 Ready 后立即打开的流）；`disconnect()` 供 dispatcher 关闭协议错误会话。
@@ -116,9 +116,8 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 
 ## 部分实现 / 原型 / 未实现项
 
-- 本 crate 是 **SSH 传输层**，不是完整节点协议栈：不包含 `hello`/`session.ready` 握手、协议版本/能力协商与心跳分发（CAB-010 的 `nexcab-daemon::session`）、业务流内 `service.invoke` 准入（CAB-014）或对端状态机（CAB-011）；这些由 `nexcab-protocol` 与 `nexcab-daemon::session` 组合。
+- 本 crate 是 **SSH 传输层**，不是完整节点协议栈：不包含 `hello`/`session.ready` 握手、协议版本/能力协商与心跳分发（CAB-010 的 `nexcab-daemon::session`）、业务流内 `service.invoke` 准入（CAB-014）或对端状态机/重连（CAB-011 的 `nexcab-daemon::peer`）；这些由 `nexcab-protocol` 与 `nexcab-daemon` 组合。
 - 节点关系持久化/管理面在 `nexcab-daemon` 与 `nexcab-protocol`；本 crate 负责受限 SSH 认证与入网控制通道、token/proof 原语及恢复失败统一拒绝/按公钥限流（`DEFAULT_RECOVERY_MAX_FAILURES=5`、`DEFAULT_RECOVERY_FAILURE_WINDOW=60s`，可经 `EnrollmentServerConfig::with_recovery_rate_limit` 测试配置）。远端撤销通知/宽限期（CAB-015）未实现；Ready 角色已由 CAB-010 移交 daemon 会话 dispatcher，业务准入与应答仍待 CAB-014。
-- 对端地址解析、被动/主动状态机、断线检测后的合并重连与退避（CAB-011）未实现。
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。
 
@@ -134,7 +133,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 待接收队列满时不会阻塞等待；依赖流队列排空后恢复，不保证无限并发开流。
 - `dial` 从发起 TCP 连接起对连接/握手/认证共享默认 10 秒截止时间（`ClientConfig::with_handshake_timeout` 可配）；`accept()` 等待来客 TCP 接入本身没有默认 10 秒超时，TCP 接入后才以 `ServerConfig::with_handshake_timeout` 的默认 10 秒预算执行 SSH 握手与认证；会话建立后单流读写没有内建超时或空闲超时。
 - 私钥 PEM 由 `write_openssh` 直接写出，不提供口令加密格式；身份文件权限保护由 `nexcab-daemon` 负责。
-- 当前没有连接重连、自动地址重解析或会话恢复；会话关闭后需调用方重新 `dial`。
+- 本 crate 不提供连接重连、地址重解析或会话恢复；会话关闭后需调用方重新 `dial`（daemon 的 CAB-011 `peer` 模块负责重连与退避）。
 - SSH 配置使用 russh 默认值（含默认加密/算法选择），未针对 FIPS/特定平台合规性验证。
 
 ## 相关文档

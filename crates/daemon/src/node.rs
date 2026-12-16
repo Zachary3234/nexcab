@@ -2,6 +2,7 @@
 //! restricted SSH listener authority, and listener lifecycle.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,12 +25,15 @@ use nexcab_transport::{
 };
 use tokio::sync::{mpsc, watch};
 
+use crate::config::DaemonConfig;
 use crate::enrollment::{
     ApplicantOperationRecord, Direction, EnrollmentError, EnrollmentStore, GrantRef, GrantResult,
     GrantState, InviteMode, OperationView,
 };
 use crate::identity::Identity;
-use crate::session::{HandshakeConfig, SessionHub};
+use crate::logging::Logger;
+use crate::peer::{PeerDirectory, PeerLogSink, PeerManager, PeerRuntimeConfig, StorePeerDirectory};
+use crate::session::{HandshakeConfig, SessionDispatcher};
 
 /// Daemon node-operation error mapped to stable admin error codes.
 #[derive(Debug)]
@@ -181,6 +185,7 @@ pub struct NodeManager {
     host_key: NodeKeypair,
     node_id: String,
     local_key_openssh: String,
+    peer_manager: Arc<Mutex<Option<PeerManager>>>,
 }
 
 impl std::fmt::Debug for NodeManager {
@@ -205,7 +210,30 @@ impl NodeManager {
             host_key,
             node_id: identity.node_id().to_owned(),
             local_key_openssh,
+            peer_manager: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Returns the shared peer manager slot.
+    pub fn peer_manager_slot(&self) -> Arc<Mutex<Option<PeerManager>>> {
+        Arc::clone(&self.peer_manager)
+    }
+
+    /// Attaches the peer manager used to refresh peer connections after link
+    /// and unlink operations.
+    pub fn attach_peer_manager(&self, manager: PeerManager) {
+        *self.peer_manager.lock().expect("peer manager") = Some(manager);
+    }
+
+    /// Returns the attached peer manager handle, if the node service started.
+    pub fn peer_manager(&self) -> Option<PeerManager> {
+        self.peer_manager.lock().expect("peer manager").clone()
+    }
+
+    fn refresh_peer(&self, peer: &str) {
+        if let Some(manager) = self.peer_manager() {
+            manager.refresh_peer(peer);
+        }
     }
 
     /// Returns the shared enrollment store.
@@ -267,6 +295,22 @@ impl NodeManager {
     /// response can be resumed with the same operation id, and old operation
     /// results are never returned for a different invitation.
     pub fn link(
+        &self,
+        address: &str,
+        token: &str,
+        pin: &str,
+    ) -> Result<NodeOperationView, NodeError> {
+        let issuer = parse_invite_token_claims(token).map(|claims| claims.issuer);
+        let result = self.link_inner(address, token, pin);
+        if result.is_ok() {
+            if let Ok(issuer) = issuer {
+                self.refresh_peer(&issuer);
+            }
+        }
+        result
+    }
+
+    fn link_inner(
         &self,
         address: &str,
         token: &str,
@@ -521,13 +565,16 @@ impl NodeManager {
                 ));
             }
         };
-        let mut store = self.store.lock().expect("enrollment store");
-        let removed = store.unlink(peer, direction, now_secs())?;
+        let removed = {
+            let mut store = self.store.lock().expect("enrollment store");
+            store.unlink(peer, direction, now_secs())?
+        };
         if removed.is_empty() {
             return Err(NodeError::NotFound(
                 "no active or pending relation for peer".to_owned(),
             ));
         }
+        self.refresh_peer(peer);
         Ok(removed.iter().map(relation_view).collect())
     }
 }
@@ -641,6 +688,7 @@ fn map_client_error(error: EnrollmentClientError) -> NodeError {
 pub struct DaemonAuthority {
     store: Arc<Mutex<EnrollmentStore>>,
     local_node: String,
+    peer_manager: Arc<Mutex<Option<PeerManager>>>,
 }
 
 impl DaemonAuthority {
@@ -648,10 +696,12 @@ impl DaemonAuthority {
     pub fn new(
         store: Arc<Mutex<EnrollmentStore>>,
         identity: &Identity,
+        peer_manager: Arc<Mutex<Option<PeerManager>>>,
     ) -> Result<Self, EnrollmentError> {
         Ok(Self {
             store,
             local_node: identity.node_id().to_owned(),
+            peer_manager,
         })
     }
 
@@ -739,18 +789,28 @@ impl EnrollmentAuthority for DaemonAuthority {
         now: u64,
     ) -> Result<EnrollmentView, EnrollmentErrorCode> {
         let grants_daemon: Vec<GrantRef> = grants.iter().map(daemon_grant_ref).collect();
-        let mut store = self.store.lock().expect("enrollment store");
-        let view = store
-            .confirm_operation(
-                applicant_node,
-                &self.local_node,
-                operation_id,
-                &grants_daemon,
-                applicant_addresses,
-                now,
-            )
-            .map_err(Self::map_error)?;
-        Ok(Self::convert_view(&view))
+        let result = {
+            let mut store = self.store.lock().expect("enrollment store");
+            store
+                .confirm_operation(
+                    applicant_node,
+                    &self.local_node,
+                    operation_id,
+                    &grants_daemon,
+                    applicant_addresses,
+                    now,
+                )
+                .map_err(Self::map_error)
+                .map(|view| Self::convert_view(&view))
+        };
+        if result.is_ok() {
+            // A newly committed relation can make an active node dial the
+            // applicant immediately; re-evaluate that peer's connection.
+            if let Some(manager) = self.peer_manager.lock().expect("peer manager").clone() {
+                manager.refresh_peer(applicant_node);
+            }
+        }
+        result
     }
 
     fn recover(
@@ -799,25 +859,49 @@ pub struct EnrollmentService {
     shutdown_tx: watch::Sender<bool>,
     addr: SocketAddr,
     node_id: String,
-    sessions: Arc<SessionHub>,
+    peers: PeerManager,
 }
 
 impl EnrollmentService {
-    /// Binds and starts the listener, returning the actual bound address.
+    /// Binds and starts a passive listener with default peer configuration.
     pub fn spawn(
         listen: SocketAddr,
         manager: &NodeManager,
         identity: &Identity,
         startup_timeout: Duration,
     ) -> Result<Self, String> {
-        let authority = DaemonAuthority::new(Arc::clone(&manager.store), identity)
+        let config = DaemonConfig {
+            node_listen: listen,
+            ..DaemonConfig::default()
+        };
+        Self::spawn_with_config(&config, manager, identity, startup_timeout, None)
+    }
+
+    /// Binds and starts the listener and peer manager, returning the service.
+    ///
+    /// The peer manager runs on the listener runtime; shutdown joins the
+    /// listener, stops the peer manager and only then drops the runtime. When
+    /// `log_path` is set, peer transitions are appended to that daemon log.
+    pub fn spawn_with_config(
+        config: &DaemonConfig,
+        manager: &NodeManager,
+        identity: &Identity,
+        startup_timeout: Duration,
+        log_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let store = manager.store();
+        let peers_slot = manager.peer_manager_slot();
+        let authority = DaemonAuthority::new(Arc::clone(&store), identity, Arc::clone(&peers_slot))
             .map_err(|error| format!("node authority initialization failed: {error}"))?
             .into_trait();
         let host_key = manager.host_key().clone();
         let node_id = manager.node_id().to_owned();
-        let sessions = Arc::new(SessionHub::new(HandshakeConfig::new(node_id.clone())));
-        let sessions_thread = Arc::clone(&sessions);
+        let thread_node_id = node_id.clone();
+        let listen = config.node_listen;
+        let mode = config.node_mode;
+        let configured_peers = config.node_peers.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let join = std::thread::Builder::new()
             .name("nexcab-node-enroll".to_owned())
@@ -826,6 +910,38 @@ impl EnrollmentService {
                     .enable_all()
                     .build()
                     .map_err(|error| format!("node listener runtime: {error}"))?;
+                let dispatcher = Arc::new(SessionDispatcher::new(HandshakeConfig::new(
+                    thread_node_id.clone(),
+                )));
+                let directory: Arc<dyn PeerDirectory> = Arc::new(StorePeerDirectory::new(
+                    Arc::clone(&store),
+                    thread_node_id.clone(),
+                    mode,
+                    configured_peers,
+                ));
+                let log_sink: Option<PeerLogSink> = log_path.and_then(|path| {
+                    let logger = Logger::open(&path).ok()?;
+                    let logger = Arc::new(Mutex::new(logger));
+                    let sink: PeerLogSink = Arc::new(move |line: &str| {
+                        if let Ok(mut guard) = logger.lock() {
+                            let _ = guard.info(line);
+                            let _ = guard.flush();
+                        }
+                    });
+                    Some(sink)
+                });
+                let peer_manager = {
+                    let _entered = runtime.enter();
+                    PeerManager::new(
+                        thread_node_id.clone(),
+                        host_key.clone(),
+                        Arc::clone(&dispatcher),
+                        directory,
+                        PeerRuntimeConfig::default(),
+                        log_sink,
+                    )
+                };
+                *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
                 let (session_tx, mut session_rx) = mpsc::channel(16);
                 let server = runtime.block_on(async move {
                     EnrollmentServer::bind(
@@ -842,32 +958,69 @@ impl EnrollmentService {
                         return Err(format!("node listener bind failed: {error}"));
                     }
                 };
-                let addr = server
-                    .local_addr()
-                    .map_err(|error| format!("node listener address: {error}"))?;
+                let addr = match server.local_addr() {
+                    Ok(addr) => addr,
+                    Err(error) => {
+                        let message = format!("node listener address: {error}");
+                        let _ = ready_tx.send(Err(message.clone()));
+                        return Err(message);
+                    }
+                };
+                peer_manager.start();
                 if ready_tx.send(Ok(addr)).is_err() {
                     return Ok(());
                 }
+                if peer_tx.send(peer_manager.clone()).is_err() {
+                    return Ok(());
+                }
+                let forward_manager = peer_manager.clone();
+                let mut forward_shutdown = shutdown_rx.clone();
                 runtime.spawn(async move {
-                    while let Some(session) = session_rx.recv().await {
-                        let hub = Arc::clone(&sessions_thread);
-                        tokio::spawn(async move {
-                            let _ = hub.serve_session(session).await;
-                        });
+                    loop {
+                        if *forward_shutdown.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            changed = forward_shutdown.changed() => {
+                                if changed.is_err() || *forward_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            session = session_rx.recv() => {
+                                match session {
+                                    Some(session) => {
+                                        let manager = forward_manager.clone();
+                                        tokio::spawn(async move {
+                                            manager.offer_accepted(session).await;
+                                        });
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
                     }
                 });
                 runtime.block_on(server.serve_until(shutdown_rx));
+                // Stop all peer workers before the listener runtime is dropped
+                // and before the caller closes the enrollment store.
+                runtime.block_on(peer_manager.shutdown());
                 Ok(())
             })
             .map_err(|error| format!("node listener thread spawn failed: {error}"))?;
         match ready_rx.recv_timeout(startup_timeout) {
-            Ok(Ok(addr)) => Ok(Self {
-                join: Some(join),
-                shutdown_tx,
-                addr,
-                node_id,
-                sessions,
-            }),
+            Ok(Ok(addr)) => {
+                let peers = peer_rx
+                    .recv_timeout(startup_timeout)
+                    .map_err(|_| "peer manager did not start in time".to_owned())?;
+                manager.attach_peer_manager(peers.clone());
+                Ok(Self {
+                    join: Some(join),
+                    shutdown_tx,
+                    addr,
+                    node_id,
+                    peers,
+                })
+            }
             Ok(Err(error)) => {
                 let _ = join.join();
                 Err(error)
@@ -890,9 +1043,9 @@ impl EnrollmentService {
         &self.node_id
     }
 
-    /// Returns the session registry receiving authenticated Ready sessions.
-    pub fn sessions(&self) -> Arc<SessionHub> {
-        Arc::clone(&self.sessions)
+    /// Returns the peer connection manager running on the listener runtime.
+    pub fn peers(&self) -> PeerManager {
+        self.peers.clone()
     }
 
     /// Signals shutdown and joins the listener thread.
