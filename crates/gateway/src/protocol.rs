@@ -220,9 +220,6 @@ pub struct RequestMeta {
     pub method: String,
     /// Raw request target bytes as text.
     pub target: String,
-    /// Whether a synthetic `TE: trailers` header was added for Hyper so
-    /// response trailers remain encodable even when the client omitted TE.
-    pub synthetic_te: bool,
     /// Raw validated trailer block bytes captured from the client wire.
     pub raw_trailers: TrailerCapture,
 }
@@ -245,6 +242,8 @@ pub struct PreflightShared {
     pub flushed_complete_responses: AtomicUsize,
     /// Per-response metadata pushed by the service for wire framing observation.
     wire_meta: Mutex<VecDeque<WireMeta>>,
+    /// Per-response output metadata for client wire trailer injection.
+    response_output_meta: Mutex<VecDeque<ResponseOutputMeta>>,
     /// Per-request raw method/target metadata for the service handler.
     request_meta: Mutex<VecDeque<RequestMeta>>,
     /// Whether wire framing could not be confirmed.
@@ -265,6 +264,7 @@ impl PreflightShared {
             preflight_error_injected: AtomicBool::new(false),
             flushed_complete_responses: AtomicUsize::new(0),
             wire_meta: Mutex::new(VecDeque::new()),
+            response_output_meta: Mutex::new(VecDeque::new()),
             request_meta: Mutex::new(VecDeque::new()),
             wire_framing_failed: AtomicBool::new(false),
             response_waker: Mutex::new(None),
@@ -307,6 +307,16 @@ impl PreflightShared {
 struct WireMeta {
     is_head: bool,
     status: u16,
+}
+
+/// Response trailer block captured from the upstream wire for client output.
+#[derive(Clone)]
+pub struct ResponseTrailerCapture(pub TrailerCapture);
+
+struct ResponseOutputMeta {
+    is_head: bool,
+    status: u16,
+    raw_trailers: TrailerCapture,
 }
 
 enum WireChunkPhase {
@@ -1015,12 +1025,296 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for RequestTrailerWriter<W> {
     }
 }
 
+#[derive(Debug)]
+enum ResponseWirePhase {
+    Head(Vec<u8>),
+    Fixed(u64),
+    ChunkLine(Vec<u8>),
+    ChunkData(u64),
+    ChunkCrlf([u8; 2], usize),
+    TrailerLine(Vec<u8>),
+    UntilEof,
+}
+
+/// Streams client response bytes while replacing Hyper's encoded trailer block
+/// with the validated raw trailers captured from the upstream wire. The
+/// response body itself is forwarded incrementally; only one input buffer is
+/// queued when the socket applies backpressure.
+struct ResponseTrailerWriter<W: AsyncWrite + Unpin> {
+    raw: W,
+    shared: Arc<PreflightShared>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    phase: ResponseWirePhase,
+    current_trailers: TrailerCapture,
+}
+
+impl<W: AsyncWrite + Unpin> ResponseTrailerWriter<W> {
+    fn new(raw: W, shared: Arc<PreflightShared>) -> Self {
+        Self {
+            raw,
+            shared,
+            pending: Vec::new(),
+            pending_pos: 0,
+            phase: ResponseWirePhase::Head(Vec::new()),
+            current_trailers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_pos < self.pending.len() {
+            let available =
+                match Pin::new(&mut self.raw).poll_write(cx, &self.pending[self.pending_pos..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::other("zero-length raw write")));
+                    }
+                    Poll::Ready(Ok(count)) => count,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                };
+            self.pending_pos += available;
+        }
+        self.pending.clear();
+        self.pending_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn handle_head(&mut self, head: &[u8]) -> io::Result<ResponseWirePhase> {
+        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
+        let mut response = httparse::Response::new(&mut headers);
+        match response.parse(head) {
+            Ok(httparse::Status::Complete(used)) if used == head.len() => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gateway emitted an invalid response head",
+                ));
+            }
+        }
+        let status = response.code.unwrap_or(0);
+        if (100..200).contains(&status) && status != 101 {
+            return Ok(ResponseWirePhase::Head(Vec::new()));
+        }
+        let meta = self
+            .shared
+            .response_output_meta
+            .lock()
+            .expect("response output meta lock")
+            .pop_front();
+        let is_head = meta.as_ref().is_some_and(|value| value.is_head);
+        let meta_status = meta.as_ref().map(|value| value.status).unwrap_or(0);
+        let effective_status = if status == 0 { meta_status } else { status };
+        if let Some(meta) = meta {
+            self.current_trailers = meta.raw_trailers;
+        } else {
+            self.current_trailers = Arc::new(Mutex::new(Vec::new()));
+        }
+        let bodyless = is_head
+            || effective_status == 204
+            || effective_status == 304
+            || (100..200).contains(&effective_status);
+        let mut chunked = false;
+        let mut content_length = None;
+        for header in response.headers.iter() {
+            if header.name.eq_ignore_ascii_case("transfer-encoding") {
+                if std::str::from_utf8(header.value)
+                    .map(|value| value.trim().eq_ignore_ascii_case("chunked"))
+                    .unwrap_or(false)
+                {
+                    chunked = true;
+                }
+            } else if header.name.eq_ignore_ascii_case("content-length") {
+                content_length = std::str::from_utf8(header.value)
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+            }
+        }
+        if bodyless {
+            return Ok(ResponseWirePhase::Head(Vec::new()));
+        }
+        if chunked {
+            return Ok(ResponseWirePhase::ChunkLine(Vec::new()));
+        }
+        if let Some(length) = content_length {
+            if length == 0 {
+                return Ok(ResponseWirePhase::Head(Vec::new()));
+            }
+            return Ok(ResponseWirePhase::Fixed(length));
+        }
+        Ok(ResponseWirePhase::UntilEof)
+    }
+
+    fn process_input(&mut self, buf: &[u8]) -> io::Result<()> {
+        let mut index = 0usize;
+        while index < buf.len() {
+            let phase = std::mem::replace(&mut self.phase, ResponseWirePhase::UntilEof);
+            match phase {
+                ResponseWirePhase::Head(mut head) => {
+                    let byte = buf[index];
+                    index += 1;
+                    head.push(byte);
+                    if head.len() > MAX_RESPONSE_HEAD_BYTES + 4096 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "outgoing response head exceeds limit",
+                        ));
+                    }
+                    if head.ends_with(b"\r\n\r\n") {
+                        let next = self.handle_head(&head)?;
+                        self.pending.extend_from_slice(&head);
+                        self.phase = next;
+                    } else {
+                        self.phase = ResponseWirePhase::Head(head);
+                    }
+                }
+                ResponseWirePhase::Fixed(mut remaining) => {
+                    let take = ((remaining).min((buf.len() - index) as u64)) as usize;
+                    self.pending.extend_from_slice(&buf[index..index + take]);
+                    index += take;
+                    remaining -= take as u64;
+                    self.phase = if remaining == 0 {
+                        ResponseWirePhase::Head(Vec::new())
+                    } else {
+                        ResponseWirePhase::Fixed(remaining)
+                    };
+                }
+                ResponseWirePhase::ChunkLine(mut line) => {
+                    let byte = buf[index];
+                    index += 1;
+                    line.push(byte);
+                    if byte == b'\n' {
+                        let content = &line[..line.len().saturating_sub(2)];
+                        let text = String::from_utf8_lossy(content);
+                        let size_text = text.split(';').next().unwrap_or("").trim();
+                        let size = u64::from_str_radix(size_text, 16).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "bad response chunk size")
+                        })?;
+                        self.pending.extend_from_slice(&line);
+                        self.phase = if size == 0 {
+                            ResponseWirePhase::TrailerLine(Vec::new())
+                        } else {
+                            ResponseWirePhase::ChunkData(size)
+                        };
+                    } else {
+                        self.phase = ResponseWirePhase::ChunkLine(line);
+                    }
+                }
+                ResponseWirePhase::ChunkData(mut remaining) => {
+                    let take = ((remaining).min((buf.len() - index) as u64)) as usize;
+                    self.pending.extend_from_slice(&buf[index..index + take]);
+                    index += take;
+                    remaining -= take as u64;
+                    self.phase = if remaining == 0 {
+                        ResponseWirePhase::ChunkCrlf([0, 0], 0)
+                    } else {
+                        ResponseWirePhase::ChunkData(remaining)
+                    };
+                }
+                ResponseWirePhase::ChunkCrlf(mut bytes, mut filled) => {
+                    bytes[filled] = buf[index];
+                    filled += 1;
+                    index += 1;
+                    if filled == 2 {
+                        self.pending.extend_from_slice(&bytes);
+                        self.phase = ResponseWirePhase::ChunkLine(Vec::new());
+                    } else {
+                        self.phase = ResponseWirePhase::ChunkCrlf(bytes, filled);
+                    }
+                }
+                ResponseWirePhase::TrailerLine(mut line) => {
+                    let byte = buf[index];
+                    index += 1;
+                    line.push(byte);
+                    if byte == b'\n' {
+                        let content = &line[..line.len().saturating_sub(2)];
+                        if content.is_empty() {
+                            let injected = self
+                                .current_trailers
+                                .lock()
+                                .expect("response trailer capture lock")
+                                .clone();
+                            if injected.is_empty() {
+                                self.pending.extend_from_slice(b"\r\n");
+                            } else {
+                                self.pending.extend_from_slice(&injected);
+                            }
+                            self.phase = ResponseWirePhase::Head(Vec::new());
+                        } else {
+                            line.clear();
+                            self.phase = ResponseWirePhase::TrailerLine(line);
+                        }
+                    } else {
+                        self.phase = ResponseWirePhase::TrailerLine(line);
+                    }
+                }
+                ResponseWirePhase::UntilEof => {
+                    self.pending.extend_from_slice(&buf[index..]);
+                    index = buf.len();
+                    self.phase = ResponseWirePhase::UntilEof;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ResponseTrailerWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.pending_pos < self.pending.len() {
+            match self.drain_pending(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if matches!(self.phase, ResponseWirePhase::UntilEof) {
+            return Pin::new(&mut self.raw).poll_write(cx, buf);
+        }
+        if let Err(error) = self.process_input(buf) {
+            return Poll::Ready(Err(error));
+        }
+        match self.drain_pending(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Ready(Ok(buf.len())),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending_pos < self.pending.len() {
+            match self.drain_pending(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Pin::new(&mut self.raw).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending_pos < self.pending.len() {
+            match self.drain_pending(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Pin::new(&mut self.raw).poll_shutdown(cx)
+    }
+}
+
 /// HTTP client connection with upstream response framing validation.
 pub struct ValidatedHttpClient {
     /// Hyper request sender.
     pub sender: hyper::client::conn::http1::SendRequest<BoxBody>,
     /// Connection driver task.
     pub task: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    /// Latest upstream response trailer capture slot.
+    pub response_trailers: Arc<Mutex<Option<TrailerCapture>>>,
 }
 
 struct TrackingInner<W> {
@@ -1198,7 +1492,10 @@ where
         Some(Arc::clone(&stop_gate)),
     );
     let writer = TrackingWriter::new(
-        StripTrailerHeaderWriter::new(raw_writer),
+        ResponseTrailerWriter::new(
+            StripTrailerHeaderWriter::new(raw_writer),
+            Arc::clone(&shared),
+        ),
         Arc::clone(&shared),
     );
     let shared_for_service = Arc::clone(&shared);
@@ -1213,15 +1510,17 @@ where
                 .expect("request meta lock")
                 .pop_front()
             {
-                if meta.synthetic_te {
-                    request.headers_mut().remove(hyper::header::TE);
-                }
                 request.extensions_mut().insert(meta);
             }
             let is_head = request.method() == hyper::Method::HEAD;
-            let response = (handler)(request).await?;
-            let response = guard_informational(response);
+            let mut response = (handler)(request).await?;
+            response = guard_informational(response);
             let status = response.status();
+            let raw_trailers = response
+                .extensions_mut()
+                .remove::<ResponseTrailerCapture>()
+                .map(|capture| capture.0)
+                .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
             shared
                 .wire_meta
                 .lock()
@@ -1230,11 +1529,20 @@ where
                     is_head,
                     status: status.as_u16(),
                 });
+            shared
+                .response_output_meta
+                .lock()
+                .expect("response output meta lock")
+                .push_back(ResponseOutputMeta {
+                    is_head,
+                    status: status.as_u16(),
+                    raw_trailers,
+                });
             Ok::<_, std::convert::Infallible>(response)
         }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
-    builder.max_headers(options.max_headers + 1);
+    builder.max_headers(options.max_headers);
     builder.max_header_size(options.max_header_size);
     builder.auto_date_header(false);
     builder.title_case_headers(true);
@@ -1449,15 +1757,6 @@ impl<S: AsyncRead + Unpin> PreflightRead<S> {
                 } else {
                     self.head_buf.clone()
                 };
-                let needs_te = !head_has_te(&rewritten);
-                let final_head = if needs_te {
-                    let mut with_te = rewritten;
-                    let insert_at = with_te.len().saturating_sub(2);
-                    with_te.splice(insert_at..insert_at, b"TE: trailers\r\n".iter().copied());
-                    with_te
-                } else {
-                    rewritten
-                };
                 self.shared
                     .request_meta
                     .lock()
@@ -1465,10 +1764,9 @@ impl<S: AsyncRead + Unpin> PreflightRead<S> {
                     .push_back(RequestMeta {
                         method: parsed.method.clone(),
                         target: parsed.target.clone(),
-                        synthetic_te: needs_te,
                         raw_trailers,
                     });
-                self.out.extend_from_slice(&final_head);
+                self.out.extend_from_slice(&rewritten);
                 self.shared.accepted_heads.fetch_add(1, Ordering::SeqCst);
                 self.head_buf.clear();
                 self.head_line_count = 0;
@@ -1821,24 +2119,6 @@ fn validate_request_head(
     })
 }
 
-fn head_has_te(head: &[u8]) -> bool {
-    let mut start = 0usize;
-    while start < head.len() {
-        let Some(position) = head[start..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-        else {
-            break;
-        };
-        let line = &head[start..start + position];
-        if line.len() >= 3 && line[..2].eq_ignore_ascii_case(b"te") && line[2] == b':' {
-            return true;
-        }
-        start += position + 2;
-    }
-    false
-}
-
 fn normalize_http10_chunked_head(head: &[u8]) -> Vec<u8> {
     let end = head.len() - 4;
     let text = String::from_utf8_lossy(&head[..end]);
@@ -2033,6 +2313,7 @@ pub struct ResponseFramingRead<S> {
     pause_feed: bool,
     eof_returned: bool,
     pending_error: Option<io::Error>,
+    trailer_slot: Option<Arc<Mutex<Option<TrailerCapture>>>>,
 }
 
 enum ResponseBodyState {
@@ -2044,8 +2325,10 @@ enum ResponseBodyState {
 }
 
 impl<S: AsyncRead + Unpin> ResponseFramingRead<S> {
-    /// Creates a response framing validator around an upstream read half.
-    pub fn new(inner: S) -> Self {
+    fn with_trailer_slot(
+        inner: S,
+        trailer_slot: Option<Arc<Mutex<Option<TrailerCapture>>>>,
+    ) -> Self {
         Self {
             inner,
             raw: Vec::new(),
@@ -2060,6 +2343,7 @@ impl<S: AsyncRead + Unpin> ResponseFramingRead<S> {
             pause_feed: false,
             eof_returned: false,
             pending_error: None,
+            trailer_slot,
         }
     }
 
@@ -2103,7 +2387,14 @@ impl<S: AsyncRead + Unpin> ResponseFramingRead<S> {
                         self.out.extend_from_slice(&head);
                         self.reset_response_head();
                     }
-                    ResponseHeadParsed::Final(body) => {
+                    ResponseHeadParsed::Final(mut body) => {
+                        let capture: TrailerCapture = Arc::new(Mutex::new(Vec::new()));
+                        if let ResponseBodyState::Chunked(scanner) = &mut body {
+                            scanner.trailer_capture = Some(Arc::clone(&capture));
+                        }
+                        if let Some(slot) = &self.trailer_slot {
+                            *slot.lock().expect("response trailer slot lock") = Some(capture);
+                        }
                         self.out.extend_from_slice(&head);
                         self.head = false;
                         self.head_buf.clear();
@@ -2340,14 +2631,19 @@ where
     builder.max_headers(MAX_HEADER_COUNT);
     builder.max_header_size(MAX_RESPONSE_HEAD_BYTES);
     builder.title_case_headers(true);
+    let response_trailers: Arc<Mutex<Option<TrailerCapture>>> = Arc::new(Mutex::new(None));
     let (sender, connection) = builder
         .handshake(TokioIo::new(tokio::io::join(
-            ResponseFramingRead::new(reader),
+            ResponseFramingRead::with_trailer_slot(reader, Some(Arc::clone(&response_trailers))),
             RequestTrailerWriter::new(writer, raw_trailers),
         )))
         .await?;
     let task = tokio::spawn(connection);
-    Ok(ValidatedHttpClient { sender, task })
+    Ok(ValidatedHttpClient {
+        sender,
+        task,
+        response_trailers,
+    })
 }
 
 #[cfg(test)]

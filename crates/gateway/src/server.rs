@@ -10,8 +10,8 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -993,7 +993,11 @@ async fn proxy_service_hyper(
             );
         }
     };
-    let protocol::ValidatedHttpClient { mut sender, task } = client;
+    let protocol::ValidatedHttpClient {
+        mut sender,
+        task,
+        response_trailers,
+    } = client;
     let guard = UpstreamTaskGuard(Some(task));
 
     let method = match request.extensions().get::<protocol::RequestMeta>() {
@@ -1084,17 +1088,11 @@ async fn proxy_service_hyper(
     let status = upstream_response.status();
     let frame = upstream_response_frame(&upstream_response);
     let upstream_tokens = connection_tokens_hyper(upstream_response.headers());
-    let mut trailer_names: Vec<String> = Vec::new();
-    for value in upstream_response.headers().get_all(hyper::header::TRAILER) {
-        if let Ok(text) = value.to_str() {
-            for name in text.split(',') {
-                let name = name.trim();
-                if HeaderName::from_bytes(name.as_bytes()).is_ok() {
-                    trailer_names.push(name.to_ascii_lowercase());
-                }
-            }
-        }
-    }
+    let raw_response_trailers = response_trailers
+        .lock()
+        .expect("response trailer slot lock")
+        .clone()
+        .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
     let status_code = status.as_u16();
     let bodyless =
         is_head || status_code == 204 || status_code == 304 || (100..200).contains(&status_code);
@@ -1136,9 +1134,6 @@ async fn proxy_service_hyper(
         }
         Some(UpstreamFrame::Chunked) => {
             builder = builder.header("transfer-encoding", "chunked");
-            if !trailer_names.is_empty() {
-                builder = builder.header("trailer", trailer_names.join(", "));
-            }
         }
         Some(UpstreamFrame::UntilEof) | None => {}
     }
@@ -1162,7 +1157,7 @@ async fn proxy_service_hyper(
         }
         .boxed_unsync()
     };
-    builder.body(response_body).unwrap_or_else(|_| {
+    let mut response = builder.body(response_body).unwrap_or_else(|_| {
         local_error_response(
             502,
             "Bad Gateway",
@@ -1170,7 +1165,11 @@ async fn proxy_service_hyper(
             &[],
             b"bad upstream response\n",
         )
-    })
+    });
+    response
+        .extensions_mut()
+        .insert(protocol::ResponseTrailerCapture(raw_response_trailers));
+    response
 }
 
 #[derive(Clone, Copy)]

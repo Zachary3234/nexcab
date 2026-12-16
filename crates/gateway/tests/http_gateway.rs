@@ -2224,7 +2224,7 @@ async fn chunked_trailers_are_forwarded_verbatim_and_trailer_header_is_hop_by_ho
     );
 
     let response_upstream = TestUpstream::start(Plan::Raw {
-        bytes: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Resp-Trailer\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\n\r\n"
+        bytes: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Resp-Trailer\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\nX-Second: two\r\n\r\n"
             .to_vec(),
     })
     .await;
@@ -2238,7 +2238,7 @@ async fn chunked_trailers_are_forwarded_verbatim_and_trailer_header_is_hop_by_ho
     let text = String::from_utf8_lossy(&raw).into_owned();
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(!text.contains("Trailer: X-Resp-Trailer"));
-    assert!(text.ends_with("2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\n\r\n"));
+    assert!(text.ends_with("2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\nX-Second: two\r\n\r\n"));
     let response = parse_response(&raw);
     assert_eq!(response.body, b"ok");
 }
@@ -2697,4 +2697,104 @@ async fn header_count_boundary_and_internal_te_trailer_flags_do_not_leak() {
     let response = send_raw(gateway.addr(), &oversized).await;
     assert_eq!(parse_response(&response).status, 431);
     assert_eq!(upstream.accepts(), 1);
+}
+
+#[tokio::test]
+async fn response_trailers_preserve_undeclared_duplicates_case_order_and_limits() {
+    // No Trailer declaration at all, duplicate fields, mixed case and order
+    // must be forwarded verbatim on the client wire.
+    let upstream = TestUpstream::start(Plan::Raw {
+        bytes: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-First: one\r\nx-Case: V\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n".to_vec(),
+    })
+    .await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rt/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let raw = send_raw(
+        gateway.addr(),
+        &build_request("GET", "/api/rt/x", &[], None),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(!text.contains("Trailer:"));
+    assert!(
+        text.ends_with("2\r\nok\r\n0\r\nX-First: one\r\nx-Case: V\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n")
+    );
+    assert_eq!(parse_response(&raw).body, b"ok");
+
+    // Exactly 8192 bytes of trailer block are accepted verbatim.
+    let value_len = 8192 - "X-Big: ".len() - 4;
+    let line = format!("X-Big: {}\r\n", "a".repeat(value_len));
+    let exact_block = format!("{line}\r\n");
+    assert_eq!(exact_block.len(), 8192);
+    let mut exact = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n".to_vec();
+    exact.extend_from_slice(exact_block.as_bytes());
+    let upstream = TestUpstream::start(Plan::Raw { bytes: exact }).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rt/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let raw = send_raw(
+        gateway.addr(),
+        &build_request("GET", "/api/rt/x", &[], None),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.ends_with(&format!("2\r\nok\r\n0\r\n{exact_block}")));
+    assert_eq!(parse_response(&raw).body, b"ok");
+
+    // One byte over the 8 KiB trailer budget closes after the response head/
+    // body without forwarding a trailer or a fabricated terminal chunk.
+    let over_len = 8193 - "X-Over: ".len() - 4;
+    let over_line = format!("X-Over: {}\r\n", "b".repeat(over_len));
+    let over_block = format!("{over_line}\r\n");
+    assert_eq!(over_block.len(), 8193);
+    let mut oversized = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n".to_vec();
+    oversized.extend_from_slice(over_block.as_bytes());
+    let upstream = TestUpstream::start(Plan::Raw { bytes: oversized }).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rt/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let raw = send_raw(
+        gateway.addr(),
+        &build_request("GET", "/api/rt/x", &[], None),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.contains("ok"));
+    assert!(!text.contains("X-Over"));
+    assert!(!text.ends_with("0\r\n\r\n"));
+
+    // Illegal trailer line: response head/body may already be on the wire but
+    // the connection closes without forwarding the invalid trailer.
+    let upstream = TestUpstream::start(Plan::Raw {
+        bytes: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nbad-trailer\r\n\r\n".to_vec(),
+    })
+    .await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rt/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let raw = send_raw(
+        gateway.addr(),
+        &build_request("GET", "/api/rt/x", &[], None),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.contains("ok"));
+    assert!(!text.contains("bad-trailer"));
 }
