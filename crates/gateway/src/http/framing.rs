@@ -793,8 +793,8 @@ mod observer_tests {
 
     use std::sync::atomic::Ordering;
 
-    use crate::protocol::preflight::{DeferredGate, deferred_gate};
-    use crate::protocol::types::WireMeta;
+    use crate::http::preflight::{DeferredGate, deferred_gate};
+    use crate::http::types::WireMeta;
 
     fn observer_with_chunked_head(shared: &Arc<PreflightShared>) -> ResponseWireObserver {
         shared

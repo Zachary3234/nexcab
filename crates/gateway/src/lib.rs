@@ -10,12 +10,13 @@
 //! SQLite or service files. TCP listen-and-forward is
 //! not part of this crate yet.
 
+mod http;
 pub mod lifecycle;
 pub mod mapping;
-mod protocol;
 pub mod remote;
 pub mod server;
 
+pub use http::BoxBody;
 pub use lifecycle::{
     DRAIN_HARD_DEADLINE, FAILURE_ADMIN, FAILURE_CLEANUP, FAILURE_CONTROL_LOST,
     FAILURE_DRAIN_TIMEOUT, FAILURE_HEALTH_PROBE, FAILURE_LISTENER, FAILURE_LOG_FLUSH,
@@ -30,7 +31,6 @@ pub use mapping::{
     GATEWAY_PREFIX, GatewayResolution, ServiceRoute, classify_public_path, map_service_route,
     parse_request_target, render_directory_json, route_request, upstream_authority,
 };
-pub use protocol::BoxBody;
 pub use remote::{
     OwnerForwardPolicy, RemoteNodeRouter, RemoteRouteError, RemoteStream, RequestMeta,
     forward_owner_request, forward_owner_request_with_policy, plain_error_response,

@@ -18,9 +18,9 @@ use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
+pub use crate::http::RequestMeta;
+use crate::http::{self, BoxBody};
 use crate::mapping::ServiceRoute;
-pub use crate::protocol::RequestMeta;
-use crate::protocol::{self, BoxBody};
 use crate::server::{
     GatewayLimits, REMOTE_NO_PROGRESS_TIMEOUT, REMOTE_UPSTREAM_CONNECT_TIMEOUT, preflight_options,
     proxy_service_direct_with_timeouts,
@@ -73,12 +73,12 @@ where
     Fut: Future<Output = Result<Response<BoxBody>, Infallible>> + Send + 'static,
 {
     let options = preflight_options(GatewayLimits::default());
-    protocol::serve_connection(stream, handler, options, stop).await
+    http::serve_connection(stream, handler, options, stop).await
 }
 
 /// Builds a plain-text local error response with `Connection: close`.
 pub fn plain_error_response(status: u16, body: &'static [u8]) -> Response<BoxBody> {
-    let mut response = Response::new(protocol::full_body(body));
+    let mut response = Response::new(http::full_body(body));
     *response.status_mut() =
         hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::BAD_GATEWAY);
     response.headers_mut().insert(

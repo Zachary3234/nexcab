@@ -27,13 +27,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::http::{self, BoxBody, PreflightOptions};
 use crate::lifecycle::{
     FAILURE_DRAIN_TIMEOUT, FAILURE_TASK_COLLECT_TIMEOUT, FAILURE_TASK_PANIC,
     FAILURE_TASK_UNEXPECTED_CANCEL, FAILURE_TASKS_ABORTED, FAILURE_TASKS_REMAIN, StopCause,
     StopCoordinator, deadline_exceeded, drain_deadline_for, task_collection_deadline_for,
 };
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
-use crate::protocol::{self, BoxBody, PreflightOptions};
 use crate::remote::{RemoteNodeRouter, RemoteRouteError, RemoteStream};
 
 /// Maximum bytes accepted for one request line plus request headers.
@@ -414,7 +414,7 @@ impl GatewayServer {
         let router = self.remote_router.clone();
         let remote_no_progress_timeout = self.remote_no_progress_timeout;
         let options = preflight_options(limits);
-        let _ = protocol::serve_connection(
+        let _ = http::serve_connection(
             stream,
             move |request| {
                 let source = Arc::clone(&source);
@@ -439,7 +439,7 @@ impl GatewayServer {
 
 pub(crate) fn preflight_options(limits: GatewayLimits) -> PreflightOptions {
     PreflightOptions {
-        http10_chunked: protocol::Http10ChunkedPolicy::NormalizeToHttp11,
+        http10_chunked: http::Http10ChunkedPolicy::NormalizeToHttp11,
         max_buf_size: Some(40 * 1024),
         max_header_size: MAX_REQUEST_HEAD_BYTES,
         max_headers: MAX_HEADER_COUNT,
@@ -769,7 +769,7 @@ async fn handle_hyper_request(
     remote_no_progress_timeout: Duration,
     request: Request<Incoming>,
 ) -> Result<Response<BoxBody>, Infallible> {
-    let (method, target) = match request.extensions().get::<protocol::RequestMeta>() {
+    let (method, target) = match request.extensions().get::<http::RequestMeta>() {
         Some(meta) => (meta.method.clone(), meta.target.clone()),
         None => (
             request.method().as_str().to_owned(),
@@ -867,7 +867,7 @@ fn local_error_response(
     extra_headers: &[(&'static str, &'static str)],
     body: &'static [u8],
 ) -> Response<BoxBody> {
-    let mut response = Response::new(protocol::full_body(body));
+    let mut response = Response::new(http::full_body(body));
     *response.status_mut() = StatusCode::from_u16(status).expect("valid status");
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
@@ -888,7 +888,7 @@ fn local_error_response(
 }
 
 fn directory_response(json: &str, keep_alive: bool) -> Response<BoxBody> {
-    let mut response = Response::new(protocol::full_body(json.as_bytes().to_vec()));
+    let mut response = Response::new(http::full_body(json.as_bytes().to_vec()));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
@@ -1188,7 +1188,7 @@ async fn proxy_service_with_timeouts(
 ) -> Response<BoxBody> {
     let raw_trailers = request
         .extensions()
-        .get::<protocol::RequestMeta>()
+        .get::<http::RequestMeta>()
         .map(|meta| Arc::clone(&meta.raw_trailers));
     let upstream =
         match connect_upstream_with_timeout(&route.host, route.port, connect_timeout).await {
@@ -1196,7 +1196,7 @@ async fn proxy_service_with_timeouts(
             Err(error) => return connect_failure_response(&error, timeout_as_504),
         };
     let _ = upstream.set_nodelay(true);
-    let client = match protocol::http_client_validated(upstream, raw_trailers).await {
+    let client = match http::http_client_validated(upstream, raw_trailers).await {
         Ok(client) => client,
         Err(_) => {
             return local_error_response(
@@ -1235,9 +1235,9 @@ async fn proxy_remote_hyper(
 ) -> Response<BoxBody> {
     let raw_trailers = request
         .extensions()
-        .get::<protocol::RequestMeta>()
+        .get::<http::RequestMeta>()
         .map(|meta| Arc::clone(&meta.raw_trailers));
-    let client = match protocol::http_client_validated(stream, raw_trailers).await {
+    let client = match http::http_client_validated(stream, raw_trailers).await {
         Ok(client) => client,
         Err(_) => {
             return local_error_response(
@@ -1254,19 +1254,19 @@ async fn proxy_remote_hyper(
 
 async fn forward_with_client(
     request: Request<Incoming>,
-    client: protocol::ValidatedHttpClient,
+    client: http::ValidatedHttpClient,
     target: &str,
     authority: Option<&str>,
     idle_timeout: Option<Duration>,
 ) -> Response<BoxBody> {
-    let protocol::ValidatedHttpClient {
+    let http::ValidatedHttpClient {
         mut sender,
         task,
         response_trailers,
     } = client;
     let guard = UpstreamTaskGuard(Some(task));
 
-    let method = match request.extensions().get::<protocol::RequestMeta>() {
+    let method = match request.extensions().get::<http::RequestMeta>() {
         Some(meta) => {
             Method::from_bytes(meta.method.as_bytes()).unwrap_or_else(|_| request.method().clone())
         }
@@ -1323,7 +1323,7 @@ async fn forward_with_client(
     upstream_headers.insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
     let progress = idle_timeout.map(|_| Arc::new(ProgressState::new()));
     let upstream_body = TrackedBody {
-        inner: protocol::incoming_body(request.into_body()),
+        inner: http::incoming_body(request.into_body()),
         state: Arc::clone(&body_state),
         progress: progress.clone(),
     }
@@ -1443,10 +1443,10 @@ async fn forward_with_client(
     );
     let response_body = if bodyless {
         drop(upstream_response);
-        protocol::empty_body()
+        http::empty_body()
     } else {
         GuardedBody {
-            inner: protocol::incoming_body(upstream_response.into_body()),
+            inner: http::incoming_body(upstream_response.into_body()),
             _guard: guard,
             delayed_error: None,
             delayed: false,
@@ -1467,7 +1467,7 @@ async fn forward_with_client(
     });
     response
         .extensions_mut()
-        .insert(protocol::ResponseTrailerCapture(raw_response_trailers));
+        .insert(http::ResponseTrailerCapture(raw_response_trailers));
     response
 }
 
