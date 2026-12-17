@@ -921,6 +921,7 @@ async fn pre_ready_business_stream_is_closed_and_post_ready_streams_are_classifi
                 &mut early,
                 &NodeMessage::ServiceInvoke(ServiceInvoke {
                     service_path: "/early/".to_string(),
+                    grant_id: None,
                 }),
             )
             .await;
@@ -981,6 +982,7 @@ async fn pre_ready_business_stream_is_closed_and_post_ready_streams_are_classifi
         &mut business,
         &NodeMessage::ServiceInvoke(ServiceInvoke {
             service_path: "/api/".to_string(),
+            grant_id: None,
         }),
     )
     .await;
@@ -1246,6 +1248,7 @@ async fn business_streams_flow_both_directions_and_violating_streams_are_closed(
     let mut client_stream = client
         .open_business_stream(&ServiceInvoke {
             service_path: "/api/".to_string(),
+            grant_id: None,
         })
         .await
         .expect("client opens business stream");
@@ -1295,6 +1298,7 @@ async fn business_streams_flow_both_directions_and_violating_streams_are_closed(
     let mut server_stream = server
         .open_business_stream(&ServiceInvoke {
             service_path: "/v2/".to_string(),
+            grant_id: None,
         })
         .await
         .expect("server opens business stream");
@@ -1410,6 +1414,7 @@ async fn raw_peer_violating_and_silent_business_streams_do_not_close_the_session
                 &mut good,
                 &NodeMessage::ServiceInvoke(ServiceInvoke {
                     service_path: "/ok/".to_string(),
+                    grant_id: None,
                 }),
             )
             .await;
@@ -1745,6 +1750,7 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
         &mut early,
         &NodeMessage::ServiceInvoke(ServiceInvoke {
             service_path: "/early/".to_string(),
+            grant_id: None,
         }),
     )
     .await;
@@ -1766,6 +1772,7 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
         &mut legit,
         &NodeMessage::ServiceInvoke(ServiceInvoke {
             service_path: "/late/".to_string(),
+            grant_id: None,
         }),
     )
     .await;
@@ -1846,6 +1853,7 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
                 &mut early,
                 &NodeMessage::ServiceInvoke(ServiceInvoke {
                     service_path: "/early-passive/".to_string(),
+                    grant_id: None,
                 }),
             )
             .await;
@@ -1874,6 +1882,7 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
                 &mut late,
                 &NodeMessage::ServiceInvoke(ServiceInvoke {
                     service_path: "/late-passive/".to_string(),
+                    grant_id: None,
                 }),
             )
             .await;

@@ -497,6 +497,46 @@ impl DirectorySyncCoordinator {
         self.active_grant(peer, "inbound")
     }
 
+    /// Returns the active inbound `(grant_id, epoch)` for `peer`, if any.
+    ///
+    /// Owner admission uses this to re-verify that the presented grant still
+    /// matches the current active inbound edge and its persistent epoch.
+    pub fn active_inbound_relation(
+        &self,
+        peer: &str,
+    ) -> Result<Option<(String, u64)>, DirectorySyncError> {
+        let state = self.state.lock().expect("directory sync state");
+        let row: Option<(String, i64)> = state
+            .connection
+            .query_row(
+                "SELECT grant_id, epoch FROM relations \
+                 WHERE peer = ?1 AND direction = 'inbound' AND state = 'active'",
+                params![peer],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(grant, epoch)| (grant, epoch.max(0) as u64)))
+    }
+
+    /// Resolves a node display name to a unique source node id among known
+    /// remote directory projections.
+    pub fn resolve_display_name(&self, name: &str) -> Result<Option<String>, DirectorySyncError> {
+        let state = self.state.lock().expect("directory sync state");
+        let mut statement = state.connection.prepare(
+            "SELECT source_node_id FROM remote_directory_projections WHERE node_name = ?1",
+        )?;
+        let rows = statement.query_map(params![name], |row| row.get::<_, String>(0))?;
+        let mut matches = Vec::new();
+        for row in rows {
+            matches.push(row?);
+        }
+        if matches.len() == 1 {
+            Ok(matches.pop())
+        } else {
+            Ok(None)
+        }
+    }
+
     fn active_grant(
         &self,
         peer: &str,

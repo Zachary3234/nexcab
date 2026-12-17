@@ -256,37 +256,22 @@ fn session_messages_ignore_unknown_optional_fields() {
 
 #[test]
 fn legacy_1_1_samples_stay_compatible_at_the_1_0_codec_boundary() {
-    // Old invoke sample: the 1.0 codec ignores the 1.1 grant_id field and
-    // re-encodes without it; this is compatibility coverage only (CAB-014 owns
-    // 1.1 grant_id binding and admission).
+    // The 1.1 invoke sample now preserves grant_id on re-encode; the 1.0
+    // sample without grant_id remains canonical in the codec test.
     let frame = decode_hex(sample!("service_invoke_v1_1.frame.hex"));
     let payload = single_frame(&frame);
-    let message = decode_message(&payload).expect("old codec decodes invoke sample");
-    let NodeMessage::ServiceInvoke(ServiceInvoke { service_path }) = &message else {
+    let message = decode_message(&payload).expect("codec decodes invoke sample");
+    let NodeMessage::ServiceInvoke(ServiceInvoke {
+        service_path,
+        grant_id,
+    }) = &message
+    else {
         panic!("expected service.invoke");
     };
     assert_eq!(service_path, "/v1/chat/completions");
+    assert!(grant_id.is_some());
     let reencoded = encode_message(&message).expect("re-encode invoke");
-    assert_ne!(reencoded, payload, "1.0 codec drops unknown grant_id");
-
-    // 1.1 call reply samples stay unimplemented until CAB-014.
-    for name in [
-        "service_accept.frame.hex",
-        "service_reject.frame.hex",
-        "reject_service_reject_unknown_code.frame.hex",
-    ] {
-        let fixture = match name {
-            "service_accept.frame.hex" => sample!("service_accept.frame.hex"),
-            "service_reject.frame.hex" => sample!("service_reject.frame.hex"),
-            _ => sample!("reject_service_reject_unknown_code.frame.hex"),
-        };
-        let payload = single_frame(&decode_hex(fixture));
-        let error = decode_message(&payload).expect_err("call replies belong to CAB-014");
-        assert!(
-            matches!(&error, MessageError::UnknownMessageType(kind) if kind.starts_with("service.")),
-            "{name}: unexpected error: {error:?}"
-        );
-    }
+    assert_eq!(reencoded, payload, "1.1 codec preserves grant_id");
 
     // 1.1 revocation message stays unimplemented until CAB-015.
     let payload = single_frame(&decode_hex(sample!("relation_revoke.frame.hex")));

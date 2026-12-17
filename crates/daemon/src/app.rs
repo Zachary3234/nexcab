@@ -186,6 +186,7 @@ fn shutdown_event_stats() -> String {
 fn spawn_gateway(
     listen_addr: std::net::SocketAddr,
     routes: Arc<crate::gateway::RegistryRouteSource>,
+    router: Option<Arc<dyn nexcab_gateway::RemoteNodeRouter>>,
     coordinator: Arc<StopCoordinator>,
 ) -> Result<GatewayService, String> {
     #[cfg(test)]
@@ -193,11 +194,12 @@ fn spawn_gateway(
         return GatewayService::spawn_test_panic_with_trigger(
             listen_addr,
             routes,
+            router,
             coordinator,
             trigger,
         );
     }
-    GatewayService::spawn(listen_addr, routes, coordinator)
+    GatewayService::spawn(listen_addr, routes, router, coordinator)
 }
 
 fn startup_stop_observed(coordinator: &Arc<StopCoordinator>) -> bool {
@@ -344,9 +346,11 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             None,
         );
     }
+    let invoke_router: Arc<dyn nexcab_gateway::RemoteNodeRouter> = runtime.invoke();
     let gateway = match spawn_gateway(
         listen_addr,
         runtime.gateway_routes(),
+        Some(invoke_router),
         Arc::clone(&coordinator),
     ) {
         Ok(gateway) => gateway,

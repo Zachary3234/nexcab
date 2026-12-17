@@ -512,6 +512,7 @@ fn all_positive_samples_decode_and_reencode_canonically() {
             "service_invoke.frame.hex",
             NodeMessage::ServiceInvoke(ServiceInvoke {
                 service_path: "/v1/chat/completions".to_string(),
+                grant_id: None,
             }),
         ),
         (
@@ -558,6 +559,8 @@ fn all_positive_samples_decode_and_reencode_canonically() {
                 NodeMessage::UnlinkNotify(_) => "unlink.notify",
                 NodeMessage::SessionReady(_) => "session.ready",
                 NodeMessage::SessionHeartbeat(_) => "session.heartbeat",
+                NodeMessage::ServiceAccept(_) => "service.accept",
+                NodeMessage::ServiceReject(_) => "service.reject",
             }
         );
         let reencoded = encode_message(&decoded).expect("re-encode sample");
@@ -761,6 +764,7 @@ fn message_validation_rejects_invalid_fields() {
 
     let invalid_path = NodeMessage::ServiceInvoke(ServiceInvoke {
         service_path: "v1/models".to_string(),
+        grant_id: None,
     });
     assert!(matches!(
         encode_message(&invalid_path),

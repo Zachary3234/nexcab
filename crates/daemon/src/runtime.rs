@@ -27,6 +27,7 @@ use crate::health::{
     HealthProbeService,
 };
 use crate::identity::{Identity, IdentityError};
+use crate::invoke::InvocationCoordinator;
 use crate::logging::{LogError, Logger};
 use crate::node::{EnrollmentService, NodeError, NodeManager};
 use crate::services::{ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceRegistry};
@@ -276,6 +277,7 @@ pub struct DaemonRuntime {
     nodes: Arc<NodeManager>,
     directory_sync: Arc<DirectorySyncCoordinator>,
     health: Arc<HealthCoordinator>,
+    invoke: Arc<InvocationCoordinator>,
     health_probe: Option<HealthProbeService>,
     node_service: Option<EnrollmentService>,
 }
@@ -347,6 +349,11 @@ impl DaemonRuntime {
             }));
         }
         let services = Arc::new(services);
+        let invoke = Arc::new(InvocationCoordinator::new(
+            identity.node_id(),
+            Arc::clone(&directory_sync),
+            Arc::clone(&services),
+        ));
         let node_service = EnrollmentService::spawn_with_coordinators(
             &config,
             &nodes,
@@ -355,6 +362,7 @@ impl DaemonRuntime {
             Some(home.log_path()),
             Some(Arc::clone(&directory_sync)),
             Some(Arc::clone(&health)),
+            Some(Arc::clone(&invoke)),
         )
         .map_err(RuntimeError::NodeService)?;
         let health_probe = HealthProbeService::spawn(
@@ -387,6 +395,7 @@ impl DaemonRuntime {
             nodes,
             directory_sync,
             health,
+            invoke,
             health_probe: Some(health_probe),
             node_service: Some(node_service),
         })
@@ -521,6 +530,12 @@ impl DaemonRuntime {
     }
 
     /// Returns the shared display-only health coordinator.
+    /// Returns the cross-node invocation coordinator.
+    pub fn invoke(&self) -> Arc<InvocationCoordinator> {
+        Arc::clone(&self.invoke)
+    }
+
+    /// Returns the display-only health coordinator.
     pub fn health(&self) -> Arc<HealthCoordinator> {
         Arc::clone(&self.health)
     }

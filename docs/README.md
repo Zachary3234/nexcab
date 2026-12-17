@@ -28,6 +28,8 @@
 
 [服务健康与报告边界](architecture/2026-12-17-服务健康与报告边界.md)
 
+[跨节点 HTTP 网关实现边界](architecture/2026-12-17-跨节点HTTP网关实现边界.md)
+
 [监听配置](architecture/2026-12-14-本机HTTP监听契约.md) · [停止协调](architecture/2026-12-14-停止与线程退出协调方案.md) · [成熟库复用与 Hyper 适配验证](architecture/2026-12-15-成熟库复用与Hyper适配验证.md) · [设计约束](../.agents/notes/README.md)
 
 [命令行](../crates/cli/README.md) · [客户端](../crates/client/README.md) · [守护进程](../crates/daemon/README.md) · [领域模型](../crates/core/README.md) · [网关](../crates/gateway/README.md) · [平台](../crates/platform/README.md) · [协议](../crates/protocol/README.md) · [传输](../crates/transport/README.md)

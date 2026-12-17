@@ -21,10 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexcab_protocol::node_message::NodeMessage;
-use nexcab_transport::{ClientConfig, NodeKeypair, TransportSession, dial};
+use nexcab_protocol::node_message::{NodeMessage, ServiceInvoke};
+use nexcab_transport::{ClientConfig, NodeKeypair, TransportSession, TransportStream, dial};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
@@ -32,6 +32,7 @@ use crate::config::NodeMode;
 use crate::directory_sync::{ApplyOutcome, DirectorySyncCoordinator};
 use crate::enrollment::{EnrollmentStore, PeerDialHints};
 use crate::health::{HealthCoordinator, ReportOutcome, monotonic_now_ms, wall_clock_ms};
+use crate::invoke::InvocationCoordinator;
 use crate::session::{
     DispatchedSession, SessionDispatcher, SessionEvent, read_node_message, write_node_message,
 };
@@ -774,6 +775,27 @@ enum PeerCommand {
     Accepted(TransportSession),
     /// Push the current local publication to the Ready session, if any.
     PushDirectory,
+    /// Open one business stream carrying `service.invoke` on the current
+    /// Ready session of the given generation.
+    OpenInvoke {
+        generation: u64,
+        request: InvokeOpenRequest,
+    },
+}
+
+/// One request to open a service business stream on a Ready session.
+struct InvokeOpenRequest {
+    invoke: ServiceInvoke,
+    reply: oneshot::Sender<Result<TransportStream, InvokeStreamError>>,
+}
+
+/// Why opening a service business stream failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvokeStreamError {
+    /// No current Ready session matches the expected generation.
+    Unavailable,
+    /// The session ended or stream opening failed.
+    Session(String),
 }
 
 /// Sticky wake-up for explicit relation or configuration refreshes.
@@ -844,6 +866,7 @@ enum DriverEvent {
 struct DriverSlot {
     close_tx: Option<mpsc::Sender<()>>,
     push_tx: Option<mpsc::Sender<()>>,
+    invoke_tx: Option<mpsc::Sender<InvokeOpenRequest>>,
     join: JoinHandle<()>,
     generation: Option<u64>,
 }
@@ -855,6 +878,7 @@ struct Worker {
     dispatcher: Arc<SessionDispatcher>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
+    invoke: Option<Arc<InvocationCoordinator>>,
     local_key: NodeKeypair,
     directory: Arc<dyn PeerDirectory>,
     statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
@@ -892,6 +916,7 @@ impl Worker {
         dispatcher: Arc<SessionDispatcher>,
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
         health: Option<Arc<HealthCoordinator>>,
+        invoke: Option<Arc<InvocationCoordinator>>,
         local_key: NodeKeypair,
         directory: Arc<dyn PeerDirectory>,
         statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
@@ -910,6 +935,7 @@ impl Worker {
             dispatcher,
             directory_sync,
             health,
+            invoke,
             local_key,
             directory,
             statuses,
@@ -993,6 +1019,25 @@ impl Worker {
                                 }
                             }
                         }
+                        Some(PeerCommand::OpenInvoke { generation, request }) => {
+                            let target = self
+                                .current_io
+                                .and_then(|io_id| self.drivers.get(&io_id))
+                                .filter(|slot| slot.generation == Some(generation))
+                                .and_then(|slot| slot.invoke_tx.clone());
+                            match target {
+                                Some(tx) => {
+                                    if let Err(error) = tx.send(request).await {
+                                        let _ = error.0.reply.send(Err(
+                                            InvokeStreamError::Unavailable,
+                                        ));
+                                    }
+                                }
+                                None => {
+                                    let _ = request.reply.send(Err(InvokeStreamError::Unavailable));
+                                }
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -1036,9 +1081,11 @@ impl Worker {
         self.next_io_id += 1;
         let (close_tx, close_rx) = mpsc::channel(1);
         let (push_tx, push_rx) = mpsc::channel(8);
+        let (invoke_tx, invoke_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
         let directory_sync = self.directory_sync.clone();
         let health = self.health.clone();
+        let invoke = self.invoke.clone();
         let local_key = self.local_key.clone();
         let events_tx = self.events_tx.clone();
         let heartbeat_interval = self.cfg.heartbeat_interval;
@@ -1051,9 +1098,11 @@ impl Worker {
                 dispatcher,
                 directory_sync,
                 health,
+                invoke,
                 events_tx,
                 close_rx,
                 push_rx,
+                invoke_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1063,6 +1112,7 @@ impl Worker {
             DriverSlot {
                 close_tx: Some(close_tx),
                 push_tx: Some(push_tx),
+                invoke_tx: Some(invoke_tx),
                 join,
                 generation: None,
             },
@@ -1081,9 +1131,11 @@ impl Worker {
         self.next_io_id += 1;
         let (close_tx, close_rx) = mpsc::channel(1);
         let (push_tx, push_rx) = mpsc::channel(8);
+        let (invoke_tx, invoke_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
         let directory_sync = self.directory_sync.clone();
         let health = self.health.clone();
+        let invoke = self.invoke.clone();
         let events_tx = self.events_tx.clone();
         let heartbeat_interval = self.cfg.heartbeat_interval;
         let join = tokio::spawn(async move {
@@ -1093,9 +1145,11 @@ impl Worker {
                 dispatcher,
                 directory_sync,
                 health,
+                invoke,
                 events_tx,
                 close_rx,
                 push_rx,
+                invoke_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1105,6 +1159,7 @@ impl Worker {
             DriverSlot {
                 close_tx: Some(close_tx),
                 push_tx: Some(push_tx),
+                invoke_tx: Some(invoke_tx),
                 join,
                 generation: None,
             },
@@ -1431,9 +1486,11 @@ async fn run_dial_driver(
     dispatcher: Arc<SessionDispatcher>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
+    invoke: Option<Arc<InvocationCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     push_rx: mpsc::Receiver<()>,
+    invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
     heartbeat_interval: Duration,
 ) {
     let handshake_timeout = dispatcher.config().handshake_timeout;
@@ -1480,9 +1537,11 @@ async fn run_dial_driver(
                 dispatched,
                 directory_sync,
                 health,
+                invoke,
                 events_tx,
                 close_rx,
                 push_rx,
+                invoke_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1505,9 +1564,11 @@ async fn run_accept_driver(
     dispatcher: Arc<SessionDispatcher>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
+    invoke: Option<Arc<InvocationCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     push_rx: mpsc::Receiver<()>,
+    invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
     heartbeat_interval: Duration,
 ) {
     let dispatched = tokio::select! {
@@ -1522,9 +1583,11 @@ async fn run_accept_driver(
                 dispatched,
                 directory_sync,
                 health,
+                invoke,
                 events_tx,
                 close_rx,
                 push_rx,
+                invoke_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1542,11 +1605,14 @@ async fn run_ready_session(
     mut dispatched: DispatchedSession,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
+    invoke: Option<Arc<InvocationCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     mut push_rx: mpsc::Receiver<()>,
+    mut invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
     heartbeat_interval: Duration,
 ) {
+    let mut inbound_invocations: JoinSet<()> = JoinSet::new();
     let generation = dispatched.ready().generation;
     let peer_id = dispatched.ready().peer.node_id().to_owned();
     if events_tx
@@ -1587,6 +1653,9 @@ async fn run_ready_session(
     if let Some(coordinator) = &health {
         coordinator.on_session_ready(&peer_id, generation);
     }
+    if let Some(coordinator) = &invoke {
+        coordinator.on_session_ready(&peer_id, generation);
+    }
     loop {
         tokio::select! {
             _ = close_rx.recv() => {
@@ -1596,6 +1665,11 @@ async fn run_ready_session(
                 if let Some(coordinator) = &health {
                     coordinator.on_session_closed(&peer_id, generation);
                 }
+                if let Some(coordinator) = &invoke {
+                    coordinator.on_session_closed(&peer_id, generation);
+                }
+                inbound_invocations.abort_all();
+                while inbound_invocations.join_next().await.is_some() {}
                 if let Some(handle) = pull_handle.take() {
                     handle.abort();
                 }
@@ -1611,6 +1685,11 @@ async fn run_ready_session(
                     if let Some(coordinator) = &health {
                         coordinator.on_session_closed(&peer_id, generation);
                     }
+                    if let Some(coordinator) = &invoke {
+                        coordinator.on_session_closed(&peer_id, generation);
+                    }
+                    inbound_invocations.abort_all();
+                    while inbound_invocations.join_next().await.is_some() {}
                     if let Some(handle) = pull_handle.take() {
                         handle.abort();
                     }
@@ -1640,6 +1719,14 @@ async fn run_ready_session(
                 }
                 next_health_report = tokio::time::Instant::now() + health_interval;
             }
+            Some(request) = invoke_rx.recv() => {
+                let result = dispatched
+                    .open_business_stream(&request.invoke)
+                    .await
+                    .map_err(|error| InvokeStreamError::Session(error.to_string()));
+                let _ = request.reply.send(result);
+            }
+            _ = inbound_invocations.join_next(), if !inbound_invocations.is_empty() => {}
             event = dispatched.next_event() => {
                 match event {
                     SessionEvent::Heartbeat { generation: event_generation, seq, .. } => {
@@ -1651,9 +1738,30 @@ async fn run_ready_session(
                             })
                             .await;
                     }
-                    SessionEvent::BusinessStream { stream, .. } => {
-                        // Admission and call replies belong to CAB-014.
-                        drop(stream);
+                    SessionEvent::BusinessStream {
+                        generation: event_generation,
+                        peer_node_id: _,
+                        invoke: invoke_metadata,
+                        stream,
+                    } => {
+                        if let Some(coordinator) = &invoke {
+                            if event_generation == generation {
+                                let coordinator = Arc::clone(coordinator);
+                                let peer_id = peer_id.clone();
+                                inbound_invocations.spawn(async move {
+                                    coordinator
+                                        .serve_inbound(
+                                            peer_id,
+                                            event_generation,
+                                            invoke_metadata,
+                                            *stream,
+                                        )
+                                        .await;
+                                });
+                            }
+                        } else {
+                            drop(stream);
+                        }
                     }
                     SessionEvent::DirectorySyncStream {
                         generation: event_generation,
@@ -1749,6 +1857,11 @@ async fn run_ready_session(
                         if let Some(coordinator) = &health {
                             coordinator.on_session_closed(&peer_id, generation);
                         }
+                        if let Some(coordinator) = &invoke {
+                            coordinator.on_session_closed(&peer_id, generation);
+                        }
+                        inbound_invocations.abort_all();
+                        while inbound_invocations.join_next().await.is_some() {}
                         if let Some(handle) = pull_handle.take() {
                             handle.abort();
                         }
@@ -1907,6 +2020,7 @@ struct ManagerInner {
     dispatcher: Arc<SessionDispatcher>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
+    invoke: Mutex<Option<std::sync::Weak<InvocationCoordinator>>>,
     directory: Arc<dyn PeerDirectory>,
     cfg: PeerRuntimeConfig,
     log_sink: Option<PeerLogSink>,
@@ -2012,6 +2126,7 @@ impl PeerManager {
             dispatcher,
             directory_sync: directory_sync.clone(),
             health,
+            invoke: Mutex::new(None),
             directory,
             cfg: cfg.normalized(),
             log_sink,
@@ -2071,6 +2186,11 @@ impl PeerManager {
             Arc::clone(&self.inner.dispatcher),
             self.inner.directory_sync.clone(),
             self.inner.health.clone(),
+            self.inner
+                .invoke
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().and_then(|weak| weak.upgrade())),
             self.inner.local_key.clone(),
             Arc::clone(&self.inner.directory),
             Arc::clone(&self.inner.statuses),
@@ -2127,6 +2247,59 @@ impl PeerManager {
         if let Some(handle) = self.ensure_worker(peer) {
             let _ = handle.command.try_send(PeerCommand::EnsureConnected);
         }
+    }
+
+    /// Attaches the invocation coordinator used for inbound business streams
+    /// and entry-side outbound service channels.
+    ///
+    /// Must be called before [`PeerManager::start`] so new workers inherit it.
+    pub fn attach_invocation(&self, coordinator: Arc<InvocationCoordinator>) {
+        if let Ok(mut slot) = self.inner.invoke.lock() {
+            *slot = Some(Arc::downgrade(&coordinator));
+        }
+        for handle in self
+            .inner
+            .state
+            .lock()
+            .map(|state| state.workers.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
+            let _ = handle.command.try_send(PeerCommand::EnsureConnected);
+        }
+    }
+
+    /// Returns the current Ready session generation of one peer, if any.
+    pub fn current_generation(&self, peer: &str) -> Option<u64> {
+        match self.status(peer)?.state {
+            PeerConnectionState::Ready { generation, .. } => Some(generation),
+            _ => None,
+        }
+    }
+
+    /// Opens one business stream carrying `service.invoke` on the current
+    /// Ready session of `peer` at the expected generation.
+    pub async fn open_invoke_stream(
+        &self,
+        peer: &str,
+        generation: u64,
+        invoke: ServiceInvoke,
+    ) -> Result<TransportStream, InvokeStreamError> {
+        let Some(handle) = self.ensure_worker(peer) else {
+            return Err(InvokeStreamError::Unavailable);
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .command
+            .send(PeerCommand::OpenInvoke {
+                generation,
+                request: InvokeOpenRequest {
+                    invoke,
+                    reply: reply_tx,
+                },
+            })
+            .await
+            .map_err(|_| InvokeStreamError::Unavailable)?;
+        reply_rx.await.map_err(|_| InvokeStreamError::Unavailable)?
     }
 
     /// Returns the observable status of one peer.

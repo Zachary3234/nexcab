@@ -15,7 +15,7 @@
 边界之外：
 
 - 只读取 `SnapshotProvider` 返回的不可变 `RouteSnapshot`；**不访问 SQLite、服务 TOML 文件或 `ServiceRegistry`**，路由源适配器 `RegistryRouteSource` 在 `nexcab-daemon::gateway`；
-- 不包含节点的传输层（`nexcab-transport`）或跨节点路由（CAB-014）：`/api/node:` 保留并返回 501；
+- 不包含节点的传输层（`nexcab-transport`）；`/api/node:` 路由由注入的 `RemoteNodeRouter` 提供（CAB-014，见 `nexcab-daemon::invoke`），未注入时保持 501；
 - 不包含远程目录（CAB-012）：`/api/directory/{node_ref}` 返回 404；
 - 不按健康状态拦截（CAB-013）、不实现撤销宽限期（CAB-015）、不实现 TCP 监听/转发或端口分配（CAB-016）；
 - 仅明文 `http://` 上游；不支持 TLS、WebSocket/Upgrade（返回 502）、代理认证或压缩变换。
@@ -89,7 +89,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 
 ## 行为契约摘要
 
-- **路径与路由**：公开前缀 `/api`；`/api` 映射服务路径 `/`；路径不合规、含 `#` 片段或非法 `%`/点段/反斜杠 → 400 且不连接上游；未命中、禁用组、`/api` 外路径 → 404；保留目录路径优先于任何服务 endpoint，非 GET → 405（带 `Allow: GET`）；`/api/directory/{node_ref}` → 404 JSON；`/api/node:` → 501。
+- **路径与路由**：公开前缀 `/api`；`/api` 映射服务路径 `/`；路径不合规、含 `#` 片段或非法 `%`/点段/反斜杠 → 400 且不连接上游；未命中、禁用组、`/api` 外路径 → 404；保留目录路径优先于任何服务 endpoint，非 GET → 405（带 `Allow: GET`）；`/api/directory/{node_ref}` → 404 JSON；`/api/node:{node_ref}/{path...}` 解析为 `GatewayResolution::NodeRoute`，注册了 `RemoteNodeRouter` 时经 `open_service` 取得业务流并按 403/404/503/502/504 映射失败，未注册时仍返回 501（CAB-014）。跨节点通道默认 60 秒无进展超时（`RemoteNodeRouter` 入口等待响应、owner `OwnerForwardPolicy` 上游转发与连接 5 秒超时）：发头前超时 504，发头后响应体仅断流；持续分块进展刷新计时。owner 建连超时默认 5 秒：超时映射 504、连接拒绝 502（本机 CAB-008 维持 10 秒与 502）。
 - **HTTP 分帧与边界**：支持 HTTP/1.1 与 1.0；`Content-Length`、chunked、Until-EOF、HEAD/204/304 语义；拒绝重复/冲突 `Content-Length`（含相同重复、逗号列表、`+` 前缀）、CL 与 TE 并存、多条或非 `chunked` TE、obs-fold、非法头名/控制字符、非法 chunk 行/结束 CRLF、非法 trailers、请求体提前 EOF；请求头超限 431；版本非 1.0/1.1 返回 505；本地错误响应后关闭连接且不再解析剩余字节。
 - **流式与全双工**：请求体/响应体按块流式转发并逐块刷新，不整包缓冲；上传与响应并发推进，上游在请求体未传完时提前响应会立即回传、取消剩余上传并关闭客户端连接；实现双向背压；客户端断开或静默上游可取消并回收 upstream 连接。
 - **头与连接管理**：剥离逐跳头（`Connection` 及其列名、`Keep-Alive`、`Proxy-*`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`）；`Host` 重写为 upstream 权威地址；`Expect: 100-continue` 由网关应答并从上游请求移除；上游连接一次请求后关闭；满足分帧条件且客户端 keep-alive 时可顺序复用客户端连接。
@@ -127,7 +127,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 ## 部分实现 / 原型 / 未实现项
 
 - **仅明文 HTTP/1.0/1.1**：不支持 TLS、HTTP/2、WebSocket/Upgrade（101 返回 502）、代理认证、请求/响应压缩变换。
-- **跨节点与后续能力未实现**：`/api/node:` 仅返回 501（CAB-014）；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；不做撤销宽限期（CAB-015）；不含 TCP 监听/转发/端口分配（CAB-016）。
+- **跨节点与后续能力边界**：`/api/node:` 的入口路由与 owner 侧 HTTP 管线由 `nexcab-daemon::invoke` 接入（CAB-014），拒绝码映射 403/404/503/502/504；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；不做撤销宽限期（CAB-015）；不含 TCP 监听/转发/端口分配（CAB-016）。
 - **消息边界仅定向补证**：已覆盖契约内的分帧/头/chunk/trailer/提前 EOF/竞争边界，但未进行完整漏洞挖掘或请求走私审计，不代表全面安全签署。
 - **性能未测量**：无吞吐、尾延迟、连接数或 24 小时稳定性基准；请求/响应体无总字节上限（流式有界缓冲设计，但不拒绝超大流）。
 

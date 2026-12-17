@@ -13,6 +13,7 @@
 pub mod lifecycle;
 pub mod mapping;
 mod protocol;
+pub mod remote;
 pub mod server;
 
 pub use lifecycle::{
@@ -29,10 +30,17 @@ pub use mapping::{
     GATEWAY_PREFIX, GatewayResolution, ServiceRoute, classify_public_path, map_service_route,
     parse_request_target, render_directory_json, route_request, upstream_authority,
 };
+pub use protocol::BoxBody;
+pub use remote::{
+    OwnerForwardPolicy, RemoteNodeRouter, RemoteRouteError, RemoteStream, RequestMeta,
+    forward_owner_request, forward_owner_request_with_policy, plain_error_response,
+    serve_authorized_stream,
+};
 pub use server::{
     COPY_BUFFER_BYTES, DEFAULT_GATEWAY_DRAIN_BUDGET, DEFAULT_GATEWAY_HARD_CUTOFF,
     DEFAULT_MAX_CONCURRENT_CONNECTIONS, DEFAULT_MAX_CONNECTION_BUFFER_BYTES, GatewayLimits,
     GatewayListener, GatewayServeOutcome, GatewayServer, MAX_CHUNK_LINE_BYTES,
     MAX_CHUNK_TRAILER_BYTES, MAX_HEADER_COUNT, MAX_HEADER_LINE_BYTES, MAX_REQUEST_HEAD_BYTES,
-    MAX_RESPONSE_HEAD_BYTES, SnapshotProvider, UPSTREAM_CONNECT_TIMEOUT,
+    MAX_RESPONSE_HEAD_BYTES, REMOTE_NO_PROGRESS_TIMEOUT, REMOTE_UPSTREAM_CONNECT_TIMEOUT,
+    SnapshotProvider, UPSTREAM_CONNECT_TIMEOUT, proxy_service_direct,
 };

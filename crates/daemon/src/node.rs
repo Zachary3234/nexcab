@@ -32,6 +32,7 @@ use crate::enrollment::{
     GrantState, InviteMode, OperationView,
 };
 use crate::identity::Identity;
+use crate::invoke::InvocationCoordinator;
 use crate::logging::Logger;
 use crate::peer::{PeerDirectory, PeerLogSink, PeerManager, PeerRuntimeConfig, StorePeerDirectory};
 use crate::session::{HandshakeConfig, SessionDispatcher};
@@ -911,6 +912,7 @@ impl EnrollmentService {
             log_path,
             directory_sync,
             None,
+            None,
         )
     }
 
@@ -925,6 +927,7 @@ impl EnrollmentService {
         log_path: Option<PathBuf>,
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
         health: Option<Arc<crate::health::HealthCoordinator>>,
+        invoke: Option<Arc<InvocationCoordinator>>,
     ) -> Result<Self, String> {
         let store = manager.store();
         let peers_slot = manager.peer_manager_slot();
@@ -936,6 +939,7 @@ impl EnrollmentService {
         let thread_node_id = node_id.clone();
         let listen = config.node_listen;
         let mode = config.node_mode;
+        let invoke_coordinator = invoke.clone();
         let configured_peers = config.node_peers.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel(1);
@@ -980,6 +984,10 @@ impl EnrollmentService {
                         health,
                     )
                 };
+                if let Some(coordinator) = &invoke_coordinator {
+                    peer_manager.attach_invocation(Arc::clone(coordinator));
+                    coordinator.attach_peer_manager(&peer_manager);
+                }
                 *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
                 let (session_tx, mut session_rx) = mpsc::channel(16);
                 let server = runtime.block_on(async move {

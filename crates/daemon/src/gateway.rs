@@ -147,7 +147,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nexcab_gateway::{
-    GatewayListener, GatewayServeOutcome, GatewayServer, StopCause, StopCoordinator,
+    GatewayListener, GatewayServeOutcome, GatewayServer, RemoteNodeRouter, StopCause,
+    StopCoordinator,
 };
 
 /// Startup timeout for the dedicated gateway runtime thread handshake.
@@ -206,12 +207,14 @@ impl Drop for ThreadExitGuard {
 fn run_gateway_thread(
     listen_addr: SocketAddr,
     routes: Arc<RegistryRouteSource>,
+    router: Option<Arc<dyn RemoteNodeRouter>>,
     ready_tx: SyncSender<Result<SocketAddr, String>>,
     coordinator: Arc<StopCoordinator>,
     fault: ServiceFault,
 ) -> GatewayThreadResult {
     let mut guard = ThreadExitGuard::new(Arc::clone(&coordinator));
-    let result = run_gateway_thread_inner(listen_addr, routes, &ready_tx, &coordinator, fault);
+    let result =
+        run_gateway_thread_inner(listen_addr, routes, router, &ready_tx, &coordinator, fault);
     guard.mark_handled();
     result
 }
@@ -219,6 +222,7 @@ fn run_gateway_thread(
 fn run_gateway_thread_inner(
     listen_addr: SocketAddr,
     routes: Arc<RegistryRouteSource>,
+    router: Option<Arc<dyn RemoteNodeRouter>>,
     ready_tx: &SyncSender<Result<SocketAddr, String>>,
     coordinator: &Arc<StopCoordinator>,
     fault: ServiceFault,
@@ -279,7 +283,11 @@ fn run_gateway_thread_inner(
         }
     };
 
-    let server = Arc::new(GatewayServer::new(routes));
+    let mut server = GatewayServer::new(routes);
+    if let Some(router) = router {
+        server = server.with_remote_router(router);
+    }
+    let server = Arc::new(server);
     let mut gateway_listener = GatewayListener::new(server, listener, Arc::clone(coordinator));
 
     // cfg(test) seam: blocks inside the ready handshake before the ready
@@ -374,14 +382,16 @@ impl GatewayService {
     pub fn spawn(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
+        router: Option<Arc<dyn RemoteNodeRouter>>,
         coordinator: Arc<StopCoordinator>,
     ) -> Result<Self, String> {
-        Self::spawn_with_fault(listen_addr, routes, coordinator, ServiceFault::None)
+        Self::spawn_with_fault(listen_addr, routes, router, coordinator, ServiceFault::None)
     }
 
     fn spawn_with_fault(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
+        router: Option<Arc<dyn RemoteNodeRouter>>,
         coordinator: Arc<StopCoordinator>,
         fault: ServiceFault,
     ) -> Result<Self, String> {
@@ -390,7 +400,14 @@ impl GatewayService {
         let join = thread::Builder::new()
             .name("nexcab-gateway".to_owned())
             .spawn(move || {
-                run_gateway_thread(listen_addr, routes, ready_tx, coordinator_clone, fault)
+                run_gateway_thread(
+                    listen_addr,
+                    routes,
+                    router,
+                    ready_tx,
+                    coordinator_clone,
+                    fault,
+                )
             })
             .map_err(|error| format!("gateway thread spawn failed: {error}"))?;
         Ok(Self {
@@ -409,6 +426,7 @@ impl GatewayService {
         Self::spawn_with_fault(
             listen_addr,
             routes,
+            None,
             coordinator,
             ServiceFault::PanicAfterReady { trigger: None },
         )
@@ -418,12 +436,14 @@ impl GatewayService {
     pub(crate) fn spawn_test_panic_with_trigger(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
+        router: Option<Arc<dyn RemoteNodeRouter>>,
         coordinator: Arc<StopCoordinator>,
         trigger: std::path::PathBuf,
     ) -> Result<Self, String> {
         Self::spawn_with_fault(
             listen_addr,
             routes,
+            router,
             coordinator,
             ServiceFault::PanicAfterReady {
                 trigger: Some(trigger),
@@ -581,6 +601,7 @@ mod tests {
         let service = GatewayService::spawn(
             "127.0.0.1:0".parse().expect("addr"),
             routes,
+            None,
             Arc::clone(&coordinator),
         )
         .expect("spawn");

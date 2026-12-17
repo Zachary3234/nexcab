@@ -6,11 +6,11 @@
 
 规范与字段定义见[节点协议帧规范](../2026-12-14-NexCab节点协议帧规范.md)，版本与能力协商见[协议版本兼容表](../2026-12-14-协议版本兼容表.md)，1.0 自动化测试位于 `crates/protocol/tests/node_protocol.rs` 与 `crates/daemon/tests/directory_store.rs`。
 
-**验证边界**：1.1 样本中 `session.ready`/`session.heartbeat` 正反例已由 CAB-010 加入仓库 codec 测试（`crates/protocol/tests/session_protocol.rs`），`directory.sync`/`directory.update` 的 1.1 正反例已由 CAB-012 加入 `crates/protocol/tests/directory_protocol.rs`，`health.report` 的 1.1 正例与 `report_seq`/`grant_id` 校验由 CAB-013 加入 `crates/protocol/tests/health_protocol.rs`，其余仍是待 CAB-014～015 实现的契约 fixture；必须区分三类验证：
+**验证边界**：1.1 样本中 `session.ready`/`session.heartbeat` 正反例已由 CAB-010 加入仓库 codec 测试（`crates/protocol/tests/session_protocol.rs`），`directory.sync`/`directory.update` 的 1.1 正反例已由 CAB-012 加入 `crates/protocol/tests/directory_protocol.rs`，`health.report` 的 1.1 正例与 `report_seq`/`grant_id` 校验由 CAB-013 加入 `crates/protocol/tests/health_protocol.rs`，`service.invoke`/`service.accept`/`service.reject` 正反例由 CAB-014 加入 `crates/protocol/tests/service_protocol.rs`，其余（`relation.revoke`）仍是待 CAB-015 实现的契约 fixture；必须区分三类验证：
 
 - **字节往返检查**：16/16 帧十六进制、4 字节大端长度及独立 MessagePack 解码/重编码字节往返通过；这是格式检查，不是仓库 codec 或协议实现验证。
 - **契约检查**：10 个正例的字段与方向、6 个反例分别命中零序号、session.ready 选 1.0、未知拒绝码、缺失/空 grants、非法 grant_id 等约束；反例结论来自契约核对，不是仓库 codec 拒绝。
-- **仓库 codec 现状（CAB-013 后）**：`session_ready.frame.hex`、`session_heartbeat.frame.hex`、`directory_sync_v1_1.frame.hex`、`directory_update_v1_1.frame.hex`、`health_report_v1_1.frame.hex` 解码/重编码字节一致；`reject_session_ready_protocol_1_0.frame.hex`、`reject_session_heartbeat_zero_seq.frame.hex`、`reject_directory_sync_bad_grant_id.frame.hex` 按校验错误拒绝（`session_protocol` 9 项 + `directory_protocol` 4 项 + `health_protocol` 3 项）；7 帧因包含尚未实现的 1.1 新消息类型返回 `UnknownMessageType`（`service_accept`、`service_reject`、`relation_revoke`、`relation_revoke_dual` 与 `reject_service_reject_unknown_code`、`reject_relation_revoke_missing_grants`、`reject_relation_revoke_empty_grants`）；1 帧解码成功但 `encode_message` 重编码丢失新增字段：`service_invoke_v1_1.frame.hex`。目录消息与健康报告的 `grant_id`/`report_seq` 格式已在 codec 校验，授权绑定与会话门禁由 CAB-012 `daemon::directory_sync` 与 CAB-013 `daemon::health`/`daemon::peer` 实现；`service.invoke` 的 `grant_id` 仍待 CAB-014。
+- **仓库 codec 现状（CAB-014 后）**：`session_ready.frame.hex`、`session_heartbeat.frame.hex`、`directory_sync_v1_1.frame.hex`、`directory_update_v1_1.frame.hex`、`health_report_v1_1.frame.hex`、`service_invoke.frame.hex`、`service_invoke_v1_1.frame.hex`、`service_accept.frame.hex`、`service_reject.frame.hex` 解码/重编码字节一致；`reject_session_ready_protocol_1_0.frame.hex`、`reject_session_heartbeat_zero_seq.frame.hex`、`reject_directory_sync_bad_grant_id.frame.hex` 按校验错误拒绝，`reject_service_reject_unknown_code.frame.hex` 按 `Decode` 拒绝（`session_protocol` 9 项 + `directory_protocol` 4 项 + `health_protocol` 3 项 + `service_protocol` 8 项）；2 帧因包含尚未实现的 1.1 新消息类型返回 `UnknownMessageType`（`relation_revoke`、`relation_revoke_dual` 与两个对应反例待 CAB-015）。目录消息、健康报告与 `service.invoke` 的 `grant_id` 格式已在 codec 校验，授权绑定与会话门禁由 CAB-012 `daemon::directory_sync`、CAB-013 `daemon::health`/`daemon::peer` 与 CAB-014 `daemon::invoke` 实现。
 
 | 文件 | 类型 | 说明 | 预期 |
 |---|---|---|---|
@@ -63,15 +63,15 @@
 | `session_heartbeat.frame.hex` | 正向 / 心跳 | `session.heartbeat`，会话首个 `seq=1` | 已实现（CAB-010）：解码/重编码字节一致；CAB-011 `daemon::peer` 每 30 秒发送、接收有效心跳刷新 90 秒 TTL |
 | `directory_sync_v1_1.frame.hex` | 正向 / 目录 | 1.1 `directory.sync` 带 `grant_id` | 解码/重编码一致；绑定同一 grant 的响应 |
 | `directory_update_v1_1.frame.hex` | 正向 / 目录 | 1.1 `directory.update`，来源 `gpu-01` 版本 7 加 `grant_id` | 解码/重编码一致；水位与同版语义；不含 `upstream` |
-| `service_invoke_v1_1.frame.hex` | 正向 / 调用 | 1.1 `service.invoke`，登记路径 `/v1/chat/completions` 加 `grant_id` | 解码/重编码一致；`service_path` 保持登记路径 |
+| `service_invoke_v1_1.frame.hex` | 正向 / 调用 | 1.1 `service.invoke`，登记路径 `/v1/chat/completions` 加 `grant_id` | 已实现（CAB-014）：解码/重编码一致；`service_path` 保持登记路径 |
 | `health_report_v1_1.frame.hex` | 正向 / 健康 | 1.1 `health.report`，目录版本 7，`report_seq=3`，`grant_id` | 解码/重编码一致；仅展示，不刷新节点 TTL |
-| `service_accept.frame.hex` | 正向 / 应答 | `service.accept` 空映射 `{}` | 解码/重编码一致；accept 后切换 HTTP 字节流 |
-| `service_reject.frame.hex` | 正向 / 应答 | `service.reject`，`code=unauthorized` | 解码/重编码一致；映射 HTTP 403 |
+| `service_accept.frame.hex` | 正向 / 应答 | `service.accept` 空映射 `{}` | 已实现（CAB-014）：解码/重编码一致；accept 后切换 HTTP 字节流 |
+| `service_reject.frame.hex` | 正向 / 应答 | `service.reject`，`code=unauthorized` | 已实现（CAB-014）：解码/重编码一致；映射 HTTP 403 |
 | `relation_revoke.frame.hex` | 正向 / 撤销 | `relation.revoke`，发送者 B 撤销 B→A 的 `grant_id` | 解码/重编码一致；仅匹配边生效 |
 | `relation_revoke_dual.frame.hex` | 正向 / 撤销 | `relation.revoke` 默认双向，两条边各自 `grant_id` | 解码/重编码一致；逐边处理，不按 peer 全删 |
 | `reject_session_heartbeat_zero_seq.frame.hex` | 拒绝 / 心跳 | `session.heartbeat` 的 `seq=0` | 已实现（CAB-010）：`ValidationError::NonPositiveHeartbeatSeq` |
 | `reject_session_ready_protocol_1_0.frame.hex` | 拒绝 / 握手 | `session.ready` 选定协议 1.0 | 已实现（CAB-010）：`ValidationError::UnsupportedProtocolVersion` |
-| `reject_service_reject_unknown_code.frame.hex` | 拒绝 / 应答 | `service.reject` 未知拒绝码 `teapot` | 拒绝：未知拒绝码按协议错误 |
+| `reject_service_reject_unknown_code.frame.hex` | 拒绝 / 应答 | `service.reject` 未知拒绝码 `teapot` | 已实现（CAB-014）：按 `Decode` 拒绝未知拒绝码 |
 | `reject_relation_revoke_missing_grants.frame.hex` | 拒绝 / 撤销 | `relation.revoke` 缺 `grants` | 拒绝：缺少必需字段/协议错误 |
 | `reject_relation_revoke_empty_grants.frame.hex` | 拒绝 / 撤销 | `relation.revoke` 的 `grants=[]` | 拒绝：默认双向也必须逐边带 ID |
 | `reject_directory_sync_bad_grant_id.frame.hex` | 拒绝 / 目录 | `directory.sync` 的 `grant_id` 长度非法 | 拒绝：授权 ID 必须为 64 位十六进制 |

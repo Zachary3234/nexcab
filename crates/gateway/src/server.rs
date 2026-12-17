@@ -34,6 +34,7 @@ use crate::lifecycle::{
 };
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
 use crate::protocol::{self, BoxBody, PreflightOptions};
+use crate::remote::{RemoteNodeRouter, RemoteRouteError, RemoteStream};
 
 /// Maximum bytes accepted for one request line plus request headers.
 pub const MAX_REQUEST_HEAD_BYTES: usize = 32 * 1024;
@@ -49,6 +50,10 @@ pub const MAX_CHUNK_TRAILER_BYTES: usize = 8 * 1024;
 pub const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
 /// Timeout for resolving and connecting to an upstream.
 pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default upstream connect deadline for cross-node owner invocations.
+pub const REMOTE_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default no-progress timeout for cross-node service channels.
+pub const REMOTE_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default per-server concurrent connection budget.
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
 /// Default maximum buffered bytes held by one connection reader.
@@ -144,6 +149,8 @@ pub struct GatewayServer {
     limits: GatewayLimits,
     connection_permits: Arc<Semaphore>,
     active_connections: Arc<AtomicUsize>,
+    remote_router: Option<Arc<dyn RemoteNodeRouter>>,
+    remote_no_progress_timeout: Duration,
 }
 
 impl GatewayServer {
@@ -164,7 +171,23 @@ impl GatewayServer {
             limits,
             connection_permits: Arc::new(Semaphore::new(limits.max_concurrent_connections)),
             active_connections: Arc::new(AtomicUsize::new(0)),
+            remote_router: None,
+            remote_no_progress_timeout: REMOTE_NO_PROGRESS_TIMEOUT,
         }
+    }
+
+    /// Attaches the cross-node router used for `/api/node:{node_ref}` routes.
+    pub fn with_remote_router(mut self, router: Arc<dyn RemoteNodeRouter>) -> Self {
+        self.remote_router = Some(router);
+        self
+    }
+
+    /// Overrides the cross-node channel no-progress timeout (default 60 s).
+    pub fn with_remote_no_progress_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.remote_no_progress_timeout = timeout;
+        }
+        self
     }
 
     /// Returns the snapshot source used by this server.
@@ -388,12 +411,24 @@ impl GatewayServer {
         let _ = stream.set_nodelay(true);
         let source = Arc::clone(&self.source);
         let limits = self.limits;
+        let router = self.remote_router.clone();
+        let remote_no_progress_timeout = self.remote_no_progress_timeout;
         let options = preflight_options(limits);
         let _ = protocol::serve_connection(
             stream,
             move |request| {
                 let source = Arc::clone(&source);
-                async move { handle_hyper_request(source, limits, request).await }
+                let router = router.clone();
+                async move {
+                    handle_hyper_request(
+                        source,
+                        limits,
+                        router,
+                        remote_no_progress_timeout,
+                        request,
+                    )
+                    .await
+                }
             },
             options,
             stop,
@@ -402,7 +437,7 @@ impl GatewayServer {
     }
 }
 
-fn preflight_options(limits: GatewayLimits) -> PreflightOptions {
+pub(crate) fn preflight_options(limits: GatewayLimits) -> PreflightOptions {
     PreflightOptions {
         http10_chunked: protocol::Http10ChunkedPolicy::NormalizeToHttp11,
         max_buf_size: Some(40 * 1024),
@@ -730,6 +765,8 @@ impl GatewayListener {
 async fn handle_hyper_request(
     source: Arc<dyn SnapshotProvider>,
     limits: GatewayLimits,
+    router: Option<Arc<dyn RemoteNodeRouter>>,
+    remote_no_progress_timeout: Duration,
     request: Request<Incoming>,
 ) -> Result<Response<BoxBody>, Infallible> {
     let (method, target) = match request.extensions().get::<protocol::RequestMeta>() {
@@ -756,13 +793,38 @@ async fn handle_hyper_request(
             &[],
             b"not found\n",
         )),
-        GatewayResolution::NodeReserved => Ok(local_error_response(
-            501,
-            "Not Implemented",
-            "text/plain; charset=utf-8",
-            &[],
-            b"cross-node routing is not implemented\n",
-        )),
+        GatewayResolution::NodeRoute {
+            node_ref,
+            service_path,
+            query,
+        } => {
+            let Some(router) = router else {
+                return Ok(local_error_response(
+                    501,
+                    "Not Implemented",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"cross-node routing is not implemented\n",
+                ));
+            };
+            match router.open_service(&node_ref, &service_path).await {
+                Err(error) => Ok(remote_error_response(error)),
+                Ok(stream) => {
+                    let mut target = service_path;
+                    if let Some(query) = query {
+                        target.push('?');
+                        target.push_str(&query);
+                    }
+                    Ok(proxy_remote_hyper(
+                        request,
+                        stream,
+                        target,
+                        Some(remote_no_progress_timeout),
+                    )
+                    .await)
+                }
+            }
+        }
         GatewayResolution::DirectoryNotFound => Ok(local_error_response(
             404,
             "Not Found",
@@ -873,9 +935,38 @@ struct TrackedRequestState {
     read_error: AtomicBool,
 }
 
+/// Shared timestamp of the last observed request/response progress.
+struct ProgressState {
+    last: Mutex<std::time::Instant>,
+}
+
+impl ProgressState {
+    fn new() -> Self {
+        Self {
+            last: Mutex::new(std::time::Instant::now()),
+        }
+    }
+
+    fn touch(&self) {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *last = std::time::Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .elapsed()
+    }
+}
+
 struct TrackedBody {
     inner: BoxBody,
     state: Arc<TrackedRequestState>,
+    progress: Option<Arc<ProgressState>>,
 }
 
 impl Body for TrackedBody {
@@ -890,6 +981,11 @@ impl Body for TrackedBody {
         let result = Pin::new(&mut this.inner).poll_frame(cx);
         match &result {
             Poll::Ready(None) => this.state.finished.store(true, Ordering::SeqCst),
+            Poll::Ready(Some(Ok(_))) => {
+                if let Some(progress) = &this.progress {
+                    progress.touch();
+                }
+            }
             Poll::Ready(Some(Err(_))) => {
                 this.state.read_error.store(true, Ordering::SeqCst);
                 this.state.finished.store(true, Ordering::SeqCst);
@@ -923,6 +1019,9 @@ struct GuardedBody {
     _guard: UpstreamTaskGuard,
     delayed_error: Option<io::Error>,
     delayed: bool,
+    progress: Option<Arc<ProgressState>>,
+    idle_timeout: Option<Duration>,
+    idle_timer: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Body for GuardedBody {
@@ -937,16 +1036,62 @@ impl Body for GuardedBody {
         if let Some(error) = this.delayed_error.take() {
             return Poll::Ready(Some(Err(error)));
         }
-        match Pin::new(&mut this.inner).poll_frame(cx) {
+        let result = Pin::new(&mut this.inner).poll_frame(cx);
+        match result {
             Poll::Ready(Some(Err(error))) if !this.delayed => {
                 // Give Hyper's server dispatcher one turn to flush the
                 // response head before surfacing a mid-body framing failure.
                 this.delayed = true;
                 this.delayed_error = Some(error);
                 cx.waker().wake_by_ref();
-                Poll::Pending
+                return Poll::Pending;
             }
-            other => other,
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(progress) = &this.progress {
+                    progress.touch();
+                }
+                this.idle_timer = None;
+                return Poll::Ready(Some(Ok(frame)));
+            }
+            Poll::Ready(other) => return Poll::Ready(other),
+            Poll::Pending => {}
+        }
+        let (Some(progress), Some(timeout)) = (this.progress.as_ref(), this.idle_timeout) else {
+            return Poll::Pending;
+        };
+        let remaining = timeout.saturating_sub(progress.idle_for());
+        if remaining.is_zero() {
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "upstream response made no progress",
+            ))));
+        }
+        if this.idle_timer.is_none() {
+            this.idle_timer = Some(Box::pin(tokio::time::sleep(remaining)));
+        }
+        let timer = this.idle_timer.as_mut().expect("idle timer initialized");
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                let remaining = timeout.saturating_sub(progress.idle_for());
+                if remaining.is_zero() {
+                    Poll::Ready(Some(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "upstream response made no progress",
+                    ))))
+                } else {
+                    timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + remaining);
+                    match timer.as_mut().poll(cx) {
+                        Poll::Ready(()) => Poll::Ready(Some(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "upstream response made no progress",
+                        )))),
+                        Poll::Pending => Poll::Pending,
+                    }
+                }
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -959,27 +1104,97 @@ impl Body for GuardedBody {
     }
 }
 
-async fn proxy_service_hyper(
-    request: Request<Incoming>,
-    route: ServiceRoute,
-    _limits: GatewayLimits,
-) -> Response<BoxBody> {
-    let raw_trailers = request
-        .extensions()
-        .get::<protocol::RequestMeta>()
-        .map(|meta| Arc::clone(&meta.raw_trailers));
-    let upstream = match connect_upstream(&route.host, route.port).await {
-        Ok(stream) => stream,
-        Err(_) => {
-            return local_error_response(
+fn remote_error_response(error: RemoteRouteError) -> Response<BoxBody> {
+    match error {
+        RemoteRouteError::Unauthorized => local_error_response(
+            403,
+            "Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"forbidden\n",
+        ),
+        RemoteRouteError::NotFound => local_error_response(
+            404,
+            "Not Found",
+            "text/plain; charset=utf-8",
+            &[],
+            b"not found\n",
+        ),
+        RemoteRouteError::Unavailable => local_error_response(
+            503,
+            "Service Unavailable",
+            "text/plain; charset=utf-8",
+            &[],
+            b"unavailable\n",
+        ),
+        RemoteRouteError::Overloaded => local_error_response(
+            503,
+            "Service Unavailable",
+            "text/plain; charset=utf-8",
+            &[],
+            b"overloaded\n",
+        ),
+        RemoteRouteError::UpstreamFailure | RemoteRouteError::ProtocolError => {
+            local_error_response(
                 502,
                 "Bad Gateway",
                 "text/plain; charset=utf-8",
                 &[],
                 b"bad gateway\n",
-            );
+            )
         }
-    };
+        RemoteRouteError::Deadline => local_error_response(
+            504,
+            "Gateway Timeout",
+            "text/plain; charset=utf-8",
+            &[],
+            b"gateway timeout\n",
+        ),
+    }
+}
+
+async fn proxy_service_hyper(
+    request: Request<Incoming>,
+    route: ServiceRoute,
+    _limits: GatewayLimits,
+) -> Response<BoxBody> {
+    proxy_service_with_timeouts(request, route, UPSTREAM_CONNECT_TIMEOUT, false, None).await
+}
+
+/// Proxies one already-routed owner request to its local upstream with the
+/// cross-node connect deadline and no-progress timeout.
+pub async fn proxy_service_direct_with_timeouts(
+    request: Request<Incoming>,
+    route: ServiceRoute,
+    connect_timeout: Duration,
+    no_progress_timeout: Duration,
+) -> Response<BoxBody> {
+    proxy_service_with_timeouts(
+        request,
+        route,
+        connect_timeout,
+        true,
+        Some(no_progress_timeout),
+    )
+    .await
+}
+
+async fn proxy_service_with_timeouts(
+    request: Request<Incoming>,
+    route: ServiceRoute,
+    connect_timeout: Duration,
+    timeout_as_504: bool,
+    idle_timeout: Option<Duration>,
+) -> Response<BoxBody> {
+    let raw_trailers = request
+        .extensions()
+        .get::<protocol::RequestMeta>()
+        .map(|meta| Arc::clone(&meta.raw_trailers));
+    let upstream =
+        match connect_upstream_with_timeout(&route.host, route.port, connect_timeout).await {
+            Ok(stream) => stream,
+            Err(error) => return connect_failure_response(&error, timeout_as_504),
+        };
     let _ = upstream.set_nodelay(true);
     let client = match protocol::http_client_validated(upstream, raw_trailers).await {
         Ok(client) => client,
@@ -993,6 +1208,57 @@ async fn proxy_service_hyper(
             );
         }
     };
+    forward_with_client(
+        request,
+        client,
+        &route.target,
+        Some(&route.authority),
+        idle_timeout,
+    )
+    .await
+}
+
+/// Proxies one already-routed request to its local upstream using the shared
+/// gateway forwarding pipeline with default local gateway limits.
+pub async fn proxy_service_direct(
+    request: Request<Incoming>,
+    route: ServiceRoute,
+) -> Response<BoxBody> {
+    proxy_service_hyper(request, route, GatewayLimits::default()).await
+}
+
+async fn proxy_remote_hyper(
+    request: Request<Incoming>,
+    stream: Box<dyn RemoteStream>,
+    target: String,
+    idle_timeout: Option<Duration>,
+) -> Response<BoxBody> {
+    let raw_trailers = request
+        .extensions()
+        .get::<protocol::RequestMeta>()
+        .map(|meta| Arc::clone(&meta.raw_trailers));
+    let client = match protocol::http_client_validated(stream, raw_trailers).await {
+        Ok(client) => client,
+        Err(_) => {
+            return local_error_response(
+                502,
+                "Bad Gateway",
+                "text/plain; charset=utf-8",
+                &[],
+                b"bad upstream response\n",
+            );
+        }
+    };
+    forward_with_client(request, client, &target, None, idle_timeout).await
+}
+
+async fn forward_with_client(
+    request: Request<Incoming>,
+    client: protocol::ValidatedHttpClient,
+    target: &str,
+    authority: Option<&str>,
+    idle_timeout: Option<Duration>,
+) -> Response<BoxBody> {
     let protocol::ValidatedHttpClient {
         mut sender,
         task,
@@ -1019,7 +1285,7 @@ async fn proxy_service_hyper(
         finished: AtomicBool::new(!has_body),
         read_error: AtomicBool::new(false),
     });
-    let upstream_uri = match route.target.parse::<Uri>() {
+    let upstream_uri = match target.parse::<Uri>() {
         Ok(uri) => uri,
         Err(_) => {
             return local_error_response(
@@ -1044,16 +1310,22 @@ async fn proxy_service_hyper(
         }
         upstream_headers.append(name.clone(), value.clone());
     }
-    if let Ok(value) = HeaderValue::from_str(&route.authority) {
-        upstream_headers.insert(hyper::header::HOST, value);
+    if let Some(authority) = authority {
+        if let Ok(value) = HeaderValue::from_str(authority) {
+            upstream_headers.insert(hyper::header::HOST, value);
+        }
+    } else if let Some(value) = request.headers().get(hyper::header::HOST) {
+        upstream_headers.insert(hyper::header::HOST, value.clone());
     }
     if let Some(value) = request.headers().get(hyper::header::CONTENT_LENGTH) {
         upstream_headers.insert(hyper::header::CONTENT_LENGTH, value.clone());
     }
     upstream_headers.insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    let progress = idle_timeout.map(|_| Arc::new(ProgressState::new()));
     let upstream_body = TrackedBody {
         inner: protocol::incoming_body(request.into_body()),
         state: Arc::clone(&body_state),
+        progress: progress.clone(),
     }
     .boxed_unsync();
     let mut upstream_request = Request::builder()
@@ -1063,9 +1335,31 @@ async fn proxy_service_hyper(
         .expect("valid upstream request");
     *upstream_request.headers_mut() = upstream_headers;
 
-    let upstream_response = match sender.send_request(upstream_request).await {
-        Ok(response) => response,
-        Err(_) => {
+    let response_result = match (&progress, idle_timeout) {
+        (Some(progress), Some(timeout)) => {
+            let response_future = sender.send_request(upstream_request);
+            let idle_future = wait_for_idle(Arc::clone(progress), timeout);
+            tokio::pin!(response_future);
+            tokio::pin!(idle_future);
+            tokio::select! {
+                result = &mut response_future => Some(result),
+                _ = &mut idle_future => None,
+            }
+        }
+        _ => Some(sender.send_request(upstream_request).await),
+    };
+    let Some(upstream_response) = (match response_result {
+        Some(Ok(response)) => Some(response),
+        None => {
+            return local_error_response(
+                504,
+                "Gateway Timeout",
+                "text/plain; charset=utf-8",
+                &[],
+                b"gateway timeout\n",
+            );
+        }
+        Some(Err(_)) => {
             if body_state.read_error.load(Ordering::SeqCst) {
                 return local_error_response(
                     400,
@@ -1083,6 +1377,8 @@ async fn proxy_service_hyper(
                 b"bad upstream response\n",
             );
         }
+    }) else {
+        unreachable!("response result always maps to a value or early return");
     };
 
     let status = upstream_response.status();
@@ -1154,6 +1450,9 @@ async fn proxy_service_hyper(
             _guard: guard,
             delayed_error: None,
             delayed: false,
+            progress: progress.clone(),
+            idle_timeout,
+            idle_timer: None,
         }
         .boxed_unsync()
     };
@@ -1200,7 +1499,54 @@ fn upstream_response_frame(response: &Response<Incoming>) -> UpstreamFrame {
     UpstreamFrame::UntilEof
 }
 
-async fn connect_upstream(host: &str, port: u16) -> io::Result<TcpStream> {
+async fn wait_for_idle(progress: Arc<ProgressState>, timeout: Duration) {
+    loop {
+        let remaining = timeout.saturating_sub(progress.idle_for());
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::time::sleep(remaining).await;
+    }
+}
+
+fn connect_failure_response(error: &io::Error, timeout_as_504: bool) -> Response<BoxBody> {
+    if timeout_as_504 && error.kind() == io::ErrorKind::TimedOut {
+        local_error_response(
+            504,
+            "Gateway Timeout",
+            "text/plain; charset=utf-8",
+            &[],
+            b"gateway timeout\n",
+        )
+    } else {
+        local_error_response(
+            502,
+            "Bad Gateway",
+            "text/plain; charset=utf-8",
+            &[],
+            b"bad gateway\n",
+        )
+    }
+}
+
+async fn connect_with_deadline<F>(connect: F, connect_timeout: Duration) -> io::Result<TcpStream>
+where
+    F: std::future::Future<Output = io::Result<TcpStream>>,
+{
+    match timeout(connect_timeout, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "upstream connection timed out",
+        )),
+    }
+}
+
+async fn connect_upstream_with_timeout(
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+) -> io::Result<TcpStream> {
     let connect = async {
         if let Ok(address) = host.parse::<IpAddr>() {
             return TcpStream::connect(SocketAddr::new(address, port)).await;
@@ -1223,13 +1569,7 @@ async fn connect_upstream(host: &str, port: u16) -> io::Result<TcpStream> {
         }
         Err(last_error.unwrap_or_else(|| io::Error::other("upstream connection failed")))
     };
-    match timeout(UPSTREAM_CONNECT_TIMEOUT, connect).await {
-        Ok(result) => result,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "upstream connection timed out",
-        )),
-    }
+    connect_with_deadline(connect, connect_timeout).await
 }
 
 #[cfg(test)]
@@ -1385,5 +1725,51 @@ mod lifecycle_tests {
         assert!(outcome.join_timed_out);
         assert!(coordinator.failures() & FAILURE_TASK_COLLECT_TIMEOUT != 0);
         assert!(outcome.tasks_collected_at.expect("collected time") > Duration::from_millis(120));
+    }
+
+    #[tokio::test]
+    async fn controllable_connect_deadline_times_out_pending_connect() {
+        let started = std::time::Instant::now();
+        let error = connect_with_deadline(
+            std::future::pending::<io::Result<TcpStream>>(),
+            Duration::from_millis(60),
+        )
+        .await
+        .expect_err("pending connect must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A connection error that is not a timeout still surfaces unchanged.
+        let refused = connect_with_deadline(
+            async {
+                Err::<TcpStream, io::Error>(io::Error::from(io::ErrorKind::ConnectionRefused))
+            },
+            Duration::from_millis(60),
+        )
+        .await
+        .expect_err("refused connect surfaces error");
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn connect_failure_maps_timeout_to_504_only_on_owner_path() {
+        let timed_out = io::Error::new(io::ErrorKind::TimedOut, "upstream connection timed out");
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            connect_failure_response(&timed_out, true).status().as_u16(),
+            504
+        );
+        assert_eq!(
+            connect_failure_response(&refused, true).status().as_u16(),
+            502
+        );
+        // Local CAB-008 path keeps mapping every connect failure to 502.
+        assert_eq!(
+            connect_failure_response(&timed_out, false)
+                .status()
+                .as_u16(),
+            502
+        );
     }
 }

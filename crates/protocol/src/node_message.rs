@@ -56,6 +56,12 @@ pub enum NodeMessage {
     /// Protocol 1.1 authenticated session liveness heartbeat.
     #[serde(rename = "session.heartbeat")]
     SessionHeartbeat(SessionHeartbeat),
+    /// Protocol 1.1 owner admission success for one service invocation.
+    #[serde(rename = "service.accept")]
+    ServiceAccept(ServiceAccept),
+    /// Protocol 1.1 owner admission rejection for one service invocation.
+    #[serde(rename = "service.reject")]
+    ServiceReject(ServiceReject),
 }
 
 impl NodeMessage {
@@ -70,6 +76,8 @@ impl NodeMessage {
             Self::UnlinkNotify(_) => "unlink.notify",
             Self::SessionReady(_) => "session.ready",
             Self::SessionHeartbeat(_) => "session.heartbeat",
+            Self::ServiceAccept(_) => "service.accept",
+            Self::ServiceReject(_) => "service.reject",
         }
     }
 
@@ -84,6 +92,8 @@ impl NodeMessage {
             Self::UnlinkNotify(notify) => notify.validate(),
             Self::SessionReady(ready) => ready.validate(),
             Self::SessionHeartbeat(heartbeat) => heartbeat.validate(),
+            Self::ServiceAccept(accept) => accept.validate(),
+            Self::ServiceReject(reject) => reject.validate(),
         }
     }
 }
@@ -263,10 +273,16 @@ pub enum ServiceStatus {
 }
 
 /// Service invocation metadata carried inside a business channel.
+///
+/// Protocol 1.1 adds the optional `grant_id` binding the invocation to one
+/// directed authorization edge; P2 Ready sessions require it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInvoke {
     /// Registered service path requested by the entry node.
     pub service_path: String,
+    /// Authorization grant id bound to this invocation (64 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
 }
 
 impl ServiceInvoke {
@@ -277,6 +293,67 @@ impl ServiceInvoke {
         {
             return Err(ValidationError::InvalidServicePath);
         }
+        if let Some(grant_id) = &self.grant_id {
+            validate_grant_id(grant_id)?;
+        }
+        Ok(())
+    }
+}
+
+/// Protocol 1.1 one-time admission success reply from the owner node.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ServiceAccept {}
+
+impl ServiceAccept {
+    fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Protocol 1.1 rejection code mapped to a gateway HTTP status by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRejectCode {
+    /// Missing or revoked authorization edge; maps to HTTP 403.
+    Unauthorized,
+    /// No registered shared service matched; maps to HTTP 404.
+    NotFound,
+    /// No ready session or unsynchronized remote directory; maps to 503.
+    Unavailable,
+    /// Invocation budget exhausted; maps to HTTP 503.
+    Overloaded,
+    /// Owner failed to reach the upstream; maps to HTTP 502.
+    UpstreamFailure,
+    /// Protocol violation; maps to HTTP 502.
+    ProtocolError,
+    /// Admission or upstream deadline expired; maps to HTTP 504.
+    Deadline,
+}
+
+impl ServiceRejectCode {
+    /// Returns the canonical wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::NotFound => "not_found",
+            Self::Unavailable => "unavailable",
+            Self::Overloaded => "overloaded",
+            Self::UpstreamFailure => "upstream_failure",
+            Self::ProtocolError => "protocol_error",
+            Self::Deadline => "deadline",
+        }
+    }
+}
+
+/// Protocol 1.1 one-time admission rejection reply from the owner node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceReject {
+    /// Machine-readable rejection code.
+    pub code: ServiceRejectCode,
+}
+
+impl ServiceReject {
+    fn validate(&self) -> Result<(), ValidationError> {
         Ok(())
     }
 }
@@ -636,6 +713,8 @@ pub fn decode_message(bytes: &[u8]) -> Result<NodeMessage, MessageError> {
             | "unlink.notify"
             | "session.ready"
             | "session.heartbeat"
+            | "service.accept"
+            | "service.reject"
     );
     if !known {
         return Err(MessageError::UnknownMessageType(kind.to_string()));
@@ -693,6 +772,8 @@ fn validate_message_shape(kind: &str, body: &RawValue) -> Result<(), MessageErro
         "unlink.notify" => validate_unlink_notify_shape(body),
         "session.ready" => validate_session_ready_shape(body),
         "session.heartbeat" => validate_session_heartbeat_shape(body),
+        "service.accept" => validate_service_accept_shape(body),
+        "service.reject" => validate_service_reject_shape(body),
         _ => unreachable!("unknown message kind is rejected before shape validation"),
     }
 }
@@ -879,8 +960,28 @@ fn validate_service_shape(service: &RawValue) -> Result<(), MessageError> {
 
 fn validate_service_invoke_shape(body: &RawValue) -> Result<(), MessageError> {
     for (key, value) in expect_string_map(body, "service.invoke.body")? {
-        if key == "service_path" {
-            expect_str(value, "service.invoke.service_path")?;
+        match key {
+            "service_path" => {
+                expect_str(value, "service.invoke.service_path")?;
+            }
+            "grant_id" => {
+                expect_str(value, "service.invoke.grant_id")?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_service_accept_shape(body: &RawValue) -> Result<(), MessageError> {
+    expect_string_map(body, "service.accept.body")?;
+    Ok(())
+}
+
+fn validate_service_reject_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "service.reject.body")? {
+        if key == "code" {
+            expect_str(value, "service.reject.code")?;
         }
     }
     Ok(())

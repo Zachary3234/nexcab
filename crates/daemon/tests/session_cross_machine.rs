@@ -204,6 +204,7 @@ async fn run_server(addr: SocketAddr, server_key: NodeKeypair, client_pubkey: St
                     let mut reverse = dispatched
                         .open_business_stream(&ServiceInvoke {
                             service_path: "/xm-rev/".to_string(),
+                            grant_id: None,
                         })
                         .await
                         .expect("server opens reverse business stream");
@@ -300,6 +301,7 @@ async fn run_client(addr: SocketAddr, client_key: NodeKeypair, server_pubkey: St
     let mut business = dispatched
         .open_business_stream(&ServiceInvoke {
             service_path: "/xm/".to_string(),
+            grant_id: None,
         })
         .await
         .expect("open cross-machine business stream");

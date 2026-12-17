@@ -13,6 +13,7 @@ pub mod enrollment;
 pub mod gateway;
 pub mod health;
 pub mod identity;
+pub mod invoke;
 pub mod logging;
 pub mod node;
 pub mod peer;

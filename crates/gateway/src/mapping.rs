@@ -87,8 +87,13 @@ pub enum PublicPath<'a> {
     LocalDirectory,
     /// `/api/directory/{node_ref}...` reserved for remote directory queries.
     DirectoryNotFound,
-    /// `/api/node:...` reserved for cross-node routing.
-    NodeReserved,
+    /// `/api/node:{node_ref}/{path...}` cross-node route.
+    NodeRoute {
+        /// Raw node reference: 64-hex node id or display name.
+        node_ref: &'a str,
+        /// Service path after the node prefix (always starts with `/`).
+        service_path: &'a str,
+    },
     /// Service path after stripping `/api` (always starts with `/`).
     Service(&'a str),
 }
@@ -104,8 +109,15 @@ pub fn classify_public_path(path: &str) -> PublicPath<'_> {
     if path.starts_with("/api/directory/") {
         return PublicPath::DirectoryNotFound;
     }
-    if path.starts_with(RESERVED_NODE_PUBLIC_PREFIX) {
-        return PublicPath::NodeReserved;
+    if let Some(rest) = path.strip_prefix(RESERVED_NODE_PUBLIC_PREFIX) {
+        let (node_ref, service_path) = match rest.find('/') {
+            Some(index) => (&rest[..index], &rest[index..]),
+            None => (rest, "/"),
+        };
+        return PublicPath::NodeRoute {
+            node_ref,
+            service_path,
+        };
     }
     if path == GATEWAY_PREFIX {
         return PublicPath::Service("/");
@@ -116,6 +128,15 @@ pub fn classify_public_path(path: &str) -> PublicPath<'_> {
         return PublicPath::Service(&path[index..]);
     }
     PublicPath::OutsideGateway
+}
+
+/// Returns whether a raw node reference is a node id or display-name shape.
+fn is_valid_node_ref(node_ref: &str) -> bool {
+    !node_ref.is_empty()
+        && node_ref.len() <= 256
+        && node_ref
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 /// Returns the URI authority string (`host:port`, bracketed for IPv6).
@@ -156,8 +177,15 @@ pub enum GatewayResolution {
     },
     /// Reserved remote directory path (not implemented).
     DirectoryNotFound,
-    /// Reserved cross-node path.
-    NodeReserved,
+    /// Cross-node route with parsed node reference and service path.
+    NodeRoute {
+        /// Raw node reference (node id or display name).
+        node_ref: String,
+        /// Requested service path including the raw query.
+        service_path: String,
+        /// Raw query after the first `?`, without the `?`.
+        query: Option<String>,
+    },
     /// A local service match ready to forward.
     Service(ServiceRoute),
     /// Path outside `/api` or no registered route matched.
@@ -230,7 +258,19 @@ pub fn route_request(snapshot: &RouteSnapshot, method: &str, target: &str) -> Ga
                 GatewayResolution::MethodNotAllowed
             }
         }
-        PublicPath::NodeReserved => GatewayResolution::NodeReserved,
+        PublicPath::NodeRoute {
+            node_ref,
+            service_path,
+        } => {
+            if !is_valid_node_ref(node_ref) {
+                return GatewayResolution::BadRequest(TargetError::InvalidPath);
+            }
+            GatewayResolution::NodeRoute {
+                node_ref: node_ref.to_owned(),
+                service_path: service_path.to_owned(),
+                query: parsed.query.map(str::to_owned),
+            }
+        }
         PublicPath::Service(service_path) => {
             let service_path = if parsed.path == GATEWAY_PREFIX {
                 "/"
@@ -416,7 +456,17 @@ mod tests {
         );
         assert_eq!(
             classify_public_path("/api/node:gpu/v1"),
-            PublicPath::NodeReserved
+            PublicPath::NodeRoute {
+                node_ref: "gpu",
+                service_path: "/v1"
+            }
+        );
+        assert_eq!(
+            classify_public_path("/api/node:gpu"),
+            PublicPath::NodeRoute {
+                node_ref: "gpu",
+                service_path: "/"
+            }
         );
         assert_eq!(classify_public_path("/other"), PublicPath::OutsideGateway);
         assert_eq!(classify_public_path("/apifoo"), PublicPath::OutsideGateway);
@@ -529,9 +579,17 @@ mod tests {
             GatewayResolution::MethodNotAllowed
         );
         assert_eq!(
-            route_request(&root, "POST", "/api/node:gpu/v1"),
-            GatewayResolution::NodeReserved
+            route_request(&root, "POST", "/api/node:gpu/v1?x=1"),
+            GatewayResolution::NodeRoute {
+                node_ref: "gpu".to_owned(),
+                service_path: "/v1".to_owned(),
+                query: Some("x=1".to_owned()),
+            }
         );
+        assert!(matches!(
+            route_request(&root, "GET", "/api/node:/v1"),
+            GatewayResolution::BadRequest(_)
+        ));
         assert_eq!(
             service_target(&root, "GET", "/api/directoryfoo/x?x=1"),
             "/directoryfoo/x?x=1"
