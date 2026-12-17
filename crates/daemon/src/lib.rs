@@ -5,20 +5,23 @@
 
 pub mod admin;
 pub mod app;
-mod atomic_file;
-pub mod config;
-pub mod directory_store;
-pub mod directory_sync;
+pub mod directory;
 pub mod enrollment;
-pub mod gateway;
-pub mod health;
-pub mod identity;
-pub mod invoke;
-pub mod logging;
 pub mod node;
 pub mod peer;
 pub mod runtime;
 pub mod services;
-pub mod session;
-pub mod shutdown_stream;
 pub mod storage;
+pub use runtime::config;
+pub use runtime::identity;
+pub use runtime::logging;
+
+// Preserve existing imports for daemon consumers.
+pub use admin::shutdown_stream;
+pub use directory::store as directory_store;
+pub use directory::sync as directory_sync;
+pub use node::session;
+pub(crate) use runtime::atomic_file;
+pub use services::gateway;
+pub use services::health;
+pub use services::invoke;

@@ -192,23 +192,26 @@ shutdown: closing storage and log
 | [`src/app.rs`](src/app.rs) | 启动顺序、管理端点绑定、网关线程握手、管理服务循环、信号处理、统一资源收尾与退出码判定 |
 | [`src/lib.rs`](src/lib.rs) | daemon 库模块导出 |
 | [`src/admin.rs`](src/admin.rs) | `AdminServer`、请求分派、服务视图响应、64 KiB 统一响应出口与超短错误回退 |
-| [`src/config.rs`](src/config.rs) | `config.toml` 解析与 `[gateway] listen`、`[node] listen/mode/peers` 校验（未知根键兼容，gateway/node 未知键与非法值拒绝） |
+| [`src/runtime/config.rs`](src/runtime/config.rs) | `config.toml` 解析与 `[gateway] listen`、`[node] listen/mode/peers` 校验（未知根键兼容，gateway/node 未知键与非法值拒绝） |
 | [`src/runtime.rs`](src/runtime.rs) | `DaemonRuntime` 初始化顺序（布局→配置→日志→身份→存储→服务）与 `shutdown` 清理顺序 |
-| [`src/identity.rs`](src/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限位与 Windows DACL 校验（经 `windows_acl::verify_key` 按句柄校验和无覆盖重命名，发布者关闭前遇共享冲突最多重试 2 秒，超时报 IdentityBusy）、`Debug` 脱敏 |
-| [`src/logging.rs`](src/logging.rs) | 追加日志、PEM 块脱敏、单行化清洗 |
-| [`src/atomic_file.rs`](src/atomic_file.rs) | 同目录短临时文件 + `sync_all` + 硬链接（新建）/rename（替换）原子写入；Unix 目录同步尽力而为 |
+| [`src/runtime/identity.rs`](src/runtime/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限位与 Windows DACL 校验（经 `windows_acl::verify_key` 按句柄校验和无覆盖重命名，发布者关闭前遇共享冲突最多重试 2 秒，超时报 IdentityBusy）、`Debug` 脱敏 |
+| [`src/runtime/logging.rs`](src/runtime/logging.rs) | 追加日志、PEM 块脱敏、单行化清洗 |
+| [`src/runtime/atomic_file.rs`](src/runtime/atomic_file.rs) | 同目录短临时文件 + `sync_all` + 硬链接（新建）/rename（替换）原子写入；Unix 目录同步尽力而为 |
 | [`src/storage.rs`](src/storage.rs) | SQLite 连接设置、版本化迁移引擎、v1 schema 契约校验 |
-| [`src/directory_store.rs`](src/directory_store.rs) | `directory_snapshots` 表的目录快照读写与消息/元数据一致性校验 |
+| [`src/directory/store.rs`](src/directory/store.rs) | `directory_snapshots` 表的目录快照读写与消息/元数据一致性校验 |
 | [`src/services/mod.rs`](src/services/mod.rs) | 服务模块导出与 `ServiceError` |
 | [`src/services/config.rs`](src/services/config.rs) | TOML 严格解析、`render_enabled_update` |
 | [`src/services/registry.rs`](src/services/registry.rs) | `ServiceRegistry` 串行提交、候选快照校验、原子持久化、不可变快照发布、有界通知队列 |
 | [`src/services/view.rs`](src/services/view.rs) | 管理视图转换与提交前查询响应 64 KiB 预校验 |
-| [`src/gateway.rs`](src/gateway.rs) | `RegistryRouteSource`、`GatewayService` 专用线程、启动握手、`ThreadExitGuard`、受控 panic 捕获、`GatewayThreadResult` |
-| [`src/shutdown_stream.rs`](src/shutdown_stream.rs) | 中断感知管理流包装 |
+| [`src/services/gateway.rs`](src/services/gateway.rs) | `RegistryRouteSource`、`GatewayService` 专用线程、启动握手、`ThreadExitGuard`、受控 panic 捕获、`GatewayThreadResult` |
+| [`src/admin/shutdown_stream.rs`](src/admin/shutdown_stream.rs) | 中断感知管理流包装 |
 | [`src/node.rs`](src/node.rs) | CAB-009 邀请/入网/关系仓储、受限入网监听 `EnrollmentService`；CAB-010 Ready 会话队列；CAB-011 在监听运行时启动 `PeerManager`、把接受的 Ready 会话交由 `PeerManager::offer_accepted`，并在 `link`/`unlink` 后刷新对应对端；停机先 join 监听再 `PeerManager::shutdown` |
 | [`src/peer.rs`](src/peer.rs) | CAB-011 `PeerManager`/`PeerCore`/`StorePeerDirectory`/`PeerRuntimeConfig`/`PeerDirectory`：每 peer 单 worker 状态机（active/passive、地址重读与轮换、退避与抖动、双 active 收敛、同向重复保留已 Ready、旧代际/旧驱动事件隔离、心跳定时收发与 TTL 过期、撤销与停止取消及迟到连接关闭）、状态快照与迁移记录 |
-| [`src/session.rs`](src/session.rs) | CAB-010 会话 dispatcher：`HandshakeConfig`、`SessionDispatcher`（`accept`/`dial`）、`perform_handshake`（hello/ready/1.1 门禁/身份校验，返回对端 ready 累计字节）、`DispatchedSession`（generation、心跳过滤分发、业务流分类、`send_heartbeat`、`open_business_stream`、任务回收）、`SessionHub`（Ready 登记与最后心跳记录）；双端按 SSH 包序关闭握手期违规流（`close_streams_opened_before_ready_control_bytes`） |
-| [`tests/`](tests) | 20 个集成测试文件，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务、入网/会话与真实进程 E2E；`peer_lifecycle` 覆盖 CAB-011 双平台对端状态机（真实 SSH 传输、回环端口、可注入目录与短间隔） |
+| [`src/node/session.rs`](src/node/session.rs) | CAB-010 会话 dispatcher：`HandshakeConfig`、`SessionDispatcher`（`accept`/`dial`）、`perform_handshake`（hello/ready/1.1 门禁/身份校验，返回对端 ready 累计字节）、`DispatchedSession`（generation、心跳过滤分发、业务流分类、`send_heartbeat`、`open_business_stream`、任务回收）、`SessionHub`（Ready 登记与最后心跳记录）；双端按 SSH 包序关闭握手期违规流（`close_streams_opened_before_ready_control_bytes`） |
+| [`src/directory/sync.rs`](src/directory/sync.rs) | 目录发布与远端缓存同步 |
+| [`src/services/health.rs`](src/services/health.rs) | 健康探针和报告 |
+| [`src/services/invoke.rs`](src/services/invoke.rs) | 跨节点调用准入与转发 |
+| [`tests/`](tests) | 集成测试，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务、入网/会话与真实进程 E2E；`peer_lifecycle` 覆盖 CAB-011 双平台对端状态机（真实 SSH 传输、回环端口、可注入目录与短间隔） |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.37`（`bundled`）、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.22.27`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
 
 ## 上下游依赖关系

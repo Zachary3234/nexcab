@@ -8,6 +8,10 @@
 //! notification queue. Route lookup reads only the published snapshot and
 //! never touches SQLite.
 
+pub mod gateway;
+pub mod health;
+pub mod invoke;
+
 pub mod config;
 pub mod registry;
 pub(crate) mod view;

@@ -98,7 +98,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 ## 上下游依赖关系
 
 - **依赖**：`russh 0.52.1`（SSH 协议、密钥与通道实现）、`nexcab-protocol`（入网控制消息）、`sha2 0.10`（nonce 哈希）与 `tokio 1.54`（异步 I/O、时间、通道）。
-- **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；`crates/daemon/src/node.rs` 为监听配置 Ready 会话 sink 并在 `crates/daemon/src/session.rs` 使用本 crate 的 `AuthenticatedPeer`、`TransportSession`/`TransportStream` 执行 hello 握手、heartbeat 收发与业务流分类；`crates/daemon/src/peer.rs` 使用 `ClientConfig`/`dial`（含指纹 pin）发起主动拨号。
+- **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/runtime/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；`crates/daemon/src/node.rs` 为监听配置 Ready 会话 sink 并在 `crates/daemon/src/node/session.rs` 使用本 crate 的 `AuthenticatedPeer`、`TransportSession`/`TransportStream` 执行 hello 握手、heartbeat 收发与业务流分类；`crates/daemon/src/peer.rs` 使用 `ClientConfig`/`dial`（含指纹 pin）发起主动拨号。
 - **不依赖**：本 crate 不依赖 `nexcab-core`、`nexcab-platform`、`nexcab-gateway`；协议编解码在 `nexcab-protocol`，连接状态机/重连属于 `nexcab-daemon::peer`。
 
 ## 已实现功能

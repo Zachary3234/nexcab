@@ -6,6 +6,11 @@
 //! SQLite database. Shutdown flushes and closes the log and closes the SQLite
 //! connection so file descriptors and locks are released before a restart.
 
+pub(crate) mod atomic_file;
+pub mod config;
+pub mod identity;
+pub mod logging;
+
 use std::fmt;
 use std::fs;
 use std::io;

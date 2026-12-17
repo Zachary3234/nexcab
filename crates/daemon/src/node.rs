@@ -1,6 +1,8 @@
 //! Node enrollment manager: admin-facing invite/link/unlink service, the
 //! restricted SSH listener authority, and listener lifecycle.
 
+pub mod session;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

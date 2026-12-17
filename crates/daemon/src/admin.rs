@@ -8,6 +8,8 @@
 //! daemon keeps serving subsequent connections. The interface supports service
 //! registration requests backed by the shared [`ServiceRegistry`] snapshot.
 
+pub mod shutdown_stream;
+
 use std::fmt;
 use std::io::{Read, Write};
 use std::sync::Arc;
