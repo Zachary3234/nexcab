@@ -1,0 +1,293 @@
+//! Relation queries, revocation, and enrollment-derived dial hints.
+
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+
+use super::EnrollmentStore;
+use super::codec::{encode_grants, parse_metadata};
+use super::types::{Direction, EnrollmentError, GrantState, PeerDialHints, RelationRecord};
+
+impl EnrollmentStore {
+    /// Revokes one or both directions for `peer` and records tombstones.
+    pub fn unlink(
+        &mut self,
+        peer: &str,
+        direction: Option<Direction>,
+        now: u64,
+    ) -> Result<Vec<RelationRecord>, EnrollmentError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = Vec::new();
+        let rows: Vec<(String, String, String, i64, String, String)> = {
+            let mut statement = tx.prepare(
+                "SELECT peer, direction, state, epoch, grant_id, operation_id FROM relations \
+                 WHERE peer = ?1 AND state IN ('active', 'pending', 'offline')",
+            )?;
+            let iter = statement.query_map(params![peer], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?;
+            let mut collected = Vec::new();
+            for row in iter {
+                collected.push(row?);
+            }
+            collected
+        };
+        for (peer_id, dir_name, state, epoch, grant_id, operation_id) in rows {
+            let Some(dir) = Direction::parse(&dir_name) else {
+                continue;
+            };
+            if let Some(filter) = direction {
+                if filter != dir {
+                    continue;
+                }
+            }
+            Self::revoke_relation_edge(&tx, &peer_id, &dir_name, &grant_id, &operation_id, now)?;
+            removed.push(RelationRecord {
+                peer: peer_id,
+                direction: dir,
+                state: state.to_owned(),
+                epoch: epoch as u64,
+                grant_id,
+                operation_id,
+            });
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    fn revoke_relation_edge(
+        tx: &rusqlite::Transaction<'_>,
+        peer: &str,
+        direction: &str,
+        grant_id: &str,
+        operation_id: &str,
+        now: u64,
+    ) -> Result<(), EnrollmentError> {
+        tx.execute(
+            "UPDATE relations SET state = 'revoked', epoch = epoch + 1 \
+             WHERE peer = ?1 AND direction = ?2 AND grant_id = ?3",
+            params![peer, direction, grant_id],
+        )?;
+        if let Some(mut op) = Self::load_op(tx, operation_id)? {
+            for edge in &mut op.grants {
+                if edge.grant.grant_id == grant_id {
+                    edge.state = GrantState::Revoked;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
+                         VALUES (?1, ?2, ?3, ?4, 'revoked')",
+                        params![
+                            edge.grant.grant_id,
+                            edge.grant.caller,
+                            edge.grant.owner,
+                            operation_id
+                        ],
+                    )?;
+                }
+            }
+            let all_revoked = op
+                .grants
+                .iter()
+                .all(|item| item.state == GrantState::Revoked);
+            op.state = if all_revoked {
+                GrantState::Revoked
+            } else {
+                op.state
+            };
+            tx.execute(
+                "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
+                params![
+                    op.state.as_str(),
+                    encode_grants(&op.grants),
+                    op.state.as_str(),
+                    now as i64,
+                    operation_id
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Applies a peer-requested `relation.revoke` notification.
+    ///
+    /// Only listed edges that contain both the authenticated sender and the
+    /// local node are considered; the local direction is derived from the
+    /// `caller`/`owner` pair. Each edge revokes only when its durable current
+    /// `grant_id` equals the listed id; stale, mismatched, unknown and
+    /// duplicate entries are ignored in one transaction. Returns the edges that
+    /// actually transitioned from a live state to revoked (with their
+    /// pre-revocation epoch).
+    pub fn revoke_grants_from_remote(
+        &mut self,
+        local_node: &str,
+        sender: &str,
+        grants: &[(String, String, String)],
+        now: u64,
+    ) -> Result<Vec<RelationRecord>, EnrollmentError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = Vec::new();
+        for (caller, owner, grant_id) in grants {
+            let dir = if owner == local_node && caller == sender {
+                Direction::Inbound
+            } else if caller == local_node && owner == sender {
+                Direction::Outbound
+            } else {
+                continue;
+            };
+            let dir_name = dir.as_str();
+            let row: Option<(String, i64, String, String)> = tx
+                .query_row(
+                    "SELECT state, epoch, grant_id, operation_id FROM relations \
+                     WHERE peer = ?1 AND direction = ?2",
+                    params![sender, dir_name],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((state, epoch, current_grant, operation_id)) = row else {
+                continue;
+            };
+            if current_grant != *grant_id {
+                continue;
+            }
+            if !matches!(state.as_str(), "active" | "pending" | "offline") {
+                // Duplicate or already terminal (revoked/expired/superseded):
+                // never double-increment the epoch.
+                continue;
+            }
+            Self::revoke_relation_edge(&tx, sender, dir_name, &current_grant, &operation_id, now)?;
+            removed.push(RelationRecord {
+                peer: sender.to_owned(),
+                direction: dir,
+                state,
+                epoch: epoch as u64,
+                grant_id: current_grant,
+                operation_id,
+            });
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Returns relations for one peer.
+    pub fn relations_for(&mut self, peer: &str) -> Result<Vec<RelationRecord>, EnrollmentError> {
+        let mut statement = self.connection.prepare(
+            "SELECT peer, direction, state, epoch, grant_id, operation_id FROM relations \
+             WHERE peer = ?1 ORDER BY direction",
+        )?;
+        let rows = statement
+            .query_map(params![peer], |row| {
+                Ok(RelationRecord {
+                    peer: row.get(0)?,
+                    direction: Direction::parse(&row.get::<_, String>(1)?)
+                        .unwrap_or(Direction::Outbound),
+                    state: row.get(2)?,
+                    epoch: row.get::<_, i64>(3)? as u64,
+                    grant_id: row.get(4)?,
+                    operation_id: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Enrollment-derived dial hints for `peer`.
+    ///
+    /// Reads the issuer-side `peers` row (key and any stored addresses) and
+    /// the applicant-side committed operation metadata (issuer key, issuer
+    /// address and fingerprint pin). Hints never grant trust: callers must
+    /// still verify an active relation before dialing.
+    pub fn peer_dial_hints(
+        &mut self,
+        local_node: &str,
+        peer: &str,
+    ) -> Result<PeerDialHints, EnrollmentError> {
+        let mut hints = PeerDialHints::default();
+        let peer_row: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT key, addresses FROM peers WHERE node_id = ?1",
+                params![peer],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((key, addresses)) = peer_row {
+            if !key.trim().is_empty() {
+                hints.public_key_openssh = Some(key);
+            }
+            push_address_hints(&mut hints.addresses, &addresses);
+        }
+        let results: Vec<String> = {
+            let mut statement = self.connection.prepare(
+                "SELECT result FROM enrollment_operations WHERE applicant = ?1 AND state = 'committed' ORDER BY updated_at DESC",
+            )?;
+            let rows = statement.query_map(params![local_node], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for result in results {
+            let metadata = parse_metadata(&result);
+            if metadata.get("issuer").map(String::as_str) != Some(peer) {
+                continue;
+            }
+            if let Some(address) = metadata.get("address") {
+                push_address_hints(&mut hints.addresses, address);
+            }
+            if hints.public_key_openssh.is_none() {
+                if let Some(key) = metadata.get("issuer_key") {
+                    if !key.trim().is_empty() {
+                        hints.public_key_openssh = Some(key.clone());
+                    }
+                }
+            }
+            if hints.fingerprint_pin.is_none() {
+                if let Some(pin) = metadata.get("pin") {
+                    if !pin.is_empty() {
+                        hints.fingerprint_pin = Some(pin.clone());
+                    }
+                }
+            }
+        }
+        Ok(hints)
+    }
+
+    /// Returns peers that currently have at least one active relation.
+    pub fn active_relation_peers(&mut self) -> Result<Vec<String>, EnrollmentError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT DISTINCT peer FROM relations WHERE state = 'active' ORDER BY peer")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut peers = Vec::new();
+        for row in rows {
+            peers.push(row?);
+        }
+        Ok(peers)
+    }
+
+    /// Returns the stored peer public key for `node_id`, if any.
+    pub fn peer_key(&mut self, node_id: &str) -> Result<Option<String>, EnrollmentError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT key FROM peers WHERE node_id = ?1",
+                params![node_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+}
+
+fn push_address_hints(target: &mut Vec<String>, text: &str) {
+    for part in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        let part = part.trim();
+        if !part.is_empty() && !target.iter().any(|existing| existing == part) {
+            target.push(part.to_owned());
+        }
+    }
+}

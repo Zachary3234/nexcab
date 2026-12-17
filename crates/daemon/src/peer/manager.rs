@@ -1,0 +1,411 @@
+//! Peer manager handle coordinating per-peer workers and shared state.
+
+use super::RemoteRevocationHandler;
+use nexcab_protocol::node_message::RelationRevoke;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nexcab_protocol::node_message::ServiceInvoke;
+use nexcab_transport::{NodeKeypair, TransportSession, TransportStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::directory_sync::DirectorySyncCoordinator;
+use crate::health::HealthCoordinator;
+use crate::invoke::InvocationCoordinator;
+use crate::session::SessionDispatcher;
+
+use super::config::{PeerLogSink, PeerRuntimeConfig};
+use super::directory::PeerDirectory;
+use super::state::{PeerConnectionState, PeerStatus, PeerTransition};
+use super::worker::{
+    InvokeOpenRequest, InvokeStreamError, PeerCommand, RefreshSignal, Worker, WorkerHandle,
+};
+
+#[derive(Default)]
+struct ManagerState {
+    stopped: bool,
+    workers: BTreeMap<String, WorkerHandle>,
+    joins: BTreeMap<String, JoinHandle<()>>,
+}
+
+struct ManagerInner {
+    local_node_id: String,
+    local_key: NodeKeypair,
+    dispatcher: Arc<SessionDispatcher>,
+    directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    health: Option<Arc<HealthCoordinator>>,
+    invoke: Mutex<Option<std::sync::Weak<InvocationCoordinator>>>,
+    revocation: Mutex<Option<Arc<dyn RemoteRevocationHandler>>>,
+    directory: Arc<dyn PeerDirectory>,
+    cfg: PeerRuntimeConfig,
+    log_sink: Option<PeerLogSink>,
+    handle: tokio::runtime::Handle,
+    state: Mutex<ManagerState>,
+    /// Shared stop gate: set before workers are cleared and senders dropped.
+    stop_gate: Arc<Mutex<bool>>,
+    statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
+    transitions: Arc<Mutex<VecDeque<PeerTransition>>>,
+}
+
+/// Handle to the per-peer connection workers.
+#[derive(Clone)]
+pub struct PeerManager {
+    inner: Arc<ManagerInner>,
+}
+
+impl std::fmt::Debug for PeerManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PeerManager")
+            .field("local_node_id", &self.inner.local_node_id)
+            .field(
+                "stopped",
+                &self
+                    .inner
+                    .state
+                    .lock()
+                    .map(|state| state.stopped)
+                    .unwrap_or(true),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerManager {
+    /// Creates a peer manager bound to the current tokio runtime.
+    ///
+    /// Must be called from within a tokio runtime context.
+    pub fn new(
+        local_node_id: String,
+        local_key: NodeKeypair,
+        dispatcher: Arc<SessionDispatcher>,
+        directory: Arc<dyn PeerDirectory>,
+        cfg: PeerRuntimeConfig,
+        log_sink: Option<PeerLogSink>,
+    ) -> Self {
+        Self::new_with_directory_sync(
+            local_node_id,
+            local_key,
+            dispatcher,
+            directory,
+            cfg,
+            log_sink,
+            None,
+        )
+    }
+
+    /// Creates a peer manager that also drives directory synchronisation.
+    ///
+    /// When `directory_sync` is present, every Ready session registers its
+    /// generation, pulls a full snapshot for an active outbound grant and
+    /// serves authorized inbound `directory.sync` requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_directory_sync(
+        local_node_id: String,
+        local_key: NodeKeypair,
+        dispatcher: Arc<SessionDispatcher>,
+        directory: Arc<dyn PeerDirectory>,
+        cfg: PeerRuntimeConfig,
+        log_sink: Option<PeerLogSink>,
+        directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    ) -> Self {
+        Self::new_with_coordinators(
+            local_node_id,
+            local_key,
+            dispatcher,
+            directory,
+            cfg,
+            log_sink,
+            directory_sync,
+            None,
+        )
+    }
+
+    /// Creates a peer manager with directory synchronisation and display-only
+    /// health reporting attached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_coordinators(
+        local_node_id: String,
+        local_key: NodeKeypair,
+        dispatcher: Arc<SessionDispatcher>,
+        directory: Arc<dyn PeerDirectory>,
+        cfg: PeerRuntimeConfig,
+        log_sink: Option<PeerLogSink>,
+        directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+        health: Option<Arc<HealthCoordinator>>,
+    ) -> Self {
+        let handle = tokio::runtime::Handle::current();
+        let inner = Arc::new(ManagerInner {
+            local_node_id,
+            local_key,
+            dispatcher,
+            directory_sync: directory_sync.clone(),
+            health,
+            invoke: Mutex::new(None),
+            revocation: Mutex::new(None),
+            directory,
+            cfg: cfg.normalized(),
+            log_sink,
+            handle,
+            state: Mutex::new(ManagerState::default()),
+            stop_gate: Arc::new(Mutex::new(false)),
+            statuses: Arc::new(Mutex::new(BTreeMap::new())),
+            transitions: Arc::new(Mutex::new(VecDeque::new())),
+        });
+        if let Some(coordinator) = directory_sync {
+            let weak = Arc::downgrade(&inner);
+            coordinator.subscribe(Arc::new(move |_published| {
+                if let Some(inner) = weak.upgrade() {
+                    if let Ok(state) = inner.state.lock() {
+                        for handle in state.workers.values() {
+                            let _ = handle.command.try_send(PeerCommand::PushDirectory);
+                        }
+                    }
+                }
+            }));
+        }
+        Self { inner }
+    }
+
+    /// Spawns workers for all peers currently known to the directory.
+    pub fn start(&self) {
+        for peer in self.inner.directory.peers() {
+            self.ensure_worker(&peer);
+        }
+    }
+
+    fn ensure_worker(&self, peer: &str) -> Option<WorkerHandle> {
+        // The stopped check, worker creation and join registration all happen
+        // under the same state lock that shutdown takes, so a worker cannot be
+        // created after shutdown has cleared the manager.
+        let mut state = self.inner.state.lock().expect("peer state");
+        if state.stopped {
+            return None;
+        }
+        if let Some(handle) = state.workers.get(peer) {
+            return Some(handle.clone());
+        }
+        if peer.len() != 64
+            || !peer
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return None;
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let refresh = RefreshSignal::new();
+        let join = Worker::spawn(
+            &self.inner.handle,
+            self.inner.local_node_id.clone(),
+            peer.to_owned(),
+            self.inner.cfg.clone(),
+            Arc::clone(&self.inner.dispatcher),
+            self.inner.directory_sync.clone(),
+            self.inner.health.clone(),
+            self.inner
+                .invoke
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().and_then(|weak| weak.upgrade())),
+            self.inner
+                .revocation
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone()),
+            self.inner.local_key.clone(),
+            Arc::clone(&self.inner.directory),
+            Arc::clone(&self.inner.statuses),
+            Arc::clone(&self.inner.transitions),
+            self.inner.log_sink.clone(),
+            Arc::clone(&refresh),
+            Arc::clone(&self.inner.stop_gate),
+            cmd_rx,
+        );
+        let handle = WorkerHandle {
+            command: cmd_tx,
+            refresh,
+        };
+        state.workers.insert(peer.to_owned(), handle.clone());
+        state.joins.insert(peer.to_owned(), join);
+        Some(handle)
+    }
+
+    /// Route one accepted passive Ready session to its peer worker.
+    ///
+    /// A session for an unknown peer or arriving after shutdown is closed.
+    pub async fn offer_accepted(&self, session: TransportSession) {
+        let peer = session.peer().node_id().to_owned();
+        let Some(handle) = self.ensure_worker(&peer) else {
+            let _ = session.disconnect().await;
+            return;
+        };
+        if let Err(error) = handle.command.send(PeerCommand::Accepted(session)).await {
+            if let PeerCommand::Accepted(session) = error.0 {
+                let _ = session.disconnect().await;
+            }
+        }
+    }
+
+    /// Re-reads relations and configuration for `peer` and re-evaluates its
+    /// connection state (for example after link, unlink or config change).
+    ///
+    /// Explicit refreshes are coalesced through a sticky wake-up signal, so
+    /// they remain guaranteed even when the ordinary command queue is full.
+    pub fn refresh_peer(&self, peer: &str) {
+        if let Some(handle) = self.ensure_worker(peer) {
+            handle.refresh.request();
+        }
+    }
+
+    /// Requests a connection evaluation; concurrent callers share the single
+    /// worker and its single retry task.
+    ///
+    /// Ordinary requests never clear a permanent failure, reset the backoff
+    /// attempt counter or dial before the scheduled retry deadline. Use
+    /// [`PeerManager::refresh_peer`] only for explicit relation or
+    /// configuration changes.
+    pub fn ensure_connected(&self, peer: &str) {
+        if let Some(handle) = self.ensure_worker(peer) {
+            let _ = handle.command.try_send(PeerCommand::EnsureConnected);
+        }
+    }
+
+    /// Attaches the remote revocation handler applied to received
+    /// `relation.revoke` notifications.
+    pub fn attach_revocation_handler(&self, handler: Arc<dyn RemoteRevocationHandler>) {
+        if let Ok(mut slot) = self.inner.revocation.lock() {
+            *slot = Some(handler);
+        }
+    }
+
+    /// Sends one best-effort protocol 1.1 `relation.revoke` notification to
+    /// `peer` on its current Ready session control stream.
+    pub fn notify_relation_revoke(&self, peer: &str, message: RelationRevoke) {
+        let handle = self
+            .inner
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.workers.get(peer).cloned());
+        if let Some(handle) = handle {
+            let _ = handle
+                .command
+                .try_send(PeerCommand::NotifyRevoke { message });
+        }
+    }
+
+    /// Attaches the invocation coordinator used for inbound business streams
+    /// and entry-side outbound service channels.
+    ///
+    /// Must be called before [`PeerManager::start`] so new workers inherit it.
+    pub fn attach_invocation(&self, coordinator: Arc<InvocationCoordinator>) {
+        if let Ok(mut slot) = self.inner.invoke.lock() {
+            *slot = Some(Arc::downgrade(&coordinator));
+        }
+        for handle in self
+            .inner
+            .state
+            .lock()
+            .map(|state| state.workers.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
+            let _ = handle.command.try_send(PeerCommand::EnsureConnected);
+        }
+    }
+
+    /// Returns the current Ready session generation of one peer, if any.
+    pub fn current_generation(&self, peer: &str) -> Option<u64> {
+        match self.status(peer)?.state {
+            PeerConnectionState::Ready { generation, .. } => Some(generation),
+            _ => None,
+        }
+    }
+
+    /// Opens one business stream carrying `service.invoke` on the current
+    /// Ready session of `peer` at the expected generation.
+    pub async fn open_invoke_stream(
+        &self,
+        peer: &str,
+        generation: u64,
+        invoke: ServiceInvoke,
+    ) -> Result<TransportStream, InvokeStreamError> {
+        let Some(handle) = self.ensure_worker(peer) else {
+            return Err(InvokeStreamError::Unavailable);
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .command
+            .send(PeerCommand::OpenInvoke {
+                generation,
+                request: InvokeOpenRequest {
+                    invoke,
+                    reply: reply_tx,
+                },
+            })
+            .await
+            .map_err(|_| InvokeStreamError::Unavailable)?;
+        reply_rx.await.map_err(|_| InvokeStreamError::Unavailable)?
+    }
+
+    /// Returns the observable status of one peer.
+    pub fn status(&self, peer: &str) -> Option<PeerStatus> {
+        self.inner
+            .statuses
+            .lock()
+            .ok()
+            .and_then(|statuses| statuses.get(peer).cloned())
+    }
+
+    /// Returns all known peer statuses sorted by peer node id.
+    pub fn statuses(&self) -> Vec<PeerStatus> {
+        self.inner
+            .statuses
+            .lock()
+            .map(|statuses| statuses.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns the recorded peer transitions (bounded ring buffer).
+    pub fn transitions(&self) -> Vec<PeerTransition> {
+        self.inner
+            .transitions
+            .lock()
+            .map(|records| records.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Stops all workers, cancels dialing/backoff/handshakes and joins tasks.
+    ///
+    /// After this returns, no new dial or reconnection is started and any late
+    /// accepted session is closed by [`PeerManager::offer_accepted`].
+    pub async fn shutdown(&self) {
+        // Set the worker stop gate first. Workers hold this gate for each
+        // synchronous evaluation, so after this point no pending refresh, due
+        // backoff retry or queued command can start a new dial attempt.
+        {
+            let mut stopped = self.inner.stop_gate.lock().expect("stop gate");
+            *stopped = true;
+        }
+        let (workers, joins) = {
+            let mut state = self.inner.state.lock().expect("peer state");
+            state.stopped = true;
+            let workers: Vec<(String, WorkerHandle)> =
+                std::mem::take(&mut state.workers).into_iter().collect();
+            let joins: Vec<(String, JoinHandle<()>)> =
+                std::mem::take(&mut state.joins).into_iter().collect();
+            (workers, joins)
+        };
+        // Dropping the command senders wakes every worker so it observes the
+        // stop gate and exits.
+        drop(workers);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        for (_, join) in joins {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, join).await.is_err() {
+                break;
+            }
+        }
+    }
+}
