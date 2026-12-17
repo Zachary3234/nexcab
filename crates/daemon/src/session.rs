@@ -20,8 +20,8 @@ use std::time::Duration;
 use nexcab_protocol::node_frame::encode_frame;
 use nexcab_protocol::node_frame::{MAX_NODE_FRAME_BYTES, NODE_FRAME_HEADER_BYTES, NodeFrameError};
 use nexcab_protocol::node_message::{
-    Hello, MessageError, NodeMessage, ServiceInvoke, SessionHeartbeat, SessionReady,
-    decode_message, encode_message,
+    DirectorySync, DirectoryUpdate, Hello, MessageError, NodeMessage, ServiceInvoke,
+    SessionHeartbeat, SessionReady, decode_message, encode_message,
 };
 use nexcab_protocol::version::{
     CapabilityError, CapabilityMap, NegotiatedCapabilities, ProtocolVersion, VersionError,
@@ -157,6 +157,28 @@ pub enum SessionEvent {
         /// Remaining stream carrying HTTP bytes after the invoke frame.
         stream: Box<TransportStream>,
     },
+    /// A peer-opened business stream starting with `directory.sync`.
+    DirectorySyncStream {
+        /// Session generation the stream belongs to.
+        generation: u64,
+        /// Authenticated peer node id.
+        peer_node_id: String,
+        /// Grant id binding the sync request to one directed edge.
+        grant_id: String,
+        /// Stream awaiting the `directory.update` response.
+        stream: Box<TransportStream>,
+    },
+    /// A peer-opened business stream carrying a pushed `directory.update`.
+    DirectoryUpdateStream {
+        /// Session generation the stream belongs to.
+        generation: u64,
+        /// Authenticated peer node id.
+        peer_node_id: String,
+        /// Full snapshot pushed by the owner node.
+        update: DirectoryUpdate,
+        /// Stream that carried the update.
+        stream: Box<TransportStream>,
+    },
     /// The session ended; no further events are produced.
     Closed {
         /// Session generation that closed.
@@ -191,6 +213,29 @@ impl fmt::Debug for SessionEvent {
                 .field("generation", generation)
                 .field("peer_node_id", peer_node_id)
                 .field("invoke", invoke)
+                .finish_non_exhaustive(),
+            Self::DirectorySyncStream {
+                generation,
+                peer_node_id,
+                grant_id,
+                ..
+            } => formatter
+                .debug_struct("DirectorySyncStream")
+                .field("generation", generation)
+                .field("peer_node_id", peer_node_id)
+                .field("grant_id", grant_id)
+                .finish_non_exhaustive(),
+            Self::DirectoryUpdateStream {
+                generation,
+                peer_node_id,
+                update,
+                ..
+            } => formatter
+                .debug_struct("DirectoryUpdateStream")
+                .field("generation", generation)
+                .field("peer_node_id", peer_node_id)
+                .field("version", &update.version)
+                .field("grant_id", &update.grant_id)
                 .finish_non_exhaustive(),
             Self::Closed {
                 generation,
@@ -501,9 +546,19 @@ enum ControlItem {
     Error(String),
 }
 
-struct BusinessChannel {
-    invoke: ServiceInvoke,
-    stream: TransportStream,
+enum ClassifiedStream {
+    Invoke {
+        invoke: ServiceInvoke,
+        stream: TransportStream,
+    },
+    DirectorySync {
+        grant_id: String,
+        stream: TransportStream,
+    },
+    DirectoryUpdate {
+        update: DirectoryUpdate,
+        stream: TransportStream,
+    },
 }
 
 /// One Ready session managed by the dispatcher.
@@ -513,7 +568,7 @@ pub struct DispatchedSession {
     control_task: Option<JoinHandle<()>>,
     control_rx: mpsc::Receiver<ControlItem>,
     transport: TransportSession,
-    classifiers: JoinSet<Result<BusinessChannel, ()>>,
+    classifiers: JoinSet<Result<ClassifiedStream, ()>>,
     classify_timeout: Duration,
     last_heartbeat_seq: u64,
     closed: Option<CloseReason>,
@@ -611,6 +666,49 @@ impl DispatchedSession {
         Ok(stream)
     }
 
+    /// Opens a business stream and writes one `directory.update` push frame.
+    pub async fn open_directory_update_stream(
+        &self,
+        update: &DirectoryUpdate,
+    ) -> Result<TransportStream, SessionError> {
+        if self.closed.is_some() {
+            return Err(SessionError::StreamClosed);
+        }
+        let mut stream = self
+            .transport
+            .open_stream()
+            .await
+            .map_err(SessionError::Transport)?;
+        write_node_message(&mut stream, &NodeMessage::DirectoryUpdate(update.clone())).await?;
+        Ok(stream)
+    }
+
+    /// Opens a business stream and writes its initial `directory.sync` frame.
+    ///
+    /// The frame carries the grant id binding the full directory request to
+    /// one directed authorization edge.
+    pub async fn open_directory_sync_stream(
+        &self,
+        grant_id: &str,
+    ) -> Result<TransportStream, SessionError> {
+        if self.closed.is_some() {
+            return Err(SessionError::StreamClosed);
+        }
+        let mut stream = self
+            .transport
+            .open_stream()
+            .await
+            .map_err(SessionError::Transport)?;
+        write_node_message(
+            &mut stream,
+            &NodeMessage::DirectorySync(DirectorySync {
+                grant_id: Some(grant_id.to_owned()),
+            }),
+        )
+        .await?;
+        Ok(stream)
+    }
+
     /// Waits for the next control or business event of this session.
     ///
     /// Duplicate or out-of-order heartbeats (sequence not greater than the
@@ -625,7 +723,7 @@ impl DispatchedSession {
             enum Step {
                 Control(Option<ControlItem>),
                 Incoming(Option<TransportStream>),
-                Classified(Option<Result<Result<BusinessChannel, ()>, tokio::task::JoinError>>),
+                Classified(Option<Result<Result<ClassifiedStream, ()>, tokio::task::JoinError>>),
             }
             let step = {
                 let classifiers_armed = !self.classifiers.is_empty();
@@ -677,15 +775,32 @@ impl DispatchedSession {
                 Step::Incoming(None) => {
                     return self.finish_closed(CloseReason::PeerClosed).await;
                 }
-                Step::Classified(Some(Ok(Ok(channel)))) => {
-                    let BusinessChannel { invoke, stream } = channel;
-                    return SessionEvent::BusinessStream {
-                        generation: self.ready.generation,
-                        peer_node_id: self.ready.peer.node_id().to_owned(),
-                        invoke,
-                        stream: Box::new(stream),
-                    };
-                }
+                Step::Classified(Some(Ok(Ok(channel)))) => match channel {
+                    ClassifiedStream::Invoke { invoke, stream } => {
+                        return SessionEvent::BusinessStream {
+                            generation: self.ready.generation,
+                            peer_node_id: self.ready.peer.node_id().to_owned(),
+                            invoke,
+                            stream: Box::new(stream),
+                        };
+                    }
+                    ClassifiedStream::DirectorySync { grant_id, stream } => {
+                        return SessionEvent::DirectorySyncStream {
+                            generation: self.ready.generation,
+                            peer_node_id: self.ready.peer.node_id().to_owned(),
+                            grant_id,
+                            stream: Box::new(stream),
+                        };
+                    }
+                    ClassifiedStream::DirectoryUpdate { update, stream } => {
+                        return SessionEvent::DirectoryUpdateStream {
+                            generation: self.ready.generation,
+                            peer_node_id: self.ready.peer.node_id().to_owned(),
+                            update,
+                            stream: Box::new(stream),
+                        };
+                    }
+                },
                 Step::Classified(Some(Ok(Err(())))) => {
                     // A violating business stream was closed; the session and
                     // other streams continue.
@@ -733,7 +848,7 @@ impl DispatchedSession {
 async fn classify_business_stream(
     mut stream: TransportStream,
     timeout: Duration,
-) -> Result<BusinessChannel, ()> {
+) -> Result<ClassifiedStream, ()> {
     let payload = match tokio::time::timeout(timeout, read_node_frame_async(&mut stream)).await {
         Ok(Ok(Some(payload))) => payload,
         _ => {
@@ -742,7 +857,20 @@ async fn classify_business_stream(
         }
     };
     match decode_message(&payload) {
-        Ok(NodeMessage::ServiceInvoke(invoke)) => Ok(BusinessChannel { invoke, stream }),
+        Ok(NodeMessage::ServiceInvoke(invoke)) => Ok(ClassifiedStream::Invoke { invoke, stream }),
+        // P2 Ready sessions require the 1.1 grant binding on directory sync
+        // requests; a missing grant closes the violating stream.
+        Ok(NodeMessage::DirectorySync(DirectorySync {
+            grant_id: Some(grant_id),
+        })) if is_valid_grant_id(&grant_id) => {
+            Ok(ClassifiedStream::DirectorySync { grant_id, stream })
+        }
+        // Pushed owner snapshots must carry the bound 1.1 grant id.
+        Ok(NodeMessage::DirectoryUpdate(update))
+            if update.grant_id.as_deref().is_some_and(is_valid_grant_id) =>
+        {
+            Ok(ClassifiedStream::DirectoryUpdate { update, stream })
+        }
         _ => {
             let _ = stream.shutdown().await;
             Err(())
@@ -750,7 +878,15 @@ async fn classify_business_stream(
     }
 }
 
-async fn write_node_message<W: AsyncWrite + Unpin + ?Sized>(
+fn is_valid_grant_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Writes one node message frame and flushes the writer.
+pub async fn write_node_message<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
     message: &NodeMessage,
 ) -> Result<(), SessionError> {
@@ -767,7 +903,10 @@ async fn write_node_message<W: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
-async fn read_node_message<R: AsyncRead + Unpin + ?Sized>(
+/// Reads one node message frame, returning the message and frame byte count.
+///
+/// Returns `Ok(None)` on a clean EOF at a frame boundary.
+pub async fn read_node_message<R: AsyncRead + Unpin + ?Sized>(
     reader: &mut R,
 ) -> Result<Option<(NodeMessage, usize)>, SessionError> {
     match read_node_frame_async(reader).await {
@@ -917,9 +1056,11 @@ impl SessionHub {
                         state.heartbeat.insert(peer_node_id, (generation, seq));
                     }
                 }
-                SessionEvent::BusinessStream { stream, .. } => {
-                    // CAB-014 owns admission and call replies; close the
-                    // classified stream until then.
+                SessionEvent::BusinessStream { stream, .. }
+                | SessionEvent::DirectorySyncStream { stream, .. }
+                | SessionEvent::DirectoryUpdateStream { stream, .. } => {
+                    // CAB-014 owns admission and call replies; the peer driver
+                    // owns directory sync serving. Close unhandled streams.
                     drop(stream);
                 }
                 SessionEvent::Closed {

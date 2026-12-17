@@ -24,7 +24,7 @@ use nexcab_protocol::node_frame::{NodeFrameDecoder, encode_frame};
 use nexcab_protocol::node_message::{DirectorySync, NodeMessage, decode_message, encode_message};
 
 // Node frames use a 4-byte big-endian length plus a non-empty MessagePack payload (max 1 MiB).
-let payload = encode_message(&NodeMessage::DirectorySync(DirectorySync {})).expect("encode message");
+let payload = encode_message(&NodeMessage::DirectorySync(DirectorySync::default())).expect("encode message");
 let frame = encode_frame(&payload).expect("encode node frame");
 
 // The incremental decoder accepts arbitrary chunk boundaries.
@@ -32,7 +32,7 @@ let mut decoder = NodeFrameDecoder::new();
 let frames = decoder.feed(&frame).expect("feed frame");
 assert_eq!(frames.len(), 1);
 decoder.finish().expect("clean frame boundary");
-assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::DirectorySync(DirectorySync {}));
+assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::DirectorySync(DirectorySync::default()));
 ```
 
 管理帧（`frame` 模块）用于本机管理协议，负载上限为 64 KiB（`MAX_ADMIN_FRAME_BYTES = 65536`），不是节点帧。
@@ -61,7 +61,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | 接口 | 说明 |
 |---|---|
 | `NodeMessage` 枚举 | `Hello`、`DirectorySync`、`DirectoryUpdate`、`ServiceInvoke`、`HealthReport`、`UnlinkNotify`、`SessionReady`、`SessionHeartbeat`；`kind()` 返回线上类型名，`validate()` 校验消息不变量 |
-| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync {}`、`DirectoryUpdate { node_id, node_name, version, entries }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path }`、`HealthReport { node_id, directory_version, services }`、`ServiceHealth`、`UnlinkNotify { node_id }`、`SessionReady { protocol, capabilities }`、`SessionHeartbeat { seq }` |
+| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync::default()`、`DirectoryUpdate { node_id, node_name, version, entries, grant_id }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path }`、`HealthReport { node_id, directory_version, services }`、`ServiceHealth`、`UnlinkNotify { node_id }`、`SessionReady { protocol, capabilities }`、`SessionHeartbeat { seq }` |
 | `encode_message` / `decode_message` | 命名映射（`rmp_serde::to_vec_named`）编码；解码前先用私有 `raw_value` 解析原始 MessagePack，验证信封与各层结构均为映射、拒绝已知结构重复键、拒绝未知类型/缺失字段/尾随字节，再经 serde 解码并校验 |
 | `MessageError` / `ValidationError` | 编解码、形状、重复键、未知类型、尾随字节与字段校验失败 |
 | `NODE_ID_HEX_LEN` | 节点 ID 为 64 位 ASCII 十六进制字符 |
@@ -84,7 +84,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | `AdminProtocolVersion` | 同 major 协商较小 minor；major 不同或 major 0 拒绝 |
 | `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`；`min_minor()` 标明请求所需 minor |
 | `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
-| `AdminErrorCode` | `incompatible_version`、`unsupported_request`、`internal`、`invalid_service`、`service_exists`、`service_not_found`、`service_conflict`、`commit_failed`、`reload_required`、`response_too_large` |
+| `AdminErrorCode` | `incompatible_version`、`unsupported_request`、`internal`、`invalid_service`、`service_exists`、`service_not_found`、`service_conflict`、`commit_failed`、`reload_required`、`publication_failed`、`response_too_large` |
 | 服务视图 | `ServiceGroupView`、`ServiceEntryView`、`ServiceHealthCheck`、`ServiceEndpointType`、`ServiceVisibility`、`NotificationStatus`、`ServiceChange`、`ServiceListResult`、`ServiceShowResult` |
 | `encode_request` / `decode_request` / `encode_response` / `decode_response` | 命名 MessagePack 映射编解码；`AdminDecodeError`、`AdminEncodeError` 报告失败 |
 

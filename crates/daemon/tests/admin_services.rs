@@ -9,6 +9,7 @@ use std::thread;
 
 use nexcab_client::{AdminClient, AdminError};
 use nexcab_daemon::admin::{AdminServer, OVERSIZED_ERROR_FALLBACK_MESSAGE};
+use nexcab_daemon::directory_sync::DirectorySyncCoordinator;
 use nexcab_daemon::services::{RouteChangeConsumer, ServiceRegistry};
 use nexcab_platform::{AdminEndpoint, IpcStream};
 use nexcab_protocol::admin::{
@@ -17,6 +18,7 @@ use nexcab_protocol::admin::{
     decode_response, encode_request,
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
+use rusqlite::Connection;
 
 const WEB: &str = r#"
 name = "Web"
@@ -577,4 +579,101 @@ fn oversized_error_diagnostics_keep_connection_and_state_intact() {
         })
         .collect();
     assert_eq!(names, vec!["g1.toml".to_owned()]);
+}
+
+#[test]
+fn publication_failure_returns_structured_error_then_recovers_on_retry() {
+    let (temp, registry, _receiver) = temporary_registry(16);
+    let db_path = temp.path().join("sync.sqlite");
+    let node_id = "a".repeat(64);
+    let coordinator =
+        Arc::new(DirectorySyncCoordinator::open(&db_path, &node_id).expect("open coordinator"));
+    coordinator
+        .publish_at_startup("node-a", &registry.current_snapshot())
+        .expect("startup publication");
+    assert_eq!(
+        coordinator
+            .local_publication()
+            .expect("pub")
+            .unwrap()
+            .version,
+        1
+    );
+
+    // Inject a publication write failure while the local service registry is
+    // still healthy.
+    Connection::open(&db_path)
+        .expect("open db")
+        .execute_batch(
+            "CREATE TRIGGER fail_publication BEFORE INSERT ON local_directory_publications \
+             BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;",
+        )
+        .expect("create failure trigger");
+
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
+    let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::clone(&registry))
+        .expect("bind admin server")
+        .with_directory_sync(Arc::clone(&coordinator));
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one().expect("serve one connection"));
+        let mut client = AdminClient::connect(&endpoint).expect("connect admin client");
+
+        // The service TOML is committed locally, but the response must not
+        // claim full success when the remote directory publication failed.
+        let (code, message) = server_error(
+            client
+                .service_add("web", WEB_UPDATED)
+                .expect_err("must fail"),
+        );
+        assert_eq!(code, AdminErrorCode::PublicationFailed);
+        assert!(
+            message.contains("committed") && message.contains("publication failed"),
+            "unexpected message: {message}"
+        );
+        assert!(registry.current_snapshot().group("web").is_some());
+        assert_eq!(registry.current_snapshot().version(), 1);
+        assert!(!coordinator.publication_available());
+        let persisted = coordinator.local_publication().expect("pub").unwrap();
+        assert_eq!(
+            persisted.version, 1,
+            "failed write must not advance version"
+        );
+        assert!(persisted.snapshot.entries.is_empty());
+
+        // Remove the failure: a retry through reload succeeds, publishes a new
+        // version and reports the normal ServiceChanged response.
+        Connection::open(&db_path)
+            .expect("open db")
+            .execute_batch("DROP TRIGGER fail_publication;")
+            .expect("drop failure trigger");
+        let changed = client.reload().expect("reload recovers publication");
+        assert!(changed.snapshot_version >= 1);
+        assert!(coordinator.publication_available());
+        let recovered = coordinator.local_publication().expect("pub").unwrap();
+        assert_eq!(recovered.version, 2);
+        assert!(
+            recovered
+                .snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.service.group_id == "web"),
+            "recovered publication must contain the committed service group"
+        );
+
+        // A no-change reload afterwards keeps the recovered publication version.
+        let _unchanged = client.reload().expect("no-change reload");
+        assert_eq!(
+            coordinator
+                .local_publication()
+                .expect("pub")
+                .unwrap()
+                .version,
+            2
+        );
+
+        drop(client);
+        let served = handle.join().expect("server thread panicked");
+        assert_eq!(served, 3);
+    });
 }

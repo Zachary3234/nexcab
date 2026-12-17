@@ -77,7 +77,7 @@ impl NodeMessage {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::Hello(hello) => hello.validate(),
-            Self::DirectorySync(_) => Ok(()),
+            Self::DirectorySync(sync) => sync.validate(),
             Self::DirectoryUpdate(update) => update.validate(),
             Self::ServiceInvoke(invoke) => invoke.validate(),
             Self::HealthReport(report) => report.validate(),
@@ -116,9 +116,25 @@ impl Hello {
     }
 }
 
-/// Request for a full shared directory snapshot (MVP has no request fields).
+/// Request for a full shared directory snapshot.
+///
+/// Protocol 1.1 adds the optional `grant_id` binding the request to one
+/// directed authorization edge; P2 Ready sessions require it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct DirectorySync {}
+pub struct DirectorySync {
+    /// Authorization grant id bound to this request (64 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+impl DirectorySync {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(grant_id) = &self.grant_id {
+            validate_grant_id(grant_id)?;
+        }
+        Ok(())
+    }
+}
 
 /// Full replacement snapshot of one source node's shared service directory.
 ///
@@ -135,12 +151,18 @@ pub struct DirectoryUpdate {
     pub version: u64,
     /// Shared service entries; an empty list clears the source projection.
     pub entries: Vec<DirectoryEntry>,
+    /// Authorization grant id bound to this response (64 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
 }
 
 impl DirectoryUpdate {
     fn validate(&self) -> Result<(), ValidationError> {
         validate_node_id("directory_update.node_id", &self.node_id)?;
         validate_text("directory_update.node_name", &self.node_name, 128)?;
+        if let Some(grant_id) = &self.grant_id {
+            validate_grant_id(grant_id)?;
+        }
         let mut seen = std::collections::BTreeSet::new();
         for entry in &self.entries {
             entry.validate()?;
@@ -465,6 +487,8 @@ pub enum ValidationError {
     UnsupportedProtocolVersion { version: ProtocolVersion },
     /// Session heartbeat sequence number must be positive.
     NonPositiveHeartbeatSeq,
+    /// Directory grant id must be 64 lowercase hex characters.
+    InvalidGrantId { field: &'static str },
 }
 
 impl fmt::Display for ValidationError {
@@ -515,6 +539,10 @@ impl fmt::Display for ValidationError {
                     "session.heartbeat.seq must be a positive integer"
                 )
             }
+            Self::InvalidGrantId { field } => write!(
+                formatter,
+                "{field} must be exactly {NODE_ID_HEX_LEN} lowercase ASCII hex characters"
+            ),
         }
     }
 }
@@ -636,10 +664,7 @@ fn expect_string_map<'a>(
 fn validate_message_shape(kind: &str, body: &RawValue) -> Result<(), MessageError> {
     match kind {
         "hello" => validate_hello_shape(body),
-        "directory.sync" => {
-            expect_string_map(body, "directory.sync.body")?;
-            Ok(())
-        }
+        "directory.sync" => validate_directory_sync_shape(body),
         "directory.update" => validate_directory_update_shape(body),
         "service.invoke" => validate_service_invoke_shape(body),
         "health.report" => validate_health_report_shape(body),
@@ -716,9 +741,21 @@ fn validate_hello_shape(body: &RawValue) -> Result<(), MessageError> {
     Ok(())
 }
 
+fn validate_directory_sync_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "directory.sync.body")? {
+        if key == "grant_id" {
+            expect_str(value, "directory.sync.grant_id")?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_directory_update_shape(body: &RawValue) -> Result<(), MessageError> {
     for (key, value) in expect_string_map(body, "directory.update.body")? {
         match key {
+            "grant_id" => {
+                expect_str(value, "directory.update.grant_id")?;
+            }
             "node_id" => {
                 expect_str(value, "directory.update.node_id")?;
             }
@@ -937,6 +974,17 @@ fn validate_node_id(field: &'static str, value: &str) -> Result<(), ValidationEr
     Ok(())
 }
 
+fn validate_grant_id(value: &str) -> Result<(), ValidationError> {
+    if value.len() != NODE_ID_HEX_LEN
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ValidationError::InvalidGrantId { field: "grant_id" });
+    }
+    Ok(())
+}
+
 fn validate_text(field: &'static str, value: &str, max: usize) -> Result<(), ValidationError> {
     if value.trim().is_empty() {
         return Err(ValidationError::EmptyField { field });
@@ -960,6 +1008,7 @@ mod tests {
             node_id: "a".repeat(64),
             node_name: "gpu-01".to_string(),
             version: 3,
+            grant_id: None,
             entries: vec![DirectoryEntry {
                 service: ServiceSummary {
                     entry_id: "entry-http".to_string(),

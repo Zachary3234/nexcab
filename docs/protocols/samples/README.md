@@ -6,11 +6,11 @@
 
 规范与字段定义见[节点协议帧规范](../2026-12-14-NexCab节点协议帧规范.md)，版本与能力协商见[协议版本兼容表](../2026-12-14-协议版本兼容表.md)，1.0 自动化测试位于 `crates/protocol/tests/node_protocol.rs` 与 `crates/daemon/tests/directory_store.rs`。
 
-**验证边界**：1.1 样本中 `session.ready`/`session.heartbeat` 正反例已由 CAB-010 加入仓库 codec 测试（`crates/protocol/tests/session_protocol.rs`），其余仍是待 CAB-012～015 实现的契约 fixture；必须区分三类验证：
+**验证边界**：1.1 样本中 `session.ready`/`session.heartbeat` 正反例已由 CAB-010 加入仓库 codec 测试（`crates/protocol/tests/session_protocol.rs`），`directory.sync`/`directory.update` 的 1.1 正反例已由 CAB-012 加入 `crates/protocol/tests/directory_protocol.rs`，其余仍是待 CAB-013～015 实现的契约 fixture；必须区分三类验证：
 
 - **字节往返检查**：16/16 帧十六进制、4 字节大端长度及独立 MessagePack 解码/重编码字节往返通过；这是格式检查，不是仓库 codec 或协议实现验证。
 - **契约检查**：10 个正例的字段与方向、6 个反例分别命中零序号、session.ready 选 1.0、未知拒绝码、缺失/空 grants、非法 grant_id 等约束；反例结论来自契约核对，不是仓库 codec 拒绝。
-- **仓库 codec 现状（CAB-010 后）**：`session_ready.frame.hex`、`session_heartbeat.frame.hex` 解码/重编码字节一致，`reject_session_ready_protocol_1_0.frame.hex`、`reject_session_heartbeat_zero_seq.frame.hex` 按校验错误拒绝（`session_protocol` 9 项）；7 帧因包含尚未实现的 1.1 新消息类型返回 `UnknownMessageType`（`service_accept`、`service_reject`、`relation_revoke`、`relation_revoke_dual` 与 `reject_service_reject_unknown_code`、`reject_relation_revoke_missing_grants`、`reject_relation_revoke_empty_grants`）；5 帧解码成功但 `encode_message` 重编码丢失新增字段：`directory_sync_v1_1.frame.hex`、`directory_update_v1_1.frame.hex`、`service_invoke_v1_1.frame.hex`、`health_report_v1_1.frame.hex`、`reject_directory_sync_bad_grant_id.frame.hex`。codec 仍把 `grant_id`/`report_seq` 当作未知字段忽略，不校验其存在、格式或授权绑定，连 `grant_id: "abcd"` 的非法值也被忽略；解码成功或非法值被忽略不证明 1.1 授权、目录绑定或拒绝条件生效。
+- **仓库 codec 现状（CAB-012 后）**：`session_ready.frame.hex`、`session_heartbeat.frame.hex`、`directory_sync_v1_1.frame.hex`、`directory_update_v1_1.frame.hex` 解码/重编码字节一致；`reject_session_ready_protocol_1_0.frame.hex`、`reject_session_heartbeat_zero_seq.frame.hex`、`reject_directory_sync_bad_grant_id.frame.hex` 按校验错误拒绝（`session_protocol` 9 项 + `directory_protocol` 4 项）；7 帧因包含尚未实现的 1.1 新消息类型返回 `UnknownMessageType`（`service_accept`、`service_reject`、`relation_revoke`、`relation_revoke_dual` 与 `reject_service_reject_unknown_code`、`reject_relation_revoke_missing_grants`、`reject_relation_revoke_empty_grants`）；3 帧解码成功但 `encode_message` 重编码丢失新增字段：`service_invoke_v1_1.frame.hex`、`health_report_v1_1.frame.hex`。目录消息的 `grant_id` 格式已在 codec 校验，授权绑定与会话门禁由 CAB-012 `daemon::directory_sync`/`daemon::peer` 实现；`service.invoke`/`health.report` 的 `grant_id`/`report_seq` 仍待 CAB-013/014。
 
 | 文件 | 类型 | 说明 | 预期 |
 |---|---|---|---|

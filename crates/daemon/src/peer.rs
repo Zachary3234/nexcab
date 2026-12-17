@@ -21,14 +21,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nexcab_protocol::node_message::NodeMessage;
 use nexcab_transport::{ClientConfig, NodeKeypair, TransportSession, dial};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::config::NodeMode;
+use crate::directory_sync::{ApplyOutcome, DirectorySyncCoordinator};
 use crate::enrollment::{EnrollmentStore, PeerDialHints};
-use crate::session::SessionDispatcher;
+use crate::session::{
+    DispatchedSession, SessionDispatcher, SessionEvent, read_node_message, write_node_message,
+};
 
 /// Default interval between outgoing `session.heartbeat` frames.
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -44,6 +49,8 @@ pub const DEFAULT_JITTER_PERCENT: u32 = 20;
 const MAX_BACKOFF_EXPONENT: u32 = 30;
 /// Bound on stored peer transition records.
 const MAX_TRANSITION_RECORDS: usize = 256;
+/// Deadline for one full directory snapshot pull on a Ready session.
+const DIRECTORY_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Timing and retry policy for peer connections.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,6 +771,8 @@ fn jitter_fraction(peer_id: &str, attempt: u64, jitter_percent: u32) -> u64 {
 enum PeerCommand {
     EnsureConnected,
     Accepted(TransportSession),
+    /// Push the current local publication to the Ready session, if any.
+    PushDirectory,
 }
 
 /// Sticky wake-up for explicit relation or configuration refreshes.
@@ -822,10 +831,18 @@ enum DriverEvent {
     AcceptFailed {
         io_id: u64,
     },
+    /// A reconnect full directory response carried an owner version below the
+    /// durable watermark; routing for the peer is blocked.
+    DirectoryRollback {
+        generation: u64,
+        local_version: u64,
+        received_version: u64,
+    },
 }
 
 struct DriverSlot {
     close_tx: Option<mpsc::Sender<()>>,
+    push_tx: Option<mpsc::Sender<()>>,
     join: JoinHandle<()>,
     generation: Option<u64>,
 }
@@ -835,6 +852,7 @@ struct Worker {
     core: PeerCore,
     cfg: PeerRuntimeConfig,
     dispatcher: Arc<SessionDispatcher>,
+    directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     local_key: NodeKeypair,
     directory: Arc<dyn PeerDirectory>,
     statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
@@ -870,6 +888,7 @@ impl Worker {
         peer_id: String,
         cfg: PeerRuntimeConfig,
         dispatcher: Arc<SessionDispatcher>,
+        directory_sync: Option<Arc<DirectorySyncCoordinator>>,
         local_key: NodeKeypair,
         directory: Arc<dyn PeerDirectory>,
         statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
@@ -886,6 +905,7 @@ impl Worker {
             core,
             cfg,
             dispatcher,
+            directory_sync,
             local_key,
             directory,
             statuses,
@@ -960,6 +980,15 @@ impl Worker {
                         Some(PeerCommand::Accepted(session)) => {
                             self.accept_session(session);
                         }
+                        Some(PeerCommand::PushDirectory) => {
+                            if let Some(io_id) = self.current_io {
+                                if let Some(slot) = self.drivers.get(&io_id) {
+                                    if let Some(push_tx) = &slot.push_tx {
+                                        let _ = push_tx.try_send(());
+                                    }
+                                }
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -1002,7 +1031,9 @@ impl Worker {
         let io_id = self.next_io_id;
         self.next_io_id += 1;
         let (close_tx, close_rx) = mpsc::channel(1);
+        let (push_tx, push_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
+        let directory_sync = self.directory_sync.clone();
         let local_key = self.local_key.clone();
         let events_tx = self.events_tx.clone();
         let heartbeat_interval = self.cfg.heartbeat_interval;
@@ -1013,8 +1044,10 @@ impl Worker {
                 credential,
                 local_key,
                 dispatcher,
+                directory_sync,
                 events_tx,
                 close_rx,
+                push_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1023,6 +1056,7 @@ impl Worker {
             io_id,
             DriverSlot {
                 close_tx: Some(close_tx),
+                push_tx: Some(push_tx),
                 join,
                 generation: None,
             },
@@ -1040,7 +1074,9 @@ impl Worker {
         let io_id = self.next_io_id;
         self.next_io_id += 1;
         let (close_tx, close_rx) = mpsc::channel(1);
+        let (push_tx, push_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
+        let directory_sync = self.directory_sync.clone();
         let events_tx = self.events_tx.clone();
         let heartbeat_interval = self.cfg.heartbeat_interval;
         let join = tokio::spawn(async move {
@@ -1048,8 +1084,10 @@ impl Worker {
                 io_id,
                 session,
                 dispatcher,
+                directory_sync,
                 events_tx,
                 close_rx,
+                push_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1058,6 +1096,7 @@ impl Worker {
             io_id,
             DriverSlot {
                 close_tx: Some(close_tx),
+                push_tx: Some(push_tx),
                 join,
                 generation: None,
             },
@@ -1161,6 +1200,23 @@ impl Worker {
             }
             DriverEvent::AcceptFailed { io_id } => {
                 self.retire(io_id);
+            }
+            DriverEvent::DirectoryRollback {
+                generation,
+                local_version,
+                received_version,
+            } => {
+                // Only the current Ready generation may report a rollback.
+                let current = self.core.current_generation() == Some(generation);
+                if current {
+                    if let Some(sink) = &self.log_sink {
+                        sink(&directory_rollback_line(
+                            &self.peer_id,
+                            local_version,
+                            received_version,
+                        ));
+                    }
+                }
             }
         }
         self.publish();
@@ -1365,8 +1421,10 @@ async fn run_dial_driver(
     credential: DialCredential,
     local_key: NodeKeypair,
     dispatcher: Arc<SessionDispatcher>,
+    directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
+    push_rx: mpsc::Receiver<()>,
     heartbeat_interval: Duration,
 ) {
     let handshake_timeout = dispatcher.config().handshake_timeout;
@@ -1411,8 +1469,10 @@ async fn run_dial_driver(
                 io_id,
                 true,
                 dispatched,
+                directory_sync,
                 events_tx,
                 close_rx,
+                push_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1428,12 +1488,15 @@ async fn run_dial_driver(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_accept_driver(
     io_id: u64,
     session: TransportSession,
     dispatcher: Arc<SessionDispatcher>,
+    directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
+    push_rx: mpsc::Receiver<()>,
     heartbeat_interval: Duration,
 ) {
     let dispatched = tokio::select! {
@@ -1446,8 +1509,10 @@ async fn run_accept_driver(
                 io_id,
                 false,
                 dispatched,
+                directory_sync,
                 events_tx,
                 close_rx,
+                push_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1458,15 +1523,19 @@ async fn run_accept_driver(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ready_session(
     io_id: u64,
     initiated_by_local: bool,
-    mut dispatched: crate::session::DispatchedSession,
+    mut dispatched: DispatchedSession,
+    directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
+    mut push_rx: mpsc::Receiver<()>,
     heartbeat_interval: Duration,
 ) {
     let generation = dispatched.ready().generation;
+    let peer_id = dispatched.ready().peer.node_id().to_owned();
     if events_tx
         .send(DriverEvent::Ready {
             io_id,
@@ -1485,15 +1554,66 @@ async fn run_ready_session(
     }
     let mut send_seq: u64 = 0;
     let mut next_heartbeat = tokio::time::Instant::now() + heartbeat_interval;
+    let mut pull_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if let Some(coordinator) = &directory_sync {
+        coordinator.on_session_ready(&peer_id, generation);
+        // Every Ready session (including reconnects at a new generation) pulls
+        // a full snapshot for an active outbound grant. The pull runs in its
+        // own task so the event loop keeps serving the peer's `directory.sync`
+        // requests concurrently; with mutual authorization both sides would
+        // otherwise block waiting for each other until the pull deadline.
+        if let Ok(Some(grant_id)) = coordinator.active_outbound_grant(&peer_id) {
+            if let Ok(mut stream) = dispatched.open_directory_sync_stream(&grant_id).await {
+                let coord = Arc::clone(coordinator);
+                let peer = peer_id.clone();
+                let events = events_tx.clone();
+                pull_handle = Some(tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + DIRECTORY_SYNC_TIMEOUT;
+                    let response =
+                        tokio::time::timeout_at(deadline, read_node_message(&mut stream)).await;
+                    let _ = stream.shutdown().await;
+                    let Ok(Ok(Some((NodeMessage::DirectoryUpdate(update), _)))) = response else {
+                        return;
+                    };
+                    if let Ok(ApplyOutcome::OwnerRollback {
+                        local_version,
+                        received_version,
+                        ..
+                    }) = coord.apply_snapshot(&peer, generation, &grant_id, &update)
+                    {
+                        let _ = events
+                            .send(DriverEvent::DirectoryRollback {
+                                generation,
+                                local_version,
+                                received_version,
+                            })
+                            .await;
+                    }
+                }));
+            }
+        }
+    }
     loop {
         tokio::select! {
             _ = close_rx.recv() => {
+                if let Some(coordinator) = &directory_sync {
+                    coordinator.on_session_closed(&peer_id, generation);
+                }
+                if let Some(handle) = pull_handle.take() {
+                    handle.abort();
+                }
                 let _ = dispatched.close().await;
                 return;
             }
             _ = tokio::time::sleep_until(next_heartbeat) => {
                 send_seq = send_seq.saturating_add(1);
                 if dispatched.send_heartbeat(send_seq).await.is_err() {
+                    if let Some(coordinator) = &directory_sync {
+                        coordinator.on_session_closed(&peer_id, generation);
+                    }
+                    if let Some(handle) = pull_handle.take() {
+                        handle.abort();
+                    }
                     let _ = dispatched.close().await;
                     let _ = events_tx
                         .send(DriverEvent::SessionClosed { io_id, generation })
@@ -1502,9 +1622,14 @@ async fn run_ready_session(
                 }
                 next_heartbeat = tokio::time::Instant::now() + heartbeat_interval;
             }
+            _ = wait_push(&mut push_rx), if directory_sync.is_some() => {
+                if let Some(coordinator) = &directory_sync {
+                    push_directory_snapshot(&dispatched, coordinator, &peer_id).await;
+                }
+            }
             event = dispatched.next_event() => {
                 match event {
-                    crate::session::SessionEvent::Heartbeat { generation: event_generation, seq, .. } => {
+                    SessionEvent::Heartbeat { generation: event_generation, seq, .. } => {
                         let _ = events_tx
                             .send(DriverEvent::Heartbeat {
                                 io_id,
@@ -1513,11 +1638,66 @@ async fn run_ready_session(
                             })
                             .await;
                     }
-                    crate::session::SessionEvent::BusinessStream { stream, .. } => {
+                    SessionEvent::BusinessStream { stream, .. } => {
                         // Admission and call replies belong to CAB-014.
                         drop(stream);
                     }
-                    crate::session::SessionEvent::Closed { .. } => {
+                    SessionEvent::DirectorySyncStream {
+                        generation: event_generation,
+                        peer_node_id,
+                        grant_id,
+                        mut stream,
+                    } => {
+                        // Serve an authorized inbound full directory snapshot on
+                        // the same stream; violating streams are closed only.
+                        if let Some(coordinator) = &directory_sync {
+                            if event_generation == generation {
+                                if let Ok(update) = coordinator.serve_directory_sync(
+                                    &peer_node_id,
+                                    event_generation,
+                                    &grant_id,
+                                ) {
+                                    let _ = write_node_message(
+                                        &mut stream,
+                                        &NodeMessage::DirectoryUpdate(update),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                    }
+                    SessionEvent::DirectoryUpdateStream {
+                        generation: event_generation,
+                        peer_node_id,
+                        update,
+                        mut stream,
+                    } => {
+                        if let Some(coordinator) = &directory_sync {
+                            if event_generation == generation {
+                                if let Some(grant_id) = update.grant_id.as_deref() {
+                                    // Pushed snapshots use the push delivery
+                                    // route so same-generation out-of-order
+                                    // older pushes are ignored without raising
+                                    // a rollback alarm.
+                                    let _ = coordinator.apply_push(
+                                        &peer_node_id,
+                                        event_generation,
+                                        grant_id,
+                                        &update,
+                                    );
+                                }
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                    }
+                    SessionEvent::Closed { .. } => {
+                        if let Some(coordinator) = &directory_sync {
+                            coordinator.on_session_closed(&peer_id, generation);
+                        }
+                        if let Some(handle) = pull_handle.take() {
+                            handle.abort();
+                        }
                         let _ = events_tx
                             .send(DriverEvent::SessionClosed { io_id, generation })
                             .await;
@@ -1527,6 +1707,48 @@ async fn run_ready_session(
             }
         }
     }
+}
+
+async fn wait_push(push_rx: &mut mpsc::Receiver<()>) {
+    let _ = push_rx.recv().await;
+}
+
+/// Pushes the current local publication to the peer as a full snapshot bound
+/// to the active inbound grant.
+///
+/// Called after a new publication version is persisted; the consumer applies it
+/// only on the current generation with a matching outbound grant.
+async fn push_directory_snapshot(
+    dispatched: &DispatchedSession,
+    coordinator: &DirectorySyncCoordinator,
+    peer_id: &str,
+) {
+    if !coordinator.publication_available() {
+        return;
+    }
+    let Ok(Some(grant_id)) = coordinator.active_inbound_grant(peer_id) else {
+        return;
+    };
+    let Ok(Some(publication)) = coordinator.local_publication() else {
+        return;
+    };
+    let mut update = publication.snapshot;
+    update.grant_id = Some(grant_id);
+    let Ok(mut stream) = dispatched.open_directory_update_stream(&update).await else {
+        return;
+    };
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+/// Sanitized operator diagnostic for an owner directory version rollback.
+///
+/// Contains only the peer node id and the two versions: no grant ids, tokens,
+/// service upstream addresses or private service details.
+fn directory_rollback_line(peer_id: &str, local_version: u64, received_version: u64) -> String {
+    format!(
+        "peer {peer_id} directory_version_rollback local_watermark={local_version} received={received_version} action=manual_recovery_required cached_projection=offline_unroutable"
+    )
 }
 
 #[derive(Default)]
@@ -1540,6 +1762,7 @@ struct ManagerInner {
     local_node_id: String,
     local_key: NodeKeypair,
     dispatcher: Arc<SessionDispatcher>,
+    directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     directory: Arc<dyn PeerDirectory>,
     cfg: PeerRuntimeConfig,
     log_sink: Option<PeerLogSink>,
@@ -1587,22 +1810,60 @@ impl PeerManager {
         cfg: PeerRuntimeConfig,
         log_sink: Option<PeerLogSink>,
     ) -> Self {
+        Self::new_with_directory_sync(
+            local_node_id,
+            local_key,
+            dispatcher,
+            directory,
+            cfg,
+            log_sink,
+            None,
+        )
+    }
+
+    /// Creates a peer manager that also drives directory synchronisation.
+    ///
+    /// When `directory_sync` is present, every Ready session registers its
+    /// generation, pulls a full snapshot for an active outbound grant and
+    /// serves authorized inbound `directory.sync` requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_directory_sync(
+        local_node_id: String,
+        local_key: NodeKeypair,
+        dispatcher: Arc<SessionDispatcher>,
+        directory: Arc<dyn PeerDirectory>,
+        cfg: PeerRuntimeConfig,
+        log_sink: Option<PeerLogSink>,
+        directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    ) -> Self {
         let handle = tokio::runtime::Handle::current();
-        Self {
-            inner: Arc::new(ManagerInner {
-                local_node_id,
-                local_key,
-                dispatcher,
-                directory,
-                cfg: cfg.normalized(),
-                log_sink,
-                handle,
-                state: Mutex::new(ManagerState::default()),
-                stop_gate: Arc::new(Mutex::new(false)),
-                statuses: Arc::new(Mutex::new(BTreeMap::new())),
-                transitions: Arc::new(Mutex::new(VecDeque::new())),
-            }),
+        let inner = Arc::new(ManagerInner {
+            local_node_id,
+            local_key,
+            dispatcher,
+            directory_sync: directory_sync.clone(),
+            directory,
+            cfg: cfg.normalized(),
+            log_sink,
+            handle,
+            state: Mutex::new(ManagerState::default()),
+            stop_gate: Arc::new(Mutex::new(false)),
+            statuses: Arc::new(Mutex::new(BTreeMap::new())),
+            transitions: Arc::new(Mutex::new(VecDeque::new())),
+        });
+        if let Some(coordinator) = directory_sync {
+            let weak = Arc::downgrade(&inner);
+            coordinator.subscribe(Arc::new(move |_published| {
+                if let Some(inner) = weak.upgrade() {
+                    if let Ok(state) = inner.state.lock() {
+                        for handle in state.workers.values() {
+                            let _ = handle.command.try_send(PeerCommand::PushDirectory);
+                        }
+                    }
+                }
+            }));
         }
+        Self { inner }
     }
 
     /// Spawns workers for all peers currently known to the directory.
@@ -1638,6 +1899,7 @@ impl PeerManager {
             peer.to_owned(),
             self.inner.cfg.clone(),
             Arc::clone(&self.inner.dispatcher),
+            self.inner.directory_sync.clone(),
             self.inner.local_key.clone(),
             Arc::clone(&self.inner.directory),
             Arc::clone(&self.inner.statuses),

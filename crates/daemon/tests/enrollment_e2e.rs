@@ -183,8 +183,8 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
 
     let node_a = connect(&endpoint_a).status().expect("status a");
     let node_b = connect(&endpoint_b).status().expect("status b");
-    assert_eq!(node_a.schema_version, 2);
-    assert_eq!(node_b.schema_version, 2);
+    assert_eq!(node_a.schema_version, 3);
+    assert_eq!(node_b.schema_version, 3);
     let identity_a = identity_for(&home_a);
     let pin_a = pin_for(&identity_a);
 
@@ -310,7 +310,7 @@ fn legacy_gateway_only_config_defaults_to_loopback_ephemeral_node_listener() {
     daemon.wait_for_socket();
     let endpoint = daemon.endpoint();
     let status = connect(&endpoint).status().expect("status");
-    assert_eq!(status.schema_version, 2);
+    assert_eq!(status.schema_version, 3);
     let log = std::fs::read_to_string(home.join("logs").join("nexcabd.log")).expect("log");
     assert!(
         log.contains("node enrollment listening: 127.0.0.1:"),
@@ -354,7 +354,7 @@ fn occupied_node_port_fails_startup_cleanly_and_restart_succeeds() {
             .status()
             .expect("status")
             .schema_version,
-        2
+        3
     );
     let status = restarted.stop();
     assert!(status.success());

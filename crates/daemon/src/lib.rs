@@ -8,6 +8,7 @@ pub mod app;
 mod atomic_file;
 pub mod config;
 pub mod directory_store;
+pub mod directory_sync;
 pub mod enrollment;
 pub mod gateway;
 pub mod identity;

@@ -166,6 +166,7 @@ fn expected_directory_update() -> DirectoryUpdate {
         node_id: SAMPLE_NODE_ID.to_string(),
         node_name: "gpu-01".to_string(),
         version: 7,
+        grant_id: None,
         entries: vec![
             DirectoryEntry {
                 service: ServiceSummary {
@@ -501,7 +502,7 @@ fn all_positive_samples_decode_and_reencode_canonically() {
         ),
         (
             "directory_sync.frame.hex",
-            NodeMessage::DirectorySync(DirectorySync {}),
+            NodeMessage::DirectorySync(DirectorySync::default()),
         ),
         (
             "directory_update.frame.hex",
@@ -768,6 +769,7 @@ fn message_validation_rejects_invalid_fields() {
         node_id: SAMPLE_NODE_ID.to_string(),
         node_name: "gpu-01".to_string(),
         version: 1,
+        grant_id: None,
         entries: vec![DirectoryEntry {
             service: ServiceSummary {
                 entry_id: "ollama-http".to_string(),
@@ -792,6 +794,7 @@ fn message_validation_rejects_invalid_fields() {
         node_id: SAMPLE_NODE_ID.to_string(),
         node_name: "gpu-01".to_string(),
         version: 1,
+        grant_id: None,
         entries: vec![DirectoryEntry {
             service: ServiceSummary {
                 entry_id: "webui-tcp".to_string(),
@@ -816,6 +819,7 @@ fn message_validation_rejects_invalid_fields() {
         node_id: SAMPLE_NODE_ID.to_string(),
         node_name: "gpu-01".to_string(),
         version: 1,
+        grant_id: None,
         entries: vec![
             DirectoryEntry {
                 service: ServiceSummary {

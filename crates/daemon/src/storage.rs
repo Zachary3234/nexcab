@@ -31,7 +31,7 @@ use std::path::Path;
 use rusqlite::{Connection, TransactionBehavior};
 
 /// Schema version this build expects after running all migrations.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 const DIRECTORY_SNAPSHOTS_TABLE: &str = "directory_snapshots";
 const MAIN_SCHEMA: &str = "main";
@@ -85,6 +85,9 @@ pub enum MigrationContract {
     /// v2 contract adding enrollment, relation, invite, operation and
     /// tombstone tables while keeping the v1 directory snapshot contract.
     EnrollmentV2,
+    /// v3 contract adding directory publication, watermark and projection
+    /// tables while keeping the v1 and v2 contracts.
+    DirectorySyncV3,
 }
 
 const INITIAL_SCHEMA_SQL: &str = "\
@@ -141,6 +144,29 @@ CREATE TABLE grant_tombstones (
     state TEXT NOT NULL CHECK (state IN ('revoked', 'expired', 'superseded'))
 )";
 
+/// v3 DDL adding owner directory publications, per-source remote cache
+/// watermarks and visible projections. It is additive and leaves v1/v2 data
+/// untouched.
+const DIRECTORY_SYNC_V3_SQL: &str = "\
+CREATE TABLE local_directory_publications (
+    node_id TEXT PRIMARY KEY NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    digest TEXT NOT NULL,
+    snapshot BLOB NOT NULL
+);
+CREATE TABLE remote_directory_watermarks (
+    source_node_id TEXT PRIMARY KEY NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    digest TEXT NOT NULL
+);
+CREATE TABLE remote_directory_projections (
+    source_node_id TEXT PRIMARY KEY NOT NULL,
+    node_name TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    grant_id TEXT NOT NULL,
+    snapshot BLOB NOT NULL
+)";
+
 /// Ordered migrations applied to every daemon database.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -154,6 +180,12 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "enrollment_relations_v2",
         sql: ENROLLMENT_V2_SQL,
         contract: MigrationContract::EnrollmentV2,
+    },
+    Migration {
+        version: 3,
+        name: "directory_sync_v3",
+        sql: DIRECTORY_SYNC_V3_SQL,
+        contract: MigrationContract::DirectorySyncV3,
     },
 ];
 
@@ -405,6 +437,7 @@ fn run_contract(connection: &Connection, contract: MigrationContract) -> Result<
         MigrationContract::None => Ok(()),
         MigrationContract::DirectorySnapshotsV1 => validate_directory_snapshots_v1(connection),
         MigrationContract::EnrollmentV2 => validate_enrollment_v2(connection),
+        MigrationContract::DirectorySyncV3 => validate_directory_sync_v3(connection),
     }
 }
 
@@ -414,6 +447,12 @@ const V2_TABLES: [&str; 5] = [
     "invites",
     "enrollment_operations",
     "grant_tombstones",
+];
+
+const V3_TABLES: [&str; 3] = [
+    "local_directory_publications",
+    "remote_directory_watermarks",
+    "remote_directory_projections",
 ];
 
 fn is_v2_schema_object(row: &CatalogRow) -> bool {
@@ -426,6 +465,73 @@ fn is_v2_schema_object(row: &CatalogRow) -> bool {
         });
     }
     false
+}
+
+fn is_v3_schema_object(row: &CatalogRow) -> bool {
+    if row.object_type == "table" && V3_TABLES.contains(&row.name.as_str()) {
+        return row.table_name == row.name;
+    }
+    if row.object_type == "index" && row.sql.is_none() {
+        return V3_TABLES.iter().any(|table| {
+            row.table_name == *table && row.name.starts_with(&format!("sqlite_autoindex_{table}_"))
+        });
+    }
+    false
+}
+
+fn validate_directory_sync_v3(connection: &Connection) -> Result<(), StorageError> {
+    validate_enrollment_v2(connection)?;
+    let catalog = load_catalog(connection)?;
+    let mut seen_tables = Vec::new();
+    for row in &catalog {
+        if row.object_type == "table" && V3_TABLES.contains(&row.name.as_str()) {
+            if row.table_name != row.name || row.sql.is_none() {
+                return Err(incompatible(format!(
+                    "v3 table {} has an invalid catalog entry",
+                    row.name
+                )));
+            }
+            seen_tables.push(row.name.clone());
+        } else if is_v3_schema_object(row) {
+            continue;
+        }
+    }
+    for table in V3_TABLES {
+        if !seen_tables.iter().any(|name| name == table) {
+            return Err(incompatible(format!("v3 table {table} is missing")));
+        }
+    }
+    validate_contract_table(
+        connection,
+        "local_directory_publications",
+        &[
+            ("node_id", "TEXT", true, 1),
+            ("version", "INTEGER", true, 0),
+            ("digest", "TEXT", true, 0),
+            ("snapshot", "BLOB", true, 0),
+        ],
+    )?;
+    validate_contract_table(
+        connection,
+        "remote_directory_watermarks",
+        &[
+            ("source_node_id", "TEXT", true, 1),
+            ("version", "INTEGER", true, 0),
+            ("digest", "TEXT", true, 0),
+        ],
+    )?;
+    validate_contract_table(
+        connection,
+        "remote_directory_projections",
+        &[
+            ("source_node_id", "TEXT", true, 1),
+            ("node_name", "TEXT", true, 0),
+            ("version", "INTEGER", true, 0),
+            ("grant_id", "TEXT", true, 0),
+            ("snapshot", "BLOB", true, 0),
+        ],
+    )?;
+    Ok(())
 }
 
 fn validate_enrollment_v2(connection: &Connection) -> Result<(), StorageError> {
@@ -451,7 +557,7 @@ fn validate_enrollment_v2(connection: &Connection) -> Result<(), StorageError> {
         }
     }
 
-    validate_v2_table(
+    validate_contract_table(
         connection,
         "peers",
         &[
@@ -461,7 +567,7 @@ fn validate_enrollment_v2(connection: &Connection) -> Result<(), StorageError> {
             ("addresses", "TEXT", true, 0),
         ],
     )?;
-    validate_v2_table(
+    validate_contract_table(
         connection,
         "relations",
         &[
@@ -473,7 +579,7 @@ fn validate_enrollment_v2(connection: &Connection) -> Result<(), StorageError> {
             ("operation_id", "TEXT", true, 0),
         ],
     )?;
-    validate_v2_table(
+    validate_contract_table(
         connection,
         "invites",
         &[
@@ -485,7 +591,7 @@ fn validate_enrollment_v2(connection: &Connection) -> Result<(), StorageError> {
             ("operation_id", "TEXT", false, 0),
         ],
     )?;
-    validate_v2_table(
+    validate_contract_table(
         connection,
         "enrollment_operations",
         &[
@@ -500,7 +606,7 @@ fn validate_enrollment_v2(connection: &Connection) -> Result<(), StorageError> {
             ("updated_at", "INTEGER", true, 0),
         ],
     )?;
-    validate_v2_table(
+    validate_contract_table(
         connection,
         "grant_tombstones",
         &[
@@ -514,7 +620,7 @@ fn validate_enrollment_v2(connection: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn validate_v2_table(
+fn validate_contract_table(
     connection: &Connection,
     table: &'static str,
     expected: &[(&str, &str, bool, i64)],
@@ -559,7 +665,7 @@ fn validate_v2_table(
         {
             return Err(StorageError::IncompatibleSchema {
                 table,
-                reason: format!("column {} does not match the v2 contract", column.name),
+                reason: format!("column {} does not match the schema contract", column.name),
             });
         }
     }
@@ -626,7 +732,10 @@ fn validate_directory_snapshots_v1(connection: &Connection) -> Result<(), Storag
             implicit_indexes.push(row.name);
             continue;
         }
-        if is_confirmed_sqlite_statistics_table(&row) || is_v2_schema_object(&row) {
+        if is_confirmed_sqlite_statistics_table(&row)
+            || is_v2_schema_object(&row)
+            || is_v3_schema_object(&row)
+        {
             continue;
         }
         return Err(incompatible(format!(

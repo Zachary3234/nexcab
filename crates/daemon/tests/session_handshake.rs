@@ -1056,7 +1056,11 @@ async fn post_ready_invalid_control_messages_and_eof_close_session() {
                     }),
                 )
                 .await;
-                write_message(&mut control, &NodeMessage::DirectorySync(DirectorySync {})).await;
+                write_message(
+                    &mut control,
+                    &NodeMessage::DirectorySync(DirectorySync::default()),
+                )
+                .await;
                 let _ = collect_until_close(&mut control, BOUND).await;
                 session
             })
@@ -1359,7 +1363,11 @@ async fn raw_peer_violating_and_silent_business_streams_do_not_close_the_session
 
             // Violating business stream: directory message as first frame.
             let mut bad = session.open_stream().await.expect("bad stream");
-            write_message(&mut bad, &NodeMessage::DirectorySync(DirectorySync {})).await;
+            write_message(
+                &mut bad,
+                &NodeMessage::DirectorySync(DirectorySync::default()),
+            )
+            .await;
             let bad_closed = tokio::time::timeout(BOUND, async {
                 let mut buffer = [0u8; 8];
                 loop {
@@ -1429,6 +1437,8 @@ async fn raw_peer_violating_and_silent_business_streams_do_not_close_the_session
         {
             SessionEvent::Heartbeat { seq, .. } => heartbeats.push(seq),
             SessionEvent::BusinessStream { invoke, .. } => business_paths.push(invoke.service_path),
+            SessionEvent::DirectorySyncStream { stream, .. }
+            | SessionEvent::DirectoryUpdateStream { stream, .. } => drop(stream),
             SessionEvent::Closed { reason, .. } => {
                 panic!("session closed unexpectedly: {reason:?}")
             }
@@ -1690,6 +1700,8 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
                         stream.write_all(b"LATE-ACK").await.expect("write ack");
                         stream.flush().await.expect("flush ack");
                     }
+                    SessionEvent::DirectorySyncStream { stream, .. }
+                    | SessionEvent::DirectoryUpdateStream { stream, .. } => drop(stream),
                     SessionEvent::Closed { reason, .. } => {
                         panic!("dialer session closed early: {reason:?}")
                     }
@@ -1928,6 +1940,8 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
                     .expect("write late ack");
                 stream.flush().await.expect("flush late ack");
             }
+            SessionEvent::DirectorySyncStream { stream, .. }
+            | SessionEvent::DirectoryUpdateStream { stream, .. } => drop(stream),
             SessionEvent::Closed { reason, .. } => {
                 panic!("passive session closed early: {reason:?}")
             }

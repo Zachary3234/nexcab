@@ -21,6 +21,7 @@ use nexcab_protocol::admin::{
 };
 use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, write_frame};
 
+use crate::directory_sync::DirectorySyncCoordinator;
 use crate::node::{NodeError, NodeManager};
 use crate::services::view::{group_view, groups_views};
 use crate::services::{CommitOutcome, NotificationOutcome, ServiceError, ServiceRegistry};
@@ -109,6 +110,7 @@ pub struct AdminServer {
     status: DaemonStatus,
     services: Option<Arc<ServiceRegistry>>,
     nodes: Option<Arc<NodeManager>>,
+    directory_sync: Option<Arc<DirectorySyncCoordinator>>,
 }
 
 impl AdminServer {
@@ -124,6 +126,7 @@ impl AdminServer {
             status,
             services: None,
             nodes: None,
+            directory_sync: None,
         })
     }
 
@@ -139,12 +142,21 @@ impl AdminServer {
             status,
             services: Some(services),
             nodes: None,
+            directory_sync: None,
         })
     }
 
     /// Attaches the node enrollment manager to this server.
     pub fn with_nodes(mut self, nodes: Arc<NodeManager>) -> Self {
         self.nodes = Some(nodes);
+        self
+    }
+
+    /// Attaches the directory synchronisation coordinator to this server so
+    /// service mutations republish the owner directory and unlink revokes the
+    /// cached projection.
+    pub fn with_directory_sync(mut self, directory_sync: Arc<DirectorySyncCoordinator>) -> Self {
+        self.directory_sync = Some(directory_sync);
         self
     }
 
@@ -227,6 +239,7 @@ impl AdminServer {
                         &self.status,
                         self.services.as_deref(),
                         self.nodes.as_deref(),
+                        self.directory_sync.as_deref(),
                         &payload,
                     );
                     let encoded = encode_bounded_response(&response)?;
@@ -245,13 +258,14 @@ fn respond_to(
     services: Option<&ServiceRegistry>,
     payload: &[u8],
 ) -> AdminResponse {
-    respond_to_with_nodes(status, services, None, payload)
+    respond_to_with_nodes(status, services, None, None, payload)
 }
 
 fn respond_to_with_nodes(
     status: &DaemonStatus,
     services: Option<&ServiceRegistry>,
     nodes: Option<&NodeManager>,
+    directory_sync: Option<&DirectorySyncCoordinator>,
     payload: &[u8],
 ) -> AdminResponse {
     let server_version = ADMIN_PROTOCOL_VERSION;
@@ -307,27 +321,27 @@ fn respond_to_with_nodes(
             },
         },
         AdminRequestBody::ServiceAdd { group_id, toml } => {
-            with_services(negotiated, services, |registry| {
+            with_services(negotiated, services, directory_sync, |registry| {
                 registry.add_group(&group_id, &toml)
             })
         }
         AdminRequestBody::ServiceUpdate { group_id, toml } => {
-            with_services(negotiated, services, |registry| {
+            with_services(negotiated, services, directory_sync, |registry| {
                 registry.update_group(&group_id, &toml)
             })
         }
         AdminRequestBody::ServiceRemove { group_id } => {
-            with_services(negotiated, services, |registry| {
+            with_services(negotiated, services, directory_sync, |registry| {
                 registry.remove_group(&group_id)
             })
         }
         AdminRequestBody::ServiceEnable { group_id } => {
-            with_services(negotiated, services, |registry| {
+            with_services(negotiated, services, directory_sync, |registry| {
                 registry.set_enabled(&group_id, true)
             })
         }
         AdminRequestBody::ServiceDisable { group_id } => {
-            with_services(negotiated, services, |registry| {
+            with_services(negotiated, services, directory_sync, |registry| {
                 registry.set_enabled(&group_id, false)
             })
         }
@@ -365,7 +379,9 @@ fn respond_to_with_nodes(
             None => missing_registry(negotiated),
         },
         AdminRequestBody::Reload => {
-            with_services(negotiated, services, |registry| registry.reload())
+            with_services(negotiated, services, directory_sync, |registry| {
+                registry.reload()
+            })
         }
         AdminRequestBody::Invite { mode, ttl_secs } => match nodes {
             Some(nodes) => match nodes.invite(&mode, ttl_secs) {
@@ -393,10 +409,19 @@ fn respond_to_with_nodes(
         },
         AdminRequestBody::Unlink { peer, direction } => match nodes {
             Some(nodes) => match nodes.unlink(&peer, direction.as_deref()) {
-                Ok(revoked) => AdminResponse {
-                    protocol: negotiated,
-                    body: AdminResponseBody::Unlinked { revoked },
-                },
+                Ok(revoked) => {
+                    if let Some(coordinator) = directory_sync {
+                        if direction.as_deref() != Some("inbound") {
+                            // Losing the local outbound edge deletes the visible
+                            // projection while the watermark stays durable.
+                            let _ = coordinator.revoke_outbound(&peer);
+                        }
+                    }
+                    AdminResponse {
+                        protocol: negotiated,
+                        body: AdminResponseBody::Unlinked { revoked },
+                    }
+                }
                 Err(error) => node_error_response(negotiated, error),
             },
             None => missing_nodes(negotiated),
@@ -466,19 +491,43 @@ fn encode_bounded_response(response: &AdminResponse) -> Result<Vec<u8>, ServeErr
 fn with_services(
     protocol: nexcab_protocol::admin::AdminProtocolVersion,
     services: Option<&ServiceRegistry>,
+    directory_sync: Option<&DirectorySyncCoordinator>,
     operation: impl FnOnce(&ServiceRegistry) -> Result<CommitOutcome, ServiceError>,
 ) -> AdminResponse {
     let Some(registry) = services else {
         return missing_registry(protocol);
     };
     match operation(registry) {
-        Ok(outcome) => AdminResponse {
-            protocol,
-            body: AdminResponseBody::ServiceChanged {
-                snapshot_version: outcome.snapshot_version,
-                notification: notification_status(outcome.notification),
-            },
-        },
+        Ok(outcome) => {
+            if let Some(coordinator) = directory_sync {
+                // Every committed service change (or reload) rebuilds the
+                // owner publication; unchanged content keeps its version in the
+                // running node. A publication failure is reported explicitly:
+                // the local service change is committed, but remote directory
+                // service stays unavailable until a later publish succeeds.
+                let snapshot = registry.current_snapshot();
+                if let Err(error) = coordinator.republish(&snapshot) {
+                    let reason = coordinator
+                        .publication_failure()
+                        .unwrap_or_else(|| error.to_string());
+                    return AdminResponse::error(
+                        protocol,
+                        AdminErrorCode::PublicationFailed,
+                        format!(
+                            "service change committed (snapshot_version={}) but remote directory publication failed: {reason}; remote directory service is unavailable until a later successful publish",
+                            outcome.snapshot_version
+                        ),
+                    );
+                }
+            }
+            AdminResponse {
+                protocol,
+                body: AdminResponseBody::ServiceChanged {
+                    snapshot_version: outcome.snapshot_version,
+                    notification: notification_status(outcome.notification),
+                },
+            }
+        }
         Err(error) => service_error_response(protocol, error),
     }
 }

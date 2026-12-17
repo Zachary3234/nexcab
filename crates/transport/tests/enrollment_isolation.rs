@@ -272,8 +272,8 @@ async fn production_enrollment_channel_isolation_and_pin_check() {
         .await
         .expect("control channel");
     let mut stream = channel.into_stream();
-    let ready_payload =
-        encode_message(&NodeMessage::DirectorySync(DirectorySync {})).expect("node message");
+    let ready_payload = encode_message(&NodeMessage::DirectorySync(DirectorySync::default()))
+        .expect("node message");
     let ready_frame = encode_frame(&ready_payload).expect("frame");
     // Send raw node frame bytes (includes 4-byte length).
     stream.write_all(&ready_frame).await.expect("write raw");

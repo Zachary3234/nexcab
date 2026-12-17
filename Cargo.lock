@@ -986,6 +986,7 @@ dependencies = [
  "nexcab-protocol",
  "nexcab-transport",
  "rusqlite",
+ "sha2",
  "tempfile",
  "tokio",
  "toml_edit",

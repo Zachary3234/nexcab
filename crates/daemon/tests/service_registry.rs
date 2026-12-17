@@ -707,6 +707,7 @@ fn sqlite_directory_commit_failure_is_isolated_from_service_snapshot() {
     let update = DirectoryUpdate {
         node_id: "a".repeat(64),
         node_name: "peer".to_owned(),
+        grant_id: None,
         version: 1,
         entries: Vec::new(),
     };

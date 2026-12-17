@@ -41,7 +41,7 @@ println!(
 协议与字段语义见[本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)。`AdminClient::interpret` 的版本判断：
 
 - 响应信封 `protocol.major` 与客户端 `1` 不同，或服务端返回 `AdminErrorCode::IncompatibleVersion` 时，返回 `AdminError::IncompatibleVersion`；
-- 其他服务端错误响应返回 `AdminError::ServerError { code, message }`，保留稳定错误码（如 `invalid_service`、`service_conflict`、`reload_required`、`response_too_large`、`unsupported_request`）；
+- 其他服务端错误响应返回 `AdminError::ServerError { code, message }`，保留稳定错误码（如 `invalid_service`、`service_conflict`、`reload_required`、`publication_failed`、`response_too_large`、`unsupported_request`）；
 - 响应类型与请求不匹配返回 `UnexpectedResponse`；连接在响应前关闭返回 `ConnectionClosed`。
 
 ## 内部实现与源码地图

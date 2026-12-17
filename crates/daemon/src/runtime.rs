@@ -18,6 +18,7 @@ use nexcab_protocol::admin::DaemonStatus;
 use crate::atomic_file::write_new_file;
 use crate::config::{ConfigError, DaemonConfig, load_config};
 use crate::directory_store::{DirectoryStore, StoreError};
+use crate::directory_sync::DirectorySyncCoordinator;
 use crate::enrollment::{EnrollmentError, EnrollmentStore};
 use crate::gateway::RegistryRouteSource;
 use crate::identity::{Identity, IdentityError};
@@ -49,6 +50,8 @@ pub enum RuntimeError {
     Node(NodeError),
     /// Node enrollment listener failed to start or stop.
     NodeService(String),
+    /// Directory synchronisation initialisation or publication failed.
+    DirectorySync(crate::directory_sync::DirectorySyncError),
     /// Service configuration loading or validation failed.
     Services(ServiceError),
     /// Static config.toml loading or validation failed.
@@ -74,6 +77,9 @@ impl fmt::Display for RuntimeError {
             Self::NodeService(message) => {
                 write!(formatter, "daemon node listener error: {message}")
             }
+            Self::DirectorySync(error) => {
+                write!(formatter, "daemon directory sync error: {error}")
+            }
             Self::Services(error) => write!(formatter, "daemon services error: {error}"),
             Self::Config(error) => write!(formatter, "daemon config error: {error}"),
             Self::Log(error) => write!(formatter, "daemon log error: {error}"),
@@ -96,6 +102,7 @@ impl std::error::Error for RuntimeError {
             Self::Storage(error) => Some(error),
             Self::Enrollment(error) => Some(error),
             Self::Node(error) => Some(error),
+            Self::DirectorySync(error) => Some(error),
             Self::NodeService(_) => None,
             Self::Services(error) => Some(error),
             Self::Config(error) => Some(error),
@@ -154,6 +161,12 @@ impl From<ConfigError> for RuntimeError {
     }
 }
 
+impl From<crate::directory_sync::DirectorySyncError> for RuntimeError {
+    fn from(error: crate::directory_sync::DirectorySyncError) -> Self {
+        Self::DirectorySync(error)
+    }
+}
+
 impl From<LogError> for RuntimeError {
     fn from(error: LogError) -> Self {
         Self::Log(error)
@@ -172,6 +185,7 @@ pub struct DaemonRuntime {
     services: Arc<ServiceRegistry>,
     gateway_routes: Arc<RegistryRouteSource>,
     nodes: Arc<NodeManager>,
+    directory_sync: Arc<DirectorySyncCoordinator>,
     node_service: Option<EnrollmentService>,
 }
 
@@ -212,19 +226,6 @@ impl DaemonRuntime {
             &home.database_path(),
         )?));
         let nodes = Arc::new(NodeManager::new(enrollment_store, &identity)?);
-        let node_service = EnrollmentService::spawn_with_config(
-            &config,
-            &nodes,
-            &identity,
-            std::time::Duration::from_secs(5),
-            Some(home.log_path()),
-        )
-        .map_err(RuntimeError::NodeService)?;
-        logger.info(&format!(
-            "node enrollment listening: {} node_id={}",
-            node_service.local_addr(),
-            node_service.node_id()
-        ))?;
 
         let (services, route_changes) =
             ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
@@ -233,6 +234,27 @@ impl DaemonRuntime {
             "services ready: groups={} snapshot_version={}",
             snapshot.groups().len(),
             snapshot.version()
+        ))?;
+        // The owner directory coordinator starts unavailable; startup
+        // publication happens after all startup bind steps succeed and always
+        // persists a strictly higher version before remote requests are served.
+        let directory_sync = Arc::new(DirectorySyncCoordinator::open(
+            &home.database_path(),
+            identity.node_id(),
+        )?);
+        let node_service = EnrollmentService::spawn_with_directory_sync(
+            &config,
+            &nodes,
+            &identity,
+            std::time::Duration::from_secs(5),
+            Some(home.log_path()),
+            Some(Arc::clone(&directory_sync)),
+        )
+        .map_err(RuntimeError::NodeService)?;
+        logger.info(&format!(
+            "node enrollment listening: {} node_id={}",
+            node_service.local_addr(),
+            node_service.node_id()
         ))?;
         logger.flush()?;
         let services = Arc::new(services);
@@ -251,6 +273,7 @@ impl DaemonRuntime {
             services,
             gateway_routes,
             nodes,
+            directory_sync,
             node_service: Some(node_service),
         })
     }
@@ -378,6 +401,40 @@ impl DaemonRuntime {
         Arc::clone(&self.nodes)
     }
 
+    /// Returns the shared directory synchronisation coordinator.
+    pub fn directory_sync(&self) -> Arc<DirectorySyncCoordinator> {
+        Arc::clone(&self.directory_sync)
+    }
+
+    /// Republishes the local shared directory from the current service
+    /// registry snapshot after a service change or reload.
+    pub fn republish_directory(
+        &self,
+    ) -> Result<crate::directory_sync::PublishOutcome, RuntimeError> {
+        let snapshot = self.services.current_snapshot();
+        let (outcome, _) = self.directory_sync.republish(&snapshot)?;
+        Ok(outcome)
+    }
+
+    /// Persists the startup rebuild of the local shared directory.
+    ///
+    /// Must run after startup bind steps succeed and before the daemon serves
+    /// requests. It always allocates a strictly higher version than the
+    /// previous persisted publication, fixing the committed-file/unpublished
+    /// window. A failure is reported and keeps remote directory service
+    /// unavailable without regressing the persisted version.
+    pub fn publish_directory_at_startup(
+        &mut self,
+    ) -> Result<crate::directory_sync::PublishOutcome, RuntimeError> {
+        let snapshot = self.services.current_snapshot();
+        let (outcome, _) = self.directory_sync.republish_at_startup(&snapshot)?;
+        let node_id = self.identity.node_id().to_owned();
+        self.log_info(&format!(
+            "directory published: node_id={node_id} {outcome:?}"
+        ))?;
+        Ok(outcome)
+    }
+
     /// Returns the configured restricted enrollment node listen address.
     pub fn node_listen(&self) -> std::net::SocketAddr {
         self.config.node_listen
@@ -415,6 +472,10 @@ impl DaemonRuntime {
             None => Ok(()),
         };
         let node_store_close = self.nodes.close_store().map_err(RuntimeError::Enrollment);
+        let directory_sync_close = self
+            .directory_sync
+            .close()
+            .map_err(RuntimeError::DirectorySync);
 
         let log_note = match self.logger.as_mut() {
             Some(logger) => logger
@@ -435,6 +496,7 @@ impl DaemonRuntime {
 
         node_stop?;
         node_store_close?;
+        directory_sync_close?;
         log_note?;
         store_close?;
         logger_close?;

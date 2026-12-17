@@ -294,8 +294,13 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         return startup_abort(coordinator, Some(runtime), None, None, "before_bind", None);
     }
     let bind_result =
-        AdminServer::bind_with_services(&endpoint, runtime.status(), runtime.services())
-            .map(|server| server.with_nodes(runtime.nodes()));
+        AdminServer::bind_with_services(&endpoint, runtime.status(), runtime.services()).map(
+            |server| {
+                server
+                    .with_nodes(runtime.nodes())
+                    .with_directory_sync(runtime.directory_sync())
+            },
+        );
     let server = match bind_result {
         Ok(server) => server,
         Err(error) => {
@@ -396,6 +401,30 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             Some(gateway),
             "ready",
             Some("gateway stopped before startup completed".to_owned()),
+        );
+    }
+    // Startup directory publication runs only after all startup binds succeed:
+    // failed startup paths leave existing database files untouched, and peers
+    // cannot pull an old publication because the coordinator is unavailable
+    // until this publication persists a higher version.
+    if let Err(error) = runtime.publish_directory_at_startup() {
+        coordinator.request_stop(StopCause::StartupFailure);
+        return finalize_daemon(
+            coordinator,
+            Some(runtime),
+            Some(server),
+            Some(gateway),
+            Some(error.to_string()),
+        );
+    }
+    if startup_stop_observed(&coordinator) {
+        return startup_abort(
+            coordinator,
+            Some(runtime),
+            Some(server),
+            Some(gateway),
+            "directory_published",
+            None,
         );
     }
     let pid = std::process::id();

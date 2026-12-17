@@ -8,15 +8,16 @@
 
 `nexcab-daemon` 生成唯一常驻进程 `nexcabd`，并暴露 daemon 库供进程测试与嵌入调用使用。它负责组装并管理：
 
-- **本机运行时**：home 目录解析与私有目录布局、`config.toml` 占位/解析（`[gateway] listen` 与可选 `[node] listen`/`mode`/`peers`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与版本化迁移（schema v2：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones`）、服务配置加载与通知队列、受限 SSH 入网监听（默认回环临时端口）与节点邀请/入网/有向关系管理；
+- **本机运行时**：home 目录解析与私有目录布局、`config.toml` 占位/解析（`[gateway] listen` 与可选 `[node] listen`/`mode`/`peers`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与版本化迁移（schema v3：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones` + `local_directory_publications/remote_directory_watermarks/remote_directory_projections`）、服务配置加载与通知队列、受限 SSH 入网监听（默认回环临时端口）与节点邀请/入网/有向关系管理；
 - **节点会话协商（CAB-010）**：在同一 `[node] listen` 监听上把认证成功的 Ready 会话交给会话 dispatcher：控制流 `hello` 双向交换并校验 `hello.node_id` 等于认证 key 指纹、Major/Minor 与能力协商（协商 <1.1 记录 `unsupported_protocol` 并不发 1.1 消息关闭）、双方 `session.ready` 一致才 Ready、`hello`+`session.ready` 总限时 10 秒、本地 generation 递增、`session.heartbeat` 正例校验并按代际过滤重复/乱序后分发、业务流按首个 `service.invoke` 帧分类（准入与调用应答留 CAB-014）；双端（`accept`/`dial`）均按 SSH 包序只关闭对端 `session.ready` 之前打开的违规流，Ready 后立即打开的合法流保留在队列照常分类；
 - **对端连接状态机（CAB-011）**：节点监听运行时的 `peer::PeerManager` 按 peer 维护单一 worker 与单一重试任务：`[node].mode` 默认 `passive`（仅监听，不拨号），`active` 时有活跃关系即按地址列表拨号并用绑定公钥或 `SHA256:` 指纹校验对端；拨号地址每轮重读自 `[node.peers]` 配置与入网记录的地址（配置地址不授予信任，无活跃关系即拒绝拨号，缺地址/凭据/活跃关系显示明确离线原因）；发布 `ready` 后每 30 秒发送 `session.heartbeat`，重复/乱序/旧代际心跳不刷新 90 秒 TTL，过期关闭失活会话、置 offline 并退避重连；退避 1/2/4/8/16/30 秒（+0～20% 抖动，截断 30 秒，逐次轮换地址），并发请求合并为单一重试任务；双 active 时以 node_id 字典序较小端发起的会话为准，同向重复保留已 Ready 会话，旧代际事件与已退役驱动事件不生效；停止与撤销最后一条边取消拨号/退避/握手并在预算内 join，停止后迟到会话一律关闭；
+- **远程服务目录同步（CAB-012）**：`directory_sync::DirectorySyncCoordinator` 与 v3 持久表。owner 只发布启用且 effective visibility 为 `shared` 的本机服务（不含私有服务与上游地址），为共享内容维护持久单调版本 `1..=i64::MAX` 与规范化内容摘要（版本与 content 相同不递增，健康/状态不参与输入，空目录保留版本），先持久化后发布；启动时在管理端点/网关绑定成功后从当前 TOML 重建发布并总是分配并先持久化比上次更高的版本（关闭文件已提交但未发布窗口，版本耗尽或写入失败使启动失败且不倒退版本），首发布成功前远端目录拉取返回发布不可用；运行期无变化/健康变化不递增；consumer 按来源分别保存水位（最高版本 + 摘要）与可见投影，断线仅置 offline 并保留水位与投影用于离线展示但不可路由，当前代际全量响应即使等版同内容也确认 synced 解除 offline；`apply_snapshot` 在同一 coordinator 锁与同一 SQLite 事务中校验 Ready 代际、认证来源 node_id、有效 outbound grant 与版本水位后更新投影，旧代际或撤销后的迟到响应不触盘，等版异内容为协议错误，推送旧版忽略，重连全量响应低于持久水位判 owner 版本倒退并阻断路由，空快照删除投影但保留水位；`revoke_outbound` 删除可见投影保留水位，重新授权后同版同内容需通过新 grant 与当前代际原子检查才可重建；`serve_directory_sync` 仅对本机有活跃 inbound 且 grant 匹配的 peer 返回本机发布快照并绑定同一 `grant_id`；服务变更/重载由管理面在提交后重发（运行期同内容不重复版本），若发布失败则管理面返回 `publication_failed` 而非 `service_changed`：本机文件/快照已提交，但远端目录发布不可用（拒绝 `directory.sync` 与推送旧发布），直到后续重试发布成功才恢复，且版本不倒退；`unlink` 撤销 outbound 时同步清投影；PeerManager 在每个 Ready 代际拉取全量快照并在同一流上响应授权的 `directory.sync`。重连全量响应版本低于持久水位时判定 owner 版本倒退（数据恢复）：保留水位与投影、标记 `RollbackBlocked` 不可路由、不自动清水位，并经 peer 日志 sink 写入脱敏诊断 `peer <id> directory_version_rollback local_watermark=<n> received=<n> action=manual_recovery_required cached_projection=offline_unroutable`（无 grant/token/上游/服务详情），恢复步骤见[远程目录版本倒退诊断与恢复](../../docs/operations/2026-12-17-远程目录版本倒退诊断与恢复.md)；同代乱序旧推送按 `Stale` 忽略且不产生该诊断。仅本机 shared 发布、不转发远端投影，同名服务按来源 node_id 隔离；本机 HTTP `/api/directory/{node_ref}` 仍保留给后续网关任务，本任务不暴露远程目录 HTTP 入口；
 - **管理面**：本机管理端点绑定、管理协议 1.1 服务端（`ping`/`status`/服务注册/`reload`）、64 KiB 响应统一出口与超长错误短消息回退、Unix 中断感知的管理连接包装；
 - **服务注册表**：`services/<group_id>.toml` 严格解析与校验、串行提交、原子文件持久化、不可变路由快照发布与有界通知；
 - **本机 HTTP 网关接入**：`RegistryRouteSource` 消费路由快照、专用线程运行 `GatewayServer`/`GatewayListener`、启动握手（真实监听地址）、统一停止协调器与分阶段关闭预算；
 - **错误与停止收尾**：启动失败与运行失败共用 `finalize_daemon`，单次 join 网关线程，校验任务归零/预算超限，按序释放管理端点、SQLite 与日志并决定退出码。
 
-边界之外：远程目录同步（CAB-012）、健康探测（CAB-013）、跨节点调用准入与应答（CAB-014）、撤销协调与宽限期（CAB-015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
+边界之外：健康探测（CAB-013）、跨节点调用准入与应答（CAB-014）、撤销协调与宽限期（CAB-015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
 
 ## 二进制入口与用法
 
@@ -45,7 +46,7 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 | `config.toml` | 静态配置；不存在时创建占位文件，永不覆盖既有文件 |
 | `identity/node_key` | Ed25519 节点私钥（OpenSSH PEM，Unix 权限 `0600`，目录 `0700`；Windows 身份目录以受保护仅属主 DACL 创建，密钥临时文件显式指定用户属主和 DACL，提交后不撤销，复用由同一文件句柄检查并读取） |
 | `services/<group_id>.toml` | 本机服务组定义（唯一权威来源） |
-| `data/nexcab.sqlite` | SQLite 动态状态库（schema v2：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones`） |
+| `data/nexcab.sqlite` | SQLite 动态状态库（schema v3：`directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones` + `local_directory_publications/remote_directory_watermarks/remote_directory_projections`） |
 | `logs/nexcabd.log` | 运行日志（单行 `<unix-seconds> <LEVEL> <message>`，PEM 块替换为 `[redacted]`） |
 | `cache/` | 可重建缓存目录（当前无生产写入方） |
 
@@ -236,9 +237,10 @@ shutdown: closing storage and log
 ## 部分实现 / 原型 / 未实现项
 
 - **节点侧已实现（CAB-010）**：复用现有 `[node] listen` 监听的受限入网/恢复隔离与 Ready 角色移交；控制流 `hello` + `session.ready` 协议 1.1 握手、身份与版本校验、1.0 降级拒绝（`unsupported_protocol`）、10 秒总限时、generation 代际围栏、重复/乱序心跳丢弃并按代际记录、Ready 后业务流按 `service.invoke` 分类（违反流仅关闭该流）。
-- **节点侧已实现（CAB-011）**：`peer` 模块按 peer 管理连接（见“节点对端连接”）；`SessionHub` 保留为 CAB-010 测试用占位消费者，daemon 监听路径已改为 `PeerManager`。离线状态仅以 `PeerManager::status` 暴露，HTTP 503 与业务准入/应答、目录同步、健康管理、撤销宽限期仍属后续任务；状态迁移写入 daemon 日志（见“节点对端连接”），未提供管理面查询命令。
-- **节点侧未实现**：远程目录缓存/下发/拉取（CAB-012）、健康探测与过期（CAB-013）、`service.invoke` 准入、`service.accept/reject` 应答与 `/api/node:` 跨节点转发（CAB-014）、撤销协调/宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
-- **SQLite 为 schema v2**：包含目录快照与入网/关系五表；远程目录缓存、TCP 端口表等后续表尚未迁移；远端撤销通知与宽限期属 CAB-015。
+- **节点侧已实现（CAB-011）**：`peer` 模块按 peer 管理连接（见“节点对端连接”）；`SessionHub` 保留为 CAB-010 测试用占位消费者，daemon 监听路径已改为 `PeerManager`。离线状态仅以 `PeerManager::status` 暴露，HTTP 503 与业务准入/应答、健康管理、撤销宽限期仍属后续任务；状态迁移写入 daemon 日志（见“节点对端连接”），未提供管理面查询命令。
+- **节点侧已实现（CAB-012）**：`directory_sync` 模块的发布/缓存协调与 v3 三表（owner 发布、consumer 水位与投影）；`PeerManager` 在每个 Ready 代际拉取全量快照并在同一业务流上响应授权 `directory.sync`；运行时启动时从当前 TOML 重建发布，服务变更/重载与管理面 `unlink` 同步刷新发布/撤销缓存。consumer 缓存仅经 `SyncStatus`/`projection` 供后续网关/健康任务消费，尚未通过 HTTP `/api/directory/{node_ref}` 暴露；健康模块（CAB-013）与跨节点 `service.invoke`（CAB-014）尚未接入。
+- **节点侧未实现**：健康探测与过期（CAB-013）、`service.invoke` 准入、`service.accept/reject` 应答与 `/api/node:` 跨节点转发（CAB-014）、撤销协调/宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
+- **SQLite 为 schema v3**：包含目录快照、入网/关系五表与目录同步三表（`local_directory_publications`、`remote_directory_watermarks`、`remote_directory_projections`）；TCP 端口表等后续表尚未迁移；远端撤销通知（`relation.revoke`）与宽限期属 CAB-015。
 - **网关范围**：`nexcabd` 仅绑定回环明文 HTTP/1.0/1.1 监听；无 TLS、HTTP/2、WebSocket/Upgrade、健康状态拦截、代理认证或压缩变换；`/api/node:` 返回 501、`/api/directory/{node_ref}` 返回 404；不按请求做 SQLite 查询（转发只读快照）。
 - **通知队列**：`enqueued` 仅表示提示进入有界队列，不承诺逐条消费；当前生产消费方是 `RegistryRouteSource`，其他模块尚未接入；`queue_full`/`receiver_closed` 不阻塞提交、不回滚。
 - **Windows**：控制台信号驱动的优雅停止依赖已附加的控制台；无控制台启动明确报错并非零退出，需附加控制台运行；关闭窗口/注销/关机事件不提供优雅停止保证；部分 Unix 专属集成测试在 Windows 为空测试，管理/停止矩阵由原生探针覆盖；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。

@@ -169,6 +169,8 @@ async fn run_server(addr: SocketAddr, server_key: NodeKeypair, client_pubkey: St
                 .expect("session 1 event bound")
             {
                 SessionEvent::Heartbeat { seq, .. } => heartbeats.push(seq),
+                SessionEvent::DirectorySyncStream { stream, .. }
+                | SessionEvent::DirectoryUpdateStream { stream, .. } => drop(stream),
                 SessionEvent::BusinessStream {
                     invoke,
                     stream,
@@ -253,7 +255,10 @@ async fn run_server(addr: SocketAddr, server_key: NodeKeypair, client_pubkey: St
             {
                 SessionEvent::Heartbeat { seq: 1, .. } => saw_heartbeat = true,
                 SessionEvent::Closed { .. } => break,
-                SessionEvent::Heartbeat { .. } | SessionEvent::BusinessStream { .. } => {}
+                SessionEvent::Heartbeat { .. }
+                | SessionEvent::BusinessStream { .. }
+                | SessionEvent::DirectorySyncStream { .. }
+                | SessionEvent::DirectoryUpdateStream { .. } => {}
             }
         }
         assert!(saw_heartbeat, "session 2 heartbeat before abrupt drop");
@@ -344,6 +349,10 @@ async fn run_client(addr: SocketAddr, client_key: NodeKeypair, server_pubkey: St
                     .expect("write reverse reply");
                 stream.flush().await.expect("flush reverse reply");
                 reverse_echoed = true;
+            }
+            SessionEvent::DirectorySyncStream { stream, .. }
+            | SessionEvent::DirectoryUpdateStream { stream, .. } => {
+                drop(stream);
             }
             SessionEvent::Closed { reason, .. } => {
                 panic!("session closed before reverse events: {reason:?}")

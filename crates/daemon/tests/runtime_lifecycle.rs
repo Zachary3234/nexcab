@@ -68,7 +68,7 @@ fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     let home = runtime.home();
     assert_eq!(home.root(), home_path.as_path());
     assert_eq!(home.config_path(), home_path.join("config.toml"));
-    assert_eq!(runtime.schema_version(), 2);
+    assert_eq!(runtime.schema_version(), 3);
     assert!(home.identity_dir().is_dir());
     assert!(home.services_dir().is_dir());
     assert!(home.data_dir().is_dir());
@@ -90,7 +90,7 @@ fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     let log = read_log(&home_path);
     assert!(log.contains(&format!("node_id={node_id}")));
     assert!(log.contains("identity created"));
-    assert!(log.contains("schema_version=2"));
+    assert!(log.contains("schema_version=3"));
     assert_log_has_no_key_material(&log, &key_pem);
 
     #[cfg(unix)]
@@ -153,7 +153,7 @@ fn restart_restores_identity_and_directory_state() {
     let mut restarted = DaemonRuntime::initialize(Some(&home_path)).expect("second initialize");
     assert_eq!(restarted.node_id(), node_id);
     assert!(!restarted.identity().created());
-    assert_eq!(restarted.schema_version(), 2);
+    assert_eq!(restarted.schema_version(), 3);
     assert_eq!(
         std::fs::read(&key_path).expect("read key after restart"),
         key_before
@@ -246,7 +246,7 @@ fn shutdown_is_idempotent_and_releases_store_access() {
 
     let mut restarted =
         DaemonRuntime::initialize(Some(&home_path)).expect("restart after shutdown");
-    assert_eq!(restarted.schema_version(), 2);
+    assert_eq!(restarted.schema_version(), 3);
     restarted.shutdown().expect("shutdown restarted runtime");
 }
 
@@ -345,6 +345,9 @@ fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
                  DROP TABLE IF EXISTS invites;
                  DROP TABLE IF EXISTS enrollment_operations;
                  DROP TABLE IF EXISTS grant_tombstones;
+                 DROP TABLE IF EXISTS local_directory_publications;
+                 DROP TABLE IF EXISTS remote_directory_watermarks;
+                 DROP TABLE IF EXISTS remote_directory_projections;
                  CREATE TABLE directory_snapshots (
                      node_id TEXT PRIMARY KEY NOT NULL,
                      node_name TEXT NOT NULL,
@@ -359,7 +362,7 @@ fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
     let mut recovered =
         DaemonRuntime::initialize(Some(&home_path)).expect("initialize after schema repair");
     assert_eq!(recovered.node_id(), node_id);
-    assert_eq!(recovered.schema_version(), 2);
+    assert_eq!(recovered.schema_version(), 3);
     recovered
         .store()
         .expect("open store after repair")
@@ -390,7 +393,103 @@ fn initialize_rejects_invalid_service_file_and_recovers_without_modifying_it() {
 
     std::fs::remove_file(&invalid_path).expect("remove invalid services file");
     let mut recovered = DaemonRuntime::initialize(Some(&home_path)).expect("initialize after fix");
-    assert_eq!(recovered.schema_version(), 2);
+    assert_eq!(recovered.schema_version(), 3);
     assert_eq!(recovered.services().snapshot_version(), 0);
     recovered.shutdown().expect("shutdown recovered runtime");
+}
+
+#[test]
+fn restart_allocates_higher_directory_publication_version() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    let version = |home: &Path| -> i64 {
+        Connection::open(home.join("data").join("nexcab.sqlite"))
+            .expect("open db")
+            .query_row(
+                "SELECT version FROM local_directory_publications LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read publication version")
+    };
+
+    let mut first = DaemonRuntime::initialize(Some(&home_path)).expect("first initialize");
+    first
+        .publish_directory_at_startup()
+        .expect("first startup publish");
+    first.shutdown().expect("shutdown first");
+    let first_version = version(&home_path);
+    assert_eq!(first_version, 1);
+
+    // Restart with unchanged TOML content must allocate a strictly higher
+    // persisted version before the node can serve directory requests.
+    let mut second = DaemonRuntime::initialize(Some(&home_path)).expect("second initialize");
+    second
+        .publish_directory_at_startup()
+        .expect("second startup publish");
+    second.shutdown().expect("shutdown second");
+    let second_version = version(&home_path);
+    assert!(
+        second_version > first_version,
+        "restart must increment directory version: first={first_version} second={second_version}"
+    );
+
+    let mut third = DaemonRuntime::initialize(Some(&home_path)).expect("third initialize");
+    third
+        .publish_directory_at_startup()
+        .expect("third startup publish");
+    third.shutdown().expect("shutdown third");
+    let third_version = version(&home_path);
+    assert!(
+        third_version > second_version,
+        "each restart must increment directory version: second={second_version} third={third_version}"
+    );
+}
+
+#[test]
+fn startup_rejects_exhausted_directory_version_without_regressing_it() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize");
+    runtime
+        .publish_directory_at_startup()
+        .expect("startup publish");
+    runtime.shutdown().expect("shutdown");
+
+    let db_path = home_path.join("data").join("nexcab.sqlite");
+    Connection::open(&db_path)
+        .expect("open db")
+        .execute(
+            "UPDATE local_directory_publications SET version = ?1",
+            [i64::MAX],
+        )
+        .expect("exhaust version");
+
+    let mut restarted =
+        DaemonRuntime::initialize(Some(&home_path)).expect("reopen runtime at exhausted version");
+    let error = restarted
+        .publish_directory_at_startup()
+        .expect_err("startup publication at exhausted version must fail explicitly");
+    assert!(
+        matches!(error, RuntimeError::DirectorySync(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("cannot be incremented further"),
+        "unexpected message: {error}"
+    );
+    restarted.shutdown().expect("shutdown");
+    let persisted: i64 = Connection::open(&db_path)
+        .expect("open db")
+        .query_row(
+            "SELECT version FROM local_directory_publications LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read version");
+    assert_eq!(
+        persisted,
+        i64::MAX,
+        "failed startup must not regress version"
+    );
 }

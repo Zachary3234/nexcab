@@ -19,6 +19,7 @@ nexcab-platform = { path = "../platform" }
 nexcab-protocol = { path = "../protocol" }
 nexcab-transport = { path = "../transport" }
 rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
 tokio = { version = "1.54", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 toml_edit = { version = "0.22.27", default-features = false, features = ["parse", "display"] }
 

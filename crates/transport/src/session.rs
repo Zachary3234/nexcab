@@ -93,11 +93,26 @@ impl StreamOrder {
     }
 
     /// Records control-channel data bytes in packet order.
+    ///
+    /// The first channel that delivers data before the control channel id is
+    /// known is taken as the control channel. On the dialing side the peer may
+    /// send `hello` as soon as the SSH channel-open is confirmed, before the
+    /// local `channel_open_session` future resumes and records the local
+    /// control channel id; without this the handshake byte offsets would miss
+    /// the peer's first data events and Ready-time stream ordering checks
+    /// would misclassify legitimate post-Ready streams.
     pub(crate) fn on_data(&self, id: ChannelId, len: usize) {
-        let is_control = *self.control_channel.lock().expect("stream order") == Some(u32::from(id));
-        if !is_control || len == 0 {
+        if len == 0 {
             return;
         }
+        let mut control = self.control_channel.lock().expect("stream order");
+        if control.is_none() {
+            *control = Some(u32::from(id));
+        }
+        if *control != Some(u32::from(id)) {
+            return;
+        }
+        drop(control);
         let seq = self.next_seq();
         let mut entries = self.control_data.lock().expect("stream order");
         let total = entries.back().map(|(bytes, _)| *bytes).unwrap_or(0) + len as u64;

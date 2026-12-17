@@ -455,6 +455,10 @@ pub enum AdminErrorCode {
     CommitFailed,
     /// The target service file changed on disk since it was loaded; reload first.
     ReloadRequired,
+    /// The service change committed locally, but the remote directory
+    /// publication failed; remote directory service stays unavailable until a
+    /// later publish succeeds.
+    PublicationFailed,
     /// A committed service could not be represented by a bounded query response.
     ResponseTooLarge,
     /// A node enrollment request had invalid parameters or shape.
@@ -485,6 +489,7 @@ impl fmt::Display for AdminErrorCode {
             Self::ServiceConflict => "service_conflict",
             Self::CommitFailed => "commit_failed",
             Self::ReloadRequired => "reload_required",
+            Self::PublicationFailed => "publication_failed",
             Self::ResponseTooLarge => "response_too_large",
             Self::InvalidNodeRequest => "invalid_node_request",
             Self::NodeConflict => "node_conflict",

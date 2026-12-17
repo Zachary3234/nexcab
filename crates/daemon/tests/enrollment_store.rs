@@ -51,7 +51,7 @@ fn v1_database_migrates_to_v2_and_keeps_directory_rows() {
     let store = EnrollmentStore::open(&path).expect("open/migrate v2");
     drop(store);
     let connection = Connection::open(&path).expect("reopen");
-    assert_eq!(schema_version(&connection).expect("version"), 2);
+    assert_eq!(schema_version(&connection).expect("version"), 3);
     let (name, version): (String, i64) = connection
         .query_row(
             "SELECT node_name, version FROM directory_snapshots WHERE node_id = 'a'",

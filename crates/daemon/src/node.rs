@@ -26,6 +26,7 @@ use nexcab_transport::{
 use tokio::sync::{mpsc, watch};
 
 use crate::config::DaemonConfig;
+use crate::directory_sync::DirectorySyncCoordinator;
 use crate::enrollment::{
     ApplicantOperationRecord, Direction, EnrollmentError, EnrollmentStore, GrantRef, GrantResult,
     GrantState, InviteMode, OperationView,
@@ -889,6 +890,19 @@ impl EnrollmentService {
         startup_timeout: Duration,
         log_path: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::spawn_with_directory_sync(config, manager, identity, startup_timeout, log_path, None)
+    }
+
+    /// Spawns the listener and peer manager with directory synchronisation
+    /// attached to the peer manager when `directory_sync` is present.
+    pub fn spawn_with_directory_sync(
+        config: &DaemonConfig,
+        manager: &NodeManager,
+        identity: &Identity,
+        startup_timeout: Duration,
+        log_path: Option<PathBuf>,
+        directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    ) -> Result<Self, String> {
         let store = manager.store();
         let peers_slot = manager.peer_manager_slot();
         let authority = DaemonAuthority::new(Arc::clone(&store), identity, Arc::clone(&peers_slot))
@@ -932,13 +946,14 @@ impl EnrollmentService {
                 });
                 let peer_manager = {
                     let _entered = runtime.enter();
-                    PeerManager::new(
+                    PeerManager::new_with_directory_sync(
                         thread_node_id.clone(),
                         host_key.clone(),
                         Arc::clone(&dispatcher),
                         directory,
                         PeerRuntimeConfig::default(),
                         log_sink,
+                        directory_sync,
                     )
                 };
                 *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
