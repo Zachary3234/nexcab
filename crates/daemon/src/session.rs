@@ -20,8 +20,8 @@ use std::time::Duration;
 use nexcab_protocol::node_frame::encode_frame;
 use nexcab_protocol::node_frame::{MAX_NODE_FRAME_BYTES, NODE_FRAME_HEADER_BYTES, NodeFrameError};
 use nexcab_protocol::node_message::{
-    DirectorySync, DirectoryUpdate, HealthReport, Hello, MessageError, NodeMessage, ServiceInvoke,
-    SessionHeartbeat, SessionReady, decode_message, encode_message,
+    DirectorySync, DirectoryUpdate, HealthReport, Hello, MessageError, NodeMessage, RelationRevoke,
+    ServiceInvoke, SessionHeartbeat, SessionReady, decode_message, encode_message,
 };
 use nexcab_protocol::version::{
     CapabilityError, CapabilityMap, NegotiatedCapabilities, ProtocolVersion, VersionError,
@@ -190,6 +190,16 @@ pub enum SessionEvent {
         /// Stream that carried the report.
         stream: Box<TransportStream>,
     },
+    /// A protocol 1.1 `relation.revoke` notification arrived on the control
+    /// stream.
+    RelationRevoke {
+        /// Session generation the notification belongs to.
+        generation: u64,
+        /// Authenticated peer node id.
+        peer_node_id: String,
+        /// Validated revocation notification (sender identity checked).
+        revoke: RelationRevoke,
+    },
     /// The session ended; no further events are produced.
     Closed {
         /// Session generation that closed.
@@ -260,6 +270,16 @@ impl fmt::Debug for SessionEvent {
                 .field("directory_version", &report.directory_version)
                 .field("report_seq", &report.report_seq)
                 .field("grant_id", &report.grant_id)
+                .finish_non_exhaustive(),
+            Self::RelationRevoke {
+                generation,
+                peer_node_id,
+                revoke,
+            } => formatter
+                .debug_struct("RelationRevoke")
+                .field("generation", generation)
+                .field("peer_node_id", peer_node_id)
+                .field("grants", &revoke.grants.len())
                 .finish_non_exhaustive(),
             Self::Closed {
                 generation,
@@ -677,6 +697,16 @@ impl DispatchedSession {
         write_node_message(&mut self.control_write, &message).await
     }
 
+    /// Sends one protocol 1.1 `relation.revoke` notification on the control
+    /// stream.
+    pub async fn send_relation_revoke(
+        &mut self,
+        revoke: &RelationRevoke,
+    ) -> Result<(), SessionError> {
+        let message = NodeMessage::RelationRevoke(revoke.clone());
+        write_node_message(&mut self.control_write, &message).await
+    }
+
     /// Opens a business stream and writes its initial `service.invoke` frame.
     pub async fn open_business_stream(
         &self,
@@ -790,6 +820,21 @@ impl DispatchedSession {
                                     seq: heartbeat.seq,
                                 };
                             }
+                        }
+                        Ok(NodeMessage::RelationRevoke(revoke)) => {
+                            let authenticated = self.ready.peer.node_id().to_owned();
+                            if revoke.node_id != authenticated {
+                                let reason = CloseReason::ProtocolError(format!(
+                                    "relation.revoke sender {} does not match authenticated peer {}",
+                                    revoke.node_id, authenticated
+                                ));
+                                return self.finish_closed(reason).await;
+                            }
+                            return SessionEvent::RelationRevoke {
+                                generation: self.ready.generation,
+                                peer_node_id: authenticated,
+                                revoke,
+                            };
                         }
                         Ok(other) => {
                             let reason = CloseReason::ProtocolError(format!(
@@ -1124,6 +1169,10 @@ impl SessionHub {
                     // CAB-014 owns admission and call replies; the peer driver
                     // owns directory sync serving. Close unhandled streams.
                     drop(stream);
+                }
+                SessionEvent::RelationRevoke { .. } => {
+                    // Revocation notification dispatch belongs to the peer
+                    // worker; the hub only tracks ready/heartbeat state.
                 }
                 SessionEvent::Closed {
                     generation,

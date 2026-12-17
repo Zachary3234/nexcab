@@ -272,12 +272,111 @@ fn legacy_1_1_samples_stay_compatible_at_the_1_0_codec_boundary() {
     assert!(grant_id.is_some());
     let reencoded = encode_message(&message).expect("re-encode invoke");
     assert_eq!(reencoded, payload, "1.1 codec preserves grant_id");
+}
 
-    // 1.1 revocation message stays unimplemented until CAB-015.
+#[test]
+fn relation_revoke_samples_validate_and_roundtrip() {
+    let sender = "b4e9d3e20123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    let owner = "a3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    let first_grant = "c7d8e9f00123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    let second_grant = "d8e9f0a10123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
     let payload = single_frame(&decode_hex(sample!("relation_revoke.frame.hex")));
-    let error = decode_message(&payload).expect_err("relation.revoke belongs to CAB-015");
+    let message = decode_message(&payload).expect("relation.revoke decodes");
+    let NodeMessage::RelationRevoke(revoke) = &message else {
+        panic!("expected relation.revoke");
+    };
+    assert_eq!(revoke.node_id, sender);
+    assert_eq!(revoke.grants.len(), 1);
+    assert_eq!(revoke.grants[0].caller, sender);
+    assert_eq!(revoke.grants[0].owner, owner);
+    assert_eq!(revoke.grants[0].grant_id, first_grant);
+    let reencoded = encode_message(&message).expect("re-encode revoke");
+    assert_eq!(reencoded, payload, "relation.revoke roundtrips canonically");
+
+    let payload = single_frame(&decode_hex(sample!("relation_revoke_dual.frame.hex")));
+    let message = decode_message(&payload).expect("dual relation.revoke decodes");
+    let NodeMessage::RelationRevoke(revoke) = &message else {
+        panic!("expected relation.revoke");
+    };
+    assert_eq!(revoke.grants.len(), 2);
+    assert_eq!(revoke.grants[0].caller, sender);
+    assert_eq!(revoke.grants[0].owner, owner);
+    assert_eq!(revoke.grants[0].grant_id, first_grant);
+    assert_eq!(revoke.grants[1].caller, owner);
+    assert_eq!(revoke.grants[1].owner, sender);
+    assert_eq!(revoke.grants[1].grant_id, second_grant);
+    let reencoded = encode_message(&message).expect("re-encode dual revoke");
+    assert_eq!(
+        reencoded, payload,
+        "dual relation.revoke roundtrips canonically"
+    );
+
+    let missing = single_frame(&decode_hex(sample!(
+        "reject_relation_revoke_missing_grants.frame.hex"
+    )));
+    let error = decode_message(&missing).expect_err("missing grants must be rejected");
+    assert!(
+        matches!(error, MessageError::InvalidShape { .. }),
+        "missing grants error: {error:?}"
+    );
+    let empty = single_frame(&decode_hex(sample!(
+        "reject_relation_revoke_empty_grants.frame.hex"
+    )));
+    let error = decode_message(&empty).expect_err("empty grants must be rejected");
+    assert!(
+        matches!(error, MessageError::InvalidShape { .. }),
+        "empty grants error: {error:?}"
+    );
+}
+
+#[test]
+fn relation_revoke_validation_rejects_bad_identity_and_empty_or_bad_grants() {
+    use nexcab_protocol::enrollment::GrantRef;
+    use nexcab_protocol::node_message::RelationRevoke;
+
+    let sender = "b".repeat(64);
+    let owner = "a".repeat(64);
+    let grant = "c".repeat(64);
+    let valid = NodeMessage::RelationRevoke(RelationRevoke {
+        node_id: sender.clone(),
+        grants: vec![GrantRef {
+            caller: sender.clone(),
+            owner: owner.clone(),
+            grant_id: grant.clone(),
+        }],
+    });
+    assert!(valid.validate().is_ok());
+
+    let empty = NodeMessage::RelationRevoke(RelationRevoke {
+        node_id: sender.clone(),
+        grants: Vec::new(),
+    });
     assert!(matches!(
-        error,
-        MessageError::UnknownMessageType(ref kind) if kind == "relation.revoke"
+        empty.validate(),
+        Err(ValidationError::EmptyRevokeGrants)
+    ));
+
+    let upper = NodeMessage::RelationRevoke(RelationRevoke {
+        node_id: "B".repeat(64),
+        grants: vec![GrantRef {
+            caller: sender.clone(),
+            owner: owner.clone(),
+            grant_id: grant.clone(),
+        }],
+    });
+    assert!(upper.validate().is_err());
+
+    let bad_grant = NodeMessage::RelationRevoke(RelationRevoke {
+        node_id: sender.clone(),
+        grants: vec![GrantRef {
+            caller: sender.clone(),
+            owner: owner.clone(),
+            grant_id: "not-a-grant".to_owned(),
+        }],
+    });
+    assert!(matches!(
+        bad_grant.validate(),
+        Err(ValidationError::InvalidRevokeGrantField { .. })
     ));
 }

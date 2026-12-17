@@ -18,7 +18,7 @@
 - **本机 HTTP 网关接入**：`RegistryRouteSource` 消费路由快照、专用线程运行 `GatewayServer`/`GatewayListener`、启动握手（真实监听地址）、统一停止协调器与分阶段关闭预算；
 - **错误与停止收尾**：启动失败与运行失败共用 `finalize_daemon`，单次 join 网关线程，校验任务归零/预算超限，按序释放管理端点、SQLite 与日志并决定退出码。
 
-边界之外：被动转发健康更新（仅主动探针）、撤销协调与宽限期（CAB-015）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
+边界之外：被动转发健康更新（仅主动探针）、TCP 自动端口映射（CAB-016～018）、安装/升级/发布（CAB-020+）均未实现；撤销协调、`relation.revoke` 通知与在途宽限期已由 CAB-015 实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
 
 ## 二进制入口与用法
 
@@ -242,8 +242,8 @@ shutdown: closing storage and log
 - **节点侧已实现（CAB-012）**：`directory_sync` 模块的发布/缓存协调与 v3 三表（owner 发布、consumer 水位与投影）；`PeerManager` 在每个 Ready 代际拉取全量快照并在同一业务流上响应授权 `directory.sync`；运行时启动时从当前 TOML 重建发布，服务变更/重载与管理面 `unlink` 同步刷新发布/撤销缓存。consumer 缓存经 `SyncStatus`/`projection` 供健康任务与 `invoke` 入口路由消费，尚未通过 HTTP `/api/directory/{node_ref}` 暴露；跨节点 `service.invoke` 准入与转发见下文 CAB-014 条目。
 - **节点侧已实现（CAB-013）**：`health` 模块的仅展示健康视图、报告受理/过期、主动 HTTP/TCP 探针（独立线程与有界并发）与 `PeerManager` 授权收发；`HealthView` 仅通过 daemon 内部 API 与 `health:` 日志暴露，管理面/CLI 查询视图与远程目录 HTTP 展示未实现；被动转发结果未接入；`health.report` 不刷新节点存活 TTL，也不改变目录版本/路由/授权。
 - **跨节点网关（CAB-014）**：`invoke` 模块的 `InvocationCoordinator` 提供入口 `/api/node:{node_ref}` 路由（`RemoteNodeRouter`）与 owner 准入/流式通道：owner 按当前代际、inbound `(grant_id, epoch)` 与当前登记项（必须 `shared`）重验后返回一次性 `service.accept`/`service.reject`，随后仅传输 HTTP/1.1 字节并复用 `nexcab-gateway` 转发管线；预算默认每服务在途 16、全局 128，每服务排队 16、全局 128，排队截止 1 秒；排队计数由 RAII 票据在取消/超时/会话中止时幂等清理；已排队等待者获准前先检查截止（调度延迟导致截止后恢复时拒绝迟到许可，立即准入不受影响）；取得许可后再次核验当前代际、inbound 授权与当前登记项（排队期间改 local/移除/撤销即拒绝并释放许可），lease 释放幂等。健康视图不参与准入；owner 上游连接超时默认 5 秒、无进展超时默认 60 秒（发头前 504、发头后仅断流、持续 SSE 不误杀，均释放 lease 与许可且不重试）；撤销宽限期见边界文档。
-- **节点侧未实现**：撤销协调/宽限期与在途调用跟踪（CAB-015）、TCP 自动端口映射与监听转发（CAB-016～018）。
-- **SQLite 为 schema v3**：包含目录快照、入网/关系五表与目录同步三表（`local_directory_publications`、`remote_directory_watermarks`、`remote_directory_projections`）；TCP 端口表等后续表尚未迁移；远端撤销通知（`relation.revoke`）与宽限期属 CAB-015。
+- **节点侧未实现**：TCP 自动端口映射与监听转发（CAB-016～018）；CAB-015 已实现撤销协调、`relation.revoke` 控制流通知、在途 lease 捕获与 t0+5 秒宽限强制取消（`daemon::invoke`）、撤销提交递增 epoch 与提交失败回滚（`daemon::enrollment`/`node`/`peer`/`session`）。
+- **SQLite 为 schema v3**：包含目录快照、入网/关系五表与目录同步三表（`local_directory_publications`、`remote_directory_watermarks`、`remote_directory_projections`）；TCP 端口表等后续表尚未迁移；CAB-015 已实现远端撤销通知（`relation.revoke`，控制流 1.1）、提交内 epoch 递增、在途 lease 捕获与 t0+5 秒宽限强制取消，以及提交失败回滚与旧 `unlink.notify` 拒绝规则。
 - **网关范围**：`nexcabd` 仅绑定回环明文 HTTP/1.0/1.1 监听；无 TLS、HTTP/2、WebSocket/Upgrade、健康状态拦截、代理认证或压缩变换；`/api/node:` 路由因已注入 `InvocationCoordinator` 而启用（CAB-014）、`/api/directory/{node_ref}` 返回 404；不按请求做 SQLite 查询（转发只读快照）。
 - **通知队列**：`enqueued` 仅表示提示进入有界队列，不承诺逐条消费；当前生产消费方是 `RegistryRouteSource`，其他模块尚未接入；`queue_full`/`receiver_closed` 不阻塞提交、不回滚。
 - **Windows**：控制台信号驱动的优雅停止依赖已附加的控制台；无控制台启动明确报错并非零退出，需附加控制台运行；关闭窗口/注销/关机事件不提供优雅停止保证；部分 Unix 专属集成测试在 Windows 为空测试，管理/停止矩阵由原生探针覆盖；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。

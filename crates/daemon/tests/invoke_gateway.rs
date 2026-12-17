@@ -10,10 +10,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nexcab_client::AdminClient;
+use nexcab_daemon::admin::AdminServer;
 use nexcab_daemon::config::NodeMode;
 use nexcab_daemon::directory_sync::DirectorySyncCoordinator;
+use nexcab_daemon::enrollment::EnrollmentStore;
 use nexcab_daemon::gateway::RegistryRouteSource;
+use nexcab_daemon::identity::Identity;
 use nexcab_daemon::invoke::{DEFAULT_ACCEPT_TIMEOUT, InvocationCoordinator, InvocationLimits};
+use nexcab_daemon::node::{NodeManager, RemoteRevocationApplier};
 use nexcab_daemon::peer::{
     DialCredential, PeerConnectionState, PeerDirectory, PeerEnvironment, PeerManager,
     PeerRuntimeConfig,
@@ -21,6 +26,8 @@ use nexcab_daemon::peer::{
 use nexcab_daemon::services::ServiceRegistry;
 use nexcab_daemon::session::{HandshakeConfig, SessionDispatcher};
 use nexcab_gateway::{GatewayServer, RemoteNodeRouter};
+use nexcab_platform::AdminEndpoint;
+use nexcab_protocol::admin::{DaemonStatus, NodeRelationView};
 use nexcab_protocol::node_message::{NodeMessage, ServiceInvoke, ServiceRejectCode};
 use nexcab_protocol::version::CapabilityMap;
 use nexcab_transport::{NodeKeypair, PublicKey, ServerConfig, TransportListener};
@@ -378,6 +385,9 @@ struct Harness {
     node_b: TestNode,
     gateway_addr: SocketAddr,
     gateway_shutdown: watch::Sender<bool>,
+    admin: Arc<AdminServer>,
+    admin_endpoint: AdminEndpoint,
+    nodes_a: Arc<NodeManager>,
 }
 
 fn group_toml(entry_id: &str, endpoint: &str, upstream: &str, visibility: &str) -> String {
@@ -389,6 +399,7 @@ fn group_toml(entry_id: &str, endpoint: &str, upstream: &str, visibility: &str) 
 struct HarnessOptions {
     upstream_override: Option<String>,
     limits: InvocationLimits,
+    remote_revocation: bool,
 }
 
 impl Default for HarnessOptions {
@@ -399,6 +410,7 @@ impl Default for HarnessOptions {
                 accept_timeout: DEFAULT_ACCEPT_TIMEOUT,
                 ..InvocationLimits::default()
             },
+            remote_revocation: false,
         }
     }
 }
@@ -407,10 +419,12 @@ async fn start_harness(options: HarnessOptions) -> Harness {
     let temp = tempfile::tempdir().expect("temp");
     let db_a = temp.path().join("a.sqlite");
     let db_b = temp.path().join("b.sqlite");
-    let key_a = NodeKeypair::generate().expect("key a");
-    let key_b = NodeKeypair::generate().expect("key b");
-    let id_a = key_a.node_id();
-    let id_b = key_b.node_id();
+    let identity_a = Identity::load_or_create(&temp.path().join("identity-a")).expect("identity a");
+    let identity_b = Identity::load_or_create(&temp.path().join("identity-b")).expect("identity b");
+    let key_a = identity_a.keypair().clone();
+    let key_b = identity_b.keypair().clone();
+    let id_a = identity_a.node_id().to_owned();
+    let id_b = identity_b.node_id().to_owned();
 
     let upstream = TestUpstream::start().await;
     let upstream_url = options.upstream_override.unwrap_or_else(|| upstream.url());
@@ -454,6 +468,29 @@ async fn start_harness(options: HarnessOptions) -> Harness {
         options.limits,
     ));
 
+    let store_a = Arc::new(Mutex::new(
+        EnrollmentStore::open(&db_a).expect("enrollment store a"),
+    ));
+    let nodes_a =
+        Arc::new(NodeManager::new(Arc::clone(&store_a), &identity_a).expect("node manager a"));
+    nodes_a.attach_invoke(Arc::clone(&invoke_a));
+    let runtime_dir = temp.path().join("runtime");
+    let admin_endpoint = admin_endpoint_for(&runtime_dir, &id_a);
+    let admin = Arc::new(
+        AdminServer::bind_with_services(
+            &admin_endpoint,
+            DaemonStatus {
+                software_version: "0.1.0".to_owned(),
+                node_id: id_a.clone(),
+                schema_version: 2,
+            },
+            Arc::clone(&registry_a),
+        )
+        .expect("bind admin server")
+        .with_nodes(Arc::clone(&nodes_a))
+        .with_directory_sync(Arc::clone(&coord_a)),
+    );
+
     let dir_a = TestDirectory::new();
     let dir_b = TestDirectory::new();
     let manager_a = PeerManager::new_with_coordinators(
@@ -468,6 +505,7 @@ async fn start_harness(options: HarnessOptions) -> Harness {
     );
     manager_a.attach_invocation(Arc::clone(&invoke_a));
     invoke_a.attach_peer_manager(&manager_a);
+    nodes_a.attach_peer_manager(manager_a.clone());
     let manager_b = PeerManager::new_with_coordinators(
         id_b.clone(),
         key_b.clone(),
@@ -480,6 +518,25 @@ async fn start_harness(options: HarnessOptions) -> Harness {
     );
     manager_b.attach_invocation(Arc::clone(&invoke_b));
     invoke_b.attach_peer_manager(&manager_b);
+    if options.remote_revocation {
+        let store_b = Arc::new(Mutex::new(
+            EnrollmentStore::open(&db_b).expect("enrollment store b"),
+        ));
+        manager_a.attach_revocation_handler(Arc::new(RemoteRevocationApplier::new(
+            id_a.clone(),
+            Arc::clone(&store_a),
+            Some(Arc::clone(&invoke_a)),
+            Some(Arc::clone(&coord_a)),
+            None,
+        )));
+        manager_b.attach_revocation_handler(Arc::new(RemoteRevocationApplier::new(
+            id_b.clone(),
+            store_b,
+            Some(Arc::clone(&invoke_b)),
+            Some(Arc::clone(&coord_b)),
+            None,
+        )));
+    }
 
     let mut node_a = TestNode {
         keypair: key_a.clone(),
@@ -557,7 +614,32 @@ async fn start_harness(options: HarnessOptions) -> Harness {
         node_b,
         gateway_addr,
         gateway_shutdown,
+        admin,
+        admin_endpoint,
+        nodes_a,
     }
+}
+
+async fn admin_unlink(
+    harness: &Harness,
+    peer: &str,
+    direction: Option<&str>,
+) -> Result<Vec<NodeRelationView>, nexcab_client::AdminError> {
+    let admin = Arc::clone(&harness.admin);
+    let endpoint = harness.admin_endpoint.clone();
+    let peer = peer.to_owned();
+    let direction = direction.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let server = std::thread::spawn(move || admin.serve_one());
+        let mut client = AdminClient::connect(&endpoint).expect("connect admin client");
+        let outcome = client.unlink(&peer, direction.as_deref());
+        drop(client);
+        let served = server.join().expect("admin server thread");
+        served.expect("admin serve one");
+        outcome
+    })
+    .await
+    .expect("blocking admin unlink")
 }
 
 async fn wait_until<F>(mut condition: F, label: &str)
@@ -1017,12 +1099,16 @@ async fn overloaded_budget_returns_503_and_recovers_after_release() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invocation_default_timeouts_match_cross_node_contract() {
-    use nexcab_daemon::invoke::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_NO_PROGRESS_TIMEOUT};
+    use nexcab_daemon::invoke::{
+        DEFAULT_CONNECT_TIMEOUT, DEFAULT_NO_PROGRESS_TIMEOUT, DEFAULT_REVOCATION_GRACE,
+    };
     let defaults = InvocationLimits::default();
     assert_eq!(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(5));
     assert_eq!(DEFAULT_NO_PROGRESS_TIMEOUT, Duration::from_secs(60));
+    assert_eq!(DEFAULT_REVOCATION_GRACE, Duration::from_secs(5));
     assert_eq!(defaults.connect_timeout, Duration::from_secs(5));
     assert_eq!(defaults.no_progress_timeout, Duration::from_secs(60));
+    assert_eq!(defaults.revocation_grace, Duration::from_secs(5));
     assert_eq!(
         nexcab_gateway::REMOTE_UPSTREAM_CONNECT_TIMEOUT,
         Duration::from_secs(5)
@@ -1068,6 +1154,7 @@ async fn no_progress_before_response_head_returns_504_releases_lease_and_keeps_o
             accept_timeout: DEFAULT_ACCEPT_TIMEOUT,
             connect_timeout: Duration::from_millis(200),
             no_progress_timeout: Duration::from_millis(300),
+            ..InvocationLimits::default()
         },
         ..HarnessOptions::default()
     })
@@ -1412,6 +1499,599 @@ async fn queued_admission_reverifies_registration_and_grant_after_permit() {
     run_queued_admission_case(&mut harness, "private", 403).await;
     run_queued_admission_case(&mut harness, "removed", 404).await;
     run_queued_admission_case(&mut harness, "revoked", 403).await;
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+fn admin_endpoint_for(runtime_dir: &Path, id_a: &str) -> AdminEndpoint {
+    #[cfg(unix)]
+    {
+        let _ = id_a;
+        AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
+    }
+    #[cfg(windows)]
+    {
+        let _ = runtime_dir;
+        AdminEndpoint::from_pipe_name(format!("nexcab-m43-{}-{}", std::process::id(), &id_a[..8]))
+            .expect("named pipe endpoint")
+    }
+}
+
+fn relation_row(db: &Path, peer: &str, direction: &str) -> (String, i64, String) {
+    let connection = Connection::open(db).expect("open db");
+    connection
+        .query_row(
+            "SELECT state, epoch, grant_id FROM relations WHERE peer = ?1 AND direction = ?2",
+            params![peer, direction],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("relation row")
+}
+
+async fn wait_for_revocation_fired(
+    coordinator: &InvocationCoordinator,
+    id: u64,
+) -> nexcab_daemon::invoke::RevocationSnapshot {
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(snapshot) = coordinator
+            .revocations()
+            .into_iter()
+            .find(|snapshot| snapshot.id == id)
+        {
+            if snapshot.fired_at.is_some() {
+                return snapshot;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "revocation grace timer did not fire"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_unlink_captures_inflight_lease_and_rejects_new_calls_after_grace() {
+    let mut harness = start_harness(HarnessOptions {
+        limits: InvocationLimits {
+            revocation_grace: Duration::from_millis(200),
+            ..InvocationLimits::default()
+        },
+        ..HarnessOptions::default()
+    })
+    .await;
+    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let silent_addr = harness.gateway_addr;
+    let task_target = silent_target.clone();
+    let slow = tokio::spawn(async move { simple_get(silent_addr, &task_target).await });
+    wait_until(|| harness.invoke_a.in_flight() == 1, "captured lease held").await;
+    wait_until(
+        || harness.upstream.request_count() >= 1,
+        "silent request reached upstream",
+    )
+    .await;
+    let upstream_before = harness.upstream.request_count();
+    let closed_before = harness.upstream.closed_streams.load(Ordering::SeqCst);
+
+    // Real admin unlink path on the owner node.
+    let revoked = admin_unlink(&harness, &harness.id_b, Some("inbound"))
+        .await
+        .expect("admin unlink inbound");
+    assert_eq!(revoked.len(), 1, "revoked: {revoked:?}");
+    assert_eq!(revoked[0].direction, "inbound");
+    assert_eq!(revoked[0].grant_id, GRANT);
+    assert_eq!(revoked[0].epoch, 1, "response reports the pre-revoke epoch");
+
+    let snapshots = harness.invoke_a.revocations();
+    assert_eq!(snapshots.len(), 1, "one published revocation");
+    let snapshot = snapshots[0].clone();
+    assert_eq!(snapshot.peer, harness.id_b);
+    assert_eq!(snapshot.grants.len(), 1);
+    let capture = &snapshot.grants[0];
+    assert_eq!(capture.grant_id, GRANT);
+    assert_eq!(
+        capture.old_epoch, 1,
+        "captured lease epoch is the old value"
+    );
+    assert_eq!(capture.new_epoch, 2, "commit persisted the next epoch");
+    assert_eq!(capture.lease_ids.len(), 1, "one in-flight lease captured");
+    let lease_id = capture.lease_ids[0];
+    assert_eq!(snapshot.grace, Duration::from_millis(200));
+
+    // The commit persisted revoked + incremented epoch; the new value differs
+    // from the pre-revoke epoch bound to the captured lease.
+    let (state, epoch, grant) = relation_row(&harness.db_a, &harness.id_b, "inbound");
+    assert_eq!(state, "revoked");
+    assert_eq!(epoch, 2);
+    assert_eq!(grant, GRANT);
+
+    // After t0 every new call is rejected by the owner (403) and never
+    // reaches the upstream, including on the existing SSH session.
+    let (status, body) = simple_get(harness.gateway_addr, &silent_target).await;
+    assert_eq!(status, 403, "body: {body}");
+    assert_eq!(
+        harness.upstream.request_count(),
+        upstream_before,
+        "rejected call must not reach upstream"
+    );
+
+    // The captured lease keeps running until the grace deadline.
+    let fired = wait_for_revocation_fired(&harness.invoke_a, snapshot.id).await;
+    let t0 = fired.t0;
+    let fired_at = fired.fired_at.expect("fired_at recorded");
+    assert!(
+        fired_at.duration_since(t0) >= Duration::from_millis(200),
+        "forced cancellation happened before the grace deadline"
+    );
+    assert!(
+        fired_at.duration_since(t0) < Duration::from_millis(900),
+        "forced cancellation happened after the grace deadline window"
+    );
+    assert_eq!(fired.cancelled_lease_ids, vec![lease_id]);
+    wait_until(
+        || harness.invoke_a.in_flight() == 0,
+        "captured lease released after forced cancellation",
+    )
+    .await;
+    let closed_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while harness.upstream.closed_streams.load(Ordering::SeqCst) <= closed_before {
+        assert!(
+            std::time::Instant::now() < closed_deadline,
+            "upstream connection was not closed after forced cancellation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow)
+        .await
+        .expect("entry request finishes after forced cancellation");
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_unlink_commit_failure_rolls_back_without_rejection_or_timer() {
+    let mut harness = start_harness(HarnessOptions {
+        limits: InvocationLimits {
+            revocation_grace: Duration::from_millis(200),
+            ..InvocationLimits::default()
+        },
+        ..HarnessOptions::default()
+    })
+    .await;
+    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let silent_addr = harness.gateway_addr;
+    let target_for_task = silent_target.clone();
+    let slow = tokio::spawn(async move { simple_get(silent_addr, &target_for_task).await });
+    wait_until(|| harness.invoke_a.in_flight() == 1, "captured lease held").await;
+
+    // Force the revocation UPDATE to fail inside the SQLite transaction.
+    {
+        let connection = Connection::open(&harness.db_a).expect("open db");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER inject_revoke_failure BEFORE UPDATE OF state ON relations \
+                 WHEN NEW.state = 'revoked' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .expect("create failure trigger");
+    }
+
+    let failed = admin_unlink(&harness, &harness.id_b, Some("inbound")).await;
+    assert!(
+        failed.is_err(),
+        "commit failure must surface as an error: {failed:?}"
+    );
+    assert!(
+        harness.invoke_a.revocations().is_empty(),
+        "failed commit must not publish rejection state or a timer"
+    );
+    let (state, epoch, _) = relation_row(&harness.db_a, &harness.id_b, "inbound");
+    assert_eq!(state, "active", "failed transaction rolled back state");
+    assert_eq!(epoch, 1, "failed transaction rolled back epoch");
+    assert_eq!(
+        harness.invoke_a.in_flight(),
+        1,
+        "captured lease stays held after rollback"
+    );
+    // Admissions were paused for the transaction and resume after rollback.
+    let echo_target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let (status, body) = simple_get(harness.gateway_addr, &echo_target).await;
+    assert_eq!(status, 200, "admission must resume after rollback: {body}");
+
+    {
+        let connection = Connection::open(&harness.db_a).expect("open db");
+        connection
+            .execute_batch("DROP TRIGGER inject_revoke_failure;")
+            .expect("drop failure trigger");
+    }
+    let revoked = admin_unlink(&harness, &harness.id_b, Some("inbound"))
+        .await
+        .expect("unlink succeeds after failure removed");
+    assert_eq!(revoked.len(), 1);
+    let snapshot = harness.invoke_a.revocations();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].grants[0].lease_ids.len(), 1);
+    let (state, epoch, _) = relation_row(&harness.db_a, &harness.id_b, "inbound");
+    assert_eq!(state, "revoked");
+    assert_eq!(epoch, 2);
+    let (status, _) = simple_get(harness.gateway_addr, &silent_target).await;
+    assert_eq!(status, 403);
+    wait_for_revocation_fired(&harness.invoke_a, snapshot[0].id).await;
+    wait_until(
+        || harness.invoke_a.in_flight() == 0,
+        "captured lease released after grace",
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow)
+        .await
+        .expect("entry request finishes after forced cancellation");
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_pause_blocks_new_admission_until_commit_publishes() {
+    let mut harness = start_harness(HarnessOptions {
+        limits: InvocationLimits {
+            revocation_grace: Duration::from_millis(200),
+            ..InvocationLimits::default()
+        },
+        ..HarnessOptions::default()
+    })
+    .await;
+    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let echo_target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let silent_addr = harness.gateway_addr;
+    let task_target = silent_target.clone();
+    let slow = tokio::spawn(async move { simple_get(silent_addr, &task_target).await });
+    wait_until(|| harness.invoke_a.in_flight() == 1, "captured lease held").await;
+    wait_until(
+        || harness.upstream.request_count() >= 1,
+        "silent request reached upstream",
+    )
+    .await;
+    let upstream_before = harness.upstream.request_count();
+
+    // Hold the admission/revocation gate exactly like the real unlink path
+    // does while its SQLite revocation transaction commits.
+    let coordinator = Arc::clone(&harness.invoke_a);
+    let peer = harness.id_b.clone();
+    let db_a = harness.db_a.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let committer = tokio::task::spawn_blocking(move || {
+        coordinator.commit_revocation(&peer, || {
+            entered_tx.send(()).expect("entered");
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release in time");
+            let connection = Connection::open(&db_a).expect("open db");
+            connection
+                .execute(
+                    "UPDATE relations SET state = 'revoked', epoch = epoch + 1 \
+                     WHERE peer = ?1 AND direction = 'inbound'",
+                    params![peer],
+                )
+                .expect("commit revocation");
+            ((), vec![(GRANT.to_owned(), 1u64)])
+        })
+    });
+    wait_until(
+        || {
+            entered_rx.try_recv().is_ok() || {
+                // Once consumed, keep the flag observable via a second check.
+                false
+            }
+        },
+        "revocation commit entered",
+    )
+    .await;
+    let echo_addr = harness.gateway_addr;
+    let echo_task_target = echo_target.clone();
+    let blocked = tokio::spawn(async move { simple_get(echo_addr, &echo_task_target).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !blocked.is_finished(),
+        "new admission must wait while revocation is being committed"
+    );
+    assert_eq!(
+        harness.upstream.request_count(),
+        upstream_before,
+        "blocked admission must not reach upstream"
+    );
+    release_tx.send(()).expect("release commit");
+    let ((), outcome) = committer.await.expect("commit task");
+    let outcome = outcome.expect("published revocation");
+    assert_eq!(outcome.captured_leases, 1);
+
+    let (status, _) = tokio::time::timeout(Duration::from_secs(3), blocked)
+        .await
+        .expect("blocked admission completes after publish")
+        .expect("blocked task");
+    assert_eq!(status, 403, "admission rejected after commit published");
+    assert_eq!(
+        harness.upstream.request_count(),
+        upstream_before,
+        "rejected admission must not reach upstream"
+    );
+    assert_eq!(
+        harness.invoke_a.in_flight(),
+        1,
+        "only the pre-commit lease remains tracked"
+    );
+
+    let snapshot = harness.invoke_a.revocations();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].grants[0].old_epoch, 1);
+    assert_eq!(snapshot[0].grants[0].new_epoch, 2);
+    wait_for_revocation_fired(&harness.invoke_a, snapshot[0].id).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while harness.invoke_a.in_flight() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "captured lease was not released after grace: {:?}",
+            harness.invoke_a.revocations()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow)
+        .await
+        .expect("entry request finishes after forced cancellation");
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_grace_is_five_seconds_and_old_timer_does_not_touch_new_grant_epoch() {
+    let mut harness = start_harness(HarnessOptions::default()).await;
+    assert_eq!(
+        harness.invoke_a.grace_period(),
+        Duration::from_secs(5),
+        "default revocation grace must be five seconds"
+    );
+    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let silent_addr = harness.gateway_addr;
+    let target_one = silent_target.clone();
+    let old_stream = tokio::spawn(async move { simple_get(silent_addr, &target_one).await });
+    wait_until(|| harness.invoke_a.in_flight() == 1, "old lease held").await;
+
+    let revoked = admin_unlink(&harness, &harness.id_b, Some("inbound"))
+        .await
+        .expect("admin unlink inbound");
+    assert_eq!(revoked.len(), 1);
+    let snapshot = harness.invoke_a.revocations();
+    assert_eq!(snapshot.len(), 1);
+    let first = snapshot[0].clone();
+    assert_eq!(first.grace, Duration::from_secs(5));
+    assert_eq!(first.grants[0].old_epoch, 1);
+    assert_eq!(first.grants[0].new_epoch, 2);
+    let old_lease_id = first.grants[0].lease_ids[0];
+    let (state, epoch, _) = relation_row(&harness.db_a, &harness.id_b, "inbound");
+    assert_eq!(state, "revoked");
+    assert_eq!(epoch, 2);
+
+    // The old lease is still alive during the grace period, and a rejected
+    // call never reaches upstream.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        harness.invoke_a.in_flight(),
+        1,
+        "old lease stays alive during grace"
+    );
+
+    // Rebuild the edge with a fresh grant id and the next epoch value. The old
+    // timer must only cancel its captured lease, not the new grant's calls.
+    let new_grant = "d".repeat(64);
+    {
+        let connection = Connection::open(&harness.db_a).expect("open db");
+        connection
+            .execute(
+                "UPDATE relations SET state = 'active', epoch = 3, grant_id = ?2 \
+                 WHERE peer = ?1 AND direction = 'inbound'",
+                params![harness.id_b, new_grant],
+            )
+            .expect("relink inbound");
+    }
+    {
+        let connection = Connection::open(&harness.db_b).expect("open db");
+        connection
+            .execute(
+                "UPDATE relations SET grant_id = ?2 WHERE peer = ?1 AND direction = 'outbound'",
+                params![harness.id_a, new_grant],
+            )
+            .expect("relink outbound");
+    }
+    let target_two = silent_target.clone();
+    let new_stream = tokio::spawn(async move { simple_get(silent_addr, &target_two).await });
+    wait_until(|| harness.invoke_a.in_flight() == 2, "new lease held").await;
+    let second_leases = harness
+        .invoke_a
+        .revocations()
+        .into_iter()
+        .next()
+        .map(|_| ())
+        .is_some();
+    assert!(second_leases);
+    let lease_records: Vec<(u64, String, u64)> = (1..64)
+        .filter_map(|id| {
+            harness
+                .invoke_a
+                .lease_record(id)
+                .map(|(peer, grant, epoch, _entry, _generation)| {
+                    (id, format!("{peer}:{grant}"), epoch)
+                })
+        })
+        .collect();
+    assert_eq!(lease_records.len(), 2, "two leases tracked");
+    let new_record = lease_records.iter().find(|(id, grant, epoch)| {
+        *id != old_lease_id && grant.ends_with(&new_grant) && *epoch == 3
+    });
+    assert!(
+        new_record.is_some(),
+        "new grant lease must carry the post-commit epoch: {lease_records:?}"
+    );
+    let new_lease_id = new_record.expect("new lease").0;
+
+    let fired = wait_for_revocation_fired(&harness.invoke_a, first.id).await;
+    let fired_at = fired.fired_at.expect("fired_at recorded");
+    assert!(
+        fired_at.duration_since(fired.t0) >= Duration::from_secs(5),
+        "default grace must not cancel before five seconds"
+    );
+    assert!(
+        fired_at.duration_since(fired.t0) < Duration::from_secs(6),
+        "default grace must fire close to five seconds"
+    );
+    assert_eq!(
+        fired.cancelled_lease_ids,
+        vec![old_lease_id],
+        "old timer cancels only its captured pre-revoke lease"
+    );
+    wait_until(
+        || harness.invoke_a.in_flight() == 1,
+        "old lease cancelled while new lease survives",
+    )
+    .await;
+    assert!(
+        harness.invoke_a.lease_record(new_lease_id).is_some(),
+        "new grant lease must survive the old grace timer"
+    );
+    assert_eq!(
+        harness
+            .invoke_a
+            .lease_record(new_lease_id)
+            .expect("new lease record")
+            .2,
+        3
+    );
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), old_stream)
+        .await
+        .expect("old entry request finishes");
+    let _ = tokio::time::timeout(Duration::from_secs(2), new_stream)
+        .await
+        .expect("new entry request finishes after shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_unlink_notifies_peer_to_revoke_matching_edge_only_once() {
+    let mut harness = start_harness(HarnessOptions {
+        limits: InvocationLimits {
+            revocation_grace: Duration::from_millis(250),
+            ..InvocationLimits::default()
+        },
+        remote_revocation: true,
+        ..HarnessOptions::default()
+    })
+    .await;
+    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let silent_addr = harness.gateway_addr;
+    let task_target = silent_target.clone();
+    let slow = tokio::spawn(async move { simple_get(silent_addr, &task_target).await });
+    wait_until(|| harness.invoke_a.in_flight() == 1, "captured lease held").await;
+
+    let revoked = admin_unlink(&harness, &harness.id_b, Some("inbound"))
+        .await
+        .expect("admin unlink inbound");
+    assert_eq!(revoked.len(), 1);
+    let snapshot = harness.invoke_a.revocations();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].grants[0].old_epoch, 1);
+    assert_eq!(snapshot[0].grants[0].new_epoch, 2);
+
+    // The peer receives relation.revoke on the live control stream and revokes
+    // its own outbound edge with the matching grant id (epoch advances once).
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (state, epoch, grant) = relation_row(&harness.db_b, &harness.id_a, "outbound");
+        if state == "revoked" {
+            assert_eq!(epoch, 2, "peer epoch advances exactly once");
+            assert_eq!(grant, GRANT);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "peer did not receive relation.revoke: {state}/{epoch}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (a_state, a_epoch, _) = relation_row(&harness.db_a, &harness.id_b, "inbound");
+    assert_eq!(a_state, "revoked");
+    assert_eq!(a_epoch, 2);
+    assert!(
+        !harness
+            .coord_b
+            .is_routable(&harness.id_a)
+            .expect("routable"),
+        "revoked outbound grant clears the peer projection"
+    );
+    let (status, _) = simple_get(harness.gateway_addr, &silent_target).await;
+    assert_eq!(status, 403);
+
+    // Duplicate and stale notifications are ignored without another epoch
+    // bump; unrelated edge identities are ignored as well.
+    let duplicate = nexcab_protocol::node_message::RelationRevoke {
+        node_id: harness.id_a.clone(),
+        grants: vec![nexcab_protocol::enrollment::GrantRef {
+            caller: harness.id_b.clone(),
+            owner: harness.id_a.clone(),
+            grant_id: GRANT.to_owned(),
+        }],
+    };
+    harness
+        .node_a
+        .manager
+        .notify_relation_revoke(&harness.id_b, duplicate);
+    let stale = nexcab_protocol::node_message::RelationRevoke {
+        node_id: harness.id_a.clone(),
+        grants: vec![nexcab_protocol::enrollment::GrantRef {
+            caller: harness.id_b.clone(),
+            owner: harness.id_a.clone(),
+            grant_id: "e".repeat(64),
+        }],
+    };
+    harness
+        .node_a
+        .manager
+        .notify_relation_revoke(&harness.id_b, stale);
+    let unrelated = nexcab_protocol::node_message::RelationRevoke {
+        node_id: harness.id_a.clone(),
+        grants: vec![nexcab_protocol::enrollment::GrantRef {
+            caller: "f".repeat(64),
+            owner: "9".repeat(64),
+            grant_id: GRANT.to_owned(),
+        }],
+    };
+    harness
+        .node_a
+        .manager
+        .notify_relation_revoke(&harness.id_b, unrelated);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (state, epoch, _) = relation_row(&harness.db_b, &harness.id_a, "outbound");
+    assert_eq!(state, "revoked");
+    assert_eq!(epoch, 2, "duplicates/stale/unrelated must not bump epoch");
+
+    let fired = wait_for_revocation_fired(&harness.invoke_a, snapshot[0].id).await;
+    assert_eq!(fired.cancelled_lease_ids.len(), 1);
+    wait_until(
+        || harness.invoke_a.in_flight() == 0,
+        "captured lease released after grace",
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), slow)
+        .await
+        .expect("entry request finishes after forced cancellation");
 
     harness.gateway_shutdown.send(true).ok();
     harness.node_b.stop().await;

@@ -9,7 +9,7 @@
 边界之外：
 
 - 业务流内的 `service.invoke` 元数据、`hello` 握手、协议版本/能力协商与错误帧属于 CAB-004 `nexcab-protocol` 和 CAB-010 的 `nexcab-daemon::session` dispatcher；本 crate 只提供认证上下文（`AuthenticatedPeer`）与会话/流类型；
-- CAB-009 在本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 绑定签名 token 与申请者公钥持有证明，过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流。CAB-010 在同一监听上接入 Ready 角色：`EnrollmentServerConfig::with_ready_sessions(sender)` 配置后，通过 `ready_key_authorized` 的节点以 `READY_USER`（用户名 `nexcab`）公钥认证成功并打开控制/业务通道时，服务器以 `TransportSession`（含认证身份 `AuthenticatedPeer`）交给 daemon 会话 dispatcher；未配置 sink 时 Ready 认证被拒绝，入网/恢复隔离不变。远端撤销通知/宽限期属 CAB-015。
+- CAB-009 在本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 绑定签名 token 与申请者公钥持有证明，过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流。CAB-010 在同一监听上接入 Ready 角色：`EnrollmentServerConfig::with_ready_sessions(sender)` 配置后，通过 `ready_key_authorized` 的节点以 `READY_USER`（用户名 `nexcab`）公钥认证成功并打开控制/业务通道时，服务器以 `TransportSession`（含认证身份 `AuthenticatedPeer`）交给 daemon 会话 dispatcher；未配置 sink 时 Ready 认证被拒绝，入网/恢复隔离不变。远端撤销通知（`relation.revoke` 控制流消息）与在途宽限期由 CAB-015 在 daemon 层实现。
 - 对端状态机、地址重解析、退避与重连属于 CAB-011；本 crate 不保存会话状态或自动重连；
 - 网关 HTTP 转发、TCP 监听转发与目录同步分别属于 `nexcab-gateway`、CAB-016、CAB-012。
 
@@ -117,7 +117,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 ## 部分实现 / 原型 / 未实现项
 
 - 本 crate 是 **SSH 传输层**，不是完整节点协议栈：不包含 `hello`/`session.ready` 握手、协议版本/能力协商与心跳分发（CAB-010 的 `nexcab-daemon::session`）、业务流内 `service.invoke` 准入（CAB-014）或对端状态机/重连（CAB-011 的 `nexcab-daemon::peer`）；这些由 `nexcab-protocol` 与 `nexcab-daemon` 组合。
-- 节点关系持久化/管理面在 `nexcab-daemon` 与 `nexcab-protocol`；本 crate 负责受限 SSH 认证与入网控制通道、token/proof 原语及恢复失败统一拒绝/按公钥限流（`DEFAULT_RECOVERY_MAX_FAILURES=5`、`DEFAULT_RECOVERY_FAILURE_WINDOW=60s`，可经 `EnrollmentServerConfig::with_recovery_rate_limit` 测试配置）。远端撤销通知/宽限期（CAB-015）未实现；Ready 角色已由 CAB-010 移交 daemon 会话 dispatcher，业务准入与应答由 `nexcab-daemon::invoke` 通过 dispatcher 的业务流事件实现（CAB-014）。
+- 节点关系持久化/管理面在 `nexcab-daemon` 与 `nexcab-protocol`；本 crate 负责受限 SSH 认证与入网控制通道、token/proof 原语及恢复失败统一拒绝/按公钥限流（`DEFAULT_RECOVERY_MAX_FAILURES=5`、`DEFAULT_RECOVERY_FAILURE_WINDOW=60s`，可经 `EnrollmentServerConfig::with_recovery_rate_limit` 测试配置）。远端撤销通知/宽限期（CAB-015）在 daemon 层实现，本 crate 仅提供控制通道传输；Ready 角色已由 CAB-010 移交 daemon 会话 dispatcher，业务准入与应答由 `nexcab-daemon::invoke` 通过 dispatcher 的业务流事件实现（CAB-014）。
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。
 

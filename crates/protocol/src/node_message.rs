@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::enrollment::GrantRef;
 use crate::raw_value::{RawParseError, RawValue, parse_exact};
 use crate::version::{
     CapabilityError, CapabilityMap, NegotiatedCapabilities, ProtocolVersion, VersionError,
@@ -62,6 +63,9 @@ pub enum NodeMessage {
     /// Protocol 1.1 owner admission rejection for one service invocation.
     #[serde(rename = "service.reject")]
     ServiceReject(ServiceReject),
+    /// Protocol 1.1 directed relation revocation notification.
+    #[serde(rename = "relation.revoke")]
+    RelationRevoke(RelationRevoke),
 }
 
 impl NodeMessage {
@@ -78,6 +82,7 @@ impl NodeMessage {
             Self::SessionHeartbeat(_) => "session.heartbeat",
             Self::ServiceAccept(_) => "service.accept",
             Self::ServiceReject(_) => "service.reject",
+            Self::RelationRevoke(_) => "relation.revoke",
         }
     }
 
@@ -94,6 +99,7 @@ impl NodeMessage {
             Self::SessionHeartbeat(heartbeat) => heartbeat.validate(),
             Self::ServiceAccept(accept) => accept.validate(),
             Self::ServiceReject(reject) => reject.validate(),
+            Self::RelationRevoke(revoke) => revoke.validate(),
         }
     }
 }
@@ -358,6 +364,35 @@ impl ServiceReject {
     }
 }
 
+/// Protocol 1.1 directed relation revocation notification.
+///
+/// Each item in `grants` identifies one directed edge by `(caller, owner,
+/// grant_id)`. The sender never asks for a peer-wide deletion: matching edges
+/// are revoked locally only when the current grant id equals the listed one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationRevoke {
+    /// Sending node id (64 lowercase hex characters); must equal the
+    /// authenticated sender node id.
+    pub node_id: String,
+    /// Non-empty list of directed edge grants being revoked.
+    pub grants: Vec<GrantRef>,
+}
+
+impl RelationRevoke {
+    fn validate(&self) -> Result<(), ValidationError> {
+        validate_lower_node_id("relation.revoke.node_id", &self.node_id)?;
+        if self.grants.is_empty() {
+            return Err(ValidationError::EmptyRevokeGrants);
+        }
+        for grant in &self.grants {
+            validate_lower_hex_field("relation.revoke.grants[].caller", &grant.caller)?;
+            validate_lower_hex_field("relation.revoke.grants[].owner", &grant.owner)?;
+            validate_lower_hex_field("relation.revoke.grants[].grant_id", &grant.grant_id)?;
+        }
+        Ok(())
+    }
+}
+
 /// Health report for a node's own services at one directory version.
 ///
 /// Protocol 1.1 adds `report_seq`, which must strictly increase within one
@@ -587,6 +622,10 @@ pub enum ValidationError {
     InvalidGrantId { field: &'static str },
     /// Health report sequence number must be positive.
     InvalidReportSeq,
+    /// Relation revoke grant list must not be empty.
+    EmptyRevokeGrants,
+    /// Relation revoke grant field is not 64 lowercase hex characters.
+    InvalidRevokeGrantField { field: &'static str },
 }
 
 impl fmt::Display for ValidationError {
@@ -641,6 +680,12 @@ impl fmt::Display for ValidationError {
                 formatter,
                 "{field} must be exactly {NODE_ID_HEX_LEN} lowercase ASCII hex characters"
             ),
+            Self::EmptyRevokeGrants => {
+                write!(formatter, "relation.revoke.grants must not be empty")
+            }
+            Self::InvalidRevokeGrantField { field } => {
+                write!(formatter, "{field} must be 64 lowercase hex characters")
+            }
             Self::InvalidReportSeq => write!(formatter, "report_seq must be positive"),
         }
     }
@@ -715,6 +760,7 @@ pub fn decode_message(bytes: &[u8]) -> Result<NodeMessage, MessageError> {
             | "session.heartbeat"
             | "service.accept"
             | "service.reject"
+            | "relation.revoke"
     );
     if !known {
         return Err(MessageError::UnknownMessageType(kind.to_string()));
@@ -774,6 +820,7 @@ fn validate_message_shape(kind: &str, body: &RawValue) -> Result<(), MessageErro
         "session.heartbeat" => validate_session_heartbeat_shape(body),
         "service.accept" => validate_service_accept_shape(body),
         "service.reject" => validate_service_reject_shape(body),
+        "relation.revoke" => validate_relation_revoke_shape(body),
         _ => unreachable!("unknown message kind is rejected before shape validation"),
     }
 }
@@ -1034,6 +1081,65 @@ fn validate_unlink_notify_shape(body: &RawValue) -> Result<(), MessageError> {
     Ok(())
 }
 
+fn validate_relation_revoke_shape(body: &RawValue) -> Result<(), MessageError> {
+    let mut grants_found = false;
+    for (key, value) in expect_string_map(body, "relation.revoke.body")? {
+        match key {
+            "node_id" => {
+                expect_str(value, "relation.revoke.node_id")?;
+            }
+            "grants" => {
+                grants_found = true;
+                let items = expect_array(value, "relation.revoke.grants")?;
+                if items.is_empty() {
+                    return Err(MessageError::InvalidShape {
+                        path: "relation.revoke.grants",
+                        expected: "non-empty array",
+                    });
+                }
+                for item in items {
+                    let mut caller = false;
+                    let mut owner = false;
+                    let mut grant_id = false;
+                    for (field_key, field_value) in
+                        expect_string_map(item, "relation.revoke.grants[]")?
+                    {
+                        match field_key {
+                            "caller" => {
+                                expect_str(field_value, "relation.revoke.grants[].caller")?;
+                                caller = true;
+                            }
+                            "owner" => {
+                                expect_str(field_value, "relation.revoke.grants[].owner")?;
+                                owner = true;
+                            }
+                            "grant_id" => {
+                                expect_str(field_value, "relation.revoke.grants[].grant_id")?;
+                                grant_id = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !(caller && owner && grant_id) {
+                        return Err(MessageError::InvalidShape {
+                            path: "relation.revoke.grants[]",
+                            expected: "caller, owner and grant_id fields",
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !grants_found {
+        return Err(MessageError::InvalidShape {
+            path: "relation.revoke.grants",
+            expected: "non-empty array",
+        });
+    }
+    Ok(())
+}
+
 fn validate_session_ready_shape(body: &RawValue) -> Result<(), MessageError> {
     for (key, value) in expect_string_map(body, "session.ready.body")? {
         match key {
@@ -1110,6 +1216,28 @@ fn validate_grant_id(value: &str) -> Result<(), ValidationError> {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
         return Err(ValidationError::InvalidGrantId { field: "grant_id" });
+    }
+    Ok(())
+}
+
+fn validate_lower_node_id(field: &'static str, value: &str) -> Result<(), ValidationError> {
+    validate_node_id(field, value)?;
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ValidationError::InvalidNodeId { field });
+    }
+    Ok(())
+}
+
+fn validate_lower_hex_field(field: &'static str, value: &str) -> Result<(), ValidationError> {
+    if value.len() != NODE_ID_HEX_LEN
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ValidationError::InvalidRevokeGrantField { field });
     }
     Ok(())
 }

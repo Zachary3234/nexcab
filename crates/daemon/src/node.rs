@@ -13,6 +13,7 @@ use nexcab_protocol::enrollment::{
     EnrollmentErrorCode, EnrollmentState as ProtocolState, GrantRef as ProtocolGrantRef,
     InviteMode as ProtocolMode,
 };
+use nexcab_protocol::node_message::RelationRevoke;
 use nexcab_transport::enrollment::{
     EnrollmentAuthority, EnrollmentClientConfig, EnrollmentClientError, EnrollmentClientRecorder,
     EnrollmentServer, EnrollmentServerConfig, EnrollmentView, enroll_link, enroll_recover,
@@ -31,10 +32,14 @@ use crate::enrollment::{
     ApplicantOperationRecord, Direction, EnrollmentError, EnrollmentStore, GrantRef, GrantResult,
     GrantState, InviteMode, OperationView,
 };
+use crate::health::HealthCoordinator;
 use crate::identity::Identity;
 use crate::invoke::InvocationCoordinator;
 use crate::logging::Logger;
-use crate::peer::{PeerDirectory, PeerLogSink, PeerManager, PeerRuntimeConfig, StorePeerDirectory};
+use crate::peer::{
+    PeerDirectory, PeerLogSink, PeerManager, PeerRuntimeConfig, RemoteRevocationHandler,
+    StorePeerDirectory,
+};
 use crate::session::{HandshakeConfig, SessionDispatcher};
 
 /// Daemon node-operation error mapped to stable admin error codes.
@@ -188,6 +193,7 @@ pub struct NodeManager {
     node_id: String,
     local_key_openssh: String,
     peer_manager: Arc<Mutex<Option<PeerManager>>>,
+    invoke: Arc<Mutex<Option<Arc<InvocationCoordinator>>>>,
 }
 
 impl std::fmt::Debug for NodeManager {
@@ -213,7 +219,18 @@ impl NodeManager {
             node_id: identity.node_id().to_owned(),
             local_key_openssh,
             peer_manager: Arc::new(Mutex::new(None)),
+            invoke: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Attaches the cross-node invocation coordinator so `unlink` serializes
+    /// revocation against admission and enforces the in-flight grace period.
+    pub fn attach_invoke(&self, coordinator: Arc<InvocationCoordinator>) {
+        *self.invoke.lock().expect("node invoke coordinator") = Some(coordinator);
+    }
+
+    fn invoke_coordinator(&self) -> Option<Arc<InvocationCoordinator>> {
+        self.invoke.lock().expect("node invoke coordinator").clone()
     }
 
     /// Returns the shared peer manager slot.
@@ -567,17 +584,195 @@ impl NodeManager {
                 ));
             }
         };
-        let removed = {
-            let mut store = self.store.lock().expect("enrollment store");
-            store.unlink(peer, direction, now_secs())?
+        let coordinator = self.invoke_coordinator();
+        let (stored, outcome) = match coordinator {
+            Some(coordinator) => coordinator.commit_revocation(peer, || {
+                let mut store = self.store.lock().expect("enrollment store");
+                let result = store.unlink(peer, direction, now_secs());
+                let pairs = match &result {
+                    Ok(removed) => removed
+                        .iter()
+                        .filter(|record| record.direction == Direction::Inbound)
+                        .map(|record| (record.grant_id.clone(), record.epoch))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                (result, pairs)
+            }),
+            None => {
+                let mut store = self.store.lock().expect("enrollment store");
+                (store.unlink(peer, direction, now_secs()), None)
+            }
+        };
+        let removed = match stored {
+            Ok(removed) => removed,
+            Err(error) => {
+                // Failed commit: no rejection state, capture or timer was
+                // published and the admission gate is already released.
+                return Err(error.into());
+            }
         };
         if removed.is_empty() {
             return Err(NodeError::NotFound(
                 "no active or pending relation for peer".to_owned(),
             ));
         }
-        self.refresh_peer(peer);
+        let defer_until = outcome
+            .filter(|outcome| outcome.captured_leases > 0)
+            .map(|outcome| outcome.t0 + outcome.grace);
+        let grant_refs: Vec<ProtocolGrantRef> = removed
+            .iter()
+            .map(|record| match record.direction {
+                Direction::Outbound => ProtocolGrantRef {
+                    caller: self.node_id.clone(),
+                    owner: record.peer.clone(),
+                    grant_id: record.grant_id.clone(),
+                },
+                Direction::Inbound => ProtocolGrantRef {
+                    caller: record.peer.clone(),
+                    owner: self.node_id.clone(),
+                    grant_id: record.grant_id.clone(),
+                },
+            })
+            .collect();
+        let notification = if grant_refs.is_empty() {
+            None
+        } else {
+            Some(RelationRevoke {
+                node_id: self.node_id.clone(),
+                grants: grant_refs,
+            })
+        };
+        let manager = self.peer_manager();
+        match (defer_until, manager, notification) {
+            (Some(deadline), Some(manager), notification) => {
+                let peer_owned = peer.to_owned();
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let _ = std::thread::Builder::new()
+                    .name("nexcab-revoke-refresh".to_owned())
+                    .spawn(move || {
+                        if !remaining.is_zero() {
+                            std::thread::sleep(remaining);
+                        }
+                        if let Some(notification) = notification {
+                            manager.notify_relation_revoke(&peer_owned, notification);
+                        }
+                        manager.refresh_peer(&peer_owned);
+                    });
+            }
+            (None, Some(manager), notification) => {
+                if let Some(notification) = notification {
+                    manager.notify_relation_revoke(peer, notification);
+                }
+                manager.refresh_peer(peer);
+            }
+            (_, None, _) => {}
+        }
         Ok(removed.iter().map(relation_view).collect())
+    }
+}
+
+/// Applies received protocol 1.1 `relation.revoke` notifications to the
+/// enrollment store and coordinates the in-flight grace period.
+pub struct RemoteRevocationApplier {
+    local_node_id: String,
+    store: Arc<Mutex<EnrollmentStore>>,
+    // Weak to avoid an InvocationCoordinator -> PeerManager -> applier cycle.
+    invoke: Option<std::sync::Weak<InvocationCoordinator>>,
+    directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    health: Option<Arc<HealthCoordinator>>,
+}
+
+impl RemoteRevocationApplier {
+    /// Creates an applier for the local node.
+    pub fn new(
+        local_node_id: String,
+        store: Arc<Mutex<EnrollmentStore>>,
+        invoke: Option<Arc<InvocationCoordinator>>,
+        directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+        health: Option<Arc<HealthCoordinator>>,
+    ) -> Self {
+        Self {
+            local_node_id,
+            store,
+            invoke: invoke.map(|coordinator| Arc::downgrade(&coordinator)),
+            directory_sync,
+            health,
+        }
+    }
+}
+
+impl RemoteRevocationHandler for RemoteRevocationApplier {
+    fn apply_remote_revoke(&self, sender: &str, revoke: &RelationRevoke) -> Option<Instant> {
+        if revoke.node_id != sender || sender == self.local_node_id {
+            return None;
+        }
+        let grants: Vec<(String, String, String)> = revoke
+            .grants
+            .iter()
+            .map(|grant| {
+                (
+                    grant.caller.clone(),
+                    grant.owner.clone(),
+                    grant.grant_id.clone(),
+                )
+            })
+            .collect();
+        let coordinator = self.invoke.as_ref().and_then(std::sync::Weak::upgrade);
+        let (stored, outcome) = match coordinator {
+            Some(coordinator) => coordinator.commit_revocation(sender, || {
+                let mut store = self.store.lock().expect("enrollment store");
+                let result = store.revoke_grants_from_remote(
+                    &self.local_node_id,
+                    sender,
+                    &grants,
+                    now_secs(),
+                );
+                let pairs = match &result {
+                    Ok(removed) => removed
+                        .iter()
+                        .filter(|record| record.direction == Direction::Inbound)
+                        .map(|record| (record.grant_id.clone(), record.epoch))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                (result, pairs)
+            }),
+            None => {
+                let mut store = self.store.lock().expect("enrollment store");
+                (
+                    store.revoke_grants_from_remote(
+                        &self.local_node_id,
+                        sender,
+                        &grants,
+                        now_secs(),
+                    ),
+                    None,
+                )
+            }
+        };
+        let removed = match stored {
+            Ok(removed) => removed,
+            Err(_) => return None,
+        };
+        if removed.is_empty() {
+            return None;
+        }
+        let deadline = outcome
+            .filter(|outcome| outcome.captured_leases > 0)
+            .map(|outcome| outcome.t0 + outcome.grace);
+        if removed
+            .iter()
+            .any(|record| record.direction == Direction::Outbound)
+        {
+            if let Some(coordinator) = &self.directory_sync {
+                let _ = coordinator.revoke_outbound(sender);
+            }
+            if let Some(health) = &self.health {
+                health.revoke_outbound(sender);
+            }
+        }
+        deadline
     }
 }
 
@@ -971,6 +1166,8 @@ impl EnrollmentService {
                     });
                     Some(sink)
                 });
+                let peer_directory_sync = directory_sync.clone();
+                let peer_health = health.clone();
                 let peer_manager = {
                     let _entered = runtime.enter();
                     PeerManager::new_with_coordinators(
@@ -988,6 +1185,13 @@ impl EnrollmentService {
                     peer_manager.attach_invocation(Arc::clone(coordinator));
                     coordinator.attach_peer_manager(&peer_manager);
                 }
+                peer_manager.attach_revocation_handler(Arc::new(RemoteRevocationApplier::new(
+                    thread_node_id.clone(),
+                    Arc::clone(&store),
+                    invoke_coordinator.clone(),
+                    peer_directory_sync,
+                    peer_health,
+                )));
                 *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
                 let (session_tx, mut session_rx) = mpsc::channel(16);
                 let server = runtime.block_on(async move {

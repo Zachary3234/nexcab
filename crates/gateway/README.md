@@ -17,7 +17,7 @@
 - 只读取 `SnapshotProvider` 返回的不可变 `RouteSnapshot`；**不访问 SQLite、服务 TOML 文件或 `ServiceRegistry`**，路由源适配器 `RegistryRouteSource` 在 `nexcab-daemon::gateway`；
 - 不包含节点的传输层（`nexcab-transport`）；`/api/node:` 路由由注入的 `RemoteNodeRouter` 提供（CAB-014，见 `nexcab-daemon::invoke`），未注入时保持 501；
 - 不包含远程目录（CAB-012）：`/api/directory/{node_ref}` 返回 404；
-- 不按健康状态拦截（CAB-013）、不实现撤销宽限期（CAB-015）、不实现 TCP 监听/转发或端口分配（CAB-016）；
+- 不按健康状态拦截（CAB-013）；撤销宽限期的强制通道关闭由 `nexcab-daemon::invoke` 在 gateway 代理通道外发起（CAB-015）；不实现 TCP 监听/转发或端口分配（CAB-016）；
 - 仅明文 `http://` 上游；不支持 TLS、WebSocket/Upgrade（返回 502）、代理认证或压缩变换。
 
 ## 适用场景与调用方式
@@ -127,7 +127,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 ## 部分实现 / 原型 / 未实现项
 
 - **仅明文 HTTP/1.0/1.1**：不支持 TLS、HTTP/2、WebSocket/Upgrade（101 返回 502）、代理认证、请求/响应压缩变换。
-- **跨节点与后续能力边界**：`/api/node:` 的入口路由与 owner 侧 HTTP 管线由 `nexcab-daemon::invoke` 接入（CAB-014），拒绝码映射 403/404/503/502/504；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；不做撤销宽限期（CAB-015）；不含 TCP 监听/转发/端口分配（CAB-016）。
+- **跨节点与后续能力边界**：`/api/node:` 的入口路由与 owner 侧 HTTP 管线由 `nexcab-daemon::invoke` 接入（CAB-014），拒绝码映射 403/404/503/502/504；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；撤销宽限期由 daemon 层实现（CAB-015）；不含 TCP 监听/转发/端口分配（CAB-016）。
 - **消息边界仅定向补证**：已覆盖契约内的分帧/头/chunk/trailer/提前 EOF/竞争边界，但未进行完整漏洞挖掘或请求走私审计，不代表全面安全签署。
 - **性能未测量**：无吞吐、尾延迟、连接数或 24 小时稳定性基准；请求/响应体无总字节上限（流式有界缓冲设计，但不拒绝超大流）。
 

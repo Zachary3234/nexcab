@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nexcab_core::{EndpointType, RouteSnapshot, Visibility};
 use nexcab_gateway::{
@@ -33,7 +33,6 @@ use nexcab_gateway::{
 use nexcab_protocol::node_message::{
     NodeMessage, ServiceAccept, ServiceInvoke, ServiceReject, ServiceRejectCode,
 };
-use nexcab_transport::TransportStream;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio::sync::watch;
@@ -59,6 +58,8 @@ pub const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default no-progress timeout across the service channel (60 seconds).
 pub const DEFAULT_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default grace period after a revocation commit before forced cancellation.
+pub const DEFAULT_REVOCATION_GRACE: Duration = Duration::from_secs(5);
 
 /// Configurable invocation limits.
 ///
@@ -83,6 +84,9 @@ pub struct InvocationLimits {
     pub connect_timeout: Duration,
     /// Maximum time without request/response progress before failing the call.
     pub no_progress_timeout: Duration,
+    /// Grace period between a revocation commit (t0) and forced cancellation of
+    /// leases admitted before the revocation.
+    pub revocation_grace: Duration,
 }
 
 impl Default for InvocationLimits {
@@ -96,6 +100,7 @@ impl Default for InvocationLimits {
             accept_timeout: DEFAULT_ACCEPT_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             no_progress_timeout: DEFAULT_NO_PROGRESS_TIMEOUT,
+            revocation_grace: DEFAULT_REVOCATION_GRACE,
         }
     }
 }
@@ -121,6 +126,9 @@ impl InvocationLimits {
         }
         if self.no_progress_timeout.is_zero() {
             self.no_progress_timeout = DEFAULT_NO_PROGRESS_TIMEOUT;
+        }
+        if self.revocation_grace.is_zero() {
+            self.revocation_grace = DEFAULT_REVOCATION_GRACE;
         }
         self
     }
@@ -343,6 +351,7 @@ pub struct InvocationLease {
     entry_id: String,
     generation: u64,
     snapshot: Arc<RouteSnapshot>,
+    cancel: watch::Receiver<bool>,
 }
 
 impl fmt::Debug for InvocationLease {
@@ -388,6 +397,12 @@ impl InvocationLease {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+
+    /// Forced-cancellation receiver signalled when a revocation grace timer
+    /// expires for this lease.
+    pub fn cancel_receiver(&self) -> watch::Receiver<bool> {
+        self.cancel.clone()
+    }
 }
 
 impl Drop for InvocationLease {
@@ -410,6 +425,11 @@ pub struct InvocationCoordinator {
     leases: Mutex<BTreeMap<u64, LeaseRecord>>,
     next_lease: AtomicU64,
     generations: Mutex<BTreeMap<String, u64>>,
+    /// Per-peer admission/revocation serialization gates.
+    gates: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    revoked_inbound: Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
+    revocations: Mutex<Vec<RevocationSnapshot>>,
+    next_revocation: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -419,6 +439,55 @@ struct LeaseRecord {
     epoch: u64,
     entry_id: String,
     generation: u64,
+    cancel: watch::Sender<bool>,
+}
+
+/// One revoked inbound edge captured when the revocation transaction
+/// committed, with the leases admitted on the pre-revocation epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedGrantCapture {
+    /// Revoked inbound grant identifier.
+    pub grant_id: String,
+    /// Epoch bound to leases admitted before the revocation commit.
+    pub old_epoch: u64,
+    /// Epoch persisted by the revocation transaction.
+    pub new_epoch: u64,
+    /// Leases admitted on the old epoch when the revocation committed.
+    pub lease_ids: Vec<u64>,
+}
+
+/// Diagnostic snapshot of one published local revocation.
+#[derive(Debug, Clone)]
+pub struct RevocationSnapshot {
+    /// Monotonic revocation sequence number.
+    pub id: u64,
+    /// Authenticated caller peer whose inbound grant was revoked.
+    pub peer: String,
+    /// Captured revoked edges and their lease sets.
+    pub grants: Vec<RevokedGrantCapture>,
+    /// Configured grace period.
+    pub grace: Duration,
+    /// Monotonic t0 recorded immediately after the revocation commit.
+    pub t0: Instant,
+    /// Deadline `t0 + grace`.
+    pub deadline: Instant,
+    /// Moment the grace timer forced cancellation, if it fired.
+    pub fired_at: Option<Instant>,
+    /// Lease ids still held and signalled at the deadline.
+    pub cancelled_lease_ids: Vec<u64>,
+    /// Scheduling error between the deadline and the timer wake-up.
+    pub schedule_error: Option<Duration>,
+}
+
+/// Result of publishing one revocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevocationOutcome {
+    /// Monotonic t0 recorded immediately after the commit.
+    pub t0: Instant,
+    /// Configured grace period.
+    pub grace: Duration,
+    /// Number of leases captured across all revoked edges.
+    pub captured_leases: usize,
 }
 
 impl fmt::Debug for InvocationCoordinator {
@@ -465,6 +534,10 @@ impl InvocationCoordinator {
             leases: Mutex::new(BTreeMap::new()),
             next_lease: AtomicU64::new(1),
             generations: Mutex::new(BTreeMap::new()),
+            gates: Mutex::new(BTreeMap::new()),
+            revoked_inbound: Mutex::new(BTreeMap::new()),
+            revocations: Mutex::new(Vec::new()),
+            next_revocation: AtomicU64::new(1),
         }
     }
 
@@ -478,6 +551,209 @@ impl InvocationCoordinator {
     /// Returns the active invocation limits.
     pub fn limits(&self) -> &InvocationLimits {
         &self.limits
+    }
+
+    /// Returns the configured revocation grace period.
+    pub fn grace_period(&self) -> Duration {
+        self.limits.revocation_grace
+    }
+
+    /// Returns diagnostic snapshots of published local revocations.
+    pub fn revocations(&self) -> Vec<RevocationSnapshot> {
+        self.revocations
+            .lock()
+            .expect("revocation snapshots")
+            .clone()
+    }
+
+    fn peer_gate(&self, peer: &str) -> Arc<Mutex<()>> {
+        let mut gates = self.gates.lock().expect("revocation gates");
+        Arc::clone(
+            gates
+                .entry(peer.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    async fn acquire_gate(gate: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+        loop {
+            match gate.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    panic!("revocation gate poisoned")
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Serializes one revocation commit against admissions for the same peer
+    /// only, and publishes the resulting rejection state and grace timer
+    /// before that peer's admission gate is released.
+    ///
+    /// `commit` runs while the gate is held and must return its own result
+    /// plus the revoked inbound `(grant_id, pre_revoke_epoch)` pairs. When the
+    /// closure returns no revoked inbound edge, nothing is published and the
+    /// gate is released immediately; a failed commit simply returns without
+    /// publishing any rejection state or timer.
+    pub fn commit_revocation<T, F>(
+        self: &Arc<Self>,
+        peer: &str,
+        commit: F,
+    ) -> (T, Option<RevocationOutcome>)
+    where
+        F: FnOnce() -> (T, Vec<(String, u64)>),
+    {
+        let gate = self.peer_gate(peer);
+        let _gate = gate.lock().expect("revocation gate");
+        let (value, revoked_inbound) = commit();
+        let outcome = if revoked_inbound.is_empty() {
+            None
+        } else {
+            Some(self.publish_revocation(peer, &revoked_inbound))
+        };
+        (value, outcome)
+    }
+
+    fn publish_revocation(
+        self: &Arc<Self>,
+        peer: &str,
+        revoked_inbound: &[(String, u64)],
+    ) -> RevocationOutcome {
+        // t0: monotonic instant immediately after the revocation commit.
+        let t0 = Instant::now();
+        let grace = self.limits.revocation_grace;
+        let deadline = t0 + grace;
+
+        let captures: Vec<RevokedGrantCapture> = {
+            let leases = self.leases.lock().expect("invocation leases");
+            revoked_inbound
+                .iter()
+                .map(|(grant_id, old_epoch)| {
+                    let lease_ids: Vec<u64> = leases
+                        .iter()
+                        .filter(|(_, record)| {
+                            record.peer == peer
+                                && record.grant_id == *grant_id
+                                && record.epoch == *old_epoch
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    RevokedGrantCapture {
+                        grant_id: grant_id.clone(),
+                        old_epoch: *old_epoch,
+                        new_epoch: old_epoch.saturating_add(1),
+                        lease_ids,
+                    }
+                })
+                .collect()
+        };
+
+        // Publish the rejection state while the admission gate is still held.
+        {
+            let mut revoked = self.revoked_inbound.lock().expect("revoked grants");
+            let peer_entry = revoked.entry(peer.to_owned()).or_default();
+            for capture in &captures {
+                peer_entry.insert(capture.grant_id.clone(), capture.new_epoch);
+            }
+        }
+
+        let id = self.next_revocation.fetch_add(1, Ordering::SeqCst);
+        let captured_leases: usize = captures.iter().map(|c| c.lease_ids.len()).sum();
+        let snapshot = RevocationSnapshot {
+            id,
+            peer: peer.to_owned(),
+            grants: captures.clone(),
+            grace,
+            t0,
+            deadline,
+            fired_at: None,
+            cancelled_lease_ids: Vec::new(),
+            schedule_error: None,
+        };
+        self.revocations
+            .lock()
+            .expect("revocation snapshots")
+            .push(snapshot);
+
+        // Capture the cancel signal senders under the lease lock so a lease
+        // finishing before the deadline is simply skipped.
+        let cancel_targets: Vec<(u64, watch::Sender<bool>)> = {
+            let leases = self.leases.lock().expect("invocation leases");
+            captures
+                .iter()
+                .flat_map(|capture| capture.lease_ids.iter().map(move |id| (*id, capture)))
+                .filter_map(|(id, capture)| {
+                    leases.get(&id).and_then(|record| {
+                        if record.peer == peer
+                            && record.grant_id == capture.grant_id
+                            && record.epoch == capture.old_epoch
+                        {
+                            Some((id, record.cancel.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect()
+        };
+
+        // Schedule the grace timer while the admission gate is still held so
+        // no admission can observe published rejection ahead of the deadline.
+        let coordinator = Arc::clone(self);
+        let peer_owned = peer.to_owned();
+        let fallback_targets = cancel_targets.clone();
+        let spawn = std::thread::Builder::new()
+            .name("nexcab-revoke-grace".to_owned())
+            .spawn(move || {
+                let now = Instant::now();
+                if deadline > now {
+                    std::thread::sleep(deadline - now);
+                }
+                coordinator.fire_grace_cancel(id, peer_owned, deadline, cancel_targets);
+            });
+        if spawn.is_err() {
+            // If no timer thread can be started, cancel immediately rather
+            // than leaving leases unbounded past the grace deadline.
+            self.fire_grace_cancel(id, peer.to_owned(), deadline, fallback_targets);
+        }
+        RevocationOutcome {
+            t0,
+            grace,
+            captured_leases,
+        }
+    }
+
+    fn fire_grace_cancel(
+        &self,
+        id: u64,
+        peer: String,
+        deadline: Instant,
+        targets: Vec<(u64, watch::Sender<bool>)>,
+    ) {
+        let fired_at = Instant::now();
+        let schedule_error = fired_at.saturating_duration_since(deadline);
+        let mut cancelled = Vec::new();
+        // Re-check the lease table at the deadline: only leases still bound to
+        // the captured ids are cancelled, so completed leases, re-linked
+        // grants and later epochs are unaffected.
+        let leases = self.leases.lock().expect("invocation leases");
+        for (lease_id, sender) in targets {
+            let still_matches = leases
+                .get(&lease_id)
+                .is_some_and(|record| record.peer == peer);
+            if still_matches && sender.send(true).is_ok() {
+                cancelled.push(lease_id);
+            }
+        }
+        drop(leases);
+        let mut snapshots = self.revocations.lock().expect("revocation snapshots");
+        if let Some(entry) = snapshots.iter_mut().find(|entry| entry.id == id) {
+            entry.fired_at = Some(fired_at);
+            entry.cancelled_lease_ids = cancelled;
+            entry.schedule_error = Some(schedule_error);
+        }
     }
 
     /// Records that the peer session became Ready at `generation`.
@@ -550,6 +826,15 @@ impl InvocationCoordinator {
         if active_grant != grant_id {
             return Err(AdmitError::Unauthorized);
         }
+        if self
+            .revoked_inbound
+            .lock()
+            .expect("revoked grants")
+            .get(peer)
+            .is_some_and(|grants| grants.contains_key(grant_id))
+        {
+            return Err(AdmitError::Unauthorized);
+        }
         let snapshot = self.registry.current_snapshot();
         let Some(matched) = snapshot.match_http(service_path) else {
             return Err(AdmitError::NotFound);
@@ -591,9 +876,17 @@ impl InvocationCoordinator {
         else {
             return Err(AdmitError::Overloaded);
         };
-        // Re-verify after the queue wait: registry edits (private/removal) and
-        // grant or generation changes while queued must reject and release the
-        // just-acquired permit.
+        // Re-verify after the queue wait under the admission/revocation gate:
+        // registry edits (private/removal) and grant or generation changes
+        // while queued must reject and release the just-acquired permit, and
+        // a revocation that commits concurrently either captures this lease
+        // (admitted before the commit) or rejects it (after the commit).
+        // Wait for any in-progress revocation commit for this peer without
+        // blocking the async worker thread; once acquired, this peer's
+        // revocation state and lease capture are serialized with this
+        // admission section. Other peers are unaffected.
+        let gate = self.peer_gate(peer);
+        let _admission = Self::acquire_gate(&gate).await;
         let (entry_id, epoch, snapshot) =
             match self.verify_admission(peer, generation, grant_id, service_path) {
                 Ok(verified) => verified,
@@ -607,12 +900,14 @@ impl InvocationCoordinator {
             return Err(AdmitError::NotFound);
         }
         let id = self.next_lease.fetch_add(1, Ordering::SeqCst);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let record = LeaseRecord {
             peer: peer.to_owned(),
             grant_id: grant_id.to_owned(),
             epoch,
             entry_id: entry_id.clone(),
             generation,
+            cancel: cancel_tx,
         };
         self.leases
             .lock()
@@ -628,6 +923,7 @@ impl InvocationCoordinator {
             entry_id,
             generation,
             snapshot,
+            cancel: cancel_rx,
         })
     }
 
@@ -637,13 +933,15 @@ impl InvocationCoordinator {
     /// admission. After accept, only raw HTTP/1.1 bytes flow on the channel:
     /// the owner re-matches the actual request URI against the fixed snapshot
     /// and admitted entry (HTTP 400 on mismatch) and proxies to its upstream.
-    pub async fn serve_inbound(
+    pub async fn serve_inbound<S>(
         self: Arc<Self>,
         peer: String,
         generation: u64,
         invoke: ServiceInvoke,
-        mut stream: TransportStream,
-    ) {
+        mut stream: S,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let grant_id = invoke.grant_id.as_deref();
         if grant_id.is_none() || !is_valid_grant_id(grant_id.unwrap_or_default()) {
             let _ = write_node_message(
@@ -673,13 +971,6 @@ impl InvocationCoordinator {
                 return;
             }
         };
-        if write_node_message(&mut stream, &NodeMessage::ServiceAccept(ServiceAccept {}))
-            .await
-            .is_err()
-        {
-            let _ = stream.shutdown().await;
-            return;
-        }
         let snapshot = lease.snapshot.clone();
         let lease_for_handler = Arc::clone(&lease);
         let policy = OwnerForwardPolicy {
@@ -688,45 +979,75 @@ impl InvocationCoordinator {
         };
         let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (_stop_tx, stop_rx) = watch::channel(false);
-        let outcome = serve_authorized_stream(
-            stream,
-            move |request| {
-                let snapshot = Arc::clone(&snapshot);
-                let lease = Arc::clone(&lease_for_handler);
-                let policy = policy;
-                let served = Arc::clone(&served);
-                async move {
-                    if served.swap(true, Ordering::SeqCst) {
-                        return Ok(owner_error_response(400, b"bad request\n"));
-                    }
-                    let (method, target) = match request.extensions().get::<RequestMeta>() {
-                        Some(meta) => (meta.method.clone(), meta.target.clone()),
-                        None => (
-                            request.method().as_str().to_owned(),
-                            request.uri().to_string(),
-                        ),
-                    };
-                    if !target.starts_with('/') {
-                        return Ok(owner_error_response(400, b"bad request\n"));
-                    }
-                    let public_target = format!("/api{target}");
-                    match route_request(&snapshot, &method, &public_target) {
-                        GatewayResolution::Service(route) if route.entry_id == lease.entry_id => {
-                            Ok(forward_owner_request_with_policy(request, route, policy).await)
+        let mut cancel_rx = lease.cancel_receiver();
+        // Everything after lease registration must be cancel-aware: the
+        // grace deadline may arrive while writing/flushing `service.accept`
+        // or while awaiting the post-failure `shutdown`, and none of those
+        // waits may keep the channel open or the lease/permits held.
+        let post_admission = async move {
+            if write_node_message(&mut stream, &NodeMessage::ServiceAccept(ServiceAccept {}))
+                .await
+                .is_err()
+            {
+                let _ = stream.shutdown().await;
+                return;
+            }
+            let _ = serve_authorized_stream(
+                stream,
+                move |request| {
+                    let snapshot = Arc::clone(&snapshot);
+                    let lease = Arc::clone(&lease_for_handler);
+                    let policy = policy;
+                    let served = Arc::clone(&served);
+                    async move {
+                        if served.swap(true, Ordering::SeqCst) {
+                            return Ok(owner_error_response(400, b"bad request\n"));
                         }
-                        GatewayResolution::BadRequest(_)
-                        | GatewayResolution::NotFound
-                        | GatewayResolution::Service(_) => {
-                            Ok(owner_error_response(400, b"bad request\n"))
+                        let (method, target) = match request.extensions().get::<RequestMeta>() {
+                            Some(meta) => (meta.method.clone(), meta.target.clone()),
+                            None => (
+                                request.method().as_str().to_owned(),
+                                request.uri().to_string(),
+                            ),
+                        };
+                        if !target.starts_with('/') {
+                            return Ok(owner_error_response(400, b"bad request\n"));
                         }
-                        _ => Ok(owner_error_response(400, b"bad request\n")),
+                        let public_target = format!("/api{target}");
+                        match route_request(&snapshot, &method, &public_target) {
+                            GatewayResolution::Service(route)
+                                if route.entry_id == lease.entry_id =>
+                            {
+                                Ok(forward_owner_request_with_policy(request, route, policy).await)
+                            }
+                            GatewayResolution::BadRequest(_)
+                            | GatewayResolution::NotFound
+                            | GatewayResolution::Service(_) => {
+                                Ok(owner_error_response(400, b"bad request\n"))
+                            }
+                            _ => Ok(owner_error_response(400, b"bad request\n")),
+                        }
                     }
-                }
-            },
-            stop_rx,
-        )
-        .await;
-        let _ = outcome;
+                },
+                stop_rx,
+            )
+            .await;
+        };
+        let mut post_admission = Box::pin(post_admission);
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                // Grace deadline expired (or was already expired): drop the
+                // entire post-admission future before polling it, so no
+                // accept write starts after the deadline and any pending
+                // accept write/flush/shutdown is cancelled immediately. The
+                // future owns the stream; dropping it releases the channel,
+                // then the lease drop releases permits and the in-flight
+                // record.
+                drop(post_admission);
+            }
+            _ = post_admission.as_mut() => {}
+        }
         drop(lease);
     }
 
@@ -771,6 +1092,10 @@ impl InvocationCoordinator {
         }
         Ok(None)
     }
+}
+
+async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
+    let _ = cancel.wait_for(|cancelled| *cancelled).await;
 }
 
 fn owner_error_response(status: u16, body: &'static [u8]) -> hyper::Response<BoxBody> {

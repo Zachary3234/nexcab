@@ -11,8 +11,8 @@ use nexcab_daemon::session::{
 use nexcab_protocol::enrollment::{EnrollmentErrorCode, GrantRef, InviteMode};
 use nexcab_protocol::node_frame::encode_frame;
 use nexcab_protocol::node_message::{
-    DirectorySync, Hello, NodeMessage, ServiceInvoke, SessionHeartbeat, SessionReady,
-    decode_message, encode_message,
+    DirectorySync, Hello, NodeMessage, RelationRevoke, ServiceInvoke, SessionHeartbeat,
+    SessionReady, UnlinkNotify, decode_message, encode_message,
 };
 use nexcab_protocol::version::{CapabilityMap, NegotiatedCapabilities, ProtocolVersion};
 use nexcab_transport::enrollment::{
@@ -1442,6 +1442,7 @@ async fn raw_peer_violating_and_silent_business_streams_do_not_close_the_session
         {
             SessionEvent::Heartbeat { seq, .. } => heartbeats.push(seq),
             SessionEvent::BusinessStream { invoke, .. } => business_paths.push(invoke.service_path),
+            SessionEvent::RelationRevoke { .. } => {}
             SessionEvent::DirectorySyncStream { stream, .. }
             | SessionEvent::DirectoryUpdateStream { stream, .. }
             | SessionEvent::HealthReportStream { stream, .. } => drop(stream),
@@ -1706,6 +1707,7 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
                         stream.write_all(b"LATE-ACK").await.expect("write ack");
                         stream.flush().await.expect("flush ack");
                     }
+                    SessionEvent::RelationRevoke { .. } => {}
                     SessionEvent::DirectorySyncStream { stream, .. }
                     | SessionEvent::DirectoryUpdateStream { stream, .. }
                     | SessionEvent::HealthReportStream { stream, .. } => drop(stream),
@@ -1951,6 +1953,7 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
                     .expect("write late ack");
                 stream.flush().await.expect("flush late ack");
             }
+            SessionEvent::RelationRevoke { .. } => {}
             SessionEvent::DirectorySyncStream { stream, .. }
             | SessionEvent::DirectoryUpdateStream { stream, .. }
             | SessionEvent::HealthReportStream { stream, .. } => drop(stream),
@@ -2119,4 +2122,215 @@ async fn session_hub_filters_heartbeats_by_current_generation() {
     let _ = hub_task2.await.expect("hub task 2");
     wait_until(BOUND, || hub.ready_sessions().is_empty()).await;
     listener.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_ready_relation_revoke_notification_and_legacy_unlink_notify_rules() {
+    let server_key = NodeKeypair::generate().expect("server key");
+    let client_key = NodeKeypair::generate().expect("client key");
+    let client_key_openssh = public_key_openssh(client_key.public_key()).expect("client key");
+    let mut listener = ReadyListener::start(&server_key, &client_key_openssh).await;
+    let addr = listener.addr;
+    let dispatcher = Arc::new(SessionDispatcher::new(
+        HandshakeConfig::new(server_key.node_id())
+            .with_capabilities(caps(&[("tcp", &[1, 2])]))
+            .with_handshake_timeout(BOUND),
+    ));
+
+    // Positive: a valid relation.revoke from the authenticated peer is
+    // surfaced as a session event carrying the validated message.
+    {
+        let dial_task = {
+            let client_key = client_key.clone();
+            let server_key = server_key.clone();
+            tokio::spawn(async move {
+                let session = raw_connect(addr, &client_key, &server_key).await;
+                let mut control = session.open_stream().await.expect("control");
+                write_message(
+                    &mut control,
+                    &hello_message(
+                        &client_key.node_id(),
+                        ProtocolVersion::new(1, 1),
+                        caps(&[("tcp", &[2])]),
+                    ),
+                )
+                .await;
+                let _server_hello = read_message(&mut control, BOUND).await;
+                let _server_ready = read_message(&mut control, BOUND).await;
+                write_message(
+                    &mut control,
+                    &NodeMessage::SessionReady(SessionReady {
+                        protocol: ProtocolVersion::new(1, 1),
+                        capabilities: negotiated(&[("tcp", 2)]),
+                    }),
+                )
+                .await;
+                let grant_id = "c".repeat(64);
+                write_message(
+                    &mut control,
+                    &NodeMessage::RelationRevoke(RelationRevoke {
+                        node_id: client_key.node_id().to_string(),
+                        grants: vec![GrantRef {
+                            caller: client_key.node_id().to_string(),
+                            owner: server_key.node_id().to_string(),
+                            grant_id: grant_id.clone(),
+                        }],
+                    }),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = collect_until_close(&mut control, Duration::from_millis(100)).await;
+                session
+            })
+        };
+        let server_session = listener.next_session().await;
+        let mut server = dispatcher
+            .accept(server_session)
+            .await
+            .expect("server accept");
+        let event = tokio::time::timeout(BOUND, server.next_event())
+            .await
+            .expect("revoke event bound");
+        match event {
+            SessionEvent::RelationRevoke {
+                peer_node_id,
+                revoke,
+                ..
+            } => {
+                assert_eq!(peer_node_id, client_key.node_id());
+                assert_eq!(revoke.grants.len(), 1);
+                assert_eq!(revoke.grants[0].caller, client_key.node_id());
+                assert_eq!(revoke.grants[0].owner, server_key.node_id());
+            }
+            other => panic!("expected RelationRevoke, got {other:?}"),
+        }
+        let session = dial_task.await.expect("dial task");
+        drop(server);
+        drop(session);
+    }
+
+    // Negative: legacy unlink.notify does not execute revocation; it closes
+    // the control session as an unsupported P2 session message.
+    {
+        let dial_task = {
+            let client_key = client_key.clone();
+            let server_key = server_key.clone();
+            tokio::spawn(async move {
+                let session = raw_connect(addr, &client_key, &server_key).await;
+                let mut control = session.open_stream().await.expect("control");
+                write_message(
+                    &mut control,
+                    &hello_message(
+                        &client_key.node_id(),
+                        ProtocolVersion::new(1, 1),
+                        caps(&[("tcp", &[2])]),
+                    ),
+                )
+                .await;
+                let _server_hello = read_message(&mut control, BOUND).await;
+                let _server_ready = read_message(&mut control, BOUND).await;
+                write_message(
+                    &mut control,
+                    &NodeMessage::SessionReady(SessionReady {
+                        protocol: ProtocolVersion::new(1, 1),
+                        capabilities: negotiated(&[("tcp", 2)]),
+                    }),
+                )
+                .await;
+                write_message(
+                    &mut control,
+                    &NodeMessage::UnlinkNotify(UnlinkNotify {
+                        node_id: client_key.node_id().to_string(),
+                    }),
+                )
+                .await;
+                let _ = collect_until_close(&mut control, BOUND).await;
+                session
+            })
+        };
+        let server_session = listener.next_session().await;
+        let mut server = dispatcher
+            .accept(server_session)
+            .await
+            .expect("server accept");
+        let event = tokio::time::timeout(BOUND, server.next_event())
+            .await
+            .expect("unlink.notify close bound");
+        let session = dial_task.await.expect("dial task");
+        match event {
+            SessionEvent::Closed { reason, .. } => match reason {
+                CloseReason::ProtocolError(message) => {
+                    assert!(message.contains("unlink.notify"), "message: {message}")
+                }
+                other => panic!("unexpected reason: {other:?}"),
+            },
+            other => panic!("expected closed, got {other:?}"),
+        }
+        drop(session);
+    }
+
+    // Negative: relation.revoke whose sender differs from the authenticated
+    // peer closes the control session as a protocol error.
+    {
+        let dial_task = {
+            let client_key = client_key.clone();
+            let server_key = server_key.clone();
+            tokio::spawn(async move {
+                let session = raw_connect(addr, &client_key, &server_key).await;
+                let mut control = session.open_stream().await.expect("control");
+                write_message(
+                    &mut control,
+                    &hello_message(
+                        &client_key.node_id(),
+                        ProtocolVersion::new(1, 1),
+                        caps(&[("tcp", &[2])]),
+                    ),
+                )
+                .await;
+                let _server_hello = read_message(&mut control, BOUND).await;
+                let _server_ready = read_message(&mut control, BOUND).await;
+                write_message(
+                    &mut control,
+                    &NodeMessage::SessionReady(SessionReady {
+                        protocol: ProtocolVersion::new(1, 1),
+                        capabilities: negotiated(&[("tcp", 2)]),
+                    }),
+                )
+                .await;
+                write_message(
+                    &mut control,
+                    &NodeMessage::RelationRevoke(RelationRevoke {
+                        node_id: "a".repeat(64),
+                        grants: vec![GrantRef {
+                            caller: "a".repeat(64),
+                            owner: server_key.node_id().to_string(),
+                            grant_id: "c".repeat(64),
+                        }],
+                    }),
+                )
+                .await;
+                let _ = collect_until_close(&mut control, BOUND).await;
+                session
+            })
+        };
+        let server_session = listener.next_session().await;
+        let mut server = dispatcher
+            .accept(server_session)
+            .await
+            .expect("server accept");
+        let event = tokio::time::timeout(BOUND, server.next_event())
+            .await
+            .expect("sender mismatch close bound");
+        let session = dial_task.await.expect("dial task");
+        match event {
+            SessionEvent::Closed { reason, .. } => match reason {
+                CloseReason::ProtocolError(message) => {
+                    assert!(message.contains("relation.revoke"), "message: {message}")
+                }
+                other => panic!("unexpected reason: {other:?}"),
+            },
+            other => panic!("expected closed, got {other:?}"),
+        }
+        drop(session);
+    }
 }

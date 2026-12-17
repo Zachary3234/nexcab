@@ -354,6 +354,7 @@ impl DaemonRuntime {
             Arc::clone(&directory_sync),
             Arc::clone(&services),
         ));
+        nodes.attach_invoke(Arc::clone(&invoke));
         let node_service = EnrollmentService::spawn_with_coordinators(
             &config,
             &nodes,

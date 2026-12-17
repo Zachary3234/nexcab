@@ -920,52 +920,127 @@ impl EnrollmentStore {
                     continue;
                 }
             }
-            tx.execute(
-                "UPDATE relations SET state = 'revoked' WHERE peer = ?1 AND direction = ?2",
-                params![peer_id, dir_name],
-            )?;
-            if let Some(mut op) = Self::load_op(&tx, &operation_id)? {
-                for edge in &mut op.grants {
-                    if edge.grant.grant_id == grant_id {
-                        edge.state = GrantState::Revoked;
-                        tx.execute(
-                            "INSERT OR REPLACE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
-                             VALUES (?1, ?2, ?3, ?4, 'revoked')",
-                            params![
-                                edge.grant.grant_id,
-                                edge.grant.caller,
-                                edge.grant.owner,
-                                operation_id
-                            ],
-                        )?;
-                    }
-                }
-                let all_revoked = op
-                    .grants
-                    .iter()
-                    .all(|item| item.state == GrantState::Revoked);
-                op.state = if all_revoked {
-                    GrantState::Revoked
-                } else {
-                    op.state
-                };
-                tx.execute(
-                    "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
-                    params![
-                        op.state.as_str(),
-                        encode_grants(&op.grants),
-                        op.state.as_str(),
-                        now as i64,
-                        operation_id
-                    ],
-                )?;
-            }
+            Self::revoke_relation_edge(&tx, &peer_id, &dir_name, &grant_id, &operation_id, now)?;
             removed.push(RelationRecord {
                 peer: peer_id,
                 direction: dir,
                 state: state.to_owned(),
                 epoch: epoch as u64,
                 grant_id,
+                operation_id,
+            });
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    fn revoke_relation_edge(
+        tx: &rusqlite::Transaction<'_>,
+        peer: &str,
+        direction: &str,
+        grant_id: &str,
+        operation_id: &str,
+        now: u64,
+    ) -> Result<(), EnrollmentError> {
+        tx.execute(
+            "UPDATE relations SET state = 'revoked', epoch = epoch + 1 \
+             WHERE peer = ?1 AND direction = ?2 AND grant_id = ?3",
+            params![peer, direction, grant_id],
+        )?;
+        if let Some(mut op) = Self::load_op(tx, operation_id)? {
+            for edge in &mut op.grants {
+                if edge.grant.grant_id == grant_id {
+                    edge.state = GrantState::Revoked;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
+                         VALUES (?1, ?2, ?3, ?4, 'revoked')",
+                        params![
+                            edge.grant.grant_id,
+                            edge.grant.caller,
+                            edge.grant.owner,
+                            operation_id
+                        ],
+                    )?;
+                }
+            }
+            let all_revoked = op
+                .grants
+                .iter()
+                .all(|item| item.state == GrantState::Revoked);
+            op.state = if all_revoked {
+                GrantState::Revoked
+            } else {
+                op.state
+            };
+            tx.execute(
+                "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
+                params![
+                    op.state.as_str(),
+                    encode_grants(&op.grants),
+                    op.state.as_str(),
+                    now as i64,
+                    operation_id
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Applies a peer-requested `relation.revoke` notification.
+    ///
+    /// Only listed edges that contain both the authenticated sender and the
+    /// local node are considered; the local direction is derived from the
+    /// `caller`/`owner` pair. Each edge revokes only when its durable current
+    /// `grant_id` equals the listed id; stale, mismatched, unknown and
+    /// duplicate entries are ignored in one transaction. Returns the edges that
+    /// actually transitioned from a live state to revoked (with their
+    /// pre-revocation epoch).
+    pub fn revoke_grants_from_remote(
+        &mut self,
+        local_node: &str,
+        sender: &str,
+        grants: &[(String, String, String)],
+        now: u64,
+    ) -> Result<Vec<RelationRecord>, EnrollmentError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = Vec::new();
+        for (caller, owner, grant_id) in grants {
+            let dir = if owner == local_node && caller == sender {
+                Direction::Inbound
+            } else if caller == local_node && owner == sender {
+                Direction::Outbound
+            } else {
+                continue;
+            };
+            let dir_name = dir.as_str();
+            let row: Option<(String, i64, String, String)> = tx
+                .query_row(
+                    "SELECT state, epoch, grant_id, operation_id FROM relations \
+                     WHERE peer = ?1 AND direction = ?2",
+                    params![sender, dir_name],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((state, epoch, current_grant, operation_id)) = row else {
+                continue;
+            };
+            if current_grant != *grant_id {
+                continue;
+            }
+            if !matches!(state.as_str(), "active" | "pending" | "offline") {
+                // Duplicate or already terminal (revoked/expired/superseded):
+                // never double-increment the epoch.
+                continue;
+            }
+            Self::revoke_relation_edge(&tx, sender, dir_name, &current_grant, &operation_id, now)?;
+            removed.push(RelationRecord {
+                peer: sender.to_owned(),
+                direction: dir,
+                state,
+                epoch: epoch as u64,
+                grant_id: current_grant,
                 operation_id,
             });
         }

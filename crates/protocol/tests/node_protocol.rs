@@ -561,6 +561,7 @@ fn all_positive_samples_decode_and_reencode_canonically() {
                 NodeMessage::SessionHeartbeat(_) => "session.heartbeat",
                 NodeMessage::ServiceAccept(_) => "service.accept",
                 NodeMessage::ServiceReject(_) => "service.reject",
+                NodeMessage::RelationRevoke(_) => "relation.revoke",
             }
         );
         let reencoded = encode_message(&decoded).expect("re-encode sample");

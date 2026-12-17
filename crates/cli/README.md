@@ -107,7 +107,7 @@ notification: enqueued|queue_full|receiver_closed
 
 ## 部分实现 / 原型 / 未实现项
 
-- 仅提供本机管理命令；没有 `nexcab init`、身份显示、远端撤销通知（CAB-015 以上）、`hello`/对端状态（CAB-010/011）、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。
+- 仅提供本机管理命令；没有 `nexcab init`、身份显示、`hello`/对端状态（CAB-010/011）、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。
 - 不提供 `--home` 或端点覆盖选项；`nexcabd --home` 仅改变守护进程 home，CLI 仍使用当前用户默认管理端点（测试通过设置 `XDG_RUNTIME_DIR` 控制端点）。
 - 无机器可读输出格式（如 JSON）、无交互式 shell、无批量导入命令。
 

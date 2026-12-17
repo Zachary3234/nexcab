@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexcab_protocol::node_message::{NodeMessage, ServiceInvoke};
+use nexcab_protocol::node_message::{NodeMessage, RelationRevoke, ServiceInvoke};
 use nexcab_transport::{ClientConfig, NodeKeypair, TransportSession, TransportStream, dial};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -154,6 +154,21 @@ pub trait PeerDirectory: Send + Sync {
     fn peers(&self) -> Vec<String>;
     /// Re-reads the current environment for `peer`.
     fn environment(&self, peer: &str) -> PeerEnvironment;
+}
+
+/// Applies a received protocol 1.1 `relation.revoke` notification to local
+/// durable state.
+///
+/// Returns `Some(deadline)` when the revocation captured in-flight leases that
+/// must keep their SSH session alive until the monotonic grace deadline, or
+/// `None` when the connection may be re-evaluated immediately.
+pub trait RemoteRevocationHandler: Send + Sync {
+    /// Applies one authenticated notification from `sender`.
+    fn apply_remote_revoke(
+        &self,
+        sender: &str,
+        revoke: &RelationRevoke,
+    ) -> Option<std::time::Instant>;
 }
 
 /// Directory backed by the daemon configuration and enrollment store.
@@ -781,6 +796,11 @@ enum PeerCommand {
         generation: u64,
         request: InvokeOpenRequest,
     },
+    /// Send one best-effort `relation.revoke` notification on the current
+    /// Ready session control stream.
+    NotifyRevoke {
+        message: RelationRevoke,
+    },
 }
 
 /// One request to open a service business stream on a Ready session.
@@ -854,6 +874,13 @@ enum DriverEvent {
     AcceptFailed {
         io_id: u64,
     },
+    /// A protocol 1.1 `relation.revoke` notification arrived on the current
+    /// generation's control stream.
+    RelationRevoke {
+        generation: u64,
+        sender: String,
+        revoke: RelationRevoke,
+    },
     /// A reconnect full directory response carried an owner version below the
     /// durable watermark; routing for the peer is blocked.
     DirectoryRollback {
@@ -867,6 +894,7 @@ struct DriverSlot {
     close_tx: Option<mpsc::Sender<()>>,
     push_tx: Option<mpsc::Sender<()>>,
     invoke_tx: Option<mpsc::Sender<InvokeOpenRequest>>,
+    revoke_tx: Option<mpsc::Sender<RelationRevoke>>,
     join: JoinHandle<()>,
     generation: Option<u64>,
 }
@@ -879,6 +907,7 @@ struct Worker {
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
     invoke: Option<Arc<InvocationCoordinator>>,
+    revocation: Option<Arc<dyn RemoteRevocationHandler>>,
     local_key: NodeKeypair,
     directory: Arc<dyn PeerDirectory>,
     statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
@@ -917,6 +946,7 @@ impl Worker {
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
         health: Option<Arc<HealthCoordinator>>,
         invoke: Option<Arc<InvocationCoordinator>>,
+        revocation: Option<Arc<dyn RemoteRevocationHandler>>,
         local_key: NodeKeypair,
         directory: Arc<dyn PeerDirectory>,
         statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
@@ -936,6 +966,7 @@ impl Worker {
             directory_sync,
             health,
             invoke,
+            revocation,
             local_key,
             directory,
             statuses,
@@ -1038,6 +1069,15 @@ impl Worker {
                                 }
                             }
                         }
+                        Some(PeerCommand::NotifyRevoke { message }) => {
+                            let target = self
+                                .current_io
+                                .and_then(|io_id| self.drivers.get(&io_id))
+                                .and_then(|slot| slot.revoke_tx.clone());
+                            if let Some(tx) = target {
+                                let _ = tx.try_send(message);
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -1082,6 +1122,7 @@ impl Worker {
         let (close_tx, close_rx) = mpsc::channel(1);
         let (push_tx, push_rx) = mpsc::channel(8);
         let (invoke_tx, invoke_rx) = mpsc::channel(8);
+        let (revoke_tx, revoke_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
         let directory_sync = self.directory_sync.clone();
         let health = self.health.clone();
@@ -1103,6 +1144,7 @@ impl Worker {
                 close_rx,
                 push_rx,
                 invoke_rx,
+                revoke_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1113,6 +1155,7 @@ impl Worker {
                 close_tx: Some(close_tx),
                 push_tx: Some(push_tx),
                 invoke_tx: Some(invoke_tx),
+                revoke_tx: Some(revoke_tx),
                 join,
                 generation: None,
             },
@@ -1132,6 +1175,7 @@ impl Worker {
         let (close_tx, close_rx) = mpsc::channel(1);
         let (push_tx, push_rx) = mpsc::channel(8);
         let (invoke_tx, invoke_rx) = mpsc::channel(8);
+        let (revoke_tx, revoke_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
         let directory_sync = self.directory_sync.clone();
         let health = self.health.clone();
@@ -1150,6 +1194,7 @@ impl Worker {
                 close_rx,
                 push_rx,
                 invoke_rx,
+                revoke_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1160,6 +1205,7 @@ impl Worker {
                 close_tx: Some(close_tx),
                 push_tx: Some(push_tx),
                 invoke_tx: Some(invoke_tx),
+                revoke_tx: Some(revoke_tx),
                 join,
                 generation: None,
             },
@@ -1263,6 +1309,32 @@ impl Worker {
             }
             DriverEvent::AcceptFailed { io_id } => {
                 self.retire(io_id);
+            }
+            DriverEvent::RelationRevoke {
+                generation,
+                sender,
+                revoke,
+            } => {
+                if self.core.current_generation() == Some(generation) {
+                    let deadline = self
+                        .revocation
+                        .as_ref()
+                        .map(|handler| handler.apply_remote_revoke(&sender, &revoke));
+                    match deadline {
+                        Some(Some(deadline)) => {
+                            let refresh = Arc::clone(&self.refresh);
+                            tokio::spawn(async move {
+                                let remaining =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if !remaining.is_zero() {
+                                    tokio::time::sleep(remaining).await;
+                                }
+                                refresh.request();
+                            });
+                        }
+                        _ => self.refresh.request(),
+                    }
+                }
             }
             DriverEvent::DirectoryRollback {
                 generation,
@@ -1491,6 +1563,7 @@ async fn run_dial_driver(
     mut close_rx: mpsc::Receiver<()>,
     push_rx: mpsc::Receiver<()>,
     invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
+    revoke_rx: mpsc::Receiver<RelationRevoke>,
     heartbeat_interval: Duration,
 ) {
     let handshake_timeout = dispatcher.config().handshake_timeout;
@@ -1542,6 +1615,7 @@ async fn run_dial_driver(
                 close_rx,
                 push_rx,
                 invoke_rx,
+                revoke_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1569,6 +1643,7 @@ async fn run_accept_driver(
     mut close_rx: mpsc::Receiver<()>,
     push_rx: mpsc::Receiver<()>,
     invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
+    revoke_rx: mpsc::Receiver<RelationRevoke>,
     heartbeat_interval: Duration,
 ) {
     let dispatched = tokio::select! {
@@ -1588,6 +1663,7 @@ async fn run_accept_driver(
                 close_rx,
                 push_rx,
                 invoke_rx,
+                revoke_rx,
                 heartbeat_interval,
             )
             .await;
@@ -1610,6 +1686,7 @@ async fn run_ready_session(
     mut close_rx: mpsc::Receiver<()>,
     mut push_rx: mpsc::Receiver<()>,
     mut invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
+    mut revoke_rx: mpsc::Receiver<RelationRevoke>,
     heartbeat_interval: Duration,
 ) {
     let mut inbound_invocations: JoinSet<()> = JoinSet::new();
@@ -1725,6 +1802,9 @@ async fn run_ready_session(
                     .await
                     .map_err(|error| InvokeStreamError::Session(error.to_string()));
                 let _ = request.reply.send(result);
+            }
+            Some(message) = revoke_rx.recv() => {
+                let _ = dispatched.send_relation_revoke(&message).await;
             }
             _ = inbound_invocations.join_next(), if !inbound_invocations.is_empty() => {}
             event = dispatched.next_event() => {
@@ -1849,6 +1929,21 @@ async fn run_ready_session(
                             }
                         }
                         let _ = stream.shutdown().await;
+                    }
+                    SessionEvent::RelationRevoke {
+                        generation: event_generation,
+                        peer_node_id,
+                        revoke,
+                    } => {
+                        if event_generation == generation {
+                            let _ = events_tx
+                                .send(DriverEvent::RelationRevoke {
+                                    generation: event_generation,
+                                    sender: peer_node_id,
+                                    revoke,
+                                })
+                                .await;
+                        }
                     }
                     SessionEvent::Closed { .. } => {
                         if let Some(coordinator) = &directory_sync {
@@ -2021,6 +2116,7 @@ struct ManagerInner {
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
     invoke: Mutex<Option<std::sync::Weak<InvocationCoordinator>>>,
+    revocation: Mutex<Option<Arc<dyn RemoteRevocationHandler>>>,
     directory: Arc<dyn PeerDirectory>,
     cfg: PeerRuntimeConfig,
     log_sink: Option<PeerLogSink>,
@@ -2127,6 +2223,7 @@ impl PeerManager {
             directory_sync: directory_sync.clone(),
             health,
             invoke: Mutex::new(None),
+            revocation: Mutex::new(None),
             directory,
             cfg: cfg.normalized(),
             log_sink,
@@ -2191,6 +2288,11 @@ impl PeerManager {
                 .lock()
                 .ok()
                 .and_then(|slot| slot.as_ref().and_then(|weak| weak.upgrade())),
+            self.inner
+                .revocation
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone()),
             self.inner.local_key.clone(),
             Arc::clone(&self.inner.directory),
             Arc::clone(&self.inner.statuses),
@@ -2246,6 +2348,30 @@ impl PeerManager {
     pub fn ensure_connected(&self, peer: &str) {
         if let Some(handle) = self.ensure_worker(peer) {
             let _ = handle.command.try_send(PeerCommand::EnsureConnected);
+        }
+    }
+
+    /// Attaches the remote revocation handler applied to received
+    /// `relation.revoke` notifications.
+    pub fn attach_revocation_handler(&self, handler: Arc<dyn RemoteRevocationHandler>) {
+        if let Ok(mut slot) = self.inner.revocation.lock() {
+            *slot = Some(handler);
+        }
+    }
+
+    /// Sends one best-effort protocol 1.1 `relation.revoke` notification to
+    /// `peer` on its current Ready session control stream.
+    pub fn notify_relation_revoke(&self, peer: &str, message: RelationRevoke) {
+        let handle = self
+            .inner
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.workers.get(peer).cloned());
+        if let Some(handle) = handle {
+            let _ = handle
+                .command
+                .try_send(PeerCommand::NotifyRevoke { message });
         }
     }
 

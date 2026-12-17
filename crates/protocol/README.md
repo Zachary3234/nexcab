@@ -6,7 +6,7 @@
 
 `nexcab-protocol` 定义 NexCab 的两套消息协议及其编码、版本与错误类型：
 
-- **节点协议基线（CAB-004，协议版本 1.0）**：4 字节大端长度前缀 + MessagePack 负载的有界节点帧、六类节点消息（`hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`）、协议版本协商与能力协商。
+- **节点协议基线（CAB-004，协议版本 1.0）**：4 字节大端长度前缀 + MessagePack 负载的有界节点帧、六类节点消息（`hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`）、协议版本协商与能力协商；CAB-015 起含 1.1 `relation.revoke` 编解码与校验。
 - **协议 1.1 握手与心跳消息（CAB-010）**：`session.ready`（协商协议 ≥1.1 + 单版本能力映射）与 `session.heartbeat { seq }`（正整数递增序号）编解码、映射形状校验与正反例样本测试（`tests/session_protocol.rs`）；1.1 其余消息（目录/健康/调用应答/撤销）仍待 CAB-012～015。
 - **入网控制消息（CAB-009，协议 1.1 入网专用）**：独立 `enrollment` 模块的 `enroll.request/response/confirm/committed/recover/status/error` 命名映射编解码、字段/版本/grant 形状校验与正反例样本测试，与 Ready `NodeMessage` 隔离。
 - **本机管理协议（1.0 / 1.1 / 1.2）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status`、`service_*`/`reload` 与 CAB-009 `invite`/`link`/`unlink` 请求、服务/节点视图、错误码和版本协商。
@@ -130,7 +130,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 ## 部分实现 / 原型 / 未实现项
 
 - 节点协议包含 1.0 基线、CAB-009 入网控制消息与 CAB-010 的 `session.ready`/`session.heartbeat` 消息；不包含 `hello` 会话流程、连接建立后的消息分发与不兼容关闭动作（在 daemon `session` 模块），也不包含 1.1 目录/健康/调用应答/撤销消息（CAB-012～015）与关系持久化（在 daemon `enrollment` 模块）。
-- `service.invoke` 的 1.1 `grant_id` 校验与 `service.accept`/`service.reject` 编解码已实现；转发语义与准入在 `nexcab-daemon::invoke`（CAB-014）；`health.report` 的 1.1 `report_seq`/`grant_id` 编解码校验已在 CAB-013 实现，探测与仅展示视图在 `nexcab-daemon::health`；`unlink.notify` 不含撤销宽限期语义（CAB-015）；`directory.sync` 的远程目录同步实现见 CAB-012 `nexcab-daemon::directory_sync`。
+- `service.invoke` 的 1.1 `grant_id` 校验与 `service.accept`/`service.reject` 编解码已实现；转发语义与准入在 `nexcab-daemon::invoke`（CAB-014）；`health.report` 的 1.1 `report_seq`/`grant_id` 编解码校验已在 CAB-013 实现，探测与仅展示视图在 `nexcab-daemon::health`；`unlink.notify` 仍为 1.0 尽力通知且 P2 不用于撤销；CAB-015 已实现 1.1 `relation.revoke`（非空 `grants`、逐边 `(caller,owner,grant_id)`、缺/空拒绝），其控制流分发与撤销/宽限期执行见 `nexcab-daemon` 的 `session`/`peer`/`node`/`enrollment`/`invoke`；`directory.sync` 的远程目录同步实现见 CAB-012 `nexcab-daemon::directory_sync`。
 - `DirectoryUpdate` 的 SQLite 持久化由 `nexcab-daemon::directory_store` 使用本 crate 的编解码实现；版本化迁移与关闭流程属于 CAB-005/`nexcab-daemon::storage`，不在本 crate。
 - 管理服务分派、单连接多请求循环与 64 KiB 响应出口回退策略由 `nexcab-daemon::admin` 实现，本 crate 只提供消息类型和错误码。
 

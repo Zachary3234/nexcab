@@ -169,6 +169,7 @@ async fn run_server(addr: SocketAddr, server_key: NodeKeypair, client_pubkey: St
                 .expect("session 1 event bound")
             {
                 SessionEvent::Heartbeat { seq, .. } => heartbeats.push(seq),
+                SessionEvent::RelationRevoke { .. } => {}
                 SessionEvent::DirectorySyncStream { stream, .. }
                 | SessionEvent::DirectoryUpdateStream { stream, .. }
                 | SessionEvent::HealthReportStream { stream, .. } => drop(stream),
@@ -258,6 +259,7 @@ async fn run_server(addr: SocketAddr, server_key: NodeKeypair, client_pubkey: St
                 SessionEvent::Heartbeat { seq: 1, .. } => saw_heartbeat = true,
                 SessionEvent::Closed { .. } => break,
                 SessionEvent::Heartbeat { .. }
+                | SessionEvent::RelationRevoke { .. }
                 | SessionEvent::BusinessStream { .. }
                 | SessionEvent::DirectorySyncStream { .. }
                 | SessionEvent::DirectoryUpdateStream { .. }
@@ -354,6 +356,7 @@ async fn run_client(addr: SocketAddr, client_key: NodeKeypair, server_pubkey: St
                 stream.flush().await.expect("flush reverse reply");
                 reverse_echoed = true;
             }
+            SessionEvent::RelationRevoke { .. } => {}
             SessionEvent::DirectorySyncStream { stream, .. }
             | SessionEvent::DirectoryUpdateStream { stream, .. }
             | SessionEvent::HealthReportStream { stream, .. } => {
