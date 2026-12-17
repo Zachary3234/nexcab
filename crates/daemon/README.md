@@ -186,10 +186,18 @@ shutdown: closing storage and log
 
 ## 内部实现与源码地图
 
+文件组织与拆分维护约定见[源码组织与维护建议](../../docs/development/2026-12-17-源码组织与维护建议.md)。模块采用 `foo.rs` 入口 + `foo/` 私有子模块，公开路径由入口保留。
+
 | 文件 | 职责 |
 |---|---|
 | [`src/main.rs`](src/main.rs) | `nexcabd` 参数解析（`--home`、`--version`、`--help`）并委托 `app::run_daemon` |
-| [`src/app.rs`](src/app.rs) | 启动顺序、管理端点绑定、网关线程握手、管理服务循环、信号处理、统一资源收尾与退出码判定 |
+| [`src/app.rs`](src/app.rs) | 应用模块声明与常量、`run_daemon` 重导出；启动、信号、服务循环、收尾和测试分别位于 `src/app/` |
+| [`src/app/startup.rs`](src/app/startup.rs) | 启动顺序、管理端点绑定、网关线程握手与启动日志刷新 |
+| [`src/app/signals.rs`](src/app/signals.rs) | Unix 信号与 Windows 控制台事件处理、停止请求原子量与事件统计 |
+| [`src/app/serve.rs`](src/app/serve.rs) | 管理连接接受与服务循环（Unix 中断感知流、Windows 可取消命名管道） |
+| [`src/app/shutdown.rs`](src/app/shutdown.rs) | 统一资源收尾、退出码判定、共享期限预算与关闭诊断摘要 |
+| [`src/app/test_hooks.rs`](src/app/test_hooks.rs) | 仅测试使用的 barrier、故障注入、触发器和延迟钩子 |
+| [`src/app/tests.rs`](src/app/tests.rs) · [`src/app/r5_tests.rs`](src/app/r5_tests.rs) · [`src/app/windows_tests.rs`](src/app/windows_tests.rs) | 启动/收尾注入测试、停止预算回归与 Windows 子进程驱动测试 |
 | [`src/lib.rs`](src/lib.rs) | daemon 库模块导出 |
 | [`src/admin.rs`](src/admin.rs) | `AdminServer`、请求分派、服务视图响应、64 KiB 统一响应出口与超短错误回退 |
 | [`src/runtime/config.rs`](src/runtime/config.rs) | `config.toml` 解析与 `[gateway] listen`、`[node] listen/mode/peers` 校验（未知根键兼容，gateway/node 未知键与非法值拒绝） |
@@ -205,12 +213,41 @@ shutdown: closing storage and log
 | [`src/services/view.rs`](src/services/view.rs) | 管理视图转换与提交前查询响应 64 KiB 预校验 |
 | [`src/services/gateway.rs`](src/services/gateway.rs) | `RegistryRouteSource`、`GatewayService` 专用线程、启动握手、`ThreadExitGuard`、受控 panic 捕获、`GatewayThreadResult` |
 | [`src/admin/shutdown_stream.rs`](src/admin/shutdown_stream.rs) | 中断感知管理流包装 |
-| [`src/node.rs`](src/node.rs) | CAB-009 邀请/入网/关系仓储、受限入网监听 `EnrollmentService`；CAB-010 Ready 会话队列；CAB-011 在监听运行时启动 `PeerManager`、把接受的 Ready 会话交由 `PeerManager::offer_accepted`，并在 `link`/`unlink` 后刷新对应对端；停机先 join 监听再 `PeerManager::shutdown` |
+| [`src/node.rs`](src/node.rs) | 节点模块声明与公开重导出；`session` 子模块入口 |
+| [`src/node/types.rs`](src/node/types.rs) | `NodeError`、协议/daemon 模式与状态转换、管理视图转换和时间辅助 |
+| [`src/node/manager.rs`](src/node/manager.rs) | `NodeManager` 构造、身份/存储/对端挂接、邀请签发与 `unlink` 及撤销宽限期刷新 |
+| [`src/node/link.rs`](src/node/link.rs) | 申请端邀请绑定、恢复与确认链路、协议结果转换和错误映射 |
+| [`src/node/revocation.rs`](src/node/revocation.rs) | `RemoteRevocationApplier` 远端撤销应用与目录/健康缓存失效协调 |
+| [`src/node/authority.rs`](src/node/authority.rs) | `DaemonAuthority` 入网授权、准备、确认、恢复与关系查询实现 |
+| [`src/node/listener.rs`](src/node/listener.rs) | `EnrollmentService` 受限 SSH 监听、`PeerManager` 启动、Ready 会话移交、停机 join 与 `local_fingerprint` |
 | [`src/peer.rs`](src/peer.rs) | CAB-011 `PeerManager`/`PeerCore`/`StorePeerDirectory`/`PeerRuntimeConfig`/`PeerDirectory`：每 peer 单 worker 状态机（active/passive、地址重读与轮换、退避与抖动、双 active 收敛、同向重复保留已 Ready、旧代际/旧驱动事件隔离、心跳定时收发与 TTL 过期、撤销与停止取消及迟到连接关闭）、状态快照与迁移记录 |
-| [`src/node/session.rs`](src/node/session.rs) | CAB-010 会话 dispatcher：`HandshakeConfig`、`SessionDispatcher`（`accept`/`dial`）、`perform_handshake`（hello/ready/1.1 门禁/身份校验，返回对端 ready 累计字节）、`DispatchedSession`（generation、心跳过滤分发、业务流分类、`send_heartbeat`、`open_business_stream`、任务回收）、`SessionHub`（Ready 登记与最后心跳记录）；双端按 SSH 包序关闭握手期违规流（`close_streams_opened_before_ready_control_bytes`） |
-| [`src/directory/sync.rs`](src/directory/sync.rs) | 目录发布与远端缓存同步 |
-| [`src/services/health.rs`](src/services/health.rs) | 健康探针和报告 |
-| [`src/services/invoke.rs`](src/services/invoke.rs) | 跨节点调用准入与转发 |
+| [`src/node/session.rs`](src/node/session.rs) | 会话模块声明与公开重导出 |
+| [`src/node/session/types.rs`](src/node/session/types.rs) | 握手配置、协商/Ready 上下文、关闭原因、会话事件/错误与超时常量 |
+| [`src/node/session/handshake.rs`](src/node/session/handshake.rs) | `SessionDispatcher`（`accept`/`dial`）、代际分配、hello/session.ready 交换、1.1 门禁与身份校验 |
+| [`src/node/session/dispatch.rs`](src/node/session/dispatch.rs) | `DispatchedSession` 事件泵、心跳过滤、业务流分类、控制消息发送与任务回收 |
+| [`src/node/session/io.rs`](src/node/session/io.rs) | 节点消息帧读写与增量帧读取辅助 |
+| [`src/node/session/hub.rs`](src/node/session/hub.rs) | `SessionHub` 的 Ready 登记与最后心跳记录 |
+| [`src/directory/sync.rs`](src/directory/sync.rs) | 目录同步模块声明与公开重导出 |
+| [`src/directory/sync/types.rs`](src/directory/sync/types.rs) | 错误、应用/发布结果、水位与同步状态、内部协调状态 |
+| [`src/directory/sync/coordinator.rs`](src/directory/sync/coordinator.rs) | 协调器生命周期、发布订阅、grant 查询、显示名解析、会话代际围栏与 outbound 撤销 |
+| [`src/directory/sync/publish.rs`](src/directory/sync/publish.rs) | owner 共享目录运行期/启动发布、失败可用性、监听通知、本地发布读取与 `directory.sync` 响应 |
+| [`src/directory/sync/cache.rs`](src/directory/sync/cache.rs) | consumer 全量/推送快照应用、版本与摘要判定、owner 回退诊断、水位/投影读取与路由状态 |
+| [`src/directory/sync/store.rs`](src/directory/sync/store.rs) | 代际夹持、SQLite 水位/投影写入与发布快照解码 |
+| [`src/directory/sync/content.rs`](src/directory/sync/content.rs) | 共享条目筛选、目录更新规范化与内容摘要 |
+| [`src/services/health.rs`](src/services/health.rs) | 健康模块声明与公开 API 重导出 |
+| [`src/services/health/types.rs`](src/services/health/types.rs) | 健康错误、报告结果、视图、内部协调状态、常量与单调/墙钟时钟 |
+| [`src/services/health/report.rs`](src/services/health/report.rs) | `HealthCoordinator` 生命周期、会话挂钩、报告受理、探针记录和报告构建 |
+| [`src/services/health/view.rs`](src/services/health/view.rs) | 视图读取、缓存授权/版本重校验与 TTL 过期 |
+| [`src/services/health/store.rs`](src/services/health/store.rs) | 活跃 outbound grant 与目录投影的 SQLite 查询 |
+| [`src/services/health/probe.rs`](src/services/health/probe.rs) | 主动 HTTP/TCP 探针、探针状态跟踪、并发探针轮次与 `HealthProbeService` 线程生命周期 |
+| [`src/services/health/tests.rs`](src/services/health/tests.rs) | 探针服务有界 join 回归测试 |
+| [`src/services/invoke.rs`](src/services/invoke.rs) | 跨节点调用模块声明与公开 API 重导出 |
+| [`src/services/invoke/budget.rs`](src/services/invoke/budget.rs) | 调用限制、准入错误、全局/单服务预算、排队票据与许可守卫 |
+| [`src/services/invoke/coordinator.rs`](src/services/invoke/coordinator.rs) | `InvocationCoordinator` 状态、构造、会话代际围栏、预算查询与诊断 |
+| [`src/services/invoke/revocation.rs`](src/services/invoke/revocation.rs) | 撤销发布、拒绝状态、在途 lease 捕获与宽限期强制取消定时器 |
+| [`src/services/invoke/admission.rs`](src/services/invoke/admission.rs) | owner 准入复核、`InvocationLease` 生命周期与入站 HTTP 流处理 |
+| [`src/services/invoke/route.rs`](src/services/invoke/route.rs) | 入口 `/api/node:{node_ref}` 路由、远端 owner 连接打开与 accept/reject 映射 |
+| [`src/services/invoke/budget/tests.rs`](src/services/invoke/budget/tests.rs) | 预算并发、取消、截止与排队计数回归测试 |
 | [`tests/`](tests) | 集成测试，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务、入网/会话与真实进程 E2E；`peer_lifecycle` 覆盖 CAB-011 双平台对端状态机（真实 SSH 传输、回环端口、可注入目录与短间隔） |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.37`（`bundled`）、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.22.27`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
 

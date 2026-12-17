@@ -1,0 +1,252 @@
+//! Daemon-side enrollment manager: construction, invitations and revocation.
+
+use std::sync::{Arc, Mutex};
+
+use nexcab_protocol::admin::{NodeInviteResult, NodeRelationView};
+use nexcab_protocol::enrollment::GrantRef as ProtocolGrantRef;
+use nexcab_protocol::node_message::RelationRevoke;
+use nexcab_transport::{
+    NodeKeypair, invite_nonce_hash, public_key_openssh, random_hex, sign_invite_token,
+};
+
+use crate::enrollment::{Direction, EnrollmentError, EnrollmentStore, InviteMode};
+use crate::identity::Identity;
+use crate::invoke::InvocationCoordinator;
+use crate::peer::PeerManager;
+
+use super::types::{NodeError, now_secs, relation_view};
+
+/// Daemon-side enrollment manager shared by admin requests and the viewer.
+pub struct NodeManager {
+    pub(super) store: Arc<Mutex<EnrollmentStore>>,
+    pub(super) host_key: NodeKeypair,
+    pub(super) node_id: String,
+    pub(super) local_key_openssh: String,
+    pub(super) peer_manager: Arc<Mutex<Option<PeerManager>>>,
+    pub(super) invoke: Arc<Mutex<Option<Arc<InvocationCoordinator>>>>,
+}
+
+impl std::fmt::Debug for NodeManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeManager")
+            .field("node_id", &self.node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NodeManager {
+    /// Creates a node manager from the opened enrollment store and identity.
+    pub fn new(
+        store: Arc<Mutex<EnrollmentStore>>,
+        identity: &Identity,
+    ) -> Result<Self, EnrollmentError> {
+        let host_key = identity.keypair().clone();
+        let local_key_openssh = public_key_openssh(host_key.public_key())
+            .map_err(|error| EnrollmentError::InvalidToken(error.to_string()))?;
+        Ok(Self {
+            store,
+            host_key,
+            node_id: identity.node_id().to_owned(),
+            local_key_openssh,
+            peer_manager: Arc::new(Mutex::new(None)),
+            invoke: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Attaches the cross-node invocation coordinator so `unlink` serializes
+    /// revocation against admission and enforces the in-flight grace period.
+    pub fn attach_invoke(&self, coordinator: Arc<InvocationCoordinator>) {
+        *self.invoke.lock().expect("node invoke coordinator") = Some(coordinator);
+    }
+
+    fn invoke_coordinator(&self) -> Option<Arc<InvocationCoordinator>> {
+        self.invoke.lock().expect("node invoke coordinator").clone()
+    }
+
+    /// Returns the shared peer manager slot.
+    pub fn peer_manager_slot(&self) -> Arc<Mutex<Option<PeerManager>>> {
+        Arc::clone(&self.peer_manager)
+    }
+
+    /// Attaches the peer manager used to refresh peer connections after link
+    /// and unlink operations.
+    pub fn attach_peer_manager(&self, manager: PeerManager) {
+        *self.peer_manager.lock().expect("peer manager") = Some(manager);
+    }
+
+    /// Returns the attached peer manager handle, if the node service started.
+    pub fn peer_manager(&self) -> Option<PeerManager> {
+        self.peer_manager.lock().expect("peer manager").clone()
+    }
+
+    pub(super) fn refresh_peer(&self, peer: &str) {
+        if let Some(manager) = self.peer_manager() {
+            manager.refresh_peer(peer);
+        }
+    }
+
+    /// Returns the shared enrollment store.
+    pub fn store(&self) -> Arc<Mutex<EnrollmentStore>> {
+        Arc::clone(&self.store)
+    }
+
+    /// Releases the enrollment database file handle during runtime shutdown.
+    pub fn close_store(&self) -> Result<(), EnrollmentError> {
+        let mut store = self.store.lock().expect("enrollment store");
+        store.close()
+    }
+
+    /// Returns the host key pair for the enrollment listener.
+    pub fn host_key(&self) -> &NodeKeypair {
+        &self.host_key
+    }
+
+    /// Returns the local node id.
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// Creates a signed invitation token and persists its nonce hash.
+    pub fn invite(&self, mode_text: &str, ttl_secs: u64) -> Result<NodeInviteResult, NodeError> {
+        let mode = InviteMode::parse(mode_text).ok_or_else(|| {
+            NodeError::InvalidRequest("mode must be outbound or mutual".to_owned())
+        })?;
+        if ttl_secs == 0 || ttl_secs > 3600 {
+            return Err(NodeError::InvalidRequest(
+                "ttl_secs must be within 1..=3600".to_owned(),
+            ));
+        }
+        let now = now_secs();
+        let expires_at = now.saturating_add(ttl_secs);
+        let nonce = random_hex(16);
+        let token = sign_invite_token(&self.host_key, &nonce, mode.as_str(), expires_at)
+            .map_err(|error| NodeError::Internal(error.to_string()))?;
+        let mut store = self.store.lock().expect("enrollment store");
+        store.insert_invite(&invite_nonce_hash(&nonce), mode, expires_at, now)?;
+        Ok(NodeInviteResult {
+            token,
+            mode: mode.as_str().to_owned(),
+            expires_at,
+            issuer: self.node_id.clone(),
+        })
+    }
+
+    pub(super) fn runtime() -> Result<tokio::runtime::Runtime, NodeError> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| NodeError::Internal(format!("tokio runtime: {error}")))
+    }
+
+    /// Revokes one or both directions for a peer locally.
+    pub fn unlink(
+        &self,
+        peer: &str,
+        direction: Option<&str>,
+    ) -> Result<Vec<NodeRelationView>, NodeError> {
+        if peer.len() != 64
+            || !peer
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(NodeError::InvalidRequest(
+                "peer must be 64 lowercase hex characters".to_owned(),
+            ));
+        }
+        let direction = match direction {
+            None => None,
+            Some("outbound") => Some(Direction::Outbound),
+            Some("inbound") => Some(Direction::Inbound),
+            Some(_) => {
+                return Err(NodeError::InvalidRequest(
+                    "direction must be outbound or inbound".to_owned(),
+                ));
+            }
+        };
+        let coordinator = self.invoke_coordinator();
+        let (stored, outcome) = match coordinator {
+            Some(coordinator) => coordinator.commit_revocation(peer, || {
+                let mut store = self.store.lock().expect("enrollment store");
+                let result = store.unlink(peer, direction, now_secs());
+                let pairs = match &result {
+                    Ok(removed) => removed
+                        .iter()
+                        .filter(|record| record.direction == Direction::Inbound)
+                        .map(|record| (record.grant_id.clone(), record.epoch))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                (result, pairs)
+            }),
+            None => {
+                let mut store = self.store.lock().expect("enrollment store");
+                (store.unlink(peer, direction, now_secs()), None)
+            }
+        };
+        let removed = match stored {
+            Ok(removed) => removed,
+            Err(error) => {
+                // Failed commit: no rejection state, capture or timer was
+                // published and the admission gate is already released.
+                return Err(error.into());
+            }
+        };
+        if removed.is_empty() {
+            return Err(NodeError::NotFound(
+                "no active or pending relation for peer".to_owned(),
+            ));
+        }
+        let defer_until = outcome
+            .filter(|outcome| outcome.captured_leases > 0)
+            .map(|outcome| outcome.t0 + outcome.grace);
+        let grant_refs: Vec<ProtocolGrantRef> = removed
+            .iter()
+            .map(|record| match record.direction {
+                Direction::Outbound => ProtocolGrantRef {
+                    caller: self.node_id.clone(),
+                    owner: record.peer.clone(),
+                    grant_id: record.grant_id.clone(),
+                },
+                Direction::Inbound => ProtocolGrantRef {
+                    caller: record.peer.clone(),
+                    owner: self.node_id.clone(),
+                    grant_id: record.grant_id.clone(),
+                },
+            })
+            .collect();
+        let notification = if grant_refs.is_empty() {
+            None
+        } else {
+            Some(RelationRevoke {
+                node_id: self.node_id.clone(),
+                grants: grant_refs,
+            })
+        };
+        let manager = self.peer_manager();
+        match (defer_until, manager, notification) {
+            (Some(deadline), Some(manager), notification) => {
+                let peer_owned = peer.to_owned();
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let _ = std::thread::Builder::new()
+                    .name("nexcab-revoke-refresh".to_owned())
+                    .spawn(move || {
+                        if !remaining.is_zero() {
+                            std::thread::sleep(remaining);
+                        }
+                        if let Some(notification) = notification {
+                            manager.notify_relation_revoke(&peer_owned, notification);
+                        }
+                        manager.refresh_peer(&peer_owned);
+                    });
+            }
+            (None, Some(manager), notification) => {
+                if let Some(notification) = notification {
+                    manager.notify_relation_revoke(peer, notification);
+                }
+                manager.refresh_peer(peer);
+            }
+            (_, None, _) => {}
+        }
+        Ok(removed.iter().map(relation_view).collect())
+    }
+}
