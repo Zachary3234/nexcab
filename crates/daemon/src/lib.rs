@@ -11,6 +11,7 @@ pub mod directory_store;
 pub mod directory_sync;
 pub mod enrollment;
 pub mod gateway;
+pub mod health;
 pub mod identity;
 pub mod logging;
 pub mod node;

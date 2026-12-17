@@ -1438,7 +1438,8 @@ async fn raw_peer_violating_and_silent_business_streams_do_not_close_the_session
             SessionEvent::Heartbeat { seq, .. } => heartbeats.push(seq),
             SessionEvent::BusinessStream { invoke, .. } => business_paths.push(invoke.service_path),
             SessionEvent::DirectorySyncStream { stream, .. }
-            | SessionEvent::DirectoryUpdateStream { stream, .. } => drop(stream),
+            | SessionEvent::DirectoryUpdateStream { stream, .. }
+            | SessionEvent::HealthReportStream { stream, .. } => drop(stream),
             SessionEvent::Closed { reason, .. } => {
                 panic!("session closed unexpectedly: {reason:?}")
             }
@@ -1701,7 +1702,8 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
                         stream.flush().await.expect("flush ack");
                     }
                     SessionEvent::DirectorySyncStream { stream, .. }
-                    | SessionEvent::DirectoryUpdateStream { stream, .. } => drop(stream),
+                    | SessionEvent::DirectoryUpdateStream { stream, .. }
+                    | SessionEvent::HealthReportStream { stream, .. } => drop(stream),
                     SessionEvent::Closed { reason, .. } => {
                         panic!("dialer session closed early: {reason:?}")
                     }
@@ -1941,7 +1943,8 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
                 stream.flush().await.expect("flush late ack");
             }
             SessionEvent::DirectorySyncStream { stream, .. }
-            | SessionEvent::DirectoryUpdateStream { stream, .. } => drop(stream),
+            | SessionEvent::DirectoryUpdateStream { stream, .. }
+            | SessionEvent::HealthReportStream { stream, .. } => drop(stream),
             SessionEvent::Closed { reason, .. } => {
                 panic!("passive session closed early: {reason:?}")
             }

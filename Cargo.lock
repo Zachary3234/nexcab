@@ -978,6 +978,10 @@ version = "0.1.0"
 name = "nexcab-daemon"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "nexcab-client",
  "nexcab-core",

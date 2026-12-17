@@ -529,6 +529,8 @@ fn all_positive_samples_decode_and_reencode_canonically() {
                         status: ServiceStatus::Unhealthy,
                     },
                 ],
+                report_seq: None,
+                grant_id: None,
             }),
         ),
         (

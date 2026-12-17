@@ -20,7 +20,7 @@ use std::time::Duration;
 use nexcab_protocol::node_frame::encode_frame;
 use nexcab_protocol::node_frame::{MAX_NODE_FRAME_BYTES, NODE_FRAME_HEADER_BYTES, NodeFrameError};
 use nexcab_protocol::node_message::{
-    DirectorySync, DirectoryUpdate, Hello, MessageError, NodeMessage, ServiceInvoke,
+    DirectorySync, DirectoryUpdate, HealthReport, Hello, MessageError, NodeMessage, ServiceInvoke,
     SessionHeartbeat, SessionReady, decode_message, encode_message,
 };
 use nexcab_protocol::version::{
@@ -179,6 +179,17 @@ pub enum SessionEvent {
         /// Stream that carried the update.
         stream: Box<TransportStream>,
     },
+    /// A peer-opened stream carrying a display-only `health.report`.
+    HealthReportStream {
+        /// Session generation the stream belongs to.
+        generation: u64,
+        /// Authenticated peer node id.
+        peer_node_id: String,
+        /// Health report bound to a directory version and grant.
+        report: HealthReport,
+        /// Stream that carried the report.
+        stream: Box<TransportStream>,
+    },
     /// The session ended; no further events are produced.
     Closed {
         /// Session generation that closed.
@@ -236,6 +247,19 @@ impl fmt::Debug for SessionEvent {
                 .field("peer_node_id", peer_node_id)
                 .field("version", &update.version)
                 .field("grant_id", &update.grant_id)
+                .finish_non_exhaustive(),
+            Self::HealthReportStream {
+                generation,
+                peer_node_id,
+                report,
+                ..
+            } => formatter
+                .debug_struct("HealthReportStream")
+                .field("generation", generation)
+                .field("peer_node_id", peer_node_id)
+                .field("directory_version", &report.directory_version)
+                .field("report_seq", &report.report_seq)
+                .field("grant_id", &report.grant_id)
                 .finish_non_exhaustive(),
             Self::Closed {
                 generation,
@@ -559,6 +583,10 @@ enum ClassifiedStream {
         update: DirectoryUpdate,
         stream: TransportStream,
     },
+    HealthReport {
+        report: HealthReport,
+        stream: TransportStream,
+    },
 }
 
 /// One Ready session managed by the dispatcher.
@@ -709,6 +737,23 @@ impl DispatchedSession {
         Ok(stream)
     }
 
+    /// Opens a business stream and writes one `health.report` frame.
+    pub async fn open_health_report_stream(
+        &self,
+        report: &HealthReport,
+    ) -> Result<TransportStream, SessionError> {
+        if self.closed.is_some() {
+            return Err(SessionError::StreamClosed);
+        }
+        let mut stream = self
+            .transport
+            .open_stream()
+            .await
+            .map_err(SessionError::Transport)?;
+        write_node_message(&mut stream, &NodeMessage::HealthReport(report.clone())).await?;
+        Ok(stream)
+    }
+
     /// Waits for the next control or business event of this session.
     ///
     /// Duplicate or out-of-order heartbeats (sequence not greater than the
@@ -800,6 +845,14 @@ impl DispatchedSession {
                             stream: Box::new(stream),
                         };
                     }
+                    ClassifiedStream::HealthReport { report, stream } => {
+                        return SessionEvent::HealthReportStream {
+                            generation: self.ready.generation,
+                            peer_node_id: self.ready.peer.node_id().to_owned(),
+                            report,
+                            stream: Box::new(stream),
+                        };
+                    }
                 },
                 Step::Classified(Some(Ok(Err(())))) => {
                     // A violating business stream was closed; the session and
@@ -870,6 +923,14 @@ async fn classify_business_stream(
             if update.grant_id.as_deref().is_some_and(is_valid_grant_id) =>
         {
             Ok(ClassifiedStream::DirectoryUpdate { update, stream })
+        }
+        // Protocol 1.1 health reports must carry both the strictly increasing
+        // report sequence and the grant binding on Ready sessions.
+        Ok(NodeMessage::HealthReport(report))
+            if report.report_seq.is_some()
+                && report.grant_id.as_deref().is_some_and(is_valid_grant_id) =>
+        {
+            Ok(ClassifiedStream::HealthReport { report, stream })
         }
         _ => {
             let _ = stream.shutdown().await;
@@ -1058,7 +1119,8 @@ impl SessionHub {
                 }
                 SessionEvent::BusinessStream { stream, .. }
                 | SessionEvent::DirectorySyncStream { stream, .. }
-                | SessionEvent::DirectoryUpdateStream { stream, .. } => {
+                | SessionEvent::DirectoryUpdateStream { stream, .. }
+                | SessionEvent::HealthReportStream { stream, .. } => {
                     // CAB-014 owns admission and call replies; the peer driver
                     // owns directory sync serving. Close unhandled streams.
                     drop(stream);

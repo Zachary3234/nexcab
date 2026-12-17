@@ -282,6 +282,11 @@ impl ServiceInvoke {
 }
 
 /// Health report for a node's own services at one directory version.
+///
+/// Protocol 1.1 adds `report_seq`, which must strictly increase within one
+/// session generation and directory version, and `grant_id`, which binds the
+/// report to one directed edge. Both are optional at the codec layer so the
+/// 1.0 sample remains decodable; protocol 1.1 consumers require them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
     /// Reporting node public-key fingerprint in 64 hex characters.
@@ -290,11 +295,25 @@ pub struct HealthReport {
     pub directory_version: u64,
     /// Health statuses for services owned by the reporting node.
     pub services: Vec<ServiceHealth>,
+    /// Protocol 1.1 strictly increasing report sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_seq: Option<u64>,
+    /// Protocol 1.1 grant binding the report to one directed edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
 }
 
 impl HealthReport {
     fn validate(&self) -> Result<(), ValidationError> {
         validate_node_id("health_report.node_id", &self.node_id)?;
+        if let Some(report_seq) = self.report_seq {
+            if report_seq == 0 {
+                return Err(ValidationError::InvalidReportSeq);
+            }
+        }
+        if let Some(grant_id) = &self.grant_id {
+            validate_grant_id(grant_id)?;
+        }
         let mut seen = std::collections::BTreeSet::new();
         for service in &self.services {
             validate_text("health_report.entry_id", &service.entry_id, 256)?;
@@ -489,6 +508,8 @@ pub enum ValidationError {
     NonPositiveHeartbeatSeq,
     /// Directory grant id must be 64 lowercase hex characters.
     InvalidGrantId { field: &'static str },
+    /// Health report sequence number must be positive.
+    InvalidReportSeq,
 }
 
 impl fmt::Display for ValidationError {
@@ -543,6 +564,7 @@ impl fmt::Display for ValidationError {
                 formatter,
                 "{field} must be exactly {NODE_ID_HEX_LEN} lowercase ASCII hex characters"
             ),
+            Self::InvalidReportSeq => write!(formatter, "report_seq must be positive"),
         }
     }
 }
@@ -872,6 +894,12 @@ fn validate_health_report_shape(body: &RawValue) -> Result<(), MessageError> {
             }
             "directory_version" => {
                 expect_integer(value, "health.report.directory_version")?;
+            }
+            "report_seq" => {
+                expect_integer(value, "health.report.report_seq")?;
+            }
+            "grant_id" => {
+                expect_str(value, "health.report.grant_id")?;
             }
             "services" => {
                 for service in expect_array(value, "health.report.services")? {

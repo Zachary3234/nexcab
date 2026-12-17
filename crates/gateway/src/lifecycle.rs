@@ -50,6 +50,12 @@ pub const FAILURE_LOG_FLUSH: u64 = 1 << 13;
 pub const FAILURE_CLEANUP: u64 = 1 << 14;
 /// Failure bit: a connection task was cancelled unexpectedly before abort.
 pub const FAILURE_TASK_UNEXPECTED_CANCEL: u64 = 1 << 15;
+/// Failure bit: health probe thread stop failed or timed out.
+pub const FAILURE_HEALTH_PROBE: u64 = 1 << 16;
+/// Failure bit: one or more component threads were not joined before release.
+pub const FAILURE_THREADS_UNJOINED: u64 = 1 << 17;
+/// Failure bit: storage/log close failed or did not complete within budget.
+pub const FAILURE_STORAGE_CLOSE: u64 = 1 << 18;
 
 /// Reason for the first stop observation or a later failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +299,9 @@ impl StopCoordinator {
             (FAILURE_LOG_FLUSH, "log_flush"),
             (FAILURE_CLEANUP, "cleanup"),
             (FAILURE_TASK_UNEXPECTED_CANCEL, "task_unexpected_cancel"),
+            (FAILURE_HEALTH_PROBE, "health_probe"),
+            (FAILURE_THREADS_UNJOINED, "threads_unjoined"),
+            (FAILURE_STORAGE_CLOSE, "storage_close"),
         ];
         let mut output = Vec::new();
         for (bit, name) in names {

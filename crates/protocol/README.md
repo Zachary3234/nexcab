@@ -61,7 +61,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | 接口 | 说明 |
 |---|---|
 | `NodeMessage` 枚举 | `Hello`、`DirectorySync`、`DirectoryUpdate`、`ServiceInvoke`、`HealthReport`、`UnlinkNotify`、`SessionReady`、`SessionHeartbeat`；`kind()` 返回线上类型名，`validate()` 校验消息不变量 |
-| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync::default()`、`DirectoryUpdate { node_id, node_name, version, entries, grant_id }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path }`、`HealthReport { node_id, directory_version, services }`、`ServiceHealth`、`UnlinkNotify { node_id }`、`SessionReady { protocol, capabilities }`、`SessionHeartbeat { seq }` |
+| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync::default()`、`DirectoryUpdate { node_id, node_name, version, entries, grant_id }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path }`、`HealthReport { node_id, directory_version, services, report_seq, grant_id }`、`ServiceHealth`、`UnlinkNotify { node_id }`、`SessionReady { protocol, capabilities }`、`SessionHeartbeat { seq }` |
 | `encode_message` / `decode_message` | 命名映射（`rmp_serde::to_vec_named`）编码；解码前先用私有 `raw_value` 解析原始 MessagePack，验证信封与各层结构均为映射、拒绝已知结构重复键、拒绝未知类型/缺失字段/尾随字节，再经 serde 解码并校验 |
 | `MessageError` / `ValidationError` | 编解码、形状、重复键、未知类型、尾随字节与字段校验失败 |
 | `NODE_ID_HEX_LEN` | 节点 ID 为 64 位 ASCII 十六进制字符 |
@@ -130,7 +130,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 ## 部分实现 / 原型 / 未实现项
 
 - 节点协议包含 1.0 基线、CAB-009 入网控制消息与 CAB-010 的 `session.ready`/`session.heartbeat` 消息；不包含 `hello` 会话流程、连接建立后的消息分发与不兼容关闭动作（在 daemon `session` 模块），也不包含 1.1 目录/健康/调用应答/撤销消息（CAB-012～015）与关系持久化（在 daemon `enrollment` 模块）。
-- `service.invoke`、`health.report`、`unlink.notify`、`directory.sync` 仅有消息结构与校验，不包含转发语义（CAB-014）、健康探测与过期处理（CAB-013）、撤销宽限期（CAB-015）或远程目录同步实现（CAB-012）。
+- `service.invoke` 仅有消息结构与校验，不包含转发语义（CAB-014）；`health.report` 的 1.1 `report_seq`/`grant_id` 编解码校验已在 CAB-013 实现，探测与仅展示视图在 `nexcab-daemon::health`；`unlink.notify` 不含撤销宽限期语义（CAB-015）；`directory.sync` 的远程目录同步实现见 CAB-012 `nexcab-daemon::directory_sync`。
 - `DirectoryUpdate` 的 SQLite 持久化由 `nexcab-daemon::directory_store` 使用本 crate 的编解码实现；版本化迁移与关闭流程属于 CAB-005/`nexcab-daemon::storage`，不在本 crate。
 - 管理服务分派、单连接多请求循环与 64 KiB 响应出口回退策略由 `nexcab-daemon::admin` 实现，本 crate 只提供消息类型和错误码。
 

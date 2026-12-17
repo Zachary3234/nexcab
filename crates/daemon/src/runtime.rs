@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use nexcab_platform::paths::{HomeError, HomeLayout};
 use nexcab_protocol::admin::DaemonStatus;
@@ -21,6 +22,10 @@ use crate::directory_store::{DirectoryStore, StoreError};
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::enrollment::{EnrollmentError, EnrollmentStore};
 use crate::gateway::RegistryRouteSource;
+use crate::health::{
+    HEALTH_PROBE_INTERVAL_MS, HEALTH_PROBE_TIMEOUT_MS, HealthCoordinator, HealthError,
+    HealthProbeService,
+};
 use crate::identity::{Identity, IdentityError};
 use crate::logging::{LogError, Logger};
 use crate::node::{EnrollmentService, NodeError, NodeManager};
@@ -50,6 +55,10 @@ pub enum RuntimeError {
     Node(NodeError),
     /// Node enrollment listener failed to start or stop.
     NodeService(String),
+    /// Health coordinator initialisation or shutdown failed.
+    Health(HealthError),
+    /// Active health probe loop failed to start.
+    HealthProbe(String),
     /// Directory synchronisation initialisation or publication failed.
     DirectorySync(crate::directory_sync::DirectorySyncError),
     /// Service configuration loading or validation failed.
@@ -77,6 +86,10 @@ impl fmt::Display for RuntimeError {
             Self::NodeService(message) => {
                 write!(formatter, "daemon node listener error: {message}")
             }
+            Self::Health(error) => write!(formatter, "daemon health error: {error}"),
+            Self::HealthProbe(message) => {
+                write!(formatter, "daemon health probe error: {message}")
+            }
             Self::DirectorySync(error) => {
                 write!(formatter, "daemon directory sync error: {error}")
             }
@@ -102,8 +115,9 @@ impl std::error::Error for RuntimeError {
             Self::Storage(error) => Some(error),
             Self::Enrollment(error) => Some(error),
             Self::Node(error) => Some(error),
+            Self::Health(error) => Some(error),
             Self::DirectorySync(error) => Some(error),
-            Self::NodeService(_) => None,
+            Self::NodeService(_) | Self::HealthProbe(_) => None,
             Self::Services(error) => Some(error),
             Self::Config(error) => Some(error),
             Self::Log(error) => Some(error),
@@ -161,6 +175,12 @@ impl From<ConfigError> for RuntimeError {
     }
 }
 
+impl From<HealthError> for RuntimeError {
+    fn from(error: HealthError) -> Self {
+        Self::Health(error)
+    }
+}
+
 impl From<crate::directory_sync::DirectorySyncError> for RuntimeError {
     fn from(error: crate::directory_sync::DirectorySyncError) -> Self {
         Self::DirectorySync(error)
@@ -170,6 +190,75 @@ impl From<crate::directory_sync::DirectorySyncError> for RuntimeError {
 impl From<LogError> for RuntimeError {
     fn from(error: LogError) -> Self {
         Self::Log(error)
+    }
+}
+
+/// Diagnostics from stopping the runtime's component threads before release.
+#[derive(Debug, Default)]
+pub struct RuntimeStopReport {
+    /// Component join error messages (node listener and/or health probe).
+    pub errors: Vec<String>,
+    /// Whether the health probe thread stop failed (timeout or panic).
+    pub health_probe_failed: bool,
+    /// Component threads that were not joined before the shared deadline.
+    pub unjoined_threads: Vec<&'static str>,
+}
+
+/// Storage, coordinator and log resources handed to the bounded close worker.
+///
+/// Taking these out of [`DaemonRuntime`] lets the process stop path close them
+/// on a dedicated thread within the shared T0 deadline instead of blocking the
+/// final release synchronously.
+pub struct RuntimeClosables {
+    health: Arc<HealthCoordinator>,
+    nodes: Arc<NodeManager>,
+    directory_sync: Arc<DirectorySyncCoordinator>,
+    store: Option<DirectoryStore>,
+    logger: Option<Logger>,
+}
+
+impl RuntimeClosables {
+    /// Closes the health/directory coordinators, SQLite stores and log file.
+    ///
+    /// All close attempts are made even when an earlier one fails; the first
+    /// error is returned. Under test fault injection a slow close can be
+    /// modelled at the entry of this function; the process stop path waits for
+    /// this work only within the shared T0 budget and reports it unjoined when
+    /// the budget expires instead of claiming it closed.
+    pub fn close_storage_and_log(mut self) -> Result<(), RuntimeError> {
+        #[cfg(test)]
+        crate::app::test_hooks::inject_delay("storage_close_delay");
+        let health_close = self.health.close().map_err(RuntimeError::Health);
+        let node_store_close = self.nodes.close_store().map_err(RuntimeError::Enrollment);
+        let directory_sync_close = self
+            .directory_sync
+            .close()
+            .map_err(RuntimeError::DirectorySync);
+
+        let log_note = match self.logger.as_mut() {
+            Some(logger) => logger
+                .info("shutdown: closing storage and log")
+                .and_then(|()| logger.flush())
+                .map_err(RuntimeError::Log),
+            None => Ok(()),
+        };
+
+        let store_close = match self.store.take() {
+            Some(store) => store.close().map_err(RuntimeError::Storage),
+            None => Ok(()),
+        };
+        let logger_close = match self.logger.take() {
+            Some(logger) => logger.close().map_err(RuntimeError::Log),
+            None => Ok(()),
+        };
+
+        health_close?;
+        node_store_close?;
+        directory_sync_close?;
+        log_note?;
+        store_close?;
+        logger_close?;
+        Ok(())
     }
 }
 
@@ -186,6 +275,8 @@ pub struct DaemonRuntime {
     gateway_routes: Arc<RegistryRouteSource>,
     nodes: Arc<NodeManager>,
     directory_sync: Arc<DirectorySyncCoordinator>,
+    health: Arc<HealthCoordinator>,
+    health_probe: Option<HealthProbeService>,
     node_service: Option<EnrollmentService>,
 }
 
@@ -242,22 +333,43 @@ impl DaemonRuntime {
             &home.database_path(),
             identity.node_id(),
         )?);
-        let node_service = EnrollmentService::spawn_with_directory_sync(
+        let health = Arc::new(HealthCoordinator::open(
+            &home.database_path(),
+            identity.node_id(),
+        )?);
+        if let Ok(sink_logger) = Logger::open(&home.log_path()) {
+            let sink_logger = Arc::new(std::sync::Mutex::new(sink_logger));
+            health.set_log_sink(Arc::new(move |line: &str| {
+                if let Ok(mut guard) = sink_logger.lock() {
+                    let _ = guard.info(line);
+                    let _ = guard.flush();
+                }
+            }));
+        }
+        let services = Arc::new(services);
+        let node_service = EnrollmentService::spawn_with_coordinators(
             &config,
             &nodes,
             &identity,
             std::time::Duration::from_secs(5),
             Some(home.log_path()),
             Some(Arc::clone(&directory_sync)),
+            Some(Arc::clone(&health)),
         )
         .map_err(RuntimeError::NodeService)?;
+        let health_probe = HealthProbeService::spawn(
+            Arc::clone(&health),
+            Arc::clone(&services),
+            std::time::Duration::from_millis(HEALTH_PROBE_INTERVAL_MS),
+            std::time::Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+        )
+        .map_err(RuntimeError::HealthProbe)?;
         logger.info(&format!(
             "node enrollment listening: {} node_id={}",
             node_service.local_addr(),
             node_service.node_id()
         ))?;
         logger.flush()?;
-        let services = Arc::new(services);
         let gateway_routes = Arc::new(RegistryRouteSource::new(
             Arc::clone(&services),
             Some(route_changes),
@@ -274,6 +386,8 @@ impl DaemonRuntime {
             gateway_routes,
             nodes,
             directory_sync,
+            health,
+            health_probe: Some(health_probe),
             node_service: Some(node_service),
         })
     }
@@ -406,6 +520,11 @@ impl DaemonRuntime {
         Arc::clone(&self.directory_sync)
     }
 
+    /// Returns the shared display-only health coordinator.
+    pub fn health(&self) -> Arc<HealthCoordinator> {
+        Arc::clone(&self.health)
+    }
+
     /// Republishes the local shared directory from the current service
     /// registry snapshot after a service change or reload.
     pub fn republish_directory(
@@ -457,50 +576,103 @@ impl DaemonRuntime {
         Arc::clone(&self.gateway_routes)
     }
 
+    /// Delivers stop signals to the runtime component threads without waiting.
+    ///
+    /// Called at the shared stop origin T0 so the node listener/peer workers
+    /// and the health probe loop stop concurrently with gateway draining.
+    pub fn request_component_stop(&self) {
+        if let Some(service) = self.node_service.as_ref() {
+            service.request_stop();
+        }
+        if let Some(probe) = self.health_probe.as_ref() {
+            probe.request_stop();
+        }
+    }
+
+    /// Stops component threads, waiting for each until `deadline`.
+    ///
+    /// Both waits share the absolute deadline (T0-based shared budget), so a
+    /// slow probe thread cannot add its own budget after a gateway drain. On
+    /// timeout the join handle is dropped, the unjoined thread is recorded in
+    /// the report and cleanup continues.
+    pub fn stop_components_before(&mut self, deadline: Instant) -> RuntimeStopReport {
+        let mut report = RuntimeStopReport::default();
+        self.request_component_stop();
+        if let Some(service) = self.node_service.take() {
+            let (result, unjoined) = service.join_before(deadline);
+            if unjoined {
+                report.unjoined_threads.push("node-listener");
+            }
+            if let Err(error) = result {
+                report
+                    .errors
+                    .push(format!("daemon node listener error: {error}"));
+            }
+        }
+        if let Some(mut probe) = self.health_probe.take() {
+            let (result, unjoined) = probe.stop_and_join_before(deadline);
+            if unjoined {
+                report.unjoined_threads.push("health-probe");
+            }
+            if let Err(error) = result {
+                report.health_probe_failed = true;
+                report
+                    .errors
+                    .push(format!("daemon health probe error: {error}"));
+            }
+        }
+        report
+    }
+
+    /// Moves the storage/coordinator/log resources into [`RuntimeClosables`],
+    /// leaving the runtime without an owned store or logger.
+    ///
+    /// The probe and node component threads must be stopped (or reported
+    /// unjoined) before the closables are closed.
+    pub fn take_closables(&mut self) -> RuntimeClosables {
+        RuntimeClosables {
+            health: Arc::clone(&self.health),
+            nodes: Arc::clone(&self.nodes),
+            directory_sync: Arc::clone(&self.directory_sync),
+            store: self.store.take(),
+            logger: self.logger.take(),
+        }
+    }
+
     /// Flushes and closes the log and closes the SQLite connection.
     ///
     /// Calling shutdown again after it completed is a no-op. Dropping the
     /// runtime performs the same best-effort cleanup when shutdown was not
-    /// called explicitly.
+    /// called explicitly. This convenience path uses the probe's local stop
+    /// budget and an unbounded node join; the process stop path uses
+    /// [`DaemonRuntime::stop_components_before`] with the shared T0 deadline.
     pub fn shutdown(&mut self) -> Result<(), RuntimeError> {
-        if self.store.is_none() && self.logger.is_none() {
+        if self.store.is_none()
+            && self.logger.is_none()
+            && self.node_service.is_none()
+            && self.health_probe.is_none()
+        {
             return Ok(());
         }
-
-        let node_stop = match self.node_service.take() {
-            Some(service) => service.stop_and_join().map_err(RuntimeError::NodeService),
-            None => Ok(()),
-        };
-        let node_store_close = self.nodes.close_store().map_err(RuntimeError::Enrollment);
-        let directory_sync_close = self
-            .directory_sync
-            .close()
-            .map_err(RuntimeError::DirectorySync);
-
-        let log_note = match self.logger.as_mut() {
-            Some(logger) => logger
-                .info("shutdown: closing storage and log")
-                .and_then(|()| logger.flush())
-                .map_err(RuntimeError::Log),
-            None => Ok(()),
-        };
-
-        let store_close = match self.store.take() {
-            Some(store) => store.close().map_err(RuntimeError::Storage),
-            None => Ok(()),
-        };
-        let logger_close = match self.logger.take() {
-            Some(logger) => logger.close().map_err(RuntimeError::Log),
-            None => Ok(()),
-        };
-
-        node_stop?;
-        node_store_close?;
-        directory_sync_close?;
-        log_note?;
-        store_close?;
-        logger_close?;
-        Ok(())
+        self.request_component_stop();
+        let mut first_error: Option<RuntimeError> = None;
+        if let Some(service) = self.node_service.take() {
+            if let Err(error) = service.stop_and_join() {
+                first_error = Some(RuntimeError::NodeService(error));
+            }
+        }
+        if let Some(mut probe) = self.health_probe.take() {
+            if let Err(error) = probe.stop_and_join() {
+                if first_error.is_none() {
+                    first_error = Some(RuntimeError::HealthProbe(error));
+                }
+            }
+        }
+        let close_result = self.take_closables().close_storage_and_log();
+        match first_error {
+            Some(error) => Err(error),
+            None => close_result,
+        }
     }
 }
 

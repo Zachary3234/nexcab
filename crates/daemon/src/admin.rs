@@ -22,6 +22,7 @@ use nexcab_protocol::admin::{
 use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, write_frame};
 
 use crate::directory_sync::DirectorySyncCoordinator;
+use crate::health::HealthCoordinator;
 use crate::node::{NodeError, NodeManager};
 use crate::services::view::{group_view, groups_views};
 use crate::services::{CommitOutcome, NotificationOutcome, ServiceError, ServiceRegistry};
@@ -111,6 +112,7 @@ pub struct AdminServer {
     services: Option<Arc<ServiceRegistry>>,
     nodes: Option<Arc<NodeManager>>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    health: Option<Arc<HealthCoordinator>>,
 }
 
 impl AdminServer {
@@ -127,6 +129,7 @@ impl AdminServer {
             services: None,
             nodes: None,
             directory_sync: None,
+            health: None,
         })
     }
 
@@ -143,6 +146,7 @@ impl AdminServer {
             services: Some(services),
             nodes: None,
             directory_sync: None,
+            health: None,
         })
     }
 
@@ -157,6 +161,13 @@ impl AdminServer {
     /// cached projection.
     pub fn with_directory_sync(mut self, directory_sync: Arc<DirectorySyncCoordinator>) -> Self {
         self.directory_sync = Some(directory_sync);
+        self
+    }
+
+    /// Attaches the display-only health coordinator so unlink clears revoked
+    /// outbound health views together with the cached directory projection.
+    pub fn with_health(mut self, health: Arc<HealthCoordinator>) -> Self {
+        self.health = Some(health);
         self
     }
 
@@ -240,6 +251,7 @@ impl AdminServer {
                         self.services.as_deref(),
                         self.nodes.as_deref(),
                         self.directory_sync.as_deref(),
+                        self.health.as_deref(),
                         &payload,
                     );
                     let encoded = encode_bounded_response(&response)?;
@@ -258,7 +270,7 @@ fn respond_to(
     services: Option<&ServiceRegistry>,
     payload: &[u8],
 ) -> AdminResponse {
-    respond_to_with_nodes(status, services, None, None, payload)
+    respond_to_with_nodes(status, services, None, None, None, payload)
 }
 
 fn respond_to_with_nodes(
@@ -266,6 +278,7 @@ fn respond_to_with_nodes(
     services: Option<&ServiceRegistry>,
     nodes: Option<&NodeManager>,
     directory_sync: Option<&DirectorySyncCoordinator>,
+    health: Option<&HealthCoordinator>,
     payload: &[u8],
 ) -> AdminResponse {
     let server_version = ADMIN_PROTOCOL_VERSION;
@@ -410,11 +423,16 @@ fn respond_to_with_nodes(
         AdminRequestBody::Unlink { peer, direction } => match nodes {
             Some(nodes) => match nodes.unlink(&peer, direction.as_deref()) {
                 Ok(revoked) => {
-                    if let Some(coordinator) = directory_sync {
-                        if direction.as_deref() != Some("inbound") {
+                    if direction.as_deref() != Some("inbound") {
+                        if let Some(coordinator) = directory_sync {
                             // Losing the local outbound edge deletes the visible
                             // projection while the watermark stays durable.
                             let _ = coordinator.revoke_outbound(&peer);
+                        }
+                        if let Some(health) = health {
+                            // Revoked outbound health must disappear even when
+                            // the reverse edge keeps the session open.
+                            health.revoke_outbound(&peer);
                         }
                     }
                     AdminResponse {

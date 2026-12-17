@@ -13,6 +13,10 @@ path = "src/main.rs"
 libc = "0.2"
 
 [dependencies]
+bytes = "=1.12.2"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", features = ["http1", "client"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
 nexcab-core = { path = "../core" }
 nexcab-gateway = { path = "../gateway" }
 nexcab-platform = { path = "../platform" }

@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nexcab_protocol::admin::{
     NodeGrantView, NodeInviteResult, NodeOperationView, NodeRelationView,
@@ -903,6 +903,29 @@ impl EnrollmentService {
         log_path: Option<PathBuf>,
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     ) -> Result<Self, String> {
+        Self::spawn_with_coordinators(
+            config,
+            manager,
+            identity,
+            startup_timeout,
+            log_path,
+            directory_sync,
+            None,
+        )
+    }
+
+    /// Spawns the listener and peer manager with directory synchronisation and
+    /// display-only health reporting attached when present.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_coordinators(
+        config: &DaemonConfig,
+        manager: &NodeManager,
+        identity: &Identity,
+        startup_timeout: Duration,
+        log_path: Option<PathBuf>,
+        directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+        health: Option<Arc<crate::health::HealthCoordinator>>,
+    ) -> Result<Self, String> {
         let store = manager.store();
         let peers_slot = manager.peer_manager_slot();
         let authority = DaemonAuthority::new(Arc::clone(&store), identity, Arc::clone(&peers_slot))
@@ -946,7 +969,7 @@ impl EnrollmentService {
                 });
                 let peer_manager = {
                     let _entered = runtime.enter();
-                    PeerManager::new_with_directory_sync(
+                    PeerManager::new_with_coordinators(
                         thread_node_id.clone(),
                         host_key.clone(),
                         Arc::clone(&dispatcher),
@@ -954,6 +977,7 @@ impl EnrollmentService {
                         PeerRuntimeConfig::default(),
                         log_sink,
                         directory_sync,
+                        health,
                     )
                 };
                 *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
@@ -1063,9 +1087,40 @@ impl EnrollmentService {
         self.peers.clone()
     }
 
+    /// Delivers the listener shutdown signal without waiting for the thread.
+    pub fn request_stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Signals shutdown and joins the listener thread until `deadline`.
+    ///
+    /// Returns `(result, unjoined)`; when the deadline expires the join handle
+    /// is dropped and the unjoined listener thread is reported so callers can
+    /// include it in bounded shutdown diagnostics.
+    pub fn join_before(mut self, deadline: Instant) -> (Result<(), String>, bool) {
+        self.request_stop();
+        let Some(join) = self.join.take() else {
+            return (Ok(()), false);
+        };
+        while !join.is_finished() {
+            if Instant::now() >= deadline {
+                drop(join);
+                return (
+                    Err("node listener thread did not stop within budget".to_owned()),
+                    true,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match join.join() {
+            Ok(result) => (result, false),
+            Err(_) => (Err("node listener thread panicked".to_owned()), false),
+        }
+    }
+
     /// Signals shutdown and joins the listener thread.
     pub fn stop_and_join(mut self) -> Result<(), String> {
-        let _ = self.shutdown_tx.send(true);
+        self.request_stop();
         if let Some(join) = self.join.take() {
             match join.join() {
                 Ok(result) => result,

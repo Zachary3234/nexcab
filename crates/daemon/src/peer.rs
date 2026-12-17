@@ -31,6 +31,7 @@ use tokio::time::Instant;
 use crate::config::NodeMode;
 use crate::directory_sync::{ApplyOutcome, DirectorySyncCoordinator};
 use crate::enrollment::{EnrollmentStore, PeerDialHints};
+use crate::health::{HealthCoordinator, ReportOutcome, monotonic_now_ms, wall_clock_ms};
 use crate::session::{
     DispatchedSession, SessionDispatcher, SessionEvent, read_node_message, write_node_message,
 };
@@ -853,6 +854,7 @@ struct Worker {
     cfg: PeerRuntimeConfig,
     dispatcher: Arc<SessionDispatcher>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    health: Option<Arc<HealthCoordinator>>,
     local_key: NodeKeypair,
     directory: Arc<dyn PeerDirectory>,
     statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
@@ -889,6 +891,7 @@ impl Worker {
         cfg: PeerRuntimeConfig,
         dispatcher: Arc<SessionDispatcher>,
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+        health: Option<Arc<HealthCoordinator>>,
         local_key: NodeKeypair,
         directory: Arc<dyn PeerDirectory>,
         statuses: Arc<Mutex<BTreeMap<String, PeerStatus>>>,
@@ -906,6 +909,7 @@ impl Worker {
             cfg,
             dispatcher,
             directory_sync,
+            health,
             local_key,
             directory,
             statuses,
@@ -1034,6 +1038,7 @@ impl Worker {
         let (push_tx, push_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
         let directory_sync = self.directory_sync.clone();
+        let health = self.health.clone();
         let local_key = self.local_key.clone();
         let events_tx = self.events_tx.clone();
         let heartbeat_interval = self.cfg.heartbeat_interval;
@@ -1045,6 +1050,7 @@ impl Worker {
                 local_key,
                 dispatcher,
                 directory_sync,
+                health,
                 events_tx,
                 close_rx,
                 push_rx,
@@ -1077,6 +1083,7 @@ impl Worker {
         let (push_tx, push_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
         let directory_sync = self.directory_sync.clone();
+        let health = self.health.clone();
         let events_tx = self.events_tx.clone();
         let heartbeat_interval = self.cfg.heartbeat_interval;
         let join = tokio::spawn(async move {
@@ -1085,6 +1092,7 @@ impl Worker {
                 session,
                 dispatcher,
                 directory_sync,
+                health,
                 events_tx,
                 close_rx,
                 push_rx,
@@ -1422,6 +1430,7 @@ async fn run_dial_driver(
     local_key: NodeKeypair,
     dispatcher: Arc<SessionDispatcher>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    health: Option<Arc<HealthCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     push_rx: mpsc::Receiver<()>,
@@ -1470,6 +1479,7 @@ async fn run_dial_driver(
                 true,
                 dispatched,
                 directory_sync,
+                health,
                 events_tx,
                 close_rx,
                 push_rx,
@@ -1494,6 +1504,7 @@ async fn run_accept_driver(
     session: TransportSession,
     dispatcher: Arc<SessionDispatcher>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    health: Option<Arc<HealthCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     push_rx: mpsc::Receiver<()>,
@@ -1510,6 +1521,7 @@ async fn run_accept_driver(
                 false,
                 dispatched,
                 directory_sync,
+                health,
                 events_tx,
                 close_rx,
                 push_rx,
@@ -1529,6 +1541,7 @@ async fn run_ready_session(
     initiated_by_local: bool,
     mut dispatched: DispatchedSession,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    health: Option<Arc<HealthCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     mut push_rx: mpsc::Receiver<()>,
@@ -1554,6 +1567,12 @@ async fn run_ready_session(
     }
     let mut send_seq: u64 = 0;
     let mut next_heartbeat = tokio::time::Instant::now() + heartbeat_interval;
+    let health_interval = health
+        .as_ref()
+        .map(|coordinator| coordinator.report_interval())
+        .unwrap_or(heartbeat_interval);
+    let mut next_health_report = tokio::time::Instant::now();
+    let mut health_sequence: (u64, u64) = (0, 0);
     let mut pull_handle: Option<tokio::task::JoinHandle<()>> = None;
     if let Some(coordinator) = &directory_sync {
         coordinator.on_session_ready(&peer_id, generation);
@@ -1562,41 +1581,19 @@ async fn run_ready_session(
         // own task so the event loop keeps serving the peer's `directory.sync`
         // requests concurrently; with mutual authorization both sides would
         // otherwise block waiting for each other until the pull deadline.
-        if let Ok(Some(grant_id)) = coordinator.active_outbound_grant(&peer_id) {
-            if let Ok(mut stream) = dispatched.open_directory_sync_stream(&grant_id).await {
-                let coord = Arc::clone(coordinator);
-                let peer = peer_id.clone();
-                let events = events_tx.clone();
-                pull_handle = Some(tokio::spawn(async move {
-                    let deadline = tokio::time::Instant::now() + DIRECTORY_SYNC_TIMEOUT;
-                    let response =
-                        tokio::time::timeout_at(deadline, read_node_message(&mut stream)).await;
-                    let _ = stream.shutdown().await;
-                    let Ok(Ok(Some((NodeMessage::DirectoryUpdate(update), _)))) = response else {
-                        return;
-                    };
-                    if let Ok(ApplyOutcome::OwnerRollback {
-                        local_version,
-                        received_version,
-                        ..
-                    }) = coord.apply_snapshot(&peer, generation, &grant_id, &update)
-                    {
-                        let _ = events
-                            .send(DriverEvent::DirectoryRollback {
-                                generation,
-                                local_version,
-                                received_version,
-                            })
-                            .await;
-                    }
-                }));
-            }
-        }
+        pull_handle =
+            spawn_directory_pull(&dispatched, coordinator, &peer_id, generation, &events_tx).await;
+    }
+    if let Some(coordinator) = &health {
+        coordinator.on_session_ready(&peer_id, generation);
     }
     loop {
         tokio::select! {
             _ = close_rx.recv() => {
                 if let Some(coordinator) = &directory_sync {
+                    coordinator.on_session_closed(&peer_id, generation);
+                }
+                if let Some(coordinator) = &health {
                     coordinator.on_session_closed(&peer_id, generation);
                 }
                 if let Some(handle) = pull_handle.take() {
@@ -1609,6 +1606,9 @@ async fn run_ready_session(
                 send_seq = send_seq.saturating_add(1);
                 if dispatched.send_heartbeat(send_seq).await.is_err() {
                     if let Some(coordinator) = &directory_sync {
+                        coordinator.on_session_closed(&peer_id, generation);
+                    }
+                    if let Some(coordinator) = &health {
                         coordinator.on_session_closed(&peer_id, generation);
                     }
                     if let Some(handle) = pull_handle.take() {
@@ -1626,6 +1626,19 @@ async fn run_ready_session(
                 if let Some(coordinator) = &directory_sync {
                     push_directory_snapshot(&dispatched, coordinator, &peer_id).await;
                 }
+            }
+            _ = tokio::time::sleep_until(next_health_report), if health.is_some() => {
+                if let (Some(directory), Some(health_coordinator)) = (&directory_sync, &health) {
+                    send_health_report(
+                        &dispatched,
+                        directory,
+                        health_coordinator,
+                        &peer_id,
+                        &mut health_sequence,
+                    )
+                    .await;
+                }
+                next_health_report = tokio::time::Instant::now() + health_interval;
             }
             event = dispatched.next_event() => {
                 match event {
@@ -1691,8 +1704,49 @@ async fn run_ready_session(
                         }
                         let _ = stream.shutdown().await;
                     }
+                    SessionEvent::HealthReportStream {
+                        generation: event_generation,
+                        peer_node_id,
+                        report,
+                        mut stream,
+                    } => {
+                        if event_generation == generation {
+                            if let (Some(directory), Some(health_coordinator)) =
+                                (&directory_sync, &health)
+                            {
+                                let outcome = health_coordinator.apply_report_at(
+                                    &peer_node_id,
+                                    event_generation,
+                                    report.grant_id.as_deref(),
+                                    &report,
+                                    monotonic_now_ms(),
+                                    wall_clock_ms(),
+                                );
+                                if matches!(outcome, Ok(ReportOutcome::FutureVersion { .. })) {
+                                    // A future directory version triggers an
+                                    // authorised full pull and never overwrites
+                                    // health.
+                                    if let Some(handle) = pull_handle.take() {
+                                        handle.abort();
+                                    }
+                                    pull_handle = spawn_directory_pull(
+                                        &dispatched,
+                                        directory,
+                                        &peer_node_id,
+                                        event_generation,
+                                        &events_tx,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                    }
                     SessionEvent::Closed { .. } => {
                         if let Some(coordinator) = &directory_sync {
+                            coordinator.on_session_closed(&peer_id, generation);
+                        }
+                        if let Some(coordinator) = &health {
                             coordinator.on_session_closed(&peer_id, generation);
                         }
                         if let Some(handle) = pull_handle.take() {
@@ -1711,6 +1765,95 @@ async fn run_ready_session(
 
 async fn wait_push(push_rx: &mut mpsc::Receiver<()>) {
     let _ = push_rx.recv().await;
+}
+
+/// Spawns an authorised full directory pull for the current Ready generation.
+///
+/// Used on Ready and when a health report advertises a future directory
+/// version; the pull response is applied through the generation-fenced
+/// `apply_snapshot` path.
+async fn spawn_directory_pull(
+    dispatched: &DispatchedSession,
+    coordinator: &Arc<DirectorySyncCoordinator>,
+    peer_id: &str,
+    generation: u64,
+    events_tx: &mpsc::Sender<DriverEvent>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let grant_id = coordinator.active_outbound_grant(peer_id).ok().flatten()?;
+    let mut stream = dispatched
+        .open_directory_sync_stream(&grant_id)
+        .await
+        .ok()?;
+    let coord = Arc::clone(coordinator);
+    let peer = peer_id.to_owned();
+    let events = events_tx.clone();
+    Some(tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + DIRECTORY_SYNC_TIMEOUT;
+        let response = tokio::time::timeout_at(deadline, read_node_message(&mut stream)).await;
+        let _ = stream.shutdown().await;
+        let Ok(Ok(Some((NodeMessage::DirectoryUpdate(update), _)))) = response else {
+            return;
+        };
+        if let Ok(ApplyOutcome::OwnerRollback {
+            local_version,
+            received_version,
+            ..
+        }) = coord.apply_snapshot(&peer, generation, &grant_id, &update)
+        {
+            let _ = events
+                .send(DriverEvent::DirectoryRollback {
+                    generation,
+                    local_version,
+                    received_version,
+                })
+                .await;
+        }
+    }))
+}
+
+/// Sends one owner health report to an authorised direct consumer.
+///
+/// The report binds to the current publication version and the active inbound
+/// grant for `peer_id`; `report_seq` strictly increases within one generation
+/// and directory version and resets when the version changes.
+async fn send_health_report(
+    dispatched: &DispatchedSession,
+    directory_sync: &DirectorySyncCoordinator,
+    health: &HealthCoordinator,
+    peer_id: &str,
+    sequence: &mut (u64, u64),
+) {
+    if !directory_sync.publication_available() {
+        return;
+    }
+    let Ok(Some(grant_id)) = directory_sync.active_inbound_grant(peer_id) else {
+        return;
+    };
+    let Ok(Some(publication)) = directory_sync.local_publication() else {
+        return;
+    };
+    let version = publication.snapshot.version;
+    if sequence.0 != version {
+        *sequence = (version, 0);
+    }
+    sequence.1 = sequence.1.saturating_add(1);
+    let entry_ids: Vec<String> = publication
+        .snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.service.entry_id.clone())
+        .collect();
+    let report = health.build_report(
+        directory_sync.local_node_id(),
+        version,
+        &grant_id,
+        sequence.1,
+        &entry_ids,
+    );
+    if let Ok(mut stream) = dispatched.open_health_report_stream(&report).await {
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    }
 }
 
 /// Pushes the current local publication to the peer as a full snapshot bound
@@ -1763,6 +1906,7 @@ struct ManagerInner {
     local_key: NodeKeypair,
     dispatcher: Arc<SessionDispatcher>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+    health: Option<Arc<HealthCoordinator>>,
     directory: Arc<dyn PeerDirectory>,
     cfg: PeerRuntimeConfig,
     log_sink: Option<PeerLogSink>,
@@ -1836,12 +1980,38 @@ impl PeerManager {
         log_sink: Option<PeerLogSink>,
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     ) -> Self {
+        Self::new_with_coordinators(
+            local_node_id,
+            local_key,
+            dispatcher,
+            directory,
+            cfg,
+            log_sink,
+            directory_sync,
+            None,
+        )
+    }
+
+    /// Creates a peer manager with directory synchronisation and display-only
+    /// health reporting attached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_coordinators(
+        local_node_id: String,
+        local_key: NodeKeypair,
+        dispatcher: Arc<SessionDispatcher>,
+        directory: Arc<dyn PeerDirectory>,
+        cfg: PeerRuntimeConfig,
+        log_sink: Option<PeerLogSink>,
+        directory_sync: Option<Arc<DirectorySyncCoordinator>>,
+        health: Option<Arc<HealthCoordinator>>,
+    ) -> Self {
         let handle = tokio::runtime::Handle::current();
         let inner = Arc::new(ManagerInner {
             local_node_id,
             local_key,
             dispatcher,
             directory_sync: directory_sync.clone(),
+            health,
             directory,
             cfg: cfg.normalized(),
             log_sink,
@@ -1900,6 +2070,7 @@ impl PeerManager {
             self.inner.cfg.clone(),
             Arc::clone(&self.inner.dispatcher),
             self.inner.directory_sync.clone(),
+            self.inner.health.clone(),
             self.inner.local_key.clone(),
             Arc::clone(&self.inner.directory),
             Arc::clone(&self.inner.statuses),
