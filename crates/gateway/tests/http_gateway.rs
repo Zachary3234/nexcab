@@ -2720,7 +2720,7 @@ async fn response_trailers_preserve_undeclared_duplicates_case_order_and_limits(
     .await;
     let text = String::from_utf8_lossy(&raw).into_owned();
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(!text.contains("Trailer:"));
+    assert!(!text.to_ascii_lowercase().contains("\r\ntrailer:"));
     assert!(
         text.ends_with("2\r\nok\r\n0\r\nX-First: one\r\nx-Case: V\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n")
     );
@@ -2797,4 +2797,179 @@ async fn response_trailers_preserve_undeclared_duplicates_case_order_and_limits(
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(text.contains("ok"));
     assert!(!text.contains("bad-trailer"));
+}
+
+#[tokio::test]
+async fn response_count_review() {
+    for count in [126usize, 127, 128] {
+        let bytes = format!(
+            "HTTP/1.1 200 OK\r\n{}Content-Length: 2\r\n\r\nok",
+            "X-Test: a\r\n".repeat(count - 1)
+        )
+        .into_bytes();
+        let upstream = TestUpstream::start(Plan::Raw { bytes }).await;
+        let gateway = start_gateway(single_route(
+            "m",
+            "/rt/",
+            &format!("{}/", upstream.base_url()),
+        ))
+        .await;
+        let raw = send_raw(
+            gateway.addr(),
+            &build_request("GET", "/api/rt/x", &[], None),
+        )
+        .await;
+        eprintln!("count={count} bytes={}", raw.len());
+        assert!(raw.starts_with(b"HTTP/1.1 200 OK") && raw.ends_with(b"ok"));
+        assert_eq!(parse_response(&raw).body, b"ok");
+    }
+
+    // 129 upstream response fields must still be rejected by the preserved
+    // 128-field input limit before reaching the client wire.
+    let over = format!(
+        "HTTP/1.1 200 OK\r\n{}Content-Length: 2\r\n\r\nok",
+        "X-Test: a\r\n".repeat(128)
+    )
+    .into_bytes();
+    let upstream = TestUpstream::start(Plan::Raw { bytes: over }).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rt/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let response = send_request(gateway.addr(), "GET", "/api/rt/x", &[], None).await;
+    assert_eq!(response.status, 502);
+    assert_eq!(response.body, b"bad upstream response\n");
+}
+
+#[tokio::test]
+async fn response_output_header_capacity_covers_chunked_and_trailers() {
+    // 126-128 upstream fields with chunked framing and undeclared trailers:
+    // gateway output adds Server/Connection/Transfer-Encoding and must still
+    // fit its output head capacity while forwarding trailers verbatim.
+    for count in [126usize, 127, 128] {
+        let bytes = format!(
+            "HTTP/1.1 200 OK\r\n{}Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\nX-Second: two\r\n\r\n",
+            "X-Test: a\r\n".repeat(count - 1)
+        )
+        .into_bytes();
+        let upstream = TestUpstream::start(Plan::Raw { bytes }).await;
+        let gateway = start_gateway(single_route(
+            "m",
+            "/rtc/",
+            &format!("{}/", upstream.base_url()),
+        ))
+        .await;
+        let raw = send_raw(
+            gateway.addr(),
+            &build_request("GET", "/api/rtc/x", &[], None),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "count={count} raw={text:?}"
+        );
+        assert!(!text.to_ascii_lowercase().contains("\r\ntrailer:"));
+        assert!(
+            text.ends_with("2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\nX-Second: two\r\n\r\n"),
+            "count={count} raw={text:?}"
+        );
+        assert_eq!(parse_response(&raw).body, b"ok");
+    }
+
+    // 128 upstream fields including a declared Trailer header: declaration is
+    // stripped while both declared and undeclared trailers reach the client.
+    let bytes = format!(
+        "HTTP/1.1 200 OK\r\n{}Transfer-Encoding: chunked\r\nTrailer: X-Resp-Trailer\r\n\r\n2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\nX-Second: two\r\n\r\n",
+        "X-Test: a\r\n".repeat(126)
+    )
+    .into_bytes();
+    let upstream = TestUpstream::start(Plan::Raw { bytes }).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rtc/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let raw = send_raw(
+        gateway.addr(),
+        &build_request("GET", "/api/rtc/x", &[], None),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(!text.to_ascii_lowercase().contains("\r\ntrailer:"));
+    assert!(text.ends_with("2\r\nok\r\n0\r\nX-Resp-Trailer: done\r\nX-Second: two\r\n\r\n"));
+    assert_eq!(parse_response(&raw).body, b"ok");
+
+    // 129 upstream fields with chunked framing also remain rejected by the
+    // input header-count limit.
+    let over = format!(
+        "HTTP/1.1 200 OK\r\n{}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "X-Test: a\r\n".repeat(128)
+    )
+    .into_bytes();
+    let upstream = TestUpstream::start(Plan::Raw { bytes: over }).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rtc/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let response = send_request(gateway.addr(), "GET", "/api/rtc/x", &[], None).await;
+    assert_eq!(response.status, 502);
+    assert_eq!(response.body, b"bad upstream response\n");
+}
+
+#[tokio::test]
+async fn response_output_head_bytes_allow_gateway_added_headers_within_input_limit() {
+    let value = "a".repeat(8176);
+    let mut head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n".to_string();
+    for index in 0..8 {
+        head.push_str(&format!("X-Pad{index}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let head_len = head.len();
+    assert!(head_len <= 64 * 1024, "input head {head_len}");
+    assert!(
+        head_len + 64 > 64 * 1024,
+        "test must exceed 64 KiB after added headers"
+    );
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(b"ok");
+    let upstream = TestUpstream::start(Plan::Raw { bytes }).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rbytes/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let raw = send_raw(
+        gateway.addr(),
+        &build_request("GET", "/api/rbytes/x", &[], None),
+    )
+    .await;
+    assert!(raw.starts_with(b"HTTP/1.1 200 OK"), "raw_len={}", raw.len());
+    assert_eq!(parse_response(&raw).body, b"ok");
+
+    // An upstream head over the 64 KiB input limit is still rejected.
+    let mut over = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n".to_vec();
+    let value = "b".repeat(8178);
+    for index in 0..8 {
+        over.extend_from_slice(format!("X-Over{index}: {value}\r\n").as_bytes());
+    }
+    over.extend_from_slice(b"\r\nok");
+    assert!(over.len() > 64 * 1024 + 2);
+    let upstream = TestUpstream::start(Plan::Raw { bytes: over }).await;
+    let gateway = start_gateway(single_route(
+        "m",
+        "/rbytes/",
+        &format!("{}/", upstream.base_url()),
+    ))
+    .await;
+    let response = send_request(gateway.addr(), "GET", "/api/rbytes/x", &[], None).await;
+    assert_eq!(response.status, 502);
+    assert_eq!(response.body, b"bad upstream response\n");
 }

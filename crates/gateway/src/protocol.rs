@@ -48,6 +48,13 @@ pub const MAX_REQUEST_HEAD_BYTES: usize = 32 * 1024;
 pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 /// Production maximum header count.
 pub const MAX_HEADER_COUNT: usize = 128;
+/// Maximum response headers on the client wire: the 128-field upstream input
+/// limit plus gateway-added Server, Connection, and framing headers with
+/// slack for Hyper's implicit header handling.
+const MAX_RESPONSE_OUTPUT_HEADERS: usize = MAX_HEADER_COUNT + 4;
+/// Maximum response head bytes on the client wire: the 64 KiB upstream input
+/// limit plus slack for gateway-added headers.
+const MAX_RESPONSE_OUTPUT_HEAD_BYTES: usize = MAX_RESPONSE_HEAD_BYTES + 4096;
 /// Production maximum chunk-size line limit (CRLF included).
 pub const MAX_CHUNK_LINE_BYTES: usize = 1024;
 /// Production maximum chunked trailer block limit (CRLF included).
@@ -511,13 +518,13 @@ impl ResponseWireObserver {
                 WireBodyState::Head => {
                     self.head_buf.push(data[index]);
                     index += 1;
-                    if self.head_buf.len() > MAX_RESPONSE_HEAD_BYTES {
+                    if self.head_buf.len() > MAX_RESPONSE_OUTPUT_HEAD_BYTES {
                         self.fail();
                         break;
                     }
                     if self.head_buf.ends_with(b"\r\n\r\n") {
                         let head = std::mem::take(&mut self.head_buf);
-                        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
+                        let mut headers = [httparse::EMPTY_HEADER; MAX_RESPONSE_OUTPUT_HEADERS];
                         let mut response = httparse::Response::new(&mut headers);
                         let parsed = matches!(
                             response.parse(&head),
@@ -1080,7 +1087,7 @@ impl<W: AsyncWrite + Unpin> ResponseTrailerWriter<W> {
     }
 
     fn handle_head(&mut self, head: &[u8]) -> io::Result<ResponseWirePhase> {
-        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADER_COUNT];
+        let mut headers = [httparse::EMPTY_HEADER; MAX_RESPONSE_OUTPUT_HEADERS];
         let mut response = httparse::Response::new(&mut headers);
         match response.parse(head) {
             Ok(httparse::Status::Complete(used)) if used == head.len() => {}
@@ -1153,7 +1160,7 @@ impl<W: AsyncWrite + Unpin> ResponseTrailerWriter<W> {
                     let byte = buf[index];
                     index += 1;
                     head.push(byte);
-                    if head.len() > MAX_RESPONSE_HEAD_BYTES + 4096 {
+                    if head.len() > MAX_RESPONSE_OUTPUT_HEAD_BYTES {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "outgoing response head exceeds limit",
