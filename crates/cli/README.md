@@ -4,9 +4,9 @@
 
 ## 职责与边界
 
-`nexcab-cli` 生成按需启动的命令行可执行文件 `nexcab`，负责命令解析、读取服务 TOML 文件、调用本机管理客户端并呈现结果。它通过本机管理 IPC 与常驻进程 `nexcabd` 通信，不是网络客户端，也不直接访问 SQLite、服务文件（除读取待导入文件）或 HTTP 网关。
+`nexcab-cli` 生成按需启动的命令行可执行文件 `nexcab`，负责命令解析、读取服务 TOML 文件、调用本机管理客户端并呈现结果。它通过本机管理 IPC 与常驻进程 `nexcabd` 通信，不是网络客户端，也不直接访问 SQLite、服务文件（除读取待导入文件）、HTTP 网关或守护进程配置；唯一的本地持久化是用户 home 下的别名文件 `aliases.toml`。
 
-当前实现的命令覆盖状态查询、本机服务注册、CAB-009 节点邀请/入网/撤销（`invite`/`link`/`unlink`）以及只读节点诊断（`node list`/`node show`：节点在线状态与归类离线原因）；HTTP 网关监听地址来自 `nexcabd` 启动日志与 `config.toml`，CLI 不提供网关配置/端口命令。目录同步/健康查询/TCP 端口映射等能力属于后续任务。
+当前实现的命令覆盖状态查询、本机服务注册、CAB-009 节点邀请/入网/撤销（`invite`/`link`/`unlink`）、只读节点诊断（`node list`/`node show`：节点在线状态与归类离线原因）以及节点引用的本地名称解析与别名存储（`node alias list|set|remove`）；HTTP 网关监听地址来自 `nexcabd` 启动日志与 `config.toml`，CLI 不提供网关配置/端口命令。目录同步/健康查询/TCP 端口映射等能力属于后续任务。
 
 ## 主要公开接口与二进制入口
 
@@ -27,6 +27,9 @@ Usage: nexcab status
        nexcab unlink <PEER> [--direction <outbound|inbound>]
        nexcab node list
        nexcab node show <PEER>
+       nexcab node alias list
+       nexcab node alias set <PEER> <ALIAS>
+       nexcab node alias remove <ALIAS>
        nexcab --version
        nexcab --help
 ```
@@ -80,43 +83,82 @@ offline_reason: <reason|->
 ```
 
 - 仅列出仍存在至少一条有效（`active`）入网关系的节点；未入网、已撤销或未知节点在 `node show` 返回 `node_not_found`（退出码 5）。
-- `<PEER>` 必须是完整 64 位小写 hex node id；格式非法由守护进程返回 `invalid_node_request`（退出码 5）。别名/短 ID 不在本版范围。
+- `<PEER>` 可为完整 node id、短 ID 前缀、显示名或本地别名，解析规则见下节；解析后发送给守护进程的请求始终携带完整 64 位小写 hex node id，管理协议仍为 1.3，节点协议与授权不变。完整 node id 格式非法时仍由守护进程返回 `invalid_node_request`（退出码 5）。
 - 状态取值：`online`（存在 Ready 会话）、`connecting`（拨号/握手进行中）、`offline`（附归类原因）、`unavailable`（该节点尚无已发布连接状态，例如无连接 worker）。`online`/`connecting`/`unavailable` 时 `offline_reason` 恒为 `-`，重连恢复在线后不保留旧原因。
 - 归类离线原因：`stopped`、`passive_only`、`no_active_grant`、`missing_address`、`missing_credential`、`dial_failed`、`handshake_failed`、`credential_rejected`、`protocol_incompatible`、`heartbeat_expired`、`session_closed`。
 - 输出脱敏：只包含 node id、已有安全显示名、状态与归类原因；不输出关系方向、地址、pin、密钥、令牌或原始错误文本。
 - 错误输出按错误码固定（不打印服务端 `message`，保留退出码 5）：`node not found (node_not_found)`、`invalid node request (invalid_node_request)`、`node diagnostics are not supported by the daemon (unsupported_request)`、`node list response exceeds management frame limit (response_too_large)`，其余服务端错误统一 `node diagnostics are unavailable (<code>)`；未启动（3）/版本不兼容（4）沿用既有映射。
+
+## 节点引用解析与本地别名
+
+接收 `<PEER>` 的命令（`node show`、`unlink`、`node alias set`）在本地解析引用，解析结果与输出格式如下：
+
+```text
+# nexcab node alias list（按 alias 升序；空存储输出为空，退出码 0）
+alias: <alias> node_id: <64 hex>
+
+# nexcab node alias set <PEER> <ALIAS>（重复设置同一映射幂等，不改写文件）
+alias: <alias> node_id: <64 hex>
+
+# nexcab node alias remove <ALIAS>
+alias removed: <alias>
+```
+
+解析规则：
+
+- 完整 node id：64 位小写 hex，直接使用且优先于名称与别名；不请求 `node list`，因此 `unlink <完整 id>` 对旧守护进程（协议 1.2）保持原行为。
+- 短 ID：4 至 63 位小写 hex 前缀。只在 `node list` 返回的当前有效入网节点中按 `node_id` 前缀匹配；少于 4 位不作前缀匹配（仍可匹配显示名或别名），大写 hex 不作前缀匹配。
+- 显示名：精确匹配 `node list` 的 `name` 字段（复用守护进程已有的节点显示名/配置名称，不新增名称字段或写入）。
+- 本地别名：读取 `<home>/aliases.toml` 中 `alias -> node_id` 映射。别名目标不要求在 `node list` 当前结果中（仍须为完整 node id），目标不存在或无有效关系时由守护进程按既有错误返回。
+- 以上来源（别名、显示名、短 ID 前缀）取并集后必须恰好对应一个节点：0 个匹配输出 `nexcab: peer not found: <PEER>`（退出码 5）；多个不同节点匹配输出 `nexcab: ambiguous peer reference "<PEER>": matches <id>, <id>...`（按完整 node id 升序，退出码 5）。两者都不发送任何变更请求、不修改别名文件，无副作用。重名（多个节点同显示名）、短 ID 前缀冲突、别名与另一节点短 ID 或显示名同值均拒绝；若所有匹配都指向同一节点（如别名与自身短 ID 同值）则解析为该节点。
+- 非完整 id 引用需要只读 `node list`（管理协议 1.3）；旧守护进程返回 `unsupported_request` 时输出 `nexcab: node diagnostics are not supported by the daemon (unsupported_request)`（退出码 5），不发送变更请求。解析期间 CLI 先取得 `<home>/aliases.lock` 独占锁，再读取别名映射并发起该 `node list` 查询，使节点列表快照与别名映射始终对应同一状态：别名写者不能在这两者之间提交，也不会用旧节点列表拼接新别名映射而误选节点。
+- 信任始终绑定完整身份：别名、显示名与短 ID 只用于本地定位，发往守护进程的 `node_show`/`unlink` 请求始终携带解析后的完整 64 位 node id；`link --pin` 指纹校验与授权判断不变。
+- 引用语法在解析参数时校验（非空、最多 255 字符、不含控制字符），非法按用法错误退出 2；`<ALIAS>` 须为 1 至 64 个 ASCII 字母、数字、`-`、`_` 或 `.`，且不得是 64 位小写 hex（否则用法错误退出 2）。
+
+本地别名存储：
+
+- 路径：`<home>/aliases.toml`，`<home>` 按 `NEXCAB_HOME` 或平台默认 `~/.nexcab` 解析（与 `nexcabd --home` 无关；CLI 无 `--home` 参数）。home 目录不得对 group/other 可写；别名文件为普通文件（拒绝符号链接/目录），Unix 下写入权限 `0600`。
+- 格式：`version = 1` 与 `[aliases]` 表中 `"<alias>" = "<64 位小写 hex node id>"`；一个节点至多一个别名，一个别名至多指向一个节点。未知顶层键、错误版本、非法别名/节点 id、同一节点多个别名均按无效文件拒绝（退出码 5），且不会覆盖原文件。
+- 写入：在 home 目录创建唯一临时文件，`flush`+`sync_all` 后 `rename` 覆盖目标（Unix 另做尽力目录同步，不保证断电原子性）；任一步失败删除临时文件并保留原文件内容与旧映射。
+- 并发与一致性：`node alias set`、`node alias remove` 以及任何非完整 `<PEER>` 的解析（`node show`、`unlink`）在 `<home>/aliases.lock` 上取操作系统独占文件锁（Unix `flock(LOCK_EX)`，Windows `LockFileEx`）。持锁期间 `set`/`remove` 重新读取最新 `aliases.toml`，在该最新映射上判定冲突或删除目标并原子保存；非完整引用解析在锁内完成“读取别名映射 → 连接守护进程请求只读 `node list` → 合并候选解析 →（若为 `unlink`/`node show` 则发送对应请求 / 若为 `alias set` 则复核冲突并保存）”，期间别名写者无法提交，节点列表与别名映射不会来自两个快照，歧义或未找到时不发送 `node_show`/`unlink` 请求、不修改别名文件。完整 node id 路径不取锁、不查询 `node list`。锁由操作系统在进程退出或异常终止时自动释放，不需要也不删除陈旧锁文件（`aliases.lock` 保留在 home 中）；查询失败或存储错误在返回时释放锁。同名异节点并发只一方成功且落盘与胜者一致，不同别名并发互不丢更新，删除不会被并发旧快照复活。
+- 有界等待与忙退出：竞争取锁采用 `LOCK_NB`/`LOCKFILE_FAIL_IMMEDIATELY` 轮询（间隔 10 ms），最长等待 `ALIAS_LOCK_WAIT = 2 s`（正常本地别名写为毫秒级，锁内最多一次本地管理 IPC 查询，2 秒为慢机/慢响应留余量且保证等待有界）。每次重试前都检查截止，取锁成功后再次检查：若等待期间被挂起/调度延迟跨过截止（即使醒来时锁已空闲），不允许继续执行；重试成功但已过期时立即释放刚取得的锁并按忙失败。超时输出 `nexcab: alias lock is busy at <path>: another process held it for <n> ms; retry the command`，以**退出码 6** 退出；此时不绕过锁、不解除其它进程的锁、不读写 `aliases.toml`、不连接/查询守护进程或发送 `node_show`/`unlink` 请求，稍后重试同一命令即可（持锁命令结束或异常退出后锁自动释放）。文件系统/权限失败、目录或符号链接占用锁路径等系统错误按失败即时返回**退出码 5**（非 6、不含 busy 提示），与锁竞争区分。
+- `node alias list` 读取别名文件时不加锁（只读 `rename` 原子快照）；`node show`/`unlink` 的完整 node id 路径不访问别名文件。
+- `node alias list`、`node alias remove <ALIAS>` 只操作本地文件，不连接守护进程；`node alias remove` 对不存在别名输出 `nexcab: alias not found: <ALIAS>`（退出码 5）。`node alias set <PEER> <ALIAS>`：完整 node id 时不连接守护进程（仍取锁做读改写）；非完整 id 在锁内连接并查询 `node list`；别名已指向另一节点输出冲突错误（退出码 5）且不改动存储；为同一节点设置新别名会原子替换该节点旧别名。
 
 ## 退出码
 
 | 退出码 | 含义 |
 |---:|---|
 | 0 | 成功 |
-| 2 | 用法错误（未知命令/子命令、缺少/多余参数、服务文件名不是 `.toml` 等） |
+| 2 | 用法错误（未知命令/子命令、缺少/多余参数、服务文件名不是 `.toml`、非法别名/节点引用语法等） |
 | 3 | 守护进程未启动（管理端点无人监听） |
 | 4 | 管理协议版本不兼容（major 不符或服务端返回 `incompatible_version`） |
-| 5 | 管理请求失败（端点解析失败、连接被拒、服务端错误响应、文件读取失败、帧/编解码错误、响应类型不符） |
+| 5 | 管理请求失败（端点解析失败、连接被拒、服务端错误响应、文件读取失败、帧/编解码错误、响应类型不符）、节点引用解析失败（未找到/歧义）与本地别名存储读写/校验错误 |
+| 6 | 别名锁忙：等待同 home 其它进程释放 `aliases.lock` 超过 2 秒（未执行写入、未发送请求、未绕锁），可稍后重试同一命令 |
 
 ## 内部实现与源码地图
 
 | 文件 | 职责 |
 |---|---|
-| [`src/main.rs`](src/main.rs) | 唯一实现文件：`parse_args`/`parse_service_args` 解析命令，`main` 映射版本/帮助/用法错误，`connect` 解析默认用户管理端点并连接，`run_command` 分派状态与全部服务命令，`run_service_file` 读取 TOML，`print_*` 输出，`report_error` 按错误类型映射退出码 |
+| [`src/main.rs`](src/main.rs) | 命令解析（`parse_args`/`parse_service_args`/`parse_node_args`/`parse_node_alias_args`）、`main` 版本/帮助/用法映射、`connect` 解析默认用户管理端点、`run_command` 分派命令、`resolve_reference_locked`/`run_node_show`/`run_unlink`/`run_alias_*` 锁内一致解析与别名命令、`run_service_file`、`print_*` 输出、`report_*_error` 退出码映射 |
+| [`src/alias.rs`](src/alias.rs) | 本地别名存储：`AliasStore` 加载/校验/序列化、原子写入、别名与节点单射约束、`NEXCAB_HOME`/默认 home 路径解析；`AliasLock` 跨进程独占锁（Unix `flock`、Windows `LockFileEx`）；含格式、权限、写入失败保留旧值、锁排他与持锁进程被强杀后恢复单测 |
+| [`src/peer_ref.rs`](src/peer_ref.rs) | 节点引用解析：完整 node id 优先、短 ID 前缀、显示名与别名合并为候选集合，未找到/歧义拒绝；含解析矩阵单测 |
 | [`tests/status_cli.rs`](tests/status_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：真实 `AdminServer` 状态往返；用 `UnixListener` 模拟协议响应/断连；无服务或端点不可用（无监听、残留 socket、缺 `XDG_RUNTIME_DIR`）；纯参数/帮助/版本输出 |
-| [`tests/node_cli.rs`](tests/node_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：模拟管理响应覆盖 `invite`/`link`/`unlink` 与 `node list`/`node show` 的输出、空列表、`node_not_found`/旧 daemon 拒绝的退出码 5 与用法错误退出码 2 |
+| [`tests/node_cli.rs`](tests/node_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：模拟管理响应覆盖 `invite`/`link`/`unlink` 与 `node list`/`node show` 的输出、空列表、`node_not_found`/旧 daemon 拒绝的退出码 5 与用法错误退出码 2；节点引用按显示名/短 ID/别名解析为完整 node id、歧义（含 `unlink`）拒绝且不发送变更请求、别名跨进程持久化/改名/删除/冲突/写入失败保留旧值/损坏文件不覆盖；双进程并发同名异节点仅一方成功且落盘一致、不同别名不丢更新、删除不被旧快照复活、持锁等待后按最新映射复核引用与冲突；可控门控服务端验证 `alias set`/`node show`/`unlink` 先取锁再查询节点列表、等待期间写者提交后按同快照拒绝跨快照误选且保留 `prod`、不生成 `new`、不发送 `NodeShow`/`Unlink`、查询失败释放锁使等待写者继续；服务端不回包时等待者约 2 秒有界退出 6（无落盘、无守护进程连接/请求）、释放后重试成功、短等待继续成功、系统错误即时退出 5 而非 6；等待者被 `SIGSTOP` 挂起跨过截止后恢复（锁已空闲）仍退出 6、无落盘、非完整引用无 IPC、立即重试成功；`lock_with_deadline` 单测覆盖过期重试取锁成功时释放锁 |
 | [`tests/service_cli.rs`](tests/service_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：真实 `AdminServer` + `ServiceRegistry`（服务 CRUD/reload、`response_too_large`/`reload_required`、超长错误回退）；纯参数/用法错误且不连接服务端 |
-| [`Cargo.toml`](Cargo.toml) | 二进制目标 `nexcab`；依赖 `nexcab-client`、`nexcab-platform`、`nexcab-protocol`；开发依赖 `nexcab-daemon`、`tempfile 3.27` |
+| [`Cargo.toml`](Cargo.toml) | 二进制目标 `nexcab`；依赖 `nexcab-client`、`nexcab-platform`、`nexcab-protocol`、`toml_edit 0.22.27`（`parse`+`display`），Unix 目标依赖 `libc 0.2`（`flock`），Windows 目标依赖 `windows-sys 0.61.2`（`LockFileEx`）；开发依赖 `nexcab-daemon`、`tempfile 3.27` |
 
 实现细节：
 
-- 命令解析基于 `OsString`；`service add/update` 在建立任何连接前先校验文件后缀与 UTF-8 文件名。
-- 连接前先通过 `AdminEndpoint::default_for_user()` 解析当前用户管理端点（Linux `$XDG_RUNTIME_DIR/nexcab/admin.sock`，Windows `\\.\pipe\nexcab-admin-<USERNAME>`）；CLI 不接受自定义端点或 `--home` 参数。
+- 命令解析基于 `OsString`；`service add/update` 在建立任何连接前先校验文件后缀与 UTF-8 文件名；节点引用语法与别名语法同样在解析阶段校验。
+- 连接前先通过 `AdminEndpoint::default_for_user()` 解析当前用户管理端点（Linux `$XDG_RUNTIME_DIR/nexcab/admin.sock`，Windows `\\.\pipe\nexcab-admin-<USERNAME>`）；CLI 不接受自定义端点或 `--home` 参数。`node alias list`/`remove` 以及完整 node id 的 `node alias set` 不建立连接。非完整引用解析先取本地别名锁再连接与查询，等待锁期间不占用管理端点连接（避免守护进程串行接受连接时被空连接阻塞）；因此别名 home 不可用时可能在守护进程未启动错误之前返回别名存储错误（退出码 5）。
 - `service add/update` 读取文件失败归类为退出码 5 并在 stderr 输出 `admin request failed: failed to read service file ...`。
 - 错误输出统一以 `nexcab:` 开头；用法错误同时打印 USAGE 到 stderr。
 - 输出没有 JSON/机器可读模式，字段顺序固定为 `snapshot_version` 后接组/条目行；`service list` 按快照排序（group_id、entry_id 升序）；`node list` 按 node_id 升序，`node show` 固定四行。
 
 ## 上下游依赖关系
 
-- **依赖**：`nexcab-client`（`AdminClient`、`AdminError`）、`nexcab-platform`（`AdminEndpoint`、`IpcError`）、`nexcab-protocol`（`DaemonStatus`、服务与节点视图类型）。开发依赖 `nexcab-daemon` 与 `tempfile`。
+- **依赖**：`nexcab-client`（`AdminClient`、`AdminError`）、`nexcab-platform`（`AdminEndpoint`、`IpcError`、`HomeLayout`、`ensure_directory`）、`nexcab-protocol`（`DaemonStatus`、服务与节点视图类型）、`toml_edit 0.22.27`（解析别名 TOML，feature `parse`+`display`，与 `nexcabd` 配置解析同库同版本）、Unix `libc 0.2`（`flock`）、Windows `windows-sys 0.61.2`（`LockFileEx`/`OVERLAPPED`，feature `Win32_Foundation`+`Win32_Storage_FileSystem`+`Win32_System_IO`，与 `nexcab-platform` 同版本）。开发依赖 `nexcab-daemon` 与 `tempfile`。
 - **上游调用方**：无（可执行文件，由用户或真实进程测试 `crates/daemon/tests/gateway_daemon_e2e.rs` 等调用）。
 - **不依赖**：`nexcab-gateway`、`nexcab-transport`、`nexcab-core`（生产依赖中均不包含）。CLI 不直接调用网关 HTTP 数据面，也不管理 `nexcabd` 进程生命周期。
 
@@ -124,14 +166,16 @@ offline_reason: <reason|->
 
 - `--version`（输出 `nexcab 0.1.0`）与 `--help`/`-h`。
 - `status` 查询守护进程状态四行输出；`invite` 输出 token/mode/expires_at/issuer；`link` 输出 operation_id/mode/state 与逐边 grant；`unlink` 逐行输出被撤销 relation；`node list`/`node show` 输出只读节点诊断（node id、已有安全名称、在线状态与归类离线原因），错误按错误码固定输出、不回显服务端消息。
+- `node show`/`unlink`/`node alias set` 的 `<PEER>` 支持完整 node id、短 ID 前缀、显示名与本地别名，歧义或未找到拒绝且无副作用；`node alias list|set|remove` 持久化到 `<home>/aliases.toml`，原子替换，失败保留旧值；`set`/`remove` 与非完整引用解析通过 `<home>/aliases.lock` 跨进程独占锁串行化，并在锁内读取同一份 `aliases.toml` 与 `node list` 快照后再解析、复核冲突、保存或发送请求；取锁等待有界（2 秒），忙时退出码 6 并可重试，不绕锁。
 - `service add|update|remove|enable|disable|show|list` 与 `reload` 全部管理命令。
 - 文件读取、组 ID 从 `.toml` 文件名推导、TOML 内容经管理帧发送。
 - 成功/用法/未启动/版本不兼容/请求失败五类退出码映射与 stderr 诊断。
 
 ## 部分实现 / 原型 / 未实现项
 
-- 仅提供本机管理命令；没有 `nexcab init`、身份显示、`hello` 原始状态、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。节点诊断仅支持完整 node id，不含别名/短 ID（P3-02）与节点增删改。
-- 不提供 `--home` 或端点覆盖选项；`nexcabd --home` 仅改变守护进程 home，CLI 仍使用当前用户默认管理端点（测试通过设置 `XDG_RUNTIME_DIR` 控制端点）。
+- 仅提供本机管理命令；没有 `nexcab init`、身份显示、`hello` 原始状态、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。节点诊断/撤销不提供节点增删改，也不修改节点显示名（显示名只读取 `node list` 已有字段）。
+- 显示名与短 ID 前缀只在当前有效入网节点（`node list` 结果）内解析；别名可指向任意完整 node id，由守护进程按既有规则返回 `node_not_found`。本地解析不校验集群内名称唯一性，只在解析时对重名/冲突拒绝；别名仅存于本机本用户 home，不同机或不同 home 不共享。非完整引用解析需要可解析的 home（`NEXCAB_HOME` 或平台默认）与可写私有 home 目录来创建/使用锁文件。
+- 不提供 `--home` 或端点覆盖选项；`nexcabd --home` 仅改变守护进程 home，CLI 仍使用当前用户默认管理端点（测试通过设置 `XDG_RUNTIME_DIR` 控制端点）；别名文件位置由 `NEXCAB_HOME` 或平台默认 home 决定，可能与 `nexcabd --home` 指向的目录不同。
 - 无机器可读输出格式（如 JSON）、无交互式 shell、无批量导入命令。
 
 ## 测试
@@ -145,6 +189,8 @@ offline_reason: <reason|->
 - 服务文件路径必须是 UTF-8 文件名且以 `.toml` 结尾；否则直接按用法错误退出 2，不连接守护进程。
 - 未提供重试/超时选项；连接/读写阻塞行为由平台 IPC 决定。
 - 不读取或管理守护进程日志/配置文件；不启动或停止 `nexcabd`。
+- 别名文件不保证断电原子性（临时文件 + `flush`+`sync_all` 后 `rename`，Unix 目录同步尽力而为、Windows 无目录同步）。并发写与非完整引用解析由 `aliases.lock` 的本机文件锁串行化；锁仅对同一 home 所在的本机文件系统生效，网络文件系统/跨主机的锁语义未验证。非完整引用解析在锁内查询 `node list`，守护进程响应慢或挂起会阻塞持锁进程自身（CLI 未提供 IPC 超时选项，沿用平台 IPC 阻塞行为）；同 home 的其它别名写/非完整解析最长等待 2 秒后以退出码 6 有界失败并可重试，不会无限等待也不会绕锁执行。`node alias list` 与完整 node id 路径不加锁（`list` 依赖原子 `rename` 读到完整旧/新快照）。
+- Windows 真机未验证（留阶段验收）；`LockFileEx` 路径已通过 `cargo check --bin nexcab --target x86_64-pc-windows-gnu` 与 `x86_64-pc-windows-msvc`，但锁与别名的原生运行未验证；Unix 集成测试覆盖的别名与解析矩阵在 Windows 使用同一源码路径但需原生复核。
 
 ## 相关文档
 

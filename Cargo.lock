@@ -955,11 +955,14 @@ dependencies = [
 name = "nexcab-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nexcab-client",
  "nexcab-daemon",
  "nexcab-platform",
  "nexcab-protocol",
  "tempfile",
+ "toml_edit",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -6,7 +6,16 @@
 //! errors, a daemon that is not running, an incompatible management protocol
 //! version, and failed admin requests. The interface supports service registration
 //! commands (`service add|update|remove|enable|disable|show|list`) and
-//! `reload`.
+//! `reload`, node diagnostics and local peer aliases.
+//!
+//! Commands that address a peer resolve the reference locally before contacting
+//! the daemon: a full 64-character lowercase hex node id is used unchanged,
+//! otherwise a short id prefix, an existing display name or a locally persisted
+//! alias must identify exactly one node. The management protocol still carries
+//! only full node ids.
+
+mod alias;
+mod peer_ref;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -20,11 +29,15 @@ use nexcab_protocol::admin::{
     ServiceListResult,
 };
 
+use alias::{AliasError, AliasLock, AliasStore, validate_alias};
+use peer_ref::{ResolutionError, is_full_node_id, validate_peer_reference};
+
 const EXIT_OK: u8 = 0;
 const EXIT_USAGE: u8 = 2;
 const EXIT_NOT_RUNNING: u8 = 3;
 const EXIT_INCOMPATIBLE_VERSION: u8 = 4;
 const EXIT_REQUEST_FAILED: u8 = 5;
+const EXIT_BUSY: u8 = 6;
 
 const USAGE: &str = "\
 Usage: nexcab status
@@ -41,6 +54,9 @@ Usage: nexcab status
        nexcab unlink <PEER> [--direction <outbound|inbound>]
        nexcab node list
        nexcab node show <PEER>
+       nexcab node alias list
+       nexcab node alias set <PEER> <ALIAS>
+       nexcab node alias remove <ALIAS>
        nexcab --version
        nexcab --help
 
@@ -60,6 +76,15 @@ Commands:
   unlink <PEER> [--direction D] Revoke one or both directed relation edges
   node list                    List nodes with an active enrollment relation
   node show <PEER>             Show diagnostics for one enrolled node
+  node alias list              List locally persisted peer aliases
+  node alias set <PEER> <ALIAS>
+                               Bind a local alias to one node
+  node alias remove <ALIAS>    Remove a local alias
+
+Peer references:
+  <PEER> accepts a full 64-character lowercase hex node id, a short id
+  prefix (4+ lowercase hex characters), a display name from `node list` or
+  a local alias. Ambiguous references are refused.
 
 Options:
   --version      Print the software version and exit
@@ -71,6 +96,7 @@ Exit codes:
   3  daemon is not running
   4  incompatible management protocol version
   5  admin request failed
+  6  alias lock busy (another process holds it); retry the command
 ";
 
 enum Command {
@@ -99,6 +125,14 @@ enum Command {
     NodeList,
     NodeShow {
         peer: String,
+    },
+    NodeAliasList,
+    NodeAliasSet {
+        peer: String,
+        alias: String,
+    },
+    NodeAliasRemove {
+        alias: String,
     },
     Version,
     Help,
@@ -253,6 +287,7 @@ fn parse_unlink_args(args: &[OsString]) -> Result<Command, String> {
     let Some(peer) = peer else {
         return Err("unlink requires <PEER>".to_owned());
     };
+    validate_peer_reference(&peer)?;
     Ok(Command::Unlink { peer, direction })
 }
 
@@ -270,13 +305,51 @@ fn parse_node_args(args: &[OsString]) -> Result<Command, String> {
             }
         }
         "show" => match rest {
-            [peer] => Ok(Command::NodeShow {
-                peer: peer.to_string_lossy().into_owned(),
-            }),
-            [] => Err("node show requires a peer node id".to_owned()),
+            [peer] => {
+                let peer = peer.to_string_lossy().into_owned();
+                validate_peer_reference(&peer)?;
+                Ok(Command::NodeShow { peer })
+            }
+            [] => Err("node show requires a peer reference".to_owned()),
             _ => Err("unexpected extra arguments".to_owned()),
         },
+        "alias" => parse_node_alias_args(rest),
         other => Err(format!("unknown node subcommand: {other}")),
+    }
+}
+
+fn parse_node_alias_args(args: &[OsString]) -> Result<Command, String> {
+    match args
+        .first()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .as_deref()
+    {
+        Some("list") => match &args[1..] {
+            [] => Ok(Command::NodeAliasList),
+            _ => Err("unexpected extra arguments".to_owned()),
+        },
+        Some("set") => match &args[1..] {
+            [peer, alias] => {
+                let peer = peer.to_string_lossy().into_owned();
+                let alias = alias.to_string_lossy().into_owned();
+                validate_peer_reference(&peer)?;
+                validate_alias(&alias)?;
+                Ok(Command::NodeAliasSet { peer, alias })
+            }
+            [] | [_] => Err("node alias set requires <PEER> <ALIAS>".to_owned()),
+            _ => Err("unexpected extra arguments".to_owned()),
+        },
+        Some("remove") => match &args[1..] {
+            [alias] => {
+                let alias = alias.to_string_lossy().into_owned();
+                validate_alias(&alias)?;
+                Ok(Command::NodeAliasRemove { alias })
+            }
+            [] => Err("node alias remove requires <ALIAS>".to_owned()),
+            _ => Err("unexpected extra arguments".to_owned()),
+        },
+        Some(other) => Err(format!("unknown node alias subcommand: {other}")),
+        None => Err("node alias requires list, set or remove".to_owned()),
     }
 }
 
@@ -383,6 +456,14 @@ fn run_command(command: Command) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     }
+    match &command {
+        Command::NodeAliasList => return run_alias_list(),
+        Command::NodeAliasRemove { alias } => return run_alias_remove(alias),
+        Command::NodeAliasSet { peer, alias } => return run_alias_set(peer, alias),
+        Command::NodeShow { peer } => return run_node_show(peer),
+        Command::Unlink { peer, direction } => return run_unlink(peer, direction.as_deref()),
+        _ => {}
+    }
     let mut client = match connect() {
         Ok(client) => client,
         Err(code) => return code,
@@ -434,15 +515,6 @@ fn run_command(command: Command) -> ExitCode {
             }
             Err(error) => report_error(error),
         },
-        Command::Unlink { peer, direction } => match client.unlink(&peer, direction.as_deref()) {
-            Ok(revoked) => {
-                for relation in &revoked {
-                    print_relation(relation);
-                }
-                ExitCode::from(EXIT_OK)
-            }
-            Err(error) => report_error(error),
-        },
         Command::NodeList => match client.node_list() {
             Ok(nodes) => {
                 for node in &nodes {
@@ -452,15 +524,202 @@ fn run_command(command: Command) -> ExitCode {
             }
             Err(error) => report_node_error(error),
         },
-        Command::NodeShow { peer } => match client.node_show(&peer) {
-            Ok(node) => {
-                print_node_detail(&node);
-                ExitCode::from(EXIT_OK)
-            }
-            Err(error) => report_node_error(error),
-        },
+        Command::NodeAliasList
+        | Command::NodeAliasRemove { .. }
+        | Command::NodeAliasSet { .. }
+        | Command::NodeShow { .. }
+        | Command::Unlink { .. } => unreachable!("handled before connecting"),
         Command::Version | Command::Help => unreachable!("handled before connecting"),
     }
+}
+
+/// Resolves one non-full peer reference against an alias store that is kept
+/// stable while the node list is queried.
+///
+/// The caller must hold the exclusive alias lock across loading `aliases`,
+/// calling this helper and acting on the result. Holding the lock while the
+/// read-only `node list` request is in flight prevents an alias write from
+/// committing between the node list snapshot and the alias mapping, so the
+/// candidate union is never built from two different snapshots.
+fn resolve_reference_locked(
+    client: &mut AdminClient,
+    reference: &str,
+    aliases: &AliasStore,
+) -> Result<String, ExitCode> {
+    let nodes = match client.node_list() {
+        Ok(nodes) => nodes,
+        Err(error) => return Err(report_node_error(error)),
+    };
+    peer_ref::resolve_peer(reference, &nodes, aliases).map_err(report_resolution_error)
+}
+
+fn run_node_show(peer: &str) -> ExitCode {
+    if is_full_node_id(peer) {
+        let mut client = match connect() {
+            Ok(client) => client,
+            Err(code) => return code,
+        };
+        return show_node(&mut client, peer);
+    }
+    // Hold the alias lock before connecting and querying the node list so the
+    // node snapshot and the alias mapping belong to one consistent state and
+    // no daemon connection waits idle on the lock.
+    let _lock = match AliasLock::acquire_default() {
+        Ok(lock) => lock,
+        Err(error) => return report_alias_error(error),
+    };
+    let aliases = match AliasStore::load_default() {
+        Ok(store) => store,
+        Err(error) => return report_alias_error(error),
+    };
+    let mut client = match connect() {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    let node_id = match resolve_reference_locked(&mut client, peer, &aliases) {
+        Ok(node_id) => node_id,
+        Err(code) => return code,
+    };
+    show_node(&mut client, &node_id)
+}
+
+fn show_node(client: &mut AdminClient, node_id: &str) -> ExitCode {
+    match client.node_show(node_id) {
+        Ok(node) => {
+            print_node_detail(&node);
+            ExitCode::from(EXIT_OK)
+        }
+        Err(error) => report_node_error(error),
+    }
+}
+
+fn run_unlink(peer: &str, direction: Option<&str>) -> ExitCode {
+    if is_full_node_id(peer) {
+        let mut client = match connect() {
+            Ok(client) => client,
+            Err(code) => return code,
+        };
+        return unlink_peer(&mut client, peer, direction);
+    }
+    let _lock = match AliasLock::acquire_default() {
+        Ok(lock) => lock,
+        Err(error) => return report_alias_error(error),
+    };
+    let aliases = match AliasStore::load_default() {
+        Ok(store) => store,
+        Err(error) => return report_alias_error(error),
+    };
+    let mut client = match connect() {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    let node_id = match resolve_reference_locked(&mut client, peer, &aliases) {
+        Ok(node_id) => node_id,
+        Err(code) => return code,
+    };
+    unlink_peer(&mut client, &node_id, direction)
+}
+
+fn unlink_peer(client: &mut AdminClient, peer: &str, direction: Option<&str>) -> ExitCode {
+    match client.unlink(peer, direction) {
+        Ok(revoked) => {
+            for relation in &revoked {
+                print_relation(relation);
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(error) => report_error(error),
+    }
+}
+
+fn report_resolution_error(error: ResolutionError) -> ExitCode {
+    eprintln!("nexcab: {error}");
+    ExitCode::from(EXIT_REQUEST_FAILED)
+}
+
+fn report_alias_error(error: AliasError) -> ExitCode {
+    eprintln!("nexcab: {error}");
+    match error {
+        AliasError::Busy { .. } => ExitCode::from(EXIT_BUSY),
+        _ => ExitCode::from(EXIT_REQUEST_FAILED),
+    }
+}
+
+fn print_alias(alias: &str, node_id: &str) {
+    println!("alias: {alias} node_id: {node_id}");
+}
+
+fn run_alias_list() -> ExitCode {
+    let store = match AliasStore::load_default() {
+        Ok(store) => store,
+        Err(error) => return report_alias_error(error),
+    };
+    for (alias, node_id) in store.iter() {
+        print_alias(alias, node_id);
+    }
+    ExitCode::from(EXIT_OK)
+}
+
+fn run_alias_remove(alias: &str) -> ExitCode {
+    // Hold the cross-process lock across load, decision and save so a
+    // concurrent writer cannot be overwritten by an older snapshot.
+    let _lock = match AliasLock::acquire_default() {
+        Ok(lock) => lock,
+        Err(error) => return report_alias_error(error),
+    };
+    let mut store = match AliasStore::load_default() {
+        Ok(store) => store,
+        Err(error) => return report_alias_error(error),
+    };
+    if !store.remove(alias) {
+        eprintln!("nexcab: alias not found: {alias}");
+        return ExitCode::from(EXIT_REQUEST_FAILED);
+    }
+    if let Err(error) = store.save_default() {
+        return report_alias_error(error);
+    }
+    println!("alias removed: {alias}");
+    ExitCode::from(EXIT_OK)
+}
+
+fn run_alias_set(peer: &str, alias: &str) -> ExitCode {
+    // The exclusive alias lock covers loading the latest store, querying the
+    // read-only node list for a non-full reference, resolving against both
+    // consistent snapshots, checking conflicts and saving. A failure while
+    // querying releases the lock when the guard is dropped.
+    let _lock = match AliasLock::acquire_default() {
+        Ok(lock) => lock,
+        Err(error) => return report_alias_error(error),
+    };
+    let mut store = match AliasStore::load_default() {
+        Ok(store) => store,
+        Err(error) => return report_alias_error(error),
+    };
+    let node_id = if is_full_node_id(peer) {
+        peer.to_owned()
+    } else {
+        let mut client = match connect() {
+            Ok(client) => client,
+            Err(code) => return code,
+        };
+        match resolve_reference_locked(&mut client, peer, &store) {
+            Ok(node_id) => node_id,
+            Err(code) => return code,
+        }
+    };
+    match store.assign(&node_id, alias) {
+        Ok(false) => {
+            print_alias(alias, &node_id);
+            return ExitCode::from(EXIT_OK);
+        }
+        Ok(true) => {}
+        Err(error) => return report_alias_error(error),
+    }
+    if let Err(error) = store.save_default() {
+        return report_alias_error(error);
+    }
+    print_alias(alias, &node_id);
+    ExitCode::from(EXIT_OK)
 }
 
 fn run_service_file(client: &mut AdminClient, path: PathBuf, update: bool) -> ExitCode {
