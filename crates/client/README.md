@@ -2,7 +2,7 @@
 
 ## 职责与边界
 
-`nexcab-client` 是本机管理面的同步客户端库：连接 `nexcab-daemon` 的管理端点，按管理协议 1.1 发送请求、解码响应，并把失败分为“守护进程未启动”“管理协议版本不兼容”和“其他请求失败”三类，供 `nexcab` CLI 映射为独立退出码。
+`nexcab-client` 是本机管理面的同步客户端库：连接 `nexcab-daemon` 的管理端点，按当前管理协议 `1.3`（同 major 协商较小 minor）发送请求、解码响应，并把失败分为“守护进程未启动”“管理协议版本不兼容”和“其他请求失败”三类，供 `nexcab` CLI 映射为独立退出码。
 
 边界之外：本 crate 不做命令行解析/输出格式（`nexcab-cli`）、不实现管理服务端（`nexcab-daemon::admin`）、不实现 IPC 传输与端点解析（`nexcab-platform`）、不定义协议消息类型（`nexcab-protocol`），也不访问 HTTP 网关或节点传输。
 
@@ -29,13 +29,15 @@ println!(
 | 接口 | 说明 |
 |---|---|
 | `AdminClient::connect(&AdminEndpoint)` | 连接本机管理端点；未运行返回 `AdminError::Ipc(IpcError::NotRunning)`，权限被拒返回 `IpcError::AccessDenied` |
-| `AdminClient::request(AdminRequestBody)` | 编码 `AdminRequest`（协议 `1.1`）、写入一帧、读取一帧响应并解释；单次调用对应一个请求，不自动重试或重连 |
+| `AdminClient::request(AdminRequestBody)` | 编码 `AdminRequest`（协议 `ADMIN_PROTOCOL_VERSION`，当前 `1.3`）、写入一帧、读取一帧响应并解释；单次调用对应一个请求，不自动重试或重连 |
 | `ping()` | 发送 `Ping`，要求 `Pong` |
 | `status()` | 发送 `Status`，返回 `DaemonStatus { software_version, node_id, schema_version }` |
 | `service_add(group_id, toml)` / `service_update(group_id, toml)` | 从 TOML 内容新增/替换服务组，返回 `ServiceChange` |
 | `service_remove(group_id)` / `service_enable(group_id)` / `service_disable(group_id)` | 删除/启用/禁用服务组 |
 | `service_list()` / `service_show(group_id)` | 读取当前快照的服务列表/单组视图，返回 `ServiceListResult` / `ServiceShowResult` |
 | `reload()` | 请求守护进程从磁盘重载全部服务文件 |
+| `node_list()` | 发送 `NodeList`（需协商 minor >= 3），返回有有效入网关系的 `NodeSummaryView` 列表 |
+| `node_show(peer)` | 发送 `NodeShow { peer }`（需协商 minor >= 3），返回 `NodeDetailView`；无有效关系返回 `ServerError { code: node_not_found }` |
 | `AdminError` | `Ipc`、`Frame`、`ConnectionClosed`、`Decode`、`Encode`、`IncompatibleVersion { client, daemon }`、`ServerError { code, message }`、`UnexpectedResponse` |
 
 协议与字段语义见[本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)。`AdminClient::interpret` 的版本判断：
@@ -48,12 +50,12 @@ println!(
 
 | 文件 | 职责 |
 |---|---|
-| [`src/lib.rs`](src/lib.rs) | 全部实现：`AdminError`、`AdminClient` 连接/请求/解释逻辑、`ping`/`status`/服务 CRUD/`reload` 包装方法 |
+| [`src/lib.rs`](src/lib.rs) | 全部实现：`AdminError`、`AdminClient` 连接/请求/解释逻辑、`ping`/`status`/服务 CRUD/`reload`/节点查询（`invite`/`link`/`unlink`/`node_list`/`node_show`）包装方法 |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-platform`、`nexcab-protocol`；无测试依赖 |
 
 实现要点：
 
-- 请求固定以 `ADMIN_PROTOCOL_VERSION`（`1.1`）编码；依赖服务端按同 major 协商较小 minor 并正确拒绝不支持的请求。
+- 请求固定以 `ADMIN_PROTOCOL_VERSION`（`1.3`）编码；依赖服务端按同 major 协商较小 minor 并正确拒绝不支持的请求（例如 1.2 守护进程对 `node_list` 返回 `unsupported_request`，客户端呈现为 `ServerError`）。
 - 每次 `request` 使用同一条 `IpcStream` 完成一次写帧与一次读帧；连接在多次请求间保持，但本 crate 不提供重连或并发复用封装。
 - 帧编解码直接调用 `nexcab_protocol::frame::{read_frame, write_frame}`，因此受 64 KiB 管理帧上限约束。
 - 该 crate 不持有守护进程地址配置，端点总是由调用方传入；CLI 使用 `AdminEndpoint::default_for_user()`。
@@ -67,7 +69,7 @@ println!(
 ## 已实现功能
 
 - 连接本机管理端点并发送/接收有界管理帧。
-- 管理协议 1.1 的 `ping`、`status`、`service_add`/`update`/`remove`/`enable`/`disable`/`list`/`show`、`reload` 全部请求方法与结果提取。
+- 管理协议 1.3 的 `ping`、`status`、`service_add`/`update`/`remove`/`enable`/`disable`/`list`/`show`、`reload`、`invite`/`link`/`unlink` 与只读节点诊断 `node_list`/`node_show` 全部请求方法与结果提取。
 - 错误分类：未启动（`Ipc(NotRunning)`）、版本不兼容（`IncompatibleVersion`）、服务端结构化错误（`ServerError`）与帧/编解码/连接关闭错误。
 - 响应信封锁与错误响应解释，确保大错误可由服务端回退为固定短消息后仍被客户端正确解析。
 
@@ -75,7 +77,7 @@ println!(
 
 - 客户端行为由 [CLI 集成测试](../cli/tests/) 和 [管理端测试](../daemon/tests/) 覆盖，分别使用真实服务端与模拟端点。
 - 不包含异步客户端或连接池；没有请求超时/重试/断线自动重连，阻塞 I/O 直接沿用平台 IPC 流。
-- 不支持管理协议 1.0 的显式 minor 协商参数（固定宣告 `1.1`，由服务端处理兼容性）；不提供原始请求/响应透传接口（`request` 返回响应体，不暴露响应信封）。
+- 不支持管理协议 1.0 的显式 minor 协商参数（固定宣告当前 `1.3`，由服务端处理兼容性）；不提供原始请求/响应透传接口（`request` 返回响应体，不暴露响应信封）。
 - 不处理 CLI 输出格式、退出码或文件读取（`service add/update` 的文件读取在 `nexcab-cli` 完成）。
 - 不管理端点发现来源（`--home` 只影响 `nexcabd`，客户端仍按 `AdminEndpoint::default_for_user` 或测试传入端点）。
 

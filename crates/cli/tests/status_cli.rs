@@ -153,7 +153,7 @@ fn status_reports_incompatible_version_from_error_response() {
             let response = AdminResponse::error(
                 AdminProtocolVersion::new(2, 0),
                 AdminErrorCode::IncompatibleVersion,
-                "incompatible management protocol version: daemon 2.0, client 1.2",
+                "incompatible management protocol version: daemon 2.0, client 1.3",
             );
             respond(stream, &response);
         },
@@ -163,7 +163,7 @@ fn status_reports_incompatible_version_from_error_response() {
     assert_eq!(run.stdout, "");
     assert!(
         run.stderr
-            .contains("incompatible management protocol version (client 1.2, daemon 2.0)"),
+            .contains("incompatible management protocol version (client 1.3, daemon 2.0)"),
         "unexpected stderr: {}",
         run.stderr
     );
@@ -188,7 +188,7 @@ fn status_reports_incompatible_version_from_response_envelope() {
     assert_eq!(run.stdout, "");
     assert!(
         run.stderr
-            .contains("incompatible management protocol version (client 1.2, daemon 2.1)"),
+            .contains("incompatible management protocol version (client 1.3, daemon 2.1)"),
         "unexpected stderr: {}",
         run.stderr
     );

@@ -11,8 +11,9 @@ use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminDecodeError, AdminEncodeError, AdminErrorCode,
     AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponse, AdminResponseBody,
-    DaemonStatus, NodeInviteResult, NodeOperationView, NodeRelationView, ServiceChange,
-    ServiceListResult, ServiceShowResult, decode_response, encode_request,
+    DaemonStatus, NodeDetailView, NodeInviteResult, NodeOperationView, NodeRelationView,
+    NodeSummaryView, ServiceChange, ServiceListResult, ServiceShowResult, decode_response,
+    encode_request,
 };
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
@@ -279,6 +280,24 @@ impl AdminClient {
             direction: direction.map(str::to_owned),
         })? {
             AdminResponseBody::Unlinked { revoked } => Ok(revoked),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Lists nodes with at least one active relation.
+    pub fn node_list(&mut self) -> Result<Vec<NodeSummaryView>, AdminError> {
+        match self.request(AdminRequestBody::NodeList)? {
+            AdminResponseBody::NodeList { nodes } => Ok(nodes),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Shows one node with at least one active relation.
+    pub fn node_show(&mut self, peer: &str) -> Result<NodeDetailView, AdminError> {
+        match self.request(AdminRequestBody::NodeShow {
+            peer: peer.to_owned(),
+        })? {
+            AdminResponseBody::NodeShow { node } => Ok(node),
             _ => Err(AdminError::UnexpectedResponse),
         }
     }

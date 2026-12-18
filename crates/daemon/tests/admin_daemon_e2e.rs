@@ -315,7 +315,7 @@ fn real_daemon_returns_protocol_errors_and_keeps_serving() {
     match response.body {
         AdminResponseBody::Error { code, message } => {
             assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-            assert!(message.contains("daemon 1.2"));
+            assert!(message.contains("daemon 1.3"));
             assert!(message.contains("client 2.0"));
         }
         other => panic!("unexpected response body: {other:?}"),

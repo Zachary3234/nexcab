@@ -13,10 +13,12 @@
 //! `service_enable`, `service_disable`, `service_list`, `service_show`, and
 //! `reload`) plus typed service views and `service_changed`, `service_list`,
 //! and `service_show` responses. Service requests require a negotiated minor
-//! version of at least 1. Unknown request types and malformed payloads are
-//! rejected with an `unsupported_request` error response. Unknown fields
-//! inside a known message are ignored so that compatible minor versions can
-//! append optional fields.
+//! version of at least 1. Protocol 1.2 adds node invitation, enrollment and
+//! revocation requests; protocol 1.3 adds read-only node diagnostics
+//! (`node_list`, `node_show`) with safe typed node views. Unknown request
+//! types and malformed payloads are rejected with an `unsupported_request`
+//! error response. Unknown fields inside a known message are ignored so that
+//! compatible minor versions can append optional fields.
 
 use std::fmt;
 
@@ -26,9 +28,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// Minor 0 is the baseline (`ping`, `status`); minor 1 supports
 /// service registration requests and responses; minor 2 adds node invitation,
-/// enrollment and directed relation revocation requests within the same major.
+/// enrollment and directed relation revocation requests within the same major;
+/// minor 3 adds read-only node diagnostics (`node_list`, `node_show`).
 pub const ADMIN_PROTOCOL_VERSION: AdminProtocolVersion =
-    AdminProtocolVersion { major: 1, minor: 2 };
+    AdminProtocolVersion { major: 1, minor: 3 };
 
 /// Management protocol version exchanged by local administration messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -187,6 +190,13 @@ pub enum AdminRequestBody {
         /// Optional direction (`outbound` or `inbound`); absent revokes both.
         direction: Option<String>,
     },
+    /// List nodes that currently have at least one active relation (minor >= 3).
+    NodeList,
+    /// Show one node that currently has at least one active relation (minor >= 3).
+    NodeShow {
+        /// Peer node id (64 lowercase hex characters).
+        peer: String,
+    },
 }
 
 impl AdminRequestBody {
@@ -203,6 +213,7 @@ impl AdminRequestBody {
             | Self::ServiceShow { .. }
             | Self::Reload => 1,
             Self::Invite { .. } | Self::Link { .. } | Self::Unlink { .. } => 2,
+            Self::NodeList | Self::NodeShow { .. } => 3,
         }
     }
 }
@@ -433,6 +444,128 @@ pub struct NodeRelationView {
     pub operation_id: String,
 }
 
+/// Connection state of one node reported by the read-only node diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeConnectionState {
+    /// An active Ready session exists for this node.
+    Online,
+    /// A dial attempt or handshake is in flight.
+    Connecting,
+    /// No Ready session exists; `offline_reason` carries the category.
+    Offline,
+    /// No connection worker has published a state for this node yet.
+    Unavailable,
+}
+
+impl NodeConnectionState {
+    /// Returns the canonical lowercase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Connecting => "connecting",
+            Self::Offline => "offline",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl fmt::Display for NodeConnectionState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Categorized reason a node is offline.
+///
+/// The set is closed and carries no raw transport errors, addresses, pins,
+/// keys or tokens, so a diagnostic response cannot leak sensitive material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeOfflineReason {
+    /// The connection worker or manager stopped.
+    Stopped,
+    /// Passive mode does not dial this node.
+    PassiveOnly,
+    /// No active relation exists for the node.
+    NoActiveGrant,
+    /// No dial address is configured or recorded.
+    MissingAddress,
+    /// No bound public key or fingerprint is available for dialing.
+    MissingCredential,
+    /// Transport failure while dialing.
+    DialFailed,
+    /// Handshake failure after connecting.
+    HandshakeFailed,
+    /// Peer credential was rejected or did not match the pin.
+    CredentialRejected,
+    /// Permanent protocol incompatibility.
+    ProtocolIncompatible,
+    /// No valid heartbeat within the node TTL.
+    HeartbeatExpired,
+    /// The peer closed the Ready session.
+    SessionClosed,
+}
+
+impl NodeOfflineReason {
+    /// Returns the canonical lowercase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::PassiveOnly => "passive_only",
+            Self::NoActiveGrant => "no_active_grant",
+            Self::MissingAddress => "missing_address",
+            Self::MissingCredential => "missing_credential",
+            Self::DialFailed => "dial_failed",
+            Self::HandshakeFailed => "handshake_failed",
+            Self::CredentialRejected => "credential_rejected",
+            Self::ProtocolIncompatible => "protocol_incompatible",
+            Self::HeartbeatExpired => "heartbeat_expired",
+            Self::SessionClosed => "session_closed",
+        }
+    }
+}
+
+impl fmt::Display for NodeOfflineReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Safe summary of one node with at least one active relation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSummaryView {
+    /// Peer node id (64 lowercase hex characters).
+    pub node_id: String,
+    /// Stored safe display name; absent when none is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Current connection state.
+    pub state: NodeConnectionState,
+    /// Categorized offline reason; present only when `state` is `offline`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_reason: Option<NodeOfflineReason>,
+}
+
+/// Safe detail of one node with at least one active relation.
+///
+/// The field set is limited to the node id, an existing safe display name, the
+/// connection state and a categorized offline reason; relation directions and
+/// all addressing, pin, key, token or raw error material are excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDetailView {
+    /// Peer node id (64 lowercase hex characters).
+    pub node_id: String,
+    /// Stored safe display name; absent when none is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Current connection state.
+    pub state: NodeConnectionState,
+    /// Categorized offline reason; present only when `state` is `offline`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_reason: Option<NodeOfflineReason>,
+}
+
 /// Machine-readable error codes returned by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -550,6 +683,16 @@ pub enum AdminResponseBody {
         /// Revoked relation edges.
         revoked: Vec<NodeRelationView>,
     },
+    /// Response to a node list request (minor >= 3).
+    NodeList {
+        /// Nodes with at least one active relation, sorted by node id.
+        nodes: Vec<NodeSummaryView>,
+    },
+    /// Response to a node show request (minor >= 3).
+    NodeShow {
+        /// Requested node detail.
+        node: NodeDetailView,
+    },
     /// Error response carrying a stable code and a human-readable message.
     Error {
         /// Stable error code.
@@ -654,10 +797,156 @@ mod tests {
 
     use super::{
         ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest,
-        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, NotificationStatus,
+        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, NodeConnectionState,
+        NodeDetailView, NodeOfflineReason, NodeSummaryView, NotificationStatus,
         ServiceEndpointType, ServiceEntryView, ServiceGroupView, ServiceHealthCheck,
         ServiceVisibility, decode_request, decode_response, encode_request, encode_response,
     };
+
+    fn sample_node_summary(
+        state: NodeConnectionState,
+        offline_reason: Option<NodeOfflineReason>,
+    ) -> NodeSummaryView {
+        NodeSummaryView {
+            node_id: "b".repeat(64),
+            name: Some("node-b".to_owned()),
+            state,
+            offline_reason,
+        }
+    }
+
+    fn raw_map(
+        value: &crate::raw_value::RawValue,
+    ) -> std::collections::BTreeMap<String, &crate::raw_value::RawValue> {
+        match value {
+            crate::raw_value::RawValue::Map(entries) => entries
+                .iter()
+                .map(|(key, value)| match key {
+                    crate::raw_value::RawValue::Str(name) => (name.clone(), value),
+                    other => panic!("non-string map key: {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected map, got {other:?}"),
+        }
+    }
+
+    fn raw_keys(value: &crate::raw_value::RawValue) -> std::collections::BTreeSet<String> {
+        raw_map(value).into_keys().collect()
+    }
+
+    #[test]
+    fn node_view_wire_field_sets_are_exactly_allowlisted() {
+        let list = encode_response(&AdminResponse {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminResponseBody::NodeList {
+                nodes: vec![sample_node_summary(
+                    NodeConnectionState::Offline,
+                    Some(NodeOfflineReason::SessionClosed),
+                )],
+            },
+        })
+        .expect("encode node list");
+        let raw = crate::raw_value::parse_exact(&list).expect("parse node list");
+        assert_eq!(
+            raw_keys(&raw),
+            ["body".to_owned(), "protocol".to_owned()]
+                .into_iter()
+                .collect()
+        );
+        let envelope = raw_map(&raw);
+        let body = raw_map(envelope["body"]);
+        assert_eq!(
+            raw_keys(envelope["body"]),
+            ["nodes".to_owned(), "type".to_owned()]
+                .into_iter()
+                .collect()
+        );
+        let crate::raw_value::RawValue::Array(nodes) = body["nodes"] else {
+            panic!("nodes must be an array");
+        };
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            raw_keys(&nodes[0]),
+            ["name", "node_id", "offline_reason", "state"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+
+        let show = encode_response(&AdminResponse {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminResponseBody::NodeShow {
+                node: NodeDetailView {
+                    node_id: "b".repeat(64),
+                    name: Some("node-b".to_owned()),
+                    state: NodeConnectionState::Offline,
+                    offline_reason: Some(NodeOfflineReason::SessionClosed),
+                },
+            },
+        })
+        .expect("encode node show");
+        let raw = crate::raw_value::parse_exact(&show).expect("parse node show");
+        let envelope = raw_map(&raw);
+        let body = raw_map(envelope["body"]);
+        assert_eq!(
+            raw_keys(envelope["body"]),
+            ["node".to_owned(), "type".to_owned()].into_iter().collect(),
+            "node_show body may only carry type and node"
+        );
+        let detail = raw_map(body["node"]);
+        assert_eq!(
+            detail
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["name", "node_id", "offline_reason", "state"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        for forbidden in [
+            "directions",
+            "direction",
+            "address",
+            "addresses",
+            "pin",
+            "key",
+            "token",
+        ] {
+            assert!(
+                !detail.contains_key(forbidden),
+                "node detail must not carry field {forbidden}"
+            );
+        }
+
+        // Absent optional fields are omitted from the wire map entirely.
+        let minimal = encode_response(&AdminResponse {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminResponseBody::NodeShow {
+                node: NodeDetailView {
+                    node_id: "b".repeat(64),
+                    name: None,
+                    state: NodeConnectionState::Online,
+                    offline_reason: None,
+                },
+            },
+        })
+        .expect("encode minimal node show");
+        let raw = crate::raw_value::parse_exact(&minimal).expect("parse minimal node show");
+        let envelope = raw_map(&raw);
+        let body = raw_map(envelope["body"]);
+        let detail = raw_map(body["node"]);
+        assert_eq!(
+            detail
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["node_id", "state"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+    }
 
     fn sample_status() -> DaemonStatus {
         DaemonStatus {
@@ -685,12 +974,15 @@ mod tests {
             v20.negotiate(v10),
             Err(super::AdminVersionError::IncompatibleMajor { .. })
         ));
-        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 2));
+        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 3));
+        let v13 = AdminProtocolVersion::new(1, 3);
+        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v10), Ok(v10));
+        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v11), Ok(v11));
         assert_eq!(
-            ADMIN_PROTOCOL_VERSION.negotiate(v10),
-            Ok(v10),
-            "protocol 1.1 must negotiate down to 1.0"
+            ADMIN_PROTOCOL_VERSION.negotiate(AdminProtocolVersion::new(1, 2)),
+            Ok(AdminProtocolVersion::new(1, 2))
         );
+        assert_eq!(v13.negotiate(v13), Ok(v13));
     }
 
     #[test]
@@ -705,6 +997,26 @@ mod tests {
             }
             .min_minor(),
             1
+        );
+    }
+
+    #[test]
+    fn node_requests_require_minor_three() {
+        assert_eq!(
+            AdminRequestBody::Invite {
+                mode: "mutual".to_owned(),
+                ttl_secs: 60
+            }
+            .min_minor(),
+            2
+        );
+        assert_eq!(AdminRequestBody::NodeList.min_minor(), 3);
+        assert_eq!(
+            AdminRequestBody::NodeShow {
+                peer: "a".repeat(64)
+            }
+            .min_minor(),
+            3
         );
     }
 
@@ -770,6 +1082,23 @@ mod tests {
                 group_id: "web".to_owned(),
             },
             AdminRequestBody::Reload,
+            AdminRequestBody::Invite {
+                mode: "mutual".to_owned(),
+                ttl_secs: 60,
+            },
+            AdminRequestBody::Link {
+                address: "127.0.0.1:5022".to_owned(),
+                token: "v1:token".to_owned(),
+                pin: "SHA256:pin".to_owned(),
+            },
+            AdminRequestBody::Unlink {
+                peer: "b".repeat(64),
+                direction: Some("outbound".to_owned()),
+            },
+            AdminRequestBody::NodeList,
+            AdminRequestBody::NodeShow {
+                peer: "b".repeat(64),
+            },
         ] {
             let request = AdminRequest {
                 protocol: ADMIN_PROTOCOL_VERSION,
@@ -841,6 +1170,27 @@ mod tests {
                         enabled: false,
                         health_check: None,
                         entries: vec![],
+                    },
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::NodeList {
+                    nodes: vec![sample_node_summary(NodeConnectionState::Online, None)],
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::NodeList { nodes: vec![] },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::NodeShow {
+                    node: NodeDetailView {
+                        node_id: "b".repeat(64),
+                        name: None,
+                        state: NodeConnectionState::Offline,
+                        offline_reason: Some(NodeOfflineReason::SessionClosed),
                     },
                 },
             },

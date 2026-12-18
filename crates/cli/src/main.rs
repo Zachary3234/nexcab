@@ -15,8 +15,9 @@ use std::process::ExitCode;
 use nexcab_client::{AdminClient, AdminError};
 use nexcab_platform::{AdminEndpoint, IpcError};
 use nexcab_protocol::admin::{
-    DaemonStatus, NodeInviteResult, NodeOperationView, NodeRelationView, ServiceChange,
-    ServiceGroupView, ServiceHealthCheck, ServiceListResult,
+    AdminErrorCode, DaemonStatus, NodeDetailView, NodeInviteResult, NodeOperationView,
+    NodeRelationView, NodeSummaryView, ServiceChange, ServiceGroupView, ServiceHealthCheck,
+    ServiceListResult,
 };
 
 const EXIT_OK: u8 = 0;
@@ -38,6 +39,8 @@ Usage: nexcab status
        nexcab invite --mode <outbound|mutual> [--ttl <SECONDS>]
        nexcab link <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
        nexcab unlink <PEER> [--direction <outbound|inbound>]
+       nexcab node list
+       nexcab node show <PEER>
        nexcab --version
        nexcab --help
 
@@ -55,6 +58,8 @@ Commands:
   link <ADDRESS> --token <T> --pin <P>
                                Join a peer using an invitation token
   unlink <PEER> [--direction D] Revoke one or both directed relation edges
+  node list                    List nodes with an active enrollment relation
+  node show <PEER>             Show diagnostics for one enrolled node
 
 Options:
   --version      Print the software version and exit
@@ -91,6 +96,10 @@ enum Command {
         peer: String,
         direction: Option<String>,
     },
+    NodeList,
+    NodeShow {
+        peer: String,
+    },
     Version,
     Help,
 }
@@ -108,6 +117,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
         "invite" => parse_invite_args(&args[1..]),
         "link" => parse_link_args(&args[1..]),
         "unlink" => parse_unlink_args(&args[1..]),
+        "node" => parse_node_args(&args[1..]),
         "reload" => {
             reject_extra(args)?;
             Ok(Command::Reload)
@@ -244,6 +254,30 @@ fn parse_unlink_args(args: &[OsString]) -> Result<Command, String> {
         return Err("unlink requires <PEER>".to_owned());
     };
     Ok(Command::Unlink { peer, direction })
+}
+
+fn parse_node_args(args: &[OsString]) -> Result<Command, String> {
+    let Some(subcommand) = args.first() else {
+        return Err("missing node subcommand".to_owned());
+    };
+    let rest = &args[1..];
+    match subcommand.to_string_lossy().as_ref() {
+        "list" => {
+            if rest.is_empty() {
+                Ok(Command::NodeList)
+            } else {
+                Err("unexpected extra arguments".to_owned())
+            }
+        }
+        "show" => match rest {
+            [peer] => Ok(Command::NodeShow {
+                peer: peer.to_string_lossy().into_owned(),
+            }),
+            [] => Err("node show requires a peer node id".to_owned()),
+            _ => Err("unexpected extra arguments".to_owned()),
+        },
+        other => Err(format!("unknown node subcommand: {other}")),
+    }
 }
 
 fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
@@ -409,6 +443,22 @@ fn run_command(command: Command) -> ExitCode {
             }
             Err(error) => report_error(error),
         },
+        Command::NodeList => match client.node_list() {
+            Ok(nodes) => {
+                for node in &nodes {
+                    print_node_summary(node);
+                }
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_node_error(error),
+        },
+        Command::NodeShow { peer } => match client.node_show(&peer) {
+            Ok(node) => {
+                print_node_detail(&node);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_node_error(error),
+        },
         Command::Version | Command::Help => unreachable!("handled before connecting"),
     }
 }
@@ -496,6 +546,32 @@ fn format_health_check(health_check: &ServiceHealthCheck) -> String {
     }
 }
 
+/// Reports a node diagnostics failure using fixed text keyed by error code.
+///
+/// Server-provided error messages are never echoed for node diagnostics, so a
+/// raw storage or internal diagnostic cannot reach the terminal. Exit codes
+/// are unchanged (3 not running, 4 incompatible version, 5 request failed).
+fn report_node_error(error: AdminError) -> ExitCode {
+    match error {
+        AdminError::ServerError { code, .. } => {
+            let label = match code {
+                AdminErrorCode::NodeNotFound => "node not found",
+                AdminErrorCode::InvalidNodeRequest => "invalid node request",
+                AdminErrorCode::UnsupportedRequest => {
+                    "node diagnostics are not supported by the daemon"
+                }
+                AdminErrorCode::ResponseTooLarge => {
+                    "node list response exceeds management frame limit"
+                }
+                _ => "node diagnostics are unavailable",
+            };
+            eprintln!("nexcab: {label} ({code})");
+            ExitCode::from(EXIT_REQUEST_FAILED)
+        }
+        other => report_error(other),
+    }
+}
+
 fn report_error(error: AdminError) -> ExitCode {
     match error {
         AdminError::Ipc(IpcError::NotRunning) => {
@@ -543,6 +619,30 @@ fn print_relation(relation: &NodeRelationView) {
         relation.epoch,
         relation.grant_id,
         relation.operation_id
+    );
+}
+
+fn print_node_summary(node: &NodeSummaryView) {
+    println!(
+        "node: {} name={} state={} offline_reason={}",
+        node.node_id,
+        node.name.as_deref().unwrap_or("-"),
+        node.state.as_str(),
+        node.offline_reason
+            .map(|reason| reason.as_str())
+            .unwrap_or("-")
+    );
+}
+
+fn print_node_detail(node: &NodeDetailView) {
+    println!("node_id: {}", node.node_id);
+    println!("name: {}", node.name.as_deref().unwrap_or("-"));
+    println!("state: {}", node.state.as_str());
+    println!(
+        "offline_reason: {}",
+        node.offline_reason
+            .map(|reason| reason.as_str())
+            .unwrap_or("-")
     );
 }
 

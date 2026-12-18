@@ -1,5 +1,6 @@
 //! Node enrollment manager: admin-facing invite/link/unlink service, the
-//! restricted SSH listener authority, and listener lifecycle.
+//! read-only node diagnostics, the restricted SSH listener authority, and
+//! listener lifecycle.
 
 pub mod session;
 
@@ -8,6 +9,7 @@ mod link;
 mod listener;
 mod manager;
 mod revocation;
+mod status;
 mod types;
 
 pub use authority::DaemonAuthority;

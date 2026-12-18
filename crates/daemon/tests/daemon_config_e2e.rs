@@ -14,10 +14,11 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nexcab_client::AdminClient;
+use nexcab_client::{AdminClient, AdminError};
 use nexcab_daemon::config::DAEMON_CONFIG_TEMPLATE;
 use nexcab_daemon::identity::Identity;
 use nexcab_platform::AdminEndpoint;
+use nexcab_protocol::admin::{NodeConnectionState, NodeOfflineReason};
 use nexcab_transport::public_key_fingerprint;
 
 /// Serializes the daemon lifecycle cases in this binary so the fixed shutdown
@@ -584,6 +585,19 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
 
     let node_a = connect(&daemon_a.endpoint()).status().expect("status a");
     let node_b = connect(&daemon_b.endpoint()).status().expect("status b");
+    // A fresh node with no active relations lists no nodes.
+    assert!(
+        connect(&daemon_a.endpoint())
+            .node_list()
+            .expect("empty node list")
+            .is_empty()
+    );
+    assert!(
+        connect(&daemon_b.endpoint())
+            .node_show(&node_a.node_id)
+            .is_err(),
+        "an unenrolled node is reported as not found"
+    );
     let identity_a = Identity::load_or_create(&home_a.join("identity")).expect("identity a");
     let pin_a = public_key_fingerprint(identity_a.keypair().public_key());
     let invite = connect(&daemon_a.endpoint())
@@ -611,10 +625,88 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         "passive node must accept the session: {log_a}"
     );
 
+    // Node diagnostics: the passive side reports the inbound session online;
+    // the active applicant reports the passive issuer online.
+    let wait_state = |endpoint: &AdminEndpoint, peer: &str, expected: NodeConnectionState| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(detail) = connect(endpoint).node_show(peer) {
+                if detail.state == expected {
+                    return detail;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {peer} never reached {expected:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let detail_b_on_a = wait_state(
+        &daemon_a.endpoint(),
+        &node_b.node_id,
+        NodeConnectionState::Online,
+    );
+    assert_eq!(detail_b_on_a.node_id, node_b.node_id);
+    assert_eq!(detail_b_on_a.name, Some(node_b.node_id[..12].to_owned()));
+    assert_eq!(detail_b_on_a.offline_reason, None);
+    let listed_on_a = connect(&daemon_a.endpoint()).node_list().expect("list a");
+    assert_eq!(listed_on_a.len(), 1);
+    assert_eq!(listed_on_a[0].node_id, node_b.node_id);
+    assert_eq!(listed_on_a[0].state, NodeConnectionState::Online);
+    assert_eq!(listed_on_a[0].offline_reason, None);
+
+    let detail_a_on_b = wait_state(
+        &daemon_b.endpoint(),
+        &node_a.node_id,
+        NodeConnectionState::Online,
+    );
+    assert_eq!(
+        detail_a_on_b.name, None,
+        "applicant side records no peer name"
+    );
+    assert_eq!(detail_a_on_b.offline_reason, None);
+    let listed_on_b = connect(&daemon_b.endpoint()).node_list().expect("list b");
+    assert_eq!(listed_on_b.len(), 1);
+    assert_eq!(listed_on_b[0].node_id, node_a.node_id);
+    assert_eq!(listed_on_b[0].state, NodeConnectionState::Online);
+    assert_eq!(listed_on_b[0].offline_reason, None);
+
     // Restart the active node: it reconnects using only persisted enrollment
     // state (the new config has no node.peers entry).
     let stopped = daemon_b.stop();
     assert_eq!(exit_code(stopped), Some(0));
+    let offline_on_a = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let listed = connect(&daemon_a.endpoint()).node_list().expect("list a");
+            if let Some(node) = listed.first() {
+                if node.state == NodeConnectionState::Offline && node.offline_reason.is_some() {
+                    break node.clone();
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stopped peer never became offline: {listed:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(offline_on_a.node_id, node_b.node_id);
+    assert!(
+        matches!(
+            offline_on_a.offline_reason,
+            Some(
+                NodeOfflineReason::SessionClosed
+                    | NodeOfflineReason::DialFailed
+                    | NodeOfflineReason::HandshakeFailed
+                    | NodeOfflineReason::HeartbeatExpired
+                    | NodeOfflineReason::PassiveOnly
+            )
+        ),
+        "unexpected offline reason: {:?}",
+        offline_on_a.offline_reason
+    );
     let before_restart = read_log(&home_b).matches(&ready_line_b).count();
     let mut restarted_b = Daemon::spawn(temp.path().join("run-b2"), home_b.clone());
     restarted_b.wait_for_socket();
@@ -624,6 +716,38 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         log_after_restart.contains(&format!("address={address_a}")),
         "restarted active node must dial the persisted enrollment address: {log_after_restart}"
     );
+
+    // After reconnecting, the node is online again and no stale offline reason
+    // remains visible.
+    let recovered_on_a = wait_state(
+        &daemon_a.endpoint(),
+        &node_b.node_id,
+        NodeConnectionState::Online,
+    );
+    assert_eq!(recovered_on_a.offline_reason, None);
+    let listed_after_recovery = connect(&daemon_a.endpoint()).node_list().expect("list a");
+    assert_eq!(listed_after_recovery.len(), 1);
+    assert_eq!(listed_after_recovery[0].state, NodeConnectionState::Online);
+    assert_eq!(listed_after_recovery[0].offline_reason, None);
+
+    // Revoking the last edge hides the peer from both diagnostics.
+    let revoked = connect(&daemon_a.endpoint())
+        .unlink(&node_b.node_id, None)
+        .expect("unlink");
+    assert_eq!(revoked.len(), 2);
+    assert!(
+        connect(&daemon_a.endpoint())
+            .node_list()
+            .expect("list after unlink")
+            .is_empty(),
+        "revoked peer must not be listed"
+    );
+    match connect(&daemon_a.endpoint()).node_show(&node_b.node_id) {
+        Err(AdminError::ServerError { code, .. }) => {
+            assert_eq!(code, nexcab_protocol::admin::AdminErrorCode::NodeNotFound);
+        }
+        other => panic!("revoked peer must be reported as not found: {other:?}"),
+    }
 
     let stopped = daemon_a.stop();
     assert_eq!(exit_code(stopped), Some(0));

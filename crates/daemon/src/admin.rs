@@ -446,7 +446,74 @@ fn respond_to_with_nodes(
             },
             None => missing_nodes(negotiated),
         },
+        AdminRequestBody::NodeList => match nodes {
+            Some(nodes) => match nodes.node_list() {
+                Ok(nodes) => node_list_response(negotiated, nodes),
+                Err(error) => node_diagnostic_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
+        AdminRequestBody::NodeShow { peer } => match nodes {
+            Some(nodes) => match nodes.node_show(&peer) {
+                Ok(node) => AdminResponse {
+                    protocol: negotiated,
+                    body: AdminResponseBody::NodeShow { node },
+                },
+                Err(error) => node_diagnostic_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
     }
+}
+
+/// Builds a node list response within the management frame limit.
+///
+/// The complete response is encoded and measured before it is returned. A
+/// list that would exceed the bounded management frame is rejected with
+/// `response_too_large` instead of being truncated or written oversized.
+fn node_list_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    nodes: Vec<nexcab_protocol::admin::NodeSummaryView>,
+) -> AdminResponse {
+    let response = AdminResponse {
+        protocol,
+        body: AdminResponseBody::NodeList { nodes },
+    };
+    match encode_response(&response) {
+        Ok(encoded) if encoded.len() <= MAX_ADMIN_FRAME_BYTES => response,
+        Ok(_) => AdminResponse::error(
+            protocol,
+            AdminErrorCode::ResponseTooLarge,
+            "node list response exceeds management frame limit",
+        ),
+        Err(_) => AdminResponse::error(
+            protocol,
+            AdminErrorCode::Internal,
+            "node list response could not be encoded",
+        ),
+    }
+}
+
+/// Builds a node diagnostics error response with a fixed safe message.
+///
+/// Diagnostics read enrollment storage and in-memory peer state, so their
+/// errors can carry raw SQLite or internal diagnostics. This mapping is
+/// limited to `node_list`/`node_show` and always substitutes a fixed message
+/// per error class; the stable error code is preserved and no raw error text
+/// reaches the client or the wire.
+fn node_diagnostic_error_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    error: NodeError,
+) -> AdminResponse {
+    let (code, message) = match error {
+        NodeError::InvalidRequest(_) => (
+            AdminErrorCode::InvalidNodeRequest,
+            "peer must be 64 lowercase hex characters",
+        ),
+        NodeError::NotFound(_) => (AdminErrorCode::NodeNotFound, "no active relation for peer"),
+        _ => (AdminErrorCode::Internal, "node diagnostics are unavailable"),
+    };
+    AdminResponse::error(protocol, code, message)
 }
 
 fn missing_nodes(protocol: nexcab_protocol::admin::AdminProtocolVersion) -> AdminResponse {
@@ -637,7 +704,7 @@ mod tests {
     #[test]
     fn compatible_minor_negotiates_the_lower_minor() {
         let payload = encode_request(&AdminRequest {
-            protocol: AdminProtocolVersion::new(1, 3),
+            protocol: AdminProtocolVersion::new(1, 2),
             body: AdminRequestBody::Status,
         })
         .expect("encode status");
@@ -693,7 +760,7 @@ mod tests {
         match response.body {
             AdminResponseBody::Error { code, message } => {
                 assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-                assert!(message.contains("daemon 1.2"));
+                assert!(message.contains("daemon 1.3"));
                 assert!(message.contains("client 2.0"));
             }
             other => panic!("unexpected response body: {other:?}"),
