@@ -445,7 +445,10 @@ async fn h08_production_http10_chunked_keepalive_reuses_connection() {
     assert_eq!(recorded[1].version, "HTTP/1.1");
 }
 
-fn next_response(raw: &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>, &[u8]) {
+// Status code, response headers, response body, and the unread remainder.
+type NextResponse<'a> = (u16, Vec<(String, String)>, Vec<u8>, &'a [u8]);
+
+fn next_response(raw: &[u8]) -> NextResponse<'_> {
     let head_end = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
