@@ -367,14 +367,14 @@ fn default_config_gateway_cli_restart_and_default_port_conflict() {
     let upstream = FixedUpstream::start(Duration::ZERO, "ok");
 
     for _ in 0..2 {
-        // First start has no config file (placeholder created); restart reuses it.
+        // First start has no config file (template created); restart reuses it.
         let mut daemon = TestDaemon::spawn(runtime.path(), &home);
         let addr = daemon.wait_ready();
-        assert_eq!(addr.to_string(), "127.0.0.1:8787");
+        assert_eq!(addr.to_string(), "127.0.0.1:5080");
         let pid = daemon.pid;
         let log = daemon.read_log();
         assert!(log.contains(&format!(
-            "gateway listening: http://127.0.0.1:8787 pid={pid}"
+            "gateway listening: http://127.0.0.1:5080 pid={pid}"
         )));
         cli_status(runtime.path());
 
@@ -420,9 +420,10 @@ fn default_config_gateway_cli_restart_and_default_port_conflict() {
         assert_endpoint_released(&admin_socket(runtime.path()));
         assert_port_bindable(addr);
     }
-    // Missing config was created as placeholder and never overwritten.
+    // Missing config was created as the new [daemon] template and never overwritten.
     let config_after = std::fs::read_to_string(home.join("config.toml")).expect("config");
-    assert!(config_after.contains("NexCab static runtime configuration"));
+    assert!(config_after.contains("NexCab daemon configuration"));
+    assert!(config_after.contains("\n[daemon]\n"));
     // Existing identity, database and service file remain readable.
     assert!(home.join("identity").join("node_key").is_file());
     assert!(home.join("data").join("nexcab.sqlite").is_file());
@@ -430,7 +431,7 @@ fn default_config_gateway_cli_restart_and_default_port_conflict() {
 
     // Default fixed port conflict: an existing listener is preserved and the
     // new daemon exits 1 after cleaning its own admin endpoint.
-    let occupant = TcpListener::bind("127.0.0.1:8787").expect("occupy default port");
+    let occupant = TcpListener::bind("127.0.0.1:5080").expect("occupy default port");
     let conflict_runtime = runtime_dir();
     let conflict_home = tempfile::tempdir().expect("conflict home");
     let mut conflict =

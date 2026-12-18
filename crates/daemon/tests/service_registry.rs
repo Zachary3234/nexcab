@@ -30,6 +30,29 @@ use nexcab_protocol::frame::{read_frame, write_frame};
 use nexcab_protocol::node_message::DirectoryUpdate;
 use rusqlite::Connection;
 
+/// Writes an isolated new-schema config so parallel tests never bind the
+/// default fixed node or gateway ports.
+fn write_isolated_daemon_config(home: &Path) {
+    std::fs::create_dir_all(home).expect("create home");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).expect("home perms");
+    }
+    let path = home.join("config.toml");
+    std::fs::write(
+        &path,
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n",
+    )
+    .expect("write config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("config perms");
+    }
+}
+
 const WEB: &str = r#"
 name = "Web"
 visibility = "shared"
@@ -452,6 +475,7 @@ upstream = "127.0.0.1:9090"
 fn forwarding_route_lookup_never_queries_sqlite() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
     let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
     let registry = runtime.services();
     let database_path = home_path.join("data").join("nexcab.sqlite");
@@ -678,6 +702,7 @@ fn real_persistence_failure_preserves_old_file_snapshot_and_version() {
 fn sqlite_directory_commit_failure_is_isolated_from_service_snapshot() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
     let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
     let registry = runtime.services();
     assert_eq!(

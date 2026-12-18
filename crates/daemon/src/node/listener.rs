@@ -9,7 +9,7 @@ use nexcab_transport::enrollment::{EnrollmentServer, EnrollmentServerConfig};
 use nexcab_transport::public_key_fingerprint;
 use tokio::sync::{mpsc, watch};
 
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, NodeListener};
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::identity::Identity;
 use crate::invoke::InvocationCoordinator;
@@ -26,6 +26,7 @@ pub struct EnrollmentService {
     join: Option<std::thread::JoinHandle<Result<(), String>>>,
     shutdown_tx: watch::Sender<bool>,
     addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     node_id: String,
     peers: PeerManager,
 }
@@ -39,6 +40,7 @@ impl EnrollmentService {
         startup_timeout: Duration,
     ) -> Result<Self, String> {
         let config = DaemonConfig {
+            node_listener: NodeListener::Single(listen),
             node_listen: listen,
             ..DaemonConfig::default()
         };
@@ -103,7 +105,8 @@ impl EnrollmentService {
         let host_key = manager.host_key().clone();
         let node_id = manager.node_id().to_owned();
         let thread_node_id = node_id.clone();
-        let listen = config.node_listen;
+        let node_listener = config.node_listener.clone();
+        let bind_plan = node_listener.bind_plan();
         let mode = config.node_mode;
         let invoke_coordinator = invoke.clone();
         let configured_peers = config.node_peers.clone();
@@ -166,12 +169,24 @@ impl EnrollmentService {
                 *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
                 let (session_tx, mut session_rx) = mpsc::channel(16);
                 let server = runtime.block_on(async move {
-                    EnrollmentServer::bind(
-                        listen,
-                        EnrollmentServerConfig::new(host_key, authority)
-                            .with_ready_sessions(session_tx),
-                    )
-                    .await
+                    let server_config = EnrollmentServerConfig::new(host_key, authority)
+                        .with_ready_sessions(session_tx);
+                    match node_listener {
+                        // Legacy single address keeps the operating system
+                        // default bind semantics (no forced IPV6_V6ONLY).
+                        NodeListener::Single(address) => {
+                            EnrollmentServer::bind(address, server_config).await
+                        }
+                        // New-style plans bind independent IPv6-only sockets.
+                        NodeListener::Port { .. } => {
+                            EnrollmentServer::bind_addresses(
+                                &bind_plan.addresses,
+                                bind_plan.allow_family_fallback,
+                                server_config,
+                            )
+                            .await
+                        }
+                    }
                 });
                 let server = match server {
                     Ok(server) => server,
@@ -180,16 +195,21 @@ impl EnrollmentService {
                         return Err(format!("node listener bind failed: {error}"));
                     }
                 };
-                let addr = match server.local_addr() {
-                    Ok(addr) => addr,
+                let addrs = match server.local_addrs() {
+                    Ok(addrs) => addrs,
                     Err(error) => {
                         let message = format!("node listener address: {error}");
                         let _ = ready_tx.send(Err(message.clone()));
                         return Err(message);
                     }
                 };
+                if addrs.is_empty() {
+                    let message = "node listener bound no addresses".to_owned();
+                    let _ = ready_tx.send(Err(message.clone()));
+                    return Err(message);
+                }
                 peer_manager.start();
-                if ready_tx.send(Ok(addr)).is_err() {
+                if ready_tx.send(Ok(addrs)).is_err() {
                     return Ok(());
                 }
                 if peer_tx.send(peer_manager.clone()).is_err() {
@@ -230,7 +250,11 @@ impl EnrollmentService {
             })
             .map_err(|error| format!("node listener thread spawn failed: {error}"))?;
         match ready_rx.recv_timeout(startup_timeout) {
-            Ok(Ok(addr)) => {
+            Ok(Ok(addrs)) => {
+                let addr = addrs
+                    .first()
+                    .copied()
+                    .ok_or_else(|| "node listener bound no addresses".to_owned())?;
                 let peers = peer_rx
                     .recv_timeout(startup_timeout)
                     .map_err(|_| "peer manager did not start in time".to_owned())?;
@@ -239,6 +263,7 @@ impl EnrollmentService {
                     join: Some(join),
                     shutdown_tx,
                     addr,
+                    addrs,
                     node_id,
                     peers,
                 })
@@ -255,9 +280,14 @@ impl EnrollmentService {
         }
     }
 
-    /// Returns the bound address.
+    /// Returns the first bound address.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Returns every bound address in bind order.
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.addrs
     }
 
     /// Returns the local node id served by this listener.

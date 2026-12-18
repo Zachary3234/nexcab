@@ -12,10 +12,34 @@ fn open_fd_count() -> usize {
         .count()
 }
 
+/// Writes an isolated new-schema config so the test never binds the default
+/// fixed node port.
+fn write_isolated_daemon_config(home: &std::path::Path) {
+    std::fs::create_dir_all(home).expect("create home");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).expect("home perms");
+    }
+    let path = home.join("config.toml");
+    std::fs::write(
+        &path,
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n",
+    )
+    .expect("write config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("config perms");
+    }
+}
+
 #[test]
 fn repeated_initialize_and_shutdown_releases_descriptors() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
 
     {
         let mut warmup = DaemonRuntime::initialize(Some(&home_path)).expect("warmup initialize");
@@ -41,6 +65,7 @@ fn repeated_initialize_and_shutdown_releases_descriptors() {
     // Repeated failed initialization on an incompatible database must release
     // all handles and leave the database untouched.
     let fail_home = temp.path().join("fail-home");
+    write_isolated_daemon_config(&fail_home);
     let node_id = {
         let mut runtime =
             DaemonRuntime::initialize(Some(&fail_home)).expect("initialize failing home");

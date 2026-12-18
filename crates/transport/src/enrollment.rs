@@ -8,6 +8,7 @@
 //! they never receive business streams.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +28,7 @@ use russh::server::{
     Response as ServerAuthResponse, Session as ServerSession,
 };
 use russh::{Channel, ChannelStream, MethodKind, MethodSet};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -248,96 +250,278 @@ impl EnrollmentServerConfig {
 
 /// Passive enrollment SSH listener.
 pub struct EnrollmentServer {
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     config: Arc<EnrollmentServerConfig>,
 }
 
+/// Binds one non-blocking TCP socket, enforcing IPv6-only on IPv6 addresses.
+fn bind_one_tcp(address: SocketAddr) -> io::Result<TcpListener> {
+    let domain = match address {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if address.is_ipv6() {
+        // Independent dual-stack sockets: an IPv6 socket never accepts
+        // IPv4-mapped connections, so IPv4 can bind the same port separately.
+        socket.set_only_v6(true)?;
+    }
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    let listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(listener)
+}
+
+/// Returns whether `error` reports an unavailable address family or protocol
+/// for the requested socket family.
+///
+/// Only native address-family/protocol errors and their portable Rust
+/// `ErrorKind` equivalents qualify. Several platforms surface
+/// `EAFNOSUPPORT`/`EPROTONOSUPPORT` as `ErrorKind::Uncategorized` (or another
+/// unnamed kind), so the raw OS error code is checked explicitly. Generic
+/// `Uncategorized` errors (for example `EINVAL` or unknown platform codes)
+/// never degrade.
+fn address_family_unavailable(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    let Some(code) = error.raw_os_error() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        if code == libc::EAFNOSUPPORT
+            || code == libc::EPROTONOSUPPORT
+            || code == libc::EADDRNOTAVAIL
+        {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Winsock WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT and WSAEADDRNOTAVAIL.
+        const WSAEAFNOSUPPORT: i32 = 10047;
+        const WSAEPROTONOSUPPORT: i32 = 10043;
+        const WSAEADDRNOTAVAIL: i32 = 10049;
+        if code == WSAEAFNOSUPPORT || code == WSAEPROTONOSUPPORT || code == WSAEADDRNOTAVAIL {
+            return true;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = code;
+    false
+}
+
 impl EnrollmentServer {
-    /// Binds the listener on `addr`.
+    /// Binds a single listener on `addr` with the operating system default
+    /// socket semantics (legacy `[node] listen` compatibility).
+    ///
+    /// No explicit `IPV6_V6ONLY` policy is applied, so on hosts where
+    /// `bindv6only=0` an IPv6 wildcard address accepts IPv4-mapped connections
+    /// exactly like the previous single-socket `tokio::net::TcpListener::bind`
+    /// behavior.
     pub async fn bind(
         addr: SocketAddr,
         config: EnrollmentServerConfig,
     ) -> Result<Self, TransportError> {
         let listener = TcpListener::bind(addr).await?;
         Ok(Self {
-            listener,
+            listeners: vec![listener],
             config: Arc::new(config),
         })
     }
 
-    /// Returns the bound local address.
+    /// Binds one independent socket per address (new-style `[daemon]` plans).
+    ///
+    /// Every IPv6 socket is configured IPv6-only (`IPV6_V6ONLY`) so IPv4 and
+    /// IPv6 listeners never overlap. When the plan uses an ephemeral port (0)
+    /// with several addresses, later sockets reuse the port assigned to the
+    /// first. A bind failure closes every socket already bound before
+    /// returning an error. With `allow_family_fallback`, an unspecified
+    /// (wildcard) address whose address family is unavailable on this host is
+    /// skipped as long as another socket binds; explicit addresses never
+    /// degrade.
+    pub async fn bind_addresses(
+        addresses: &[SocketAddr],
+        allow_family_fallback: bool,
+        config: EnrollmentServerConfig,
+    ) -> Result<Self, TransportError> {
+        Self::bind_addresses_with(addresses, allow_family_fallback, config, bind_one_tcp).await
+    }
+
+    /// Binds from `addresses` using `bind_one` for each socket.
+    ///
+    /// Factored so tests can inject native per-family bind failures without a
+    /// test-only hook in the production bind path.
+    async fn bind_addresses_with<F>(
+        addresses: &[SocketAddr],
+        allow_family_fallback: bool,
+        config: EnrollmentServerConfig,
+        bind_one: F,
+    ) -> Result<Self, TransportError>
+    where
+        F: Fn(SocketAddr) -> io::Result<TcpListener>,
+    {
+        if addresses.is_empty() {
+            return Err(TransportError::InvalidInput(
+                "enrollment listener bind list must not be empty".to_owned(),
+            ));
+        }
+        let mut listeners = Vec::with_capacity(addresses.len());
+        let mut shared_port: Option<u16> = None;
+        let mut last_degraded: Option<io::Error> = None;
+        for address in addresses {
+            let mut target = *address;
+            if target.port() == 0 {
+                if let Some(port) = shared_port {
+                    target.set_port(port);
+                }
+            }
+            match bind_one(target) {
+                Ok(listener) => {
+                    let assigned = listener.local_addr().map_err(TransportError::Io)?.port();
+                    if shared_port.is_none() && target.port() == 0 {
+                        shared_port = Some(assigned);
+                    }
+                    listeners.push(listener);
+                }
+                Err(error) => {
+                    let degrade = allow_family_fallback
+                        && addresses.len() > 1
+                        && target.ip().is_unspecified()
+                        && address_family_unavailable(&error);
+                    if degrade {
+                        last_degraded = Some(error);
+                        continue;
+                    }
+                    // Dropping `listeners` closes every socket bound so far.
+                    return Err(TransportError::Io(io::Error::new(
+                        error.kind(),
+                        format!("failed to bind {target}: {error}"),
+                    )));
+                }
+            }
+        }
+        if listeners.is_empty() {
+            let error = last_degraded
+                .unwrap_or_else(|| io::Error::other("no enrollment listener address was bound"));
+            return Err(TransportError::Io(error));
+        }
+        Ok(Self {
+            listeners,
+            config: Arc::new(config),
+        })
+    }
+
+    /// Returns the first bound local address in bind order.
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
-        self.listener.local_addr().map_err(TransportError::Io)
+        self.listeners
+            .first()
+            .ok_or_else(|| TransportError::InvalidInput("no listener bound".to_owned()))?
+            .local_addr()
+            .map_err(TransportError::Io)
+    }
+
+    /// Returns every bound local address in bind order.
+    pub fn local_addrs(&self) -> Result<Vec<SocketAddr>, TransportError> {
+        self.listeners
+            .iter()
+            .map(|listener| listener.local_addr().map_err(TransportError::Io))
+            .collect()
     }
 
     /// Serves connections until `shutdown` becomes true or is dropped.
-    pub async fn serve_until(self, mut shutdown: watch::Receiver<bool>) {
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
+    pub async fn serve_until(self, shutdown: watch::Receiver<bool>) {
+        let EnrollmentServer { listeners, config } = self;
+        let mut tasks = tokio::task::JoinSet::new();
+        for listener in listeners {
+            let config = Arc::clone(&config);
+            let mut listener_shutdown = shutdown.clone();
+            tasks.spawn(async move {
+                serve_listener(listener, config, &mut listener_shutdown).await;
+            });
+        }
+        drop(shutdown);
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    config: Arc<EnrollmentServerConfig>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
                 }
-                accepted = self.listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { break; };
-                    let _ = stream.set_nodelay(true);
-                    let config = Arc::clone(&self.config);
-                    tokio::spawn(async move {
-                        let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_STREAM_QUEUE);
-                        let (established_tx, established_rx) = oneshot::channel();
-                        let (closed_tx, closed_rx) = watch::channel(false);
-                        let order = Arc::new(StreamOrder::new());
-                        let handler = ServerHandlerImpl::new(
-                            config.clone(),
-                            Some(incoming_tx),
-                            Some(established_tx),
-                            Arc::clone(&order),
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _peer)) = accepted else { break; };
+                let _ = stream.set_nodelay(true);
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_STREAM_QUEUE);
+                    let (established_tx, established_rx) = oneshot::channel();
+                    let (closed_tx, closed_rx) = watch::channel(false);
+                    let order = Arc::new(StreamOrder::new());
+                    let handler = ServerHandlerImpl::new(
+                        config.clone(),
+                        Some(incoming_tx),
+                        Some(established_tx),
+                        Arc::clone(&order),
+                    );
+                    let mut methods = MethodSet::empty();
+                    methods.push(MethodKind::PublicKey);
+                    methods.push(MethodKind::KeyboardInteractive);
+                    let ssh_config = Arc::new(ServerSshConfig {
+                        keys: vec![config.host_key.private_key().clone()],
+                        methods,
+                        ..Default::default()
+                    });
+                    let Ok(running) = russh::server::run_stream(ssh_config, stream, handler).await else {
+                        return;
+                    };
+                    let running = tokio::spawn(async move {
+                        let _ = running.await;
+                        let _ = closed_tx.send(true);
+                    });
+                    // Ready sessions are handed to the dispatcher queue; other
+                    // roles stay inside the enrollment handler and never yield a
+                    // transport session.
+                    if let Ok((handle, peer)) = established_rx.await {
+                        let session = TransportSession::new(
+                            SessionHandle::Server(handle),
+                            incoming_rx,
+                            Some(closed_rx),
+                            ConnectionCloser::none(),
+                            peer,
+                            order,
                         );
-                        let mut methods = MethodSet::empty();
-                        methods.push(MethodKind::PublicKey);
-                        methods.push(MethodKind::KeyboardInteractive);
-                        let ssh_config = Arc::new(ServerSshConfig {
-                            keys: vec![config.host_key.private_key().clone()],
-                            methods,
-                            ..Default::default()
-                        });
-                        let Ok(running) = russh::server::run_stream(ssh_config, stream, handler).await else {
-                            return;
-                        };
-                        let running = tokio::spawn(async move {
-                            let _ = running.await;
-                            let _ = closed_tx.send(true);
-                        });
-                        // Ready sessions are handed to the dispatcher queue; other
-                        // roles stay inside the enrollment handler and never yield a
-                        // transport session.
-                        if let Ok((handle, peer)) = established_rx.await {
-                            let session = TransportSession::new(
-                                SessionHandle::Server(handle),
-                                incoming_rx,
-                                Some(closed_rx),
-                                ConnectionCloser::none(),
-                                peer,
-                                order,
-                            );
-                            match &config.ready_sessions {
-                                Some(ready) => {
-                                    if let Err(rejected) = ready.send(session).await {
-                                        let _ = rejected.0.disconnect().await;
-                                    }
-                                }
-                                None => {
-                                    let _ = session.disconnect().await;
+                        match &config.ready_sessions {
+                            Some(ready) => {
+                                if let Err(rejected) = ready.send(session).await {
+                                    let _ = rejected.0.disconnect().await;
                                 }
                             }
+                            None => {
+                                let _ = session.disconnect().await;
+                            }
                         }
-                        let _ = running.await;
-                    });
-                }
+                    }
+                    let _ = running.await;
+                });
             }
         }
     }
@@ -1253,4 +1437,358 @@ pub async fn enroll_recover_confirm(
         ));
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeKeypair;
+    use std::io;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    struct UnusedAuthority;
+
+    impl EnrollmentAuthority for UnusedAuthority {
+        fn bind(
+            &self,
+            _claims: &InviteTokenClaims,
+            _applicant_key_openssh: &str,
+            _operation_id: &str,
+            _now: u64,
+        ) -> Result<String, EnrollmentErrorCode> {
+            Err(EnrollmentErrorCode::Internal)
+        }
+
+        fn prepare(
+            &self,
+            _applicant_node: &str,
+            _operation_id: &str,
+            _mode: InviteMode,
+            _offered: &[GrantRef],
+            _now: u64,
+        ) -> Result<EnrollmentView, EnrollmentErrorCode> {
+            Err(EnrollmentErrorCode::Internal)
+        }
+
+        fn confirm(
+            &self,
+            _applicant_node: &str,
+            _operation_id: &str,
+            _grants: &[GrantRef],
+            _applicant_addresses: &str,
+            _now: u64,
+        ) -> Result<EnrollmentView, EnrollmentErrorCode> {
+            Err(EnrollmentErrorCode::Internal)
+        }
+
+        fn recover(
+            &self,
+            _applicant_node: &str,
+            _operation_id: &str,
+            _now: u64,
+        ) -> Result<EnrollmentView, EnrollmentErrorCode> {
+            Err(EnrollmentErrorCode::Internal)
+        }
+
+        fn bound_applicant(&self, _applicant_key_openssh: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn test_config() -> EnrollmentServerConfig {
+        let key = NodeKeypair::generate().expect("generate host key");
+        EnrollmentServerConfig::new(key, Arc::new(UnusedAuthority))
+    }
+
+    // Native per-platform error codes used by the bind-flow injections so both
+    // Linux and Windows exercise their own address-family error values.
+    #[cfg(unix)]
+    const NATIVE_FAMILY_UNSUPPORTED: i32 = libc::EAFNOSUPPORT;
+    #[cfg(windows)]
+    const NATIVE_FAMILY_UNSUPPORTED: i32 = 10047; // WSAEAFNOSUPPORT
+
+    #[cfg(unix)]
+    const NATIVE_PROTOCOL_UNSUPPORTED: i32 = libc::EPROTONOSUPPORT;
+    #[cfg(windows)]
+    const NATIVE_PROTOCOL_UNSUPPORTED: i32 = 10043; // WSAEPROTONOSUPPORT
+
+    #[cfg(unix)]
+    const NATIVE_ADDR_NOT_AVAILABLE: i32 = libc::EADDRNOTAVAIL;
+    #[cfg(windows)]
+    const NATIVE_ADDR_NOT_AVAILABLE: i32 = 10049; // WSAEADDRNOTAVAIL
+
+    #[cfg(unix)]
+    const NATIVE_ADDR_IN_USE: i32 = libc::EADDRINUSE;
+    #[cfg(windows)]
+    const NATIVE_ADDR_IN_USE: i32 = 10048; // WSAEADDRINUSE
+
+    #[cfg(unix)]
+    const NATIVE_ACCESS_DENIED: i32 = libc::EACCES;
+    #[cfg(windows)]
+    const NATIVE_ACCESS_DENIED: i32 = 10013; // WSAEACCES
+
+    #[cfg(unix)]
+    const NATIVE_INVALID_INPUT: i32 = libc::EINVAL;
+    #[cfg(windows)]
+    const NATIVE_INVALID_INPUT: i32 = 10022; // WSAEINVAL
+
+    #[test]
+    fn classification_accepts_native_family_errors_and_rejects_other_uncategorized() {
+        assert!(address_family_unavailable(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        assert!(address_family_unavailable(&io::Error::from(
+            io::ErrorKind::AddrNotAvailable
+        )));
+        assert!(!address_family_unavailable(&io::Error::from(
+            io::ErrorKind::AddrInUse
+        )));
+        assert!(!address_family_unavailable(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!address_family_unavailable(&io::Error::other(
+            "generic failure"
+        )));
+
+        // Platform-native address-family/protocol errors must trigger the
+        // single-family fallback on both Unix and Windows.
+        assert!(
+            address_family_unavailable(&io::Error::from_raw_os_error(NATIVE_FAMILY_UNSUPPORTED)),
+            "native family-unsupported code must trigger single-family fallback"
+        );
+        assert!(address_family_unavailable(&io::Error::from_raw_os_error(
+            NATIVE_PROTOCOL_UNSUPPORTED
+        )));
+        assert!(address_family_unavailable(&io::Error::from_raw_os_error(
+            NATIVE_ADDR_NOT_AVAILABLE
+        )));
+
+        // Native errors that do not mean address-family availability must
+        // never degrade.
+        assert!(!address_family_unavailable(&io::Error::from_raw_os_error(
+            NATIVE_ADDR_IN_USE
+        )));
+        assert!(!address_family_unavailable(&io::Error::from_raw_os_error(
+            NATIVE_ACCESS_DENIED
+        )));
+        assert!(!address_family_unavailable(&io::Error::from_raw_os_error(
+            NATIVE_INVALID_INPUT
+        )));
+        // Unknown native codes that are not family errors must not be
+        // swallowed by the fallback.
+        let unknown = io::Error::from_raw_os_error(9999);
+        assert!(!address_family_unavailable(&unknown));
+        #[cfg(unix)]
+        {
+            // On Linux EAFNOSUPPORT surfaces as an unnamed native kind, so
+            // kind matching alone would miss it (raw-code check is required).
+            let family_unsupported = io::Error::from_raw_os_error(NATIVE_FAMILY_UNSUPPORTED);
+            assert!(!matches!(
+                family_unsupported.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::AddrNotAvailable
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn default_dual_stack_plan_degrades_to_available_family_and_serves_until_stop() {
+        let plan: Vec<SocketAddr> = vec![
+            "0.0.0.0:0".parse().expect("IPv4 wildcard"),
+            "[::]:0".parse().expect("IPv6 wildcard"),
+        ];
+        let server = EnrollmentServer::bind_addresses_with(&plan, true, test_config(), |address| {
+            if address.is_ipv6() {
+                // Native errno 97 maps to Uncategorized on this platform.
+                Err(io::Error::from_raw_os_error(NATIVE_FAMILY_UNSUPPORTED))
+            } else {
+                bind_one_tcp(address)
+            }
+        })
+        .await
+        .expect("IPv4 listener must still bind when IPv6 reports EAFNOSUPPORT");
+        let addrs = server.local_addrs().expect("bound addresses");
+        assert_eq!(
+            addrs.len(),
+            1,
+            "only the available IPv4 family stays bound: {addrs:?}"
+        );
+        assert_eq!(addrs[0].ip().to_string(), "0.0.0.0");
+        let port = addrs[0].port();
+        assert!(port > 0, "ephemeral port must be assigned");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(server.serve_until(shutdown_rx));
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        .expect("connect timeout")
+        .expect("single-family listener accepts connections");
+        drop(stream);
+        shutdown_tx.send(true).expect("signal shutdown");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("listener stops in bounded time")
+            .expect("listener task joins");
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(
+            rebound.is_ok(),
+            "listener port releases after stop: {rebound:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_dual_stack_plan_errors_when_both_families_are_unavailable() {
+        let plan: Vec<SocketAddr> = vec![
+            "0.0.0.0:0".parse().expect("IPv4 wildcard"),
+            "[::]:0".parse().expect("IPv6 wildcard"),
+        ];
+        let result = EnrollmentServer::bind_addresses_with(&plan, true, test_config(), |address| {
+            let code = if address.is_ipv6() {
+                NATIVE_FAMILY_UNSUPPORTED
+            } else {
+                NATIVE_ADDR_NOT_AVAILABLE
+            };
+            Err(io::Error::from_raw_os_error(code))
+        })
+        .await;
+        assert!(
+            matches!(result, Err(TransportError::Io(_))),
+            "both families unavailable must fail explicitly"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_addresses_do_not_degrade_and_partial_bind_is_released() {
+        let bound_port = Arc::new(AtomicU16::new(0));
+        let recorder = Arc::clone(&bound_port);
+        let plan: Vec<SocketAddr> = vec![
+            "127.0.0.1:0".parse().expect("IPv4 loopback"),
+            "[::1]:0".parse().expect("IPv6 loopback"),
+        ];
+        // Even when the API boundary allows family fallback, an explicit
+        // non-wildcard address must fail and close sockets bound earlier.
+        let result =
+            EnrollmentServer::bind_addresses_with(&plan, true, test_config(), move |address| {
+                if address.is_ipv6() {
+                    Err(io::Error::from_raw_os_error(NATIVE_FAMILY_UNSUPPORTED))
+                } else {
+                    let listener = bind_one_tcp(address)?;
+                    recorder.store(listener.local_addr()?.port(), Ordering::SeqCst);
+                    Ok(listener)
+                }
+            })
+            .await;
+        assert!(
+            matches!(result, Err(TransportError::Io(_))),
+            "explicit IPv6 address failure must not degrade"
+        );
+        let port = bound_port.load(Ordering::SeqCst);
+        assert!(port > 0, "first explicit socket must have bound");
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(
+            rebound.is_ok(),
+            "partially bound explicit socket must be closed: {rebound:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_port_conflict_fails_and_releases_partial_socket() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("skipping: host has no IPv6 loopback support");
+            return;
+        }
+        let occupant = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy IPv4 port");
+        let port = occupant.local_addr().expect("occupied port").port();
+        let plan: Vec<SocketAddr> = vec![
+            format!("[::1]:{port}").parse().expect("IPv6 loopback"),
+            format!("127.0.0.1:{port}").parse().expect("IPv4 loopback"),
+        ];
+        let result = EnrollmentServer::bind_addresses(&plan, false, test_config()).await;
+        assert!(
+            matches!(result, Err(TransportError::Io(_))),
+            "occupied explicit address must fail"
+        );
+        let rebound = std::net::TcpListener::bind(format!("[::1]:{port}"));
+        assert!(
+            rebound.is_ok(),
+            "partially bound IPv6 socket must be released: {rebound:?}"
+        );
+        assert!(
+            std::net::TcpListener::bind(format!("127.0.0.1:{port}")).is_err(),
+            "occupant keeps the conflicting IPv4 port"
+        );
+    }
+
+    fn native_ipv6_wildcard_accepts_ipv4() -> Option<bool> {
+        let listener = std::net::TcpListener::bind("[::]:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let accepts = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        Some(accepts)
+    }
+
+    #[tokio::test]
+    async fn legacy_single_bind_matches_native_system_default_dual_stack_behavior() {
+        let Some(native_accepts_v4) = native_ipv6_wildcard_accepts_ipv4() else {
+            eprintln!("skipping: host has no IPv6 wildcard support");
+            return;
+        };
+        let server = EnrollmentServer::bind("[::]:0".parse().expect("addr"), test_config())
+            .await
+            .expect("legacy single bind");
+        let port = server.local_addr().expect("addr").port();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(server.serve_until(shutdown_rx));
+        let v6_ok = tokio::net::TcpStream::connect(("::1", port)).await.is_ok();
+        let v4_ok = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok();
+        assert!(v6_ok, "IPv6 loopback must reach the legacy single listener");
+        assert_eq!(
+            v4_ok, native_accepts_v4,
+            "legacy single bind must match the native OS default for IPv4-mapped connections"
+        );
+        shutdown_tx.send(true).expect("shutdown");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("stop bounded")
+            .expect("join");
+    }
+
+    #[tokio::test]
+    async fn new_style_explicit_ipv6_wildcard_stays_ipv6_only() {
+        if std::net::TcpListener::bind("[::]:0").is_err() {
+            eprintln!("skipping: host has no IPv6 wildcard support");
+            return;
+        }
+        let server = EnrollmentServer::bind_addresses(
+            &["[::]:0".parse().expect("addr")],
+            false,
+            test_config(),
+        )
+        .await
+        .expect("new-style bind");
+        let port = server.local_addr().expect("addr").port();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(server.serve_until(shutdown_rx));
+        let v6_ok = tokio::net::TcpStream::connect(("::1", port)).await.is_ok();
+        let v4_ok = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok();
+        assert!(v6_ok, "IPv6 loopback must reach the new-style listener");
+        assert!(
+            !v4_ok,
+            "new-style explicit IPv6 listener must stay IPv6-only"
+        );
+        shutdown_tx.send(true).expect("shutdown");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("stop bounded")
+            .expect("join");
+    }
 }

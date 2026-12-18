@@ -1,0 +1,757 @@
+//! End-to-end tests for the unified `[daemon]` configuration schema:
+//! fresh-install template and defaults, dual-stack SSH listeners, explicit
+//! bind failure cleanup, legacy upgrade behavior, active/passive peer
+//! reconnection from persisted enrollment addresses, gateway exposure
+//! warning, and TCP port pool boundaries.
+
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nexcab_client::AdminClient;
+use nexcab_daemon::config::DAEMON_CONFIG_TEMPLATE;
+use nexcab_daemon::identity::Identity;
+use nexcab_platform::AdminEndpoint;
+use nexcab_transport::public_key_fingerprint;
+
+/// Serializes the daemon lifecycle cases in this binary so the fixed shutdown
+/// budget assertions are not measured under concurrent process load.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+const LOG_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const OLD_PLACEHOLDER: &str = "# NexCab static runtime configuration.\n# Created on first start. Static parameters are added by later tasks.\n";
+
+fn endpoint_for(runtime_dir: &Path) -> AdminEndpoint {
+    AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+fn ipv6_wildcard_available() -> bool {
+    TcpListener::bind("[::]:0").is_ok()
+}
+
+fn ipv6_loopback_available() -> bool {
+    TcpListener::bind("[::1]:0").is_ok()
+}
+
+fn write_config(home: &Path, config: &str) {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home)
+        .expect("create home");
+    let path = home.join("config.toml");
+    std::fs::write(&path, config).expect("write config");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod config");
+}
+
+fn read_log(home: &Path) -> String {
+    std::fs::read_to_string(home.join("logs").join("nexcabd.log")).unwrap_or_default()
+}
+
+fn wait_for_log(home: &Path, needle: &str) -> String {
+    let deadline = Instant::now() + LOG_WAIT_TIMEOUT;
+    loop {
+        let log = read_log(home);
+        if log.contains(needle) {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "log never contained {needle:?}: {log}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_log_count(home: &Path, needle: &str, minimum: usize) -> String {
+    let deadline = Instant::now() + LOG_WAIT_TIMEOUT;
+    loop {
+        let log = read_log(home);
+        if log.matches(needle).count() >= minimum {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "log contained {needle:?} fewer than {minimum} times: {log}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits for the daemon startup readiness boundary: both startup log flushes
+/// completed, so a later SIGTERM is a normal runtime stop (exit 0) instead of
+/// a startup cancellation (exit 1).
+fn wait_ready(home: &Path) -> String {
+    wait_for_log(home, "admin endpoint listening: ")
+}
+
+struct Daemon {
+    child: Option<Child>,
+    runtime_dir: PathBuf,
+}
+
+impl Daemon {
+    fn spawn(runtime_dir: PathBuf, home: PathBuf) -> Self {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&runtime_dir)
+            .expect("create runtime dir");
+        let child = Command::new(env!("CARGO_BIN_EXE_nexcabd"))
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .arg("--home")
+            .arg(&home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn nexcabd");
+        Self {
+            child: Some(child),
+            runtime_dir,
+        }
+    }
+
+    fn endpoint(&self) -> AdminEndpoint {
+        endpoint_for(&self.runtime_dir)
+    }
+
+    fn wait_for_socket(&mut self) {
+        let endpoint = self.endpoint();
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            if endpoint.as_path().exists() {
+                return;
+            }
+            if let Some(status) = self
+                .child
+                .as_mut()
+                .expect("child")
+                .try_wait()
+                .expect("poll")
+            {
+                panic!("nexcabd exited before admin bind: {status}");
+            }
+            assert!(Instant::now() < deadline, "nexcabd admin socket timeout");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_exit(&mut self) -> ExitStatus {
+        let child = self.child.as_mut().expect("child");
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait().expect("poll") {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "nexcabd did not exit in time");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn take_stderr(&mut self) -> String {
+        let Some(child) = self.child.as_mut() else {
+            return String::new();
+        };
+        let mut text = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut text);
+        }
+        text
+    }
+
+    fn stop(mut self) -> ExitStatus {
+        if let Some(child) = self.child.as_mut() {
+            // SAFETY: exact spawned daemon pid.
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+        }
+        self.wait_exit()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            // SAFETY: exact spawned daemon pid.
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGKILL);
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+fn connect(endpoint: &AdminEndpoint) -> AdminClient {
+    AdminClient::connect(endpoint).expect("connect admin client")
+}
+
+fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect gateway");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write request");
+    stream.flush().expect("flush request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("missing HTTP status line: {response:?}"));
+    (status, response)
+}
+
+fn parse_gateway_addr(log: &str) -> SocketAddr {
+    let line = log
+        .lines()
+        .find(|line| line.contains("gateway listening: http://"))
+        .expect("gateway listening line");
+    let tail = line
+        .split("gateway listening: http://")
+        .nth(1)
+        .expect("gateway address");
+    let text = tail.split_whitespace().next().expect("address token");
+    text.parse::<SocketAddr>().expect("gateway socket address")
+}
+
+fn exit_code(status: ExitStatus) -> Option<i32> {
+    status.code()
+}
+
+#[test]
+fn fresh_install_writes_active_daemon_template_and_binds_default_dual_stack() {
+    let _serial = serial();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let runtime = temp.path().join("run");
+    let mut daemon = Daemon::spawn(runtime, home.clone());
+    daemon.wait_for_socket();
+
+    let config = std::fs::read_to_string(home.join("config.toml")).expect("config.toml created");
+    assert_eq!(config, DAEMON_CONFIG_TEMPLATE);
+    assert!(config.contains("\n[daemon]\n"));
+    for field in ["name", "port", "listen", "mode", "gateway", "tcp_pool"] {
+        assert!(config.contains(&format!("# {field} = ")), "{field}");
+        assert!(
+            !config.contains(&format!("\n{field} = ")),
+            "{field} must stay commented"
+        );
+    }
+
+    let log = wait_for_log(&home, "gateway listening: http://127.0.0.1:5080");
+    let _ = wait_ready(&home);
+    assert!(
+        log.contains("daemon name: "),
+        "display-only name must be reported from the default system host name: {log}"
+    );
+    assert!(
+        log.contains("node enrollment listening: 0.0.0.0:5022"),
+        "default node listener must bind the IPv4 wildcard on 5022: {log}"
+    );
+    assert!(
+        !log.contains("legacy [gateway]/[node] configuration detected"),
+        "fresh template must not report the legacy migration hint: {log}"
+    );
+    assert!(!log.contains("security warning"), "{log}");
+
+    // Both families accept connections on the default port when available.
+    TcpStream::connect_timeout(
+        &"127.0.0.1:5022".parse().expect("addr"),
+        Duration::from_secs(2),
+    )
+    .expect("IPv4 default listener accepts connections");
+    if ipv6_wildcard_available() {
+        let log = read_log(&home);
+        assert!(
+            log.contains("[::]:5022"),
+            "dual-stack default must also bind the IPv6 wildcard: {log}"
+        );
+        TcpStream::connect_timeout(&"[::1]:5022".parse().expect("addr"), Duration::from_secs(2))
+            .expect("IPv6 default listener accepts connections");
+    }
+
+    let status = connect(&daemon.endpoint()).status().expect("status");
+    assert_eq!(status.schema_version, 3);
+    let (code, _) = http_get("127.0.0.1:5080".parse().expect("addr"), "/api/directory");
+    assert_eq!(code, 200);
+
+    let stopped = daemon.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+    assert!(
+        TcpListener::bind("127.0.0.1:5022").is_ok(),
+        "IPv4 default listener must be released after stop"
+    );
+    if ipv6_wildcard_available() {
+        assert!(
+            TcpListener::bind("[::1]:5022").is_ok(),
+            "IPv6 default listener must be released after stop"
+        );
+    }
+}
+
+#[test]
+fn explicit_ipv6_wildcard_listener_is_ipv6_only_and_independent() {
+    let _serial = serial();
+    if !ipv6_wildcard_available() {
+        eprintln!("skipping: host has no IPv6 wildcard support");
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home-v6");
+    write_config(
+        &home,
+        "[daemon]\nport = 0\nlisten = [\"::\"]\ngateway = \"127.0.0.1:0\"\n",
+    );
+    let mut daemon = Daemon::spawn(temp.path().join("run-v6"), home.clone());
+    daemon.wait_for_socket();
+    let log = wait_for_log(&home, "node enrollment listening: [::]:");
+    let port = log
+        .lines()
+        .find(|line| line.contains("node enrollment listening: [::]:"))
+        .and_then(|line| line.split("node enrollment listening: [::]:").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|text| text.parse::<u16>().ok())
+        .expect("IPv6 listener port in log");
+    assert!(port > 0, "ephemeral port must be assigned: {log}");
+    let _ = wait_ready(&home);
+
+    TcpStream::connect_timeout(
+        &format!("[::1]:{port}").parse().expect("addr"),
+        Duration::from_secs(2),
+    )
+    .expect("IPv6 loopback reaches the IPv6-only listener");
+    // An IPv6-only wildcard socket must not accept IPv4 connections.
+    assert!(
+        TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().expect("addr"),
+            Duration::from_millis(500),
+        )
+        .is_err(),
+        "IPv6-only listener must reject IPv4 connections"
+    );
+
+    let stopped = daemon.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+    assert!(TcpListener::bind(format!("[::1]:{port}")).is_ok());
+    assert!(TcpListener::bind(format!("127.0.0.1:{port}")).is_ok());
+}
+
+#[test]
+fn explicit_bind_conflict_errors_and_releases_partial_binds() {
+    let _serial = serial();
+    if !ipv6_loopback_available() {
+        eprintln!("skipping: host has no IPv6 loopback support");
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home-conflict");
+    let occupant = TcpListener::bind("127.0.0.1:0").expect("occupy IPv4 port");
+    let port = occupant.local_addr().expect("occupied addr").port();
+    // ::1 binds first, then 127.0.0.1 fails with the occupied port.
+    let config = format!(
+        "[daemon]\nport = {port}\nlisten = [\"::1\", \"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n"
+    );
+    write_config(&home, &config);
+    let runtime = temp.path().join("run-conflict");
+    let mut daemon = Daemon::spawn(runtime.clone(), home.clone());
+    let status = daemon.wait_exit();
+    assert_eq!(
+        exit_code(status),
+        Some(1),
+        "bind conflict must fail startup"
+    );
+    let stderr = daemon.take_stderr();
+    assert!(
+        stderr.contains("node listener bind failed"),
+        "bind failure must be explicit: {stderr}"
+    );
+    assert!(
+        stderr.contains("127.0.0.1"),
+        "bind failure must name the failing address: {stderr}"
+    );
+    assert!(
+        !endpoint_for(&runtime).as_path().exists(),
+        "failed startup must not leave the admin endpoint"
+    );
+    let log = read_log(&home);
+    assert!(
+        !log.contains("node enrollment listening"),
+        "failed startup must not log listening: {log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).expect("config unchanged"),
+        config
+    );
+    assert!(
+        TcpListener::bind(format!("[::1]:{port}")).is_ok(),
+        "partially bound IPv6 socket must be closed on failure"
+    );
+    assert!(TcpListener::bind(format!("127.0.0.1:{port}")).is_err());
+
+    drop(occupant);
+    let mut restarted = Daemon::spawn(temp.path().join("run-recover"), home.clone());
+    restarted.wait_for_socket();
+    let log = wait_for_log(&home, &format!("node enrollment listening: [::1]:{port}"));
+    assert!(log.contains(&format!("127.0.0.1:{port}")));
+    let _ = wait_ready(&home);
+    assert_eq!(
+        connect(&restarted.endpoint())
+            .status()
+            .expect("status")
+            .schema_version,
+        3
+    );
+    let stopped = restarted.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+    assert!(TcpListener::bind(format!("127.0.0.1:{port}")).is_ok());
+}
+
+#[test]
+fn legacy_tables_keep_original_listener_and_report_migration_hint() {
+    let _serial = serial();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home-legacy");
+    let port = free_port();
+    let peer = "0123456789abcdef".repeat(4);
+    let config = format!(
+        "[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port}\"\nmode = \"passive\"\n\n[node.peers]\n\"{peer}\" = [\"192.168.1.10:5022\"]\n"
+    );
+    write_config(&home, &config);
+    let mut daemon = Daemon::spawn(temp.path().join("run-legacy"), home.clone());
+    daemon.wait_for_socket();
+    let log = wait_for_log(
+        &home,
+        &format!("node enrollment listening: 127.0.0.1:{port}"),
+    );
+    assert!(
+        log.contains("WARN legacy [gateway]/[node] configuration detected"),
+        "legacy config must log the migration hint: {log}"
+    );
+    assert!(
+        !log.contains("node enrollment listening: 0.0.0.0"),
+        "legacy listener must not expand to the wildcard: {log}"
+    );
+    assert!(!log.contains("[::]:"), "{log}");
+    assert!(!log.contains("security warning"), "{log}");
+    let log = wait_ready(&home);
+    assert!(log.contains("gateway listening: http://"));
+    let gateway_addr = parse_gateway_addr(&log);
+    assert!(gateway_addr.ip().is_loopback());
+
+    let stopped = daemon.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+
+    // The previous release placeholder also stays legacy and is never
+    // overwritten on upgrade.
+    let old_home = temp.path().join("home-old-placeholder");
+    write_config(&old_home, OLD_PLACEHOLDER);
+    let mut upgraded = Daemon::spawn(temp.path().join("run-old"), old_home.clone());
+    upgraded.wait_for_socket();
+    let _ = wait_ready(&old_home);
+    let upgraded_log = wait_for_log(&old_home, "node enrollment listening: 127.0.0.1:");
+    assert!(
+        upgraded_log.contains("WARN legacy [gateway]/[node] configuration detected"),
+        "old placeholder must report the legacy migration hint: {upgraded_log}"
+    );
+    assert!(
+        !upgraded_log.contains("node enrollment listening: 0.0.0.0"),
+        "old placeholder must keep the loopback ephemeral listener: {upgraded_log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(old_home.join("config.toml")).expect("legacy config"),
+        OLD_PLACEHOLDER,
+        "existing config files must never be overwritten"
+    );
+    let stopped = upgraded.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+}
+
+#[test]
+fn legacy_ipv6_wildcard_node_listener_keeps_native_default_bind_semantics() {
+    let _serial = serial();
+    let Ok(native) = std::net::TcpListener::bind("[::]:0") else {
+        eprintln!("skipping: host has no IPv6 wildcard support");
+        return;
+    };
+    let native_port = native.local_addr().expect("native addr").port();
+    let native_accepts_v4 = std::net::TcpStream::connect(("127.0.0.1", native_port)).is_ok();
+    drop(native);
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home-legacy-v6");
+    write_config(
+        &home,
+        "[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"[::]:0\"\n",
+    );
+    let mut daemon = Daemon::spawn(temp.path().join("run-legacy-v6"), home.clone());
+    daemon.wait_for_socket();
+    let log = wait_for_log(&home, "node enrollment listening: [::]:");
+    let port = log
+        .lines()
+        .find(|line| line.contains("node enrollment listening: [::]:"))
+        .and_then(|line| line.split("node enrollment listening: [::]:").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|text| text.parse::<u16>().ok())
+        .expect("legacy IPv6 listener port in log");
+    assert!(
+        log.contains("WARN legacy [gateway]/[node] configuration detected"),
+        "legacy config must still report the migration hint: {log}"
+    );
+    let _ = wait_ready(&home);
+    TcpStream::connect_timeout(
+        &format!("[::1]:{port}").parse().expect("addr"),
+        Duration::from_secs(2),
+    )
+    .expect("IPv6 loopback reaches the legacy listener");
+    let v4_ok = TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}").parse().expect("addr"),
+        Duration::from_millis(500),
+    )
+    .is_ok();
+    assert_eq!(
+        v4_ok, native_accepts_v4,
+        "legacy IPv6 wildcard listener must keep the native OS default for IPv4-mapped connections"
+    );
+    let stopped = daemon.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+    assert!(
+        TcpListener::bind(format!("[::1]:{port}")).is_ok(),
+        "legacy listener port must be released after stop"
+    );
+}
+
+#[test]
+fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_restart() {
+    let _serial = serial();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home_a = temp.path().join("home-a");
+    let home_b = temp.path().join("home-b");
+    let port_a = free_port();
+    let port_b = free_port();
+    let address_a = format!("127.0.0.1:{port_a}");
+    let address_b = format!("127.0.0.1:{port_b}");
+    write_config(
+        &home_a,
+        &format!(
+            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
+    );
+    // Active applicant without any [node.peers]: the issuer address is reused
+    // from the persisted enrollment operation.
+    write_config(
+        &home_b,
+        &format!(
+            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"active\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
+    );
+
+    let mut daemon_a = Daemon::spawn(temp.path().join("run-a"), home_a.clone());
+    let mut daemon_b = Daemon::spawn(temp.path().join("run-b"), home_b.clone());
+    daemon_a.wait_for_socket();
+    daemon_b.wait_for_socket();
+    let _ = wait_ready(&home_a);
+    let _ = wait_ready(&home_b);
+    wait_for_log(&home_a, &format!("node enrollment listening: {address_a}"));
+    wait_for_log(&home_b, &format!("node enrollment listening: {address_b}"));
+
+    let node_a = connect(&daemon_a.endpoint()).status().expect("status a");
+    let node_b = connect(&daemon_b.endpoint()).status().expect("status b");
+    let identity_a = Identity::load_or_create(&home_a.join("identity")).expect("identity a");
+    let pin_a = public_key_fingerprint(identity_a.keypair().public_key());
+    let invite = connect(&daemon_a.endpoint())
+        .invite("mutual", 60)
+        .expect("invite");
+    let linked = connect(&daemon_b.endpoint())
+        .link(&address_a, &invite.token, &pin_a)
+        .expect("link");
+    assert_eq!(linked.state, "committed");
+
+    let ready_line_b = format!("peer {} state=ready", node_a.node_id);
+    let log_b = wait_for_log(&home_b, &ready_line_b);
+    assert!(
+        log_b.contains(&format!("address={address_a}")),
+        "active dial must reuse the persisted enrollment address: {log_b}"
+    );
+    assert!(
+        log_b.contains("initiated_by_local=true"),
+        "active node must initiate the session: {log_b}"
+    );
+    let ready_line_a = format!("peer {} state=ready", node_b.node_id);
+    let log_a = wait_for_log(&home_a, &ready_line_a);
+    assert!(
+        log_a.contains("initiated_by_local=false"),
+        "passive node must accept the session: {log_a}"
+    );
+
+    // Restart the active node: it reconnects using only persisted enrollment
+    // state (the new config has no node.peers entry).
+    let stopped = daemon_b.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+    let before_restart = read_log(&home_b).matches(&ready_line_b).count();
+    let mut restarted_b = Daemon::spawn(temp.path().join("run-b2"), home_b.clone());
+    restarted_b.wait_for_socket();
+    let _ = wait_ready(&home_b);
+    let log_after_restart = wait_for_log_count(&home_b, &ready_line_b, before_restart + 1);
+    assert!(
+        log_after_restart.contains(&format!("address={address_a}")),
+        "restarted active node must dial the persisted enrollment address: {log_after_restart}"
+    );
+
+    let stopped = daemon_a.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+    let stopped = restarted_b.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+}
+
+#[test]
+fn non_loopback_gateway_logs_security_warning_and_serves_http() {
+    let _serial = serial();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home-gateway");
+    let port = free_port();
+    write_config(
+        &home,
+        &format!("[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"0.0.0.0:{port}\"\n"),
+    );
+    let mut daemon = Daemon::spawn(temp.path().join("run-gateway"), home.clone());
+    daemon.wait_for_socket();
+    let log = wait_for_log(&home, &format!("gateway listening: http://0.0.0.0:{port}"));
+    let _ = wait_ready(&home);
+    assert!(
+        log.contains(&format!(
+            "WARN security warning: HTTP gateway listens on non-loopback address 0.0.0.0:{port}"
+        )),
+        "non-loopback gateway must log a security warning: {log}"
+    );
+    assert!(
+        log.contains(&format!("all local interfaces on port {port}")),
+        "warning must describe the access scope: {log}"
+    );
+    assert!(
+        log.contains("remote node services"),
+        "warning must describe remote service exposure: {log}"
+    );
+    assert!(
+        log.contains("firewall rules are not changed"),
+        "warning must state that the firewall is unchanged: {log}"
+    );
+    let addr = format!("127.0.0.1:{port}").parse().expect("addr");
+    let (code, _) = http_get(addr, "/api/directory");
+    assert_eq!(code, 200, "non-loopback gateway must serve requests");
+    let stopped = daemon.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+}
+
+#[test]
+fn tcp_pool_accepts_closed_interval_bounds_and_rejects_invalid_daemon_configs() {
+    let _serial = serial();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home-pool");
+    let pool_start = 50000;
+    write_config(
+        &home,
+        &format!(
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\ntcp_pool = [{pool_start}, {pool_start}]\n"
+        ),
+    );
+    let mut daemon = Daemon::spawn(temp.path().join("run-pool"), home.clone());
+    daemon.wait_for_socket();
+    let _ = wait_ready(&home);
+    assert_eq!(
+        connect(&daemon.endpoint())
+            .status()
+            .expect("status")
+            .schema_version,
+        3
+    );
+    assert!(
+        TcpStream::connect_timeout(
+            &format!("127.0.0.1:{pool_start}").parse().expect("addr"),
+            Duration::from_millis(300),
+        )
+        .is_err(),
+        "tcp_pool ports must not be allocated or listened on"
+    );
+    let stopped = daemon.stop();
+    assert_eq!(exit_code(stopped), Some(0));
+
+    let invalid_configs = [
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50999, 50000]\n",
+            "start <= end",
+        ),
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ntcp_pool = [0, 50000]\n",
+            "between 1 and 65535",
+        ),
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50000, 65536]\n",
+            "65536",
+        ),
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50000]\n",
+            "exactly two integers",
+        ),
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nextra = 1\n",
+            "unknown field",
+        ),
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\n\n[gateway]\nlisten = \"127.0.0.1:0\"\n",
+            "cannot mix [daemon]",
+        ),
+    ];
+    for (index, (config, expected)) in invalid_configs.iter().enumerate() {
+        let invalid_home = temp.path().join(format!("home-invalid-{index}"));
+        let runtime = temp.path().join(format!("run-invalid-{index}"));
+        write_config(&invalid_home, config);
+        let mut invalid = Daemon::spawn(runtime.clone(), invalid_home.clone());
+        let status = invalid.wait_exit();
+        assert_eq!(
+            exit_code(status),
+            Some(1),
+            "invalid config must exit 1: {config:?}"
+        );
+        let stderr = invalid.take_stderr();
+        assert!(
+            stderr.contains(expected),
+            "stderr for {config:?} must contain {expected:?}: {stderr}"
+        );
+        assert!(
+            !endpoint_for(&runtime).as_path().exists(),
+            "invalid config must not leave an admin endpoint: {config:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(invalid_home.join("config.toml")).expect("config unchanged"),
+            *config
+        );
+    }
+}

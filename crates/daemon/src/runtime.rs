@@ -22,7 +22,7 @@ use nexcab_platform::paths::{HomeError, HomeLayout};
 use nexcab_protocol::admin::DaemonStatus;
 
 use crate::atomic_file::write_new_file;
-use crate::config::{ConfigError, DaemonConfig, load_config};
+use crate::config::{ConfigError, DAEMON_CONFIG_TEMPLATE, DaemonConfig, load_config};
 use crate::directory_store::{DirectoryStore, StoreError};
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::enrollment::{EnrollmentError, EnrollmentStore};
@@ -39,12 +39,11 @@ use crate::services::{ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceRe
 
 /// Initial content of a new static configuration file.
 ///
-/// Static runtime parameters are introduced by later tasks; this placeholder
-/// is created only when `config.toml` does not exist and is never overwritten.
-pub const INITIAL_CONFIG_CONTENT: &str = "\
-# NexCab static runtime configuration.
-# Created on first start. Static parameters are added by later tasks.
-";
+/// Fresh installs receive the English-commented `[daemon]` template with an
+/// active table header and all six fields commented out at their defaults. It
+/// is written only when `config.toml` does not exist and existing files are
+/// never overwritten.
+pub const INITIAL_CONFIG_CONTENT: &str = DAEMON_CONFIG_TEMPLATE;
 
 /// Failures while initializing or shutting down the daemon runtime.
 #[derive(Debug)]
@@ -305,6 +304,13 @@ impl DaemonRuntime {
 
         let mut logger = Logger::open(&home.log_path())?;
         logger.info(&format!("startup: home {}", home.root().display()))?;
+        logger.info(&format!("daemon name: {}", config.name))?;
+        if let Some(hint) = config.migration_hint() {
+            logger.warn(hint)?;
+        }
+        if let Some(warning) = config.gateway_exposure_warning() {
+            logger.warn(&warning)?;
+        }
 
         let identity = Identity::load_or_create(&home.identity_dir())?;
         logger.info(&format!(
@@ -378,9 +384,14 @@ impl DaemonRuntime {
             std::time::Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
         )
         .map_err(RuntimeError::HealthProbe)?;
+        let listening = node_service
+            .local_addrs()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         logger.info(&format!(
-            "node enrollment listening: {} node_id={}",
-            node_service.local_addr(),
+            "node enrollment listening: {listening} node_id={}",
             node_service.node_id()
         ))?;
         logger.flush()?;
@@ -585,6 +596,13 @@ impl DaemonRuntime {
         self.node_service
             .as_ref()
             .map(EnrollmentService::local_addr)
+    }
+
+    /// Returns every actual bound enrollment listener address, if running.
+    pub fn node_service_addrs(&self) -> Option<Vec<std::net::SocketAddr>> {
+        self.node_service
+            .as_ref()
+            .map(|service| service.local_addrs().to_vec())
     }
 
     /// Returns the gateway route source connected to the registry and the

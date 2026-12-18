@@ -1033,9 +1033,11 @@ dependencies = [
 name = "nexcab-transport"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nexcab-protocol",
  "russh",
  "sha2",
+ "socket2",
  "tokio",
 ]
 

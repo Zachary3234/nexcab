@@ -64,6 +64,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | `NodeKeypair` | `generate()` 生成随机 Ed25519 密钥；`from_private_key`、`public_key`、`private_key`、`fingerprint()`（OpenSSH `SHA256:` 指纹）、`from_openssh(pem)`（只接受 Ed25519）、`write_openssh(writer)`、`is_ed25519()`、`node_id()`（公钥 SHA-256 指纹的 64 位小写 hex）；`Debug` 不输出私钥材料 |
 | `ServerConfig` | `new(host_key, authorized_client_keys)`、`with_handshake_timeout(Duration)`；默认握手超时 10 秒（`DEFAULT_HANDSHAKE_TIMEOUT`），只对已接入 TCP 连接后的 SSH 握手与认证计时 |
 | `TransportListener` | `bind(addr, config)`、`local_addr()`、`accepted_connections()`、`accept()`（先等待 TCP 连接接入，再等待 SSH 握手与认证完成返回 `TransportSession`；接入前的等待不受默认 10 秒握手超时限制） |
+| `enrollment::EnrollmentServer` | `bind(addr, config)`（单地址，保留操作系统默认套接字语义，不强制 `IPV6_V6ONLY`，用于 legacy `[node] listen` 兼容）、`bind_addresses(&[SocketAddr], allow_family_fallback, config)`（新式计划：每个地址一个独立套接字，IPv6 套接字强制 `IPV6_V6ONLY`；端口 0 多地址共享首个分配的临时端口；`allow_family_fallback` 仅对不可用地址族的通配地址降级：按原生错误码识别（Unix `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`EADDRNOTAVAIL`，Windows `WSAEAFNOSUPPORT`/`WSAEPROTONOSUPPORT`/`WSAEADDRNOTAVAIL`）或 `Unsupported`/`AddrNotAvailable` 错误类别，不吞掉其他原生/未命名类别错误；任意绑定失败关闭已绑套接字并报错）、`local_addr()`/`local_addrs()`、`serve_until(shutdown)`（多套接字并发 accept） |
 | `ClientConfig` | `new(client_key, expected_server_key)`、`with_fingerprint(client_key, fingerprint) -> Result<Self, TransportError>`（OpenSSH `SHA256:` 指纹 pin，空/非 `SHA256:`/超 256 字节预检拒绝）、`with_handshake_timeout(Duration)`；pin 类型的 Debug 只输出指纹 |
 | `dial(addr, config)` | 建立 TCP 连接、执行 SSH 握手、按公钥或指纹 pin 校验对端 host key、以节点密钥认证并返回 `TransportSession`；`AuthenticatedPeer` 身份始终由握手校验通过的实际 host key 导出，不取自调用方预期值；从发起 TCP 连接起共享同一绝对截止时间（默认 10 秒） |
 | `AuthenticatedPeer` | SSH 认证成功后由对端公钥导出的不可伪造身份：`node_id()`（64 位小写 hex）、`public_key_openssh()`；`from_public_key(&PublicKey)` |
@@ -93,11 +94,11 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | [`src/connection.rs`](src/connection.rs) | TCP 连接关闭句柄 `ConnectionCloser`，保证取消/超时/释放时有界关闭连接 |
 | [`tests/ssh_transport.rs`](tests/ssh_transport.rs) | Tokio 集成测试：双端并发流、单流关闭隔离、通道时序、大负载、未授权密钥、未固定 host key、握手超时、版本交换后拨号超时、取消拨号/接受、释放会话对端 EOF、重复失败拨号不积累描述符（Linux）、双向满队列隔离与恢复 |
 | [`tests/enrollment_isolation.rs`](tests/enrollment_isolation.rs) | 入网/恢复通道隔离、恢复限流与 Ready 角色移交隔离（`ready_role_handoff_is_isolated_from_enrollment_and_recovery`） |
-| [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.52.1`、`nexcab-protocol`、`sha2 0.10`、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；开发依赖 tokio 额外特性 |
+| [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.52.1`、`nexcab-protocol`、`sha2 0.10`、`socket2 =0.6.7`（监听套接字选项，独立双栈 `IPV6_V6ONLY`）、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；Unix `libc 0.2`（原生地址族错误码识别）；开发依赖 tokio 额外特性 |
 
 ## 上下游依赖关系
 
-- **依赖**：`russh 0.52.1`（SSH 协议、密钥与通道实现）、`nexcab-protocol`（入网控制消息）、`sha2 0.10`（nonce 哈希）与 `tokio 1.54`（异步 I/O、时间、通道）。
+- **依赖**：`russh 0.52.1`（SSH 协议、密钥与通道实现）、`nexcab-protocol`（入网控制消息）、`sha2 0.10`（nonce 哈希）、`socket2 =0.6.7`（监听套接字绑定与 `IPV6_V6ONLY`）、`tokio 1.54`（异步 I/O、时间、通道）与 Unix `libc 0.2`（原生地址族错误码）。
 - **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/runtime/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；`crates/daemon/src/node.rs` 为监听配置 Ready 会话 sink 并在 `crates/daemon/src/node/session.rs` 使用本 crate 的 `AuthenticatedPeer`、`TransportSession`/`TransportStream` 执行 hello 握手、heartbeat 收发与业务流分类；`crates/daemon/src/peer.rs` 使用 `ClientConfig`/`dial`（含指纹 pin）发起主动拨号。
 - **不依赖**：本 crate 不依赖 `nexcab-core`、`nexcab-platform`、`nexcab-gateway`；协议编解码在 `nexcab-protocol`，连接状态机/重连属于 `nexcab-daemon::peer`。
 

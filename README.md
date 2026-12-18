@@ -18,7 +18,7 @@ cargo build --workspace --locked
 ```sh
 ./target/debug/nexcab status
 ./target/debug/nexcab service list
-curl http://127.0.0.1:8787/api/directory
+curl http://127.0.0.1:5080/api/directory
 ```
 
 网关默认只监听本机。按[服务配置示例](crates/daemon/README.md#服务文件示例)登记上游，用 `./target/debug/nexcab reload` 重新读取配置。在守护进程终端按 Ctrl+C 停止。

@@ -58,6 +58,30 @@ fn assert_log_has_no_key_material(log: &str, key_pem: &str) {
     }
 }
 
+/// Writes a new-schema config with isolated ephemeral listeners so parallel
+/// tests never contend for the default fixed node and gateway ports.
+fn write_isolated_daemon_config(home_path: &Path) {
+    std::fs::create_dir_all(home_path).expect("create home");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home_path, std::fs::Permissions::from_mode(0o700))
+            .expect("private home");
+    }
+    let config_path = home_path.join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n",
+    )
+    .expect("write isolated daemon config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
+            .expect("private config");
+    }
+}
+
 #[test]
 fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     let temp = tempfile::tempdir().expect("temp directory");
@@ -91,6 +115,14 @@ fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     assert!(log.contains(&format!("node_id={node_id}")));
     assert!(log.contains("identity created"));
     assert!(log.contains("schema_version=3"));
+    assert!(
+        log.contains("daemon name: "),
+        "fresh template must report the display-only system host name: {log}"
+    );
+    assert!(
+        log.contains("node enrollment listening: 0.0.0.0:5022"),
+        "fresh install must bind the default node port on the IPv4 wildcard: {log}"
+    );
     assert_log_has_no_key_material(&log, &key_pem);
 
     #[cfg(unix)]
@@ -132,6 +164,7 @@ fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
 fn restart_restores_identity_and_directory_state() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
     let update = sample_update();
 
     let node_id = {
@@ -174,9 +207,100 @@ fn restart_restores_identity_and_directory_state() {
 }
 
 #[test]
+fn legacy_config_logs_migration_hint_and_daemon_config_logs_gateway_exposure_warning() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let legacy_home = temp.path().join("legacy-home");
+    std::fs::create_dir(&legacy_home).expect("create legacy home");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&legacy_home, std::fs::Permissions::from_mode(0o700))
+            .expect("private legacy home");
+    }
+    // Previous placeholder content from earlier releases: must be treated as
+    // legacy, never overwritten, and never expanded to wildcard listeners.
+    let legacy_placeholder = "# NexCab static runtime configuration.\n# Created on first start. Static parameters are added by later tasks.\n";
+    let legacy_config_path = legacy_home.join("config.toml");
+    std::fs::write(&legacy_config_path, legacy_placeholder).expect("write legacy placeholder");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&legacy_config_path, std::fs::Permissions::from_mode(0o600))
+            .expect("private legacy config");
+    }
+    {
+        let mut runtime =
+            DaemonRuntime::initialize(Some(&legacy_home)).expect("initialize legacy runtime");
+        runtime.shutdown().expect("shutdown legacy runtime");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&legacy_config_path).expect("read legacy config"),
+        legacy_placeholder,
+        "legacy placeholder config must never be overwritten"
+    );
+    let legacy_log = read_log(&legacy_home);
+    assert!(
+        legacy_log.contains("WARN legacy [gateway]/[node] configuration detected"),
+        "legacy config must log the migration hint: {legacy_log}"
+    );
+    assert!(
+        legacy_log.contains("node enrollment listening: 127.0.0.1:"),
+        "legacy placeholder must keep the loopback ephemeral node listener: {legacy_log}"
+    );
+    assert!(
+        !legacy_log.contains("node enrollment listening: 0.0.0.0"),
+        "legacy placeholder must not expand to wildcard listeners: {legacy_log}"
+    );
+    assert!(
+        !legacy_log.contains("security warning"),
+        "loopback gateway must not log the exposure warning: {legacy_log}"
+    );
+
+    let daemon_home = temp.path().join("daemon-home");
+    std::fs::create_dir(&daemon_home).expect("create daemon home");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&daemon_home, std::fs::Permissions::from_mode(0o700))
+            .expect("private home");
+    }
+    let config_path = daemon_home.join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"192.168.1.20:5080\"\n",
+    )
+    .expect("write daemon config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
+            .expect("private config");
+    }
+    {
+        let mut runtime = DaemonRuntime::initialize(Some(&daemon_home))
+            .expect("initialize daemon-schema runtime");
+        runtime.shutdown().expect("shutdown daemon-schema runtime");
+    }
+    let daemon_log = read_log(&daemon_home);
+    assert!(
+        daemon_log.contains(
+            "WARN security warning: HTTP gateway listens on non-loopback address 192.168.1.20:5080"
+        ),
+        "non-loopback gateway must log the exposure warning: {daemon_log}"
+    );
+    assert!(daemon_log.contains("remote node services"));
+    assert!(daemon_log.contains("firewall rules are not changed"));
+    assert!(
+        !daemon_log.contains("legacy [gateway]/[node] configuration detected"),
+        "daemon schema must not log the legacy migration hint: {daemon_log}"
+    );
+}
+
+#[test]
 fn repeated_initialization_preserves_identity_and_custom_config() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
 
     let first_node_id = {
         let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("first initialize");
@@ -218,6 +342,7 @@ fn initialize_rejects_insecure_home_and_identity_directories() {
 
     std::fs::set_permissions(&home_path, std::fs::Permissions::from_mode(0o700))
         .expect("restore home permissions");
+    write_isolated_daemon_config(&home_path);
     let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize after fix");
     runtime.shutdown().expect("shutdown runtime");
 
@@ -235,6 +360,7 @@ fn initialize_rejects_insecure_home_and_identity_directories() {
 fn shutdown_is_idempotent_and_releases_store_access() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
     let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
 
     assert!(runtime.store().is_ok());
@@ -286,6 +412,7 @@ QyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAJgAIAxdACAM
 fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
     let node_id = {
         let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
         let node_id = runtime.node_id().to_owned();
@@ -375,6 +502,7 @@ fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
 fn initialize_rejects_invalid_service_file_and_recovers_without_modifying_it() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
     let mut initial = DaemonRuntime::initialize(Some(&home_path)).expect("initial runtime");
     initial.shutdown().expect("shutdown initial runtime");
     let invalid_path = home_path.join("services").join("web.toml");
@@ -402,6 +530,7 @@ fn initialize_rejects_invalid_service_file_and_recovers_without_modifying_it() {
 fn restart_allocates_higher_directory_publication_version() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
     let version = |home: &Path| -> i64 {
         Connection::open(home.join("data").join("nexcab.sqlite"))
             .expect("open db")
@@ -450,6 +579,7 @@ fn restart_allocates_higher_directory_publication_version() {
 fn startup_rejects_exhausted_directory_version_without_regressing_it() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
     let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize");
     runtime
         .publish_directory_at_startup()

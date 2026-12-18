@@ -398,7 +398,8 @@ fn main() {
 
     // ---- Daemon start, status, CLI exit codes ----
     // The home directory is intentionally not created here: the daemon creates
-    // it with a protected owner-only DACL (default listen 127.0.0.1:8787).
+    // it with a protected owner-only DACL (default gateway 127.0.0.1:5080,
+    // default SSH node listener port 5022).
     let home = root.join("home");
     let mut child = spawn_daemon(
         &bin_dir,
@@ -1133,8 +1134,10 @@ fn main() {
                 ),
             );
 
-            // ---- Default 8787 when free ----
-            if !port_open("127.0.0.1:8787".parse().unwrap()) {
+            // ---- Default 5080 when free ----
+            if !port_open("127.0.0.1:5080".parse().unwrap())
+                && !port_open("127.0.0.1:5022".parse().unwrap())
+            {
                 let default_home = root.join("home-default");
                 let mut default_child = spawn_daemon(
                     &bin_dir,
@@ -1145,17 +1148,19 @@ fn main() {
                 match wait_for_startup(&default_home, &mut default_child, Duration::from_secs(20)) {
                     Ok((gateway_default, _)) => {
                         report.case(
-                            "default_gateway_port_8787",
-                            gateway_default.port() == 8787
+                            "default_gateway_port_5080",
+                            gateway_default.port() == 5080
                                 && gateway_default.ip().is_loopback(),
                             &format!("gateway=http://{gateway_default}"),
                         );
                         kill(&mut default_child);
                     }
-                    Err(error) => report.case("default_gateway_port_8787", false, &error),
+                    Err(error) => report.case("default_gateway_port_5080", false, &error),
                 }
             } else {
-                report.note("default_gateway_port_8787 skipped: port 8787 busy in environment");
+                report.note(
+                    "default_gateway_port_5080 skipped: port 5080 or 5022 busy in environment",
+                );
             }
         }
         Err(error) => {
