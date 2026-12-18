@@ -140,6 +140,8 @@ struct ReadyRecord {
     initiated_by_local: bool,
     last_seq: u64,
     ttl_deadline: Instant,
+    /// Effective dial address list of the peer when this session became Ready.
+    dial_addresses: Vec<SocketAddr>,
 }
 
 /// Pure per-peer state machine: duplicate convergence, generation fence, TTL,
@@ -228,8 +230,22 @@ impl PeerCore {
             self.offline = OfflineReason::NoActiveGrant;
             return directive;
         }
-        if self.ready.is_some() {
-            return directive;
+        if let Some(ready) = &self.ready {
+            if ready.dial_addresses == env.addresses {
+                return directive;
+            }
+            // The effective dial address list changed while a session was
+            // Ready. A session established against the previous address set
+            // must not stay usable: close it and evaluate a fresh dial against
+            // the new addresses below.
+            let generation = ready.generation;
+            self.ready = None;
+            self.connecting = false;
+            self.attempt = 0;
+            self.next_dial_at = None;
+            self.last_retry_delay = None;
+            self.offline = OfflineReason::SessionClosed;
+            directive.close_generation = Some(generation);
         }
         if env.mode == NodeMode::Passive {
             self.next_dial_at = None;
@@ -262,7 +278,17 @@ impl PeerCore {
             return directive;
         }
         if self.connecting {
-            return directive;
+            // A dial or handshake against an address that is no longer part of
+            // the effective list is cancelled so the new target is dialed
+            // immediately instead of waiting for the stale attempt to fail.
+            let stale_dial = self
+                .last_dial_address
+                .is_some_and(|address| !env.addresses.contains(&address));
+            if !stale_dial {
+                return directive;
+            }
+            self.connecting = false;
+            directive.cancel_dial = true;
         }
         let due = match self.next_dial_at {
             Some(at) => at <= now,
@@ -346,10 +372,14 @@ impl PeerCore {
     }
 
     /// Offers a freshly negotiated Ready session.
+    ///
+    /// `dial_addresses` is the effective dial address list the session was
+    /// established under; a later change of that list invalidates the session.
     pub fn on_ready(
         &mut self,
         generation: u64,
         initiated_by_local: bool,
+        dial_addresses: Vec<SocketAddr>,
         now: Instant,
     ) -> ReadyOutcome {
         if self.stopped {
@@ -360,6 +390,7 @@ impl PeerCore {
             initiated_by_local,
             last_seq: 0,
             ttl_deadline: now + self.cfg.heartbeat_ttl,
+            dial_addresses,
         };
         match self.ready.as_ref() {
             None => {
@@ -866,10 +897,13 @@ mod tests {
         let peer = "b".repeat(64);
         let now = Instant::now();
         let mut core = make_core(&local, &peer, fast_config());
-        assert_eq!(core.on_ready(1, false, now), ReadyOutcome::Accepted);
+        assert_eq!(
+            core.on_ready(1, false, Vec::new(), now),
+            ReadyOutcome::Accepted
+        );
         assert_eq!(core.current_generation(), Some(1));
         assert_eq!(
-            core.on_ready(2, false, now),
+            core.on_ready(2, false, Vec::new(), now),
             ReadyOutcome::DuplicateKept {
                 current_generation: 1
             }
@@ -888,14 +922,17 @@ mod tests {
         let small = "1".repeat(64);
         let large = "f".repeat(64);
         let mut local_small = make_core(&small, &large, fast_config());
-        assert_eq!(local_small.on_ready(1, false, now), ReadyOutcome::Accepted);
         assert_eq!(
-            local_small.on_ready(2, true, now),
+            local_small.on_ready(1, false, Vec::new(), now),
+            ReadyOutcome::Accepted
+        );
+        assert_eq!(
+            local_small.on_ready(2, true, Vec::new(), now),
             ReadyOutcome::Replaced { old_generation: 1 }
         );
         assert_eq!(local_small.current_generation(), Some(2));
         assert_eq!(
-            local_small.on_ready(3, false, now),
+            local_small.on_ready(3, false, Vec::new(), now),
             ReadyOutcome::DuplicateKept {
                 current_generation: 2
             }
@@ -903,14 +940,17 @@ mod tests {
 
         // Local node is larger: the peer-initiated session is preferred.
         let mut local_large = make_core(&large, &small, fast_config());
-        assert_eq!(local_large.on_ready(1, true, now), ReadyOutcome::Accepted);
         assert_eq!(
-            local_large.on_ready(2, false, now),
+            local_large.on_ready(1, true, Vec::new(), now),
+            ReadyOutcome::Accepted
+        );
+        assert_eq!(
+            local_large.on_ready(2, false, Vec::new(), now),
             ReadyOutcome::Replaced { old_generation: 1 }
         );
         assert_eq!(local_large.current_generation(), Some(2));
         assert_eq!(
-            local_large.on_ready(3, true, now),
+            local_large.on_ready(3, true, Vec::new(), now),
             ReadyOutcome::DuplicateKept {
                 current_generation: 2
             }
@@ -923,9 +963,12 @@ mod tests {
         let peer = "f".repeat(64);
         let now = Instant::now();
         let mut core = make_core(&local, &peer, fast_config());
-        assert_eq!(core.on_ready(1, false, now), ReadyOutcome::Accepted);
         assert_eq!(
-            core.on_ready(2, true, now),
+            core.on_ready(1, false, Vec::new(), now),
+            ReadyOutcome::Accepted
+        );
+        assert_eq!(
+            core.on_ready(2, true, Vec::new(), now),
             ReadyOutcome::Replaced { old_generation: 1 }
         );
         // Heartbeats and closes from generation 1 cannot refresh or clear 2.
@@ -944,7 +987,10 @@ mod tests {
         let now = Instant::now();
         let mut core = make_core(&local, &peer, fast_config());
         assert!(!core.on_heartbeat(1, 1, now));
-        assert_eq!(core.on_ready(1, true, now), ReadyOutcome::Accepted);
+        assert_eq!(
+            core.on_ready(1, true, Vec::new(), now),
+            ReadyOutcome::Accepted
+        );
         assert!(core.on_heartbeat(1, 1, now));
         assert_eq!(core.status().last_heartbeat_seq, 1);
         assert!(!core.on_heartbeat(1, 1, now));
@@ -962,7 +1008,10 @@ mod tests {
         let peer = "b".repeat(64);
         let now = Instant::now();
         let mut core = make_core(&local, &peer, fast_config());
-        assert_eq!(core.on_ready(7, true, now), ReadyOutcome::Accepted);
+        assert_eq!(
+            core.on_ready(7, true, Vec::new(), now),
+            ReadyOutcome::Accepted
+        );
         let deadline = now + Duration::from_millis(50);
         assert!(
             core.on_ttl_expired(deadline - Duration::from_millis(1))
@@ -999,7 +1048,10 @@ mod tests {
         assert!(!core.plan(&env, now + Duration::from_secs(10)).dial);
         assert_eq!(core.status().dial_attempts, 1);
         // A late Ready arriving after stop must be rejected.
-        assert_eq!(core.on_ready(9, true, now), ReadyOutcome::Stopped);
+        assert_eq!(
+            core.on_ready(9, true, Vec::new(), now),
+            ReadyOutcome::Stopped
+        );
         assert_eq!(core.current_generation(), None);
         assert!(!core.on_heartbeat(9, 1, now));
 
@@ -1009,7 +1061,10 @@ mod tests {
             "b".repeat(64).as_str(),
             fast_config(),
         );
-        assert_eq!(ready_core.on_ready(3, true, now), ReadyOutcome::Accepted);
+        assert_eq!(
+            ready_core.on_ready(3, true, Vec::new(), now),
+            ReadyOutcome::Accepted
+        );
         assert_eq!(ready_core.on_stop(), Some(3));
         assert_eq!(ready_core.current_generation(), None);
     }
@@ -1021,7 +1076,10 @@ mod tests {
         let now = Instant::now();
         let mut core = make_core(&local, &peer, fast_config());
         let active = env(NodeMode::Active, true, 1, true);
-        assert_eq!(core.on_ready(4, true, now), ReadyOutcome::Accepted);
+        assert_eq!(
+            core.on_ready(4, true, active.addresses.clone(), now),
+            ReadyOutcome::Accepted
+        );
         let revoked = env(NodeMode::Active, false, 1, true);
         let directive = core.plan(&revoked, now);
         assert_eq!(directive.close_generation, Some(4));
@@ -1039,12 +1097,67 @@ mod tests {
     }
 
     #[test]
+    fn address_change_invalidates_ready_session_and_dials_new_target() {
+        let local = "a".repeat(64);
+        let peer = "b".repeat(64);
+        let now = Instant::now();
+        let mut core = make_core(&local, &peer, fast_config());
+        let original = env(NodeMode::Active, true, 1, true);
+        assert_eq!(
+            core.on_ready(1, true, original.addresses.clone(), now),
+            ReadyOutcome::Accepted
+        );
+        // An unchanged address list keeps the Ready session.
+        let unchanged = core.plan(&original, now);
+        assert_eq!(unchanged.close_generation, None);
+        assert!(!unchanged.dial);
+        assert_eq!(core.current_generation(), Some(1));
+
+        // A changed address list invalidates the old session and starts a new
+        // dial immediately instead of waiting for the old connection to fail.
+        let moved = PeerEnvironment {
+            addresses: vec!["127.0.0.1:39300".parse().unwrap()],
+            ..original.clone()
+        };
+        let directive = core.plan(&moved, now);
+        assert_eq!(directive.close_generation, Some(1));
+        assert!(directive.dial);
+        assert_eq!(core.current_generation(), None);
+        assert_eq!(core.status().dial_attempts, 1);
+        assert_eq!(core.status().state, PeerConnectionState::Connecting);
+        // The replaced generation can no longer refresh or close anything.
+        assert!(!core.on_heartbeat(1, 1, now));
+        assert!(!core.on_session_closed(1, now));
+
+        core.set_dial_address("127.0.0.1:39300".parse().unwrap());
+        // An unchanged list leaves the in-flight dial alone.
+        let settled = core.plan(&moved, now);
+        assert!(!settled.dial);
+        assert!(!settled.cancel_dial);
+        assert_eq!(core.status().dial_attempts, 1);
+
+        // Dropping the in-flight dial target cancels it and re-dials at once.
+        let moved_again = PeerEnvironment {
+            addresses: vec!["127.0.0.1:39400".parse().unwrap()],
+            ..moved
+        };
+        let directive = core.plan(&moved_again, now);
+        assert!(directive.cancel_dial);
+        assert!(directive.dial);
+        assert_eq!(directive.close_generation, None);
+        assert_eq!(core.status().dial_attempts, 2);
+    }
+
+    #[test]
     fn session_close_schedules_retry_and_ignores_stale_generation() {
         let local = "a".repeat(64);
         let peer = "b".repeat(64);
         let now = Instant::now();
         let mut core = make_core(&local, &peer, fast_config());
-        assert_eq!(core.on_ready(5, true, now), ReadyOutcome::Accepted);
+        assert_eq!(
+            core.on_ready(5, true, Vec::new(), now),
+            ReadyOutcome::Accepted
+        );
         assert!(!core.on_session_closed(4, now));
         assert_eq!(core.current_generation(), Some(5));
         assert!(core.on_session_closed(5, now));

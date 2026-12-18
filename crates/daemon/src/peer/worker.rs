@@ -100,6 +100,12 @@ struct DriverSlot {
     revoke_tx: Option<mpsc::Sender<RelationRevoke>>,
     join: JoinHandle<()>,
     generation: Option<u64>,
+    /// Dial target of a locally initiated driver; `None` for accept drivers.
+    dial_address: Option<SocketAddr>,
+    /// Effective dial address list the dial was started under; `None` for
+    /// accept drivers. A session carries the snapshot of its own dial so a
+    /// later list change cannot be attributed to an older connection.
+    dial_addresses: Option<Vec<SocketAddr>>,
 }
 
 pub(super) struct Worker {
@@ -213,6 +219,30 @@ impl Worker {
                 let env = self.directory.environment(&self.peer_id);
                 let directive = self.core.plan(&env, now);
                 self.last_env = Some(env.clone());
+                // Retire every in-flight dial/handshake whose target address
+                // left the effective dial address list, independently of the
+                // core's `connecting` flag. A Ready session accepted from the
+                // peer clears `connecting` while our own dial may still be in
+                // flight; after an address change that stale driver must be
+                // cancelled so the new list is dialed immediately and its late
+                // events cannot install a session.
+                let stale_dials: Vec<u64> = self
+                    .drivers
+                    .iter()
+                    .filter(|(_, slot)| {
+                        slot.generation.is_none()
+                            && slot
+                                .dial_address
+                                .is_some_and(|address| !env.addresses.contains(&address))
+                    })
+                    .map(|(io_id, _)| *io_id)
+                    .collect();
+                for io_id in stale_dials {
+                    if self.dial_io == Some(io_id) {
+                        self.dial_io = None;
+                    }
+                    self.retire(io_id);
+                }
                 if directive.cancel_dial {
                     if let Some(io_id) = self.dial_io.take() {
                         self.retire(io_id);
@@ -307,9 +337,6 @@ impl Worker {
     }
 
     fn start_dial(&mut self, env: &PeerEnvironment) {
-        if self.drivers.values().any(|slot| slot.generation.is_none()) && self.dial_io.is_some() {
-            return;
-        }
         let Some(credential) = env.credential.clone() else {
             return;
         };
@@ -318,6 +345,13 @@ impl Worker {
         }
         let index = (self.core.dial_attempts().saturating_sub(1) as usize) % env.addresses.len();
         let address = env.addresses[index];
+        // A new dial attempt supersedes any dial or handshake still in flight
+        // (for example an old-address dial that outlived the Ready session
+        // invalidated by an address change), so the new target is dialed at
+        // once and the superseded driver's late events are ignored.
+        if let Some(io_id) = self.dial_io.take() {
+            self.retire(io_id);
+        }
         self.core.set_dial_address(address);
 
         let io_id = self.next_io_id;
@@ -361,6 +395,8 @@ impl Worker {
                 revoke_tx: Some(revoke_tx),
                 join,
                 generation: None,
+                dial_address: Some(address),
+                dial_addresses: Some(env.addresses.clone()),
             },
         );
         self.dial_io = Some(io_id);
@@ -411,6 +447,8 @@ impl Worker {
                 revoke_tx: Some(revoke_tx),
                 join,
                 generation: None,
+                dial_address: None,
+                dial_addresses: None,
             },
         );
     }
@@ -449,7 +487,20 @@ impl Worker {
                     self.publish();
                     return;
                 }
-                let outcome = self.core.on_ready(generation, initiated_by_local, now);
+                // A locally dialed session carries the address list its dial
+                // was started under, so a later change cannot be recorded on an
+                // older connection. An accepted session takes the effective
+                // list of the current evaluation. A later change of that list
+                // invalidates the session in `PeerCore::plan`.
+                let dial_addresses = self
+                    .drivers
+                    .get(&io_id)
+                    .and_then(|slot| slot.dial_addresses.clone())
+                    .or_else(|| self.last_env.as_ref().map(|env| env.addresses.clone()))
+                    .unwrap_or_default();
+                let outcome =
+                    self.core
+                        .on_ready(generation, initiated_by_local, dial_addresses, now);
                 match outcome {
                     ReadyOutcome::Accepted => {
                         if let Some(slot) = self.drivers.get_mut(&io_id) {
