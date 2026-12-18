@@ -19,7 +19,7 @@ use crate::peer::{OfflineReason, PeerConnectionState, PeerStatus};
 use super::manager::NodeManager;
 use super::types::NodeError;
 
-fn is_node_id(peer: &str) -> bool {
+pub(super) fn is_node_id(peer: &str) -> bool {
     peer.len() == 64
         && peer
             .bytes()

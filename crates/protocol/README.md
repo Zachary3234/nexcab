@@ -9,9 +9,9 @@
 - **节点协议基线（CAB-004，协议版本 1.0）**：4 字节大端长度前缀 + MessagePack 负载的有界节点帧、六类节点消息（`hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`）、协议版本协商与能力协商；CAB-015 起含 1.1 `relation.revoke` 编解码与校验。
 - **协议 1.1 握手与心跳消息（CAB-010）**：`session.ready`（协商协议 ≥1.1 + 单版本能力映射）与 `session.heartbeat { seq }`（正整数递增序号）编解码、映射形状校验与正反例样本测试（`tests/session_protocol.rs`）；1.1 其余消息（目录/健康/调用应答/撤销）仍待 CAB-012～015。
 - **入网控制消息（CAB-009，协议 1.1 入网专用）**：独立 `enrollment` 模块的 `enroll.request/response/confirm/committed/recover/status/error` 命名映射编解码、字段/版本/grant 形状校验与正反例样本测试，与 Ready `NodeMessage` 隔离。
-- **本机管理协议（1.0 / 1.1 / 1.2 / 1.3）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status`、`service_*`/`reload`、CAB-009 `invite`/`link`/`unlink` 与只读节点诊断 `node_list`/`node_show` 请求、服务/节点视图、错误码和版本协商。
+- **本机管理协议（1.0 / 1.1 / 1.2 / 1.3 / 1.4）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status`、`service_*`/`reload`、CAB-009 `invite`/`link`/`unlink`、只读节点诊断 `node_list`/`node_show` 与对端拨号地址维护 `node_address_list`/`node_address_set`/`node_address_clear` 请求、服务/节点/地址视图、错误码和版本协商。
 
-边界之外：本 crate 只做消息模型与编解码，不实现会话握手流程、连接管理、服务注册表、网关转发或 CLI 呈现；这些分别由 `nexcab-transport`、`nexcab-daemon`、`nexcab-gateway`、`nexcab-cli` 承担。节点协议消息样本与规范位于 `docs/protocols/`；节点协议版本（1.0；入网消息要求 1.1）与管理协议版本（1.3）独立于软件版本 0.1.0。
+边界之外：本 crate 只做消息模型与编解码，不实现会话握手流程、连接管理、服务注册表、网关转发或 CLI 呈现；这些分别由 `nexcab-transport`、`nexcab-daemon`、`nexcab-gateway`、`nexcab-cli` 承担。节点协议消息样本与规范位于 `docs/protocols/`；节点协议版本（1.0；入网消息要求 1.1）与管理协议版本（1.4）独立于软件版本 0.1.0。
 
 ## 适用场景与调用方式
 
@@ -80,13 +80,13 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 
 | 接口 | 说明 |
 |---|---|
-| `ADMIN_PROTOCOL_VERSION` | `1.3`（1.0 基线仅 `ping`/`status`；1.1 服务注册；1.2 节点入网/撤销；1.3 只读节点诊断） |
+| `ADMIN_PROTOCOL_VERSION` | `1.4`（1.0 基线仅 `ping`/`status`；1.1 服务注册；1.2 节点入网/撤销；1.3 只读节点诊断；1.4 对端拨号地址维护） |
 | `AdminProtocolVersion` | 同 major 协商较小 minor；major 不同或 major 0 拒绝 |
-| `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`、`Invite`、`Link`、`Unlink`、`NodeList`、`NodeShow`；`min_minor()` 标明请求所需 minor（节点诊断要求 minor >= 3） |
-| `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Invite`、`Linked`、`Unlinked`、`NodeList`、`NodeShow`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
+| `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`、`Invite`、`Link`、`Unlink`、`NodeList`、`NodeShow`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`；`min_minor()` 标明请求所需 minor（节点诊断要求 minor >= 3，拨号地址维护要求 minor >= 4） |
+| `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Invite`、`Linked`、`Unlinked`、`NodeList`、`NodeShow`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
 | `AdminErrorCode` | `incompatible_version`、`unsupported_request`、`internal`、`invalid_service`、`service_exists`、`service_not_found`、`service_conflict`、`commit_failed`、`reload_required`、`publication_failed`、`response_too_large`、节点相关 `invalid_node_request`/`node_conflict`/`node_expired`/`node_token_invalid`/`node_identity_mismatch`/`node_not_found`/`node_network` |
 | 服务视图 | `ServiceGroupView`、`ServiceEntryView`、`ServiceHealthCheck`、`ServiceEndpointType`、`ServiceVisibility`、`NotificationStatus`、`ServiceChange`、`ServiceListResult`、`ServiceShowResult` |
-| 节点视图 | `NodeSummaryView`、`NodeDetailView`（字段白名单一致：`node_id`/可选 `name`/`state`/可选 `offline_reason`，不含关系方向）、`NodeConnectionState`（`online`/`connecting`/`offline`/`unavailable`）、`NodeOfflineReason`（封闭归类原因，不含地址/pin/密钥/令牌/原始错误）、`NodeInviteResult`、`NodeOperationView`、`NodeRelationView`、`NodeGrantView` |
+| 节点视图 | `NodeSummaryView`、`NodeDetailView`（字段白名单一致：`node_id`/可选 `name`/`state`/可选 `offline_reason`，不含关系方向）、`NodeConnectionState`（`online`/`connecting`/`offline`/`unavailable`）、`NodeOfflineReason`（封闭归类原因，不含地址/pin/密钥/令牌/原始错误）、`NodeAddressView`（`node_id`/`source`/`addresses`）、`NodeAddressSource`（`override`/`default`）、`NodeInviteResult`、`NodeOperationView`、`NodeRelationView`、`NodeGrantView` |
 | `encode_request` / `decode_request` / `encode_response` / `decode_response` | 命名 MessagePack 映射编解码；`AdminDecodeError`、`AdminEncodeError` 报告失败 |
 
 管理协议的字段级线格式、错误码语义与 64 KiB 响应出口保证见[本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)；节点协议帧格式与样本见[节点协议帧规范](../../docs/protocols/2026-12-14-NexCab节点协议帧规范.md)和[协议版本兼容表](../../docs/protocols/2026-12-14-协议版本兼容表.md)。

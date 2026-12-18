@@ -221,10 +221,14 @@ impl EnrollmentStore {
                 "UPDATE enrollment_operations SET state = 'expired', grants = ?1, result = 'expired', updated_at = ?2 WHERE id = ?3",
                 params![encode_grants(&grants), now as i64, op.id],
             )?;
+            let peers = Self::operation_relation_peers(tx, &op.id)?;
             tx.execute(
                 "UPDATE relations SET state = 'expired' WHERE operation_id = ?1 AND state IN ('pending', 'active')",
                 params![op.id],
             )?;
+            for peer in &peers {
+                Self::clear_override_if_no_active_relation(tx, peer)?;
+            }
             for grant in &op.grants {
                 tx.execute(
                     "INSERT OR REPLACE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \

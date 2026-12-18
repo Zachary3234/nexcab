@@ -349,7 +349,7 @@ fn protocol_minor_zero_service_request_is_rejected_and_connection_recovers() {
 
 #[test]
 fn current_protocol_version_is_negotiated_for_service_requests() {
-    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 3));
+    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 4));
 }
 
 #[test]
@@ -521,7 +521,7 @@ fn oversized_error_diagnostics_keep_connection_and_state_intact() {
         match response.body {
             AdminResponseBody::Error { code, message } => {
                 assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-                assert!(message.contains("daemon 1.3"));
+                assert!(message.contains("daemon 1.4"));
             }
             other => panic!("unexpected incompatible response: {other:?}"),
         }

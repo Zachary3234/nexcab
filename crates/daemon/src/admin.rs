@@ -19,7 +19,8 @@ use nexcab_platform::IpcStream;
 use nexcab_platform::{AdminEndpoint, IpcError, IpcListener};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminEncodeError, AdminErrorCode, AdminRequestBody, AdminResponse,
-    AdminResponseBody, DaemonStatus, NotificationStatus, decode_request, encode_response,
+    AdminResponseBody, DaemonStatus, NodeAddressView, NotificationStatus, decode_request,
+    encode_response,
 };
 use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, write_frame};
 
@@ -463,6 +464,39 @@ fn respond_to_with_nodes(
             },
             None => missing_nodes(negotiated),
         },
+        AdminRequestBody::NodeAddressList { peer } => match nodes {
+            Some(nodes) => match nodes.node_address_list(&peer) {
+                Ok(node) => node_address_response(
+                    negotiated,
+                    |node| AdminResponseBody::NodeAddressList { node },
+                    node,
+                ),
+                Err(error) => node_address_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
+        AdminRequestBody::NodeAddressSet { peer, addresses } => match nodes {
+            Some(nodes) => match nodes.node_address_set(&peer, &addresses) {
+                Ok(node) => node_address_response(
+                    negotiated,
+                    |node| AdminResponseBody::NodeAddressSet { node },
+                    node,
+                ),
+                Err(error) => node_address_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
+        AdminRequestBody::NodeAddressClear { peer } => match nodes {
+            Some(nodes) => match nodes.node_address_clear(&peer) {
+                Ok(node) => node_address_response(
+                    negotiated,
+                    |node| AdminResponseBody::NodeAddressClear { node },
+                    node,
+                ),
+                Err(error) => node_address_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
     }
 }
 
@@ -492,6 +526,58 @@ fn node_list_response(
             "node list response could not be encoded",
         ),
     }
+}
+
+/// Builds a bounded node address response within the management frame limit.
+///
+/// Address lists are capped by the daemon store, but the complete envelope is
+/// still encoded and measured before it is returned; an oversized response is
+/// rejected with `response_too_large` instead of being truncated or written.
+fn node_address_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    body: fn(NodeAddressView) -> AdminResponseBody,
+    node: NodeAddressView,
+) -> AdminResponse {
+    let response = AdminResponse {
+        protocol,
+        body: body(node),
+    };
+    match encode_response(&response) {
+        Ok(encoded) if encoded.len() <= MAX_ADMIN_FRAME_BYTES => response,
+        Ok(_) => AdminResponse::error(
+            protocol,
+            AdminErrorCode::ResponseTooLarge,
+            "node address response exceeds management frame limit",
+        ),
+        Err(_) => AdminResponse::error(
+            protocol,
+            AdminErrorCode::Internal,
+            "node address response could not be encoded",
+        ),
+    }
+}
+
+/// Builds a node address maintenance error response with a fixed safe message.
+///
+/// Address operations read and write enrollment storage, so internal errors can
+/// carry raw SQLite diagnostics. This mapping is limited to the address
+/// requests and always substitutes a fixed message per error class; the stable
+/// error code is preserved and no raw error text reaches the client or wire.
+fn node_address_error_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    error: NodeError,
+) -> AdminResponse {
+    let (code, message) = match error {
+        NodeError::InvalidRequest(_) => {
+            (AdminErrorCode::InvalidNodeRequest, "invalid node request")
+        }
+        NodeError::NotFound(_) => (AdminErrorCode::NodeNotFound, "no active relation for peer"),
+        _ => (
+            AdminErrorCode::Internal,
+            "node address maintenance is unavailable",
+        ),
+    };
+    AdminResponse::error(protocol, code, message)
 }
 
 /// Builds a node diagnostics error response with a fixed safe message.
@@ -760,7 +846,7 @@ mod tests {
         match response.body {
             AdminResponseBody::Error { code, message } => {
                 assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-                assert!(message.contains("daemon 1.3"));
+                assert!(message.contains("daemon 1.4"));
                 assert!(message.contains("client 2.0"));
             }
             other => panic!("unexpected response body: {other:?}"),

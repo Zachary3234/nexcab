@@ -300,7 +300,7 @@ fn fresh_install_writes_active_daemon_template_and_binds_default_dual_stack() {
     }
 
     let status = connect(&daemon.endpoint()).status().expect("status");
-    assert_eq!(status.schema_version, 3);
+    assert_eq!(status.schema_version, 4);
     let (code, _) = http_get("127.0.0.1:5080".parse().expect("addr"), "/api/directory");
     assert_eq!(code, 200);
 
@@ -428,7 +428,7 @@ fn explicit_bind_conflict_errors_and_releases_partial_binds() {
             .status()
             .expect("status")
             .schema_version,
-        3
+        4
     );
     let stopped = restarted.stop();
     assert_eq!(exit_code(stopped), Some(0));
@@ -814,7 +814,7 @@ fn tcp_pool_accepts_closed_interval_bounds_and_rejects_invalid_daemon_configs() 
             .status()
             .expect("status")
             .schema_version,
-        3
+        4
     );
     assert!(
         TcpStream::connect_timeout(

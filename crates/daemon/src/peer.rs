@@ -30,6 +30,7 @@ pub use config::{
 };
 pub use directory::{
     DialCredential, PeerDirectory, PeerEnvironment, RemoteRevocationHandler, StorePeerDirectory,
+    effective_dial_addresses,
 };
 pub use manager::PeerManager;
 pub use state::{

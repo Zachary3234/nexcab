@@ -6,6 +6,7 @@
 //! uncommitted operations, while committed operations remain recoverable with
 //! the original applicant key.
 
+mod addresses;
 mod applicant;
 mod codec;
 mod invite;

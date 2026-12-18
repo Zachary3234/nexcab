@@ -114,6 +114,7 @@ impl EnrollmentStore {
             "UPDATE enrollment_operations SET grants = ?1, result = 'pending', updated_at = ?2 WHERE id = ?3",
             params![encode_grants(&grants), now as i64, operation_id],
         )?;
+        Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
         tx.commit()?;
         Ok(())
     }
@@ -285,6 +286,7 @@ impl EnrollmentStore {
                 operation_id
             ],
         )?;
+        Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
         tx.commit()?;
         Ok(view_for(&op))
     }
@@ -324,10 +326,14 @@ impl EnrollmentStore {
             )?;
         }
         op.state = state;
+        let peers = Self::operation_relation_peers(&tx, operation_id)?;
         tx.execute(
             "UPDATE relations SET state = ?1 WHERE operation_id = ?2 AND state IN ('pending', 'active')",
             params![state.as_str(), operation_id],
         )?;
+        for peer in &peers {
+            Self::clear_override_if_no_active_relation(&tx, peer)?;
+        }
         tx.execute(
             "UPDATE enrollment_operations SET state = ?1, grants = ?2, updated_at = ?3 WHERE id = ?4",
             params![
@@ -436,6 +442,7 @@ impl EnrollmentStore {
                 params![issuer_node, dir.as_str(), item.grant.grant_id, operation_id],
             )?;
         }
+        Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
         tx.commit()?;
         Ok(())
     }

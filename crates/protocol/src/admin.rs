@@ -15,9 +15,11 @@
 //! and `service_show` responses. Service requests require a negotiated minor
 //! version of at least 1. Protocol 1.2 adds node invitation, enrollment and
 //! revocation requests; protocol 1.3 adds read-only node diagnostics
-//! (`node_list`, `node_show`) with safe typed node views. Unknown request
-//! types and malformed payloads are rejected with an `unsupported_request`
-//! error response. Unknown fields inside a known message are ignored so that
+//! (`node_list`, `node_show`) with safe typed node views; protocol 1.4 adds
+//! per-peer dial address maintenance (`node_address_list`,
+//! `node_address_set`, `node_address_clear`) with typed address views.
+//! Unknown request types and malformed payloads are rejected with an
+//! `unsupported_request` error response. Unknown fields inside a known message are ignored so that
 //! compatible minor versions can append optional fields.
 
 use std::fmt;
@@ -29,9 +31,11 @@ use serde::{Deserialize, Serialize};
 /// Minor 0 is the baseline (`ping`, `status`); minor 1 supports
 /// service registration requests and responses; minor 2 adds node invitation,
 /// enrollment and directed relation revocation requests within the same major;
-/// minor 3 adds read-only node diagnostics (`node_list`, `node_show`).
+/// minor 3 adds read-only node diagnostics (`node_list`, `node_show`); minor 4
+/// adds per-peer dial address maintenance (`node_address_list`,
+/// `node_address_set`, `node_address_clear`).
 pub const ADMIN_PROTOCOL_VERSION: AdminProtocolVersion =
-    AdminProtocolVersion { major: 1, minor: 3 };
+    AdminProtocolVersion { major: 1, minor: 4 };
 
 /// Management protocol version exchanged by local administration messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -197,6 +201,23 @@ pub enum AdminRequestBody {
         /// Peer node id (64 lowercase hex characters).
         peer: String,
     },
+    /// List the effective dial addresses of one enrolled peer (minor >= 4).
+    NodeAddressList {
+        /// Peer node id (64 lowercase hex characters).
+        peer: String,
+    },
+    /// Replace the local dial address override of one enrolled peer (minor >= 4).
+    NodeAddressSet {
+        /// Peer node id (64 lowercase hex characters).
+        peer: String,
+        /// Numeric `IP:port` addresses in dial preference order; at least one.
+        addresses: Vec<String>,
+    },
+    /// Remove the local dial address override, restoring recorded addresses (minor >= 4).
+    NodeAddressClear {
+        /// Peer node id (64 lowercase hex characters).
+        peer: String,
+    },
 }
 
 impl AdminRequestBody {
@@ -214,6 +235,9 @@ impl AdminRequestBody {
             | Self::Reload => 1,
             Self::Invite { .. } | Self::Link { .. } | Self::Unlink { .. } => 2,
             Self::NodeList | Self::NodeShow { .. } => 3,
+            Self::NodeAddressList { .. }
+            | Self::NodeAddressSet { .. }
+            | Self::NodeAddressClear { .. } => 4,
         }
     }
 }
@@ -566,6 +590,49 @@ pub struct NodeDetailView {
     pub offline_reason: Option<NodeOfflineReason>,
 }
 
+/// Where the effective dial addresses of one peer come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeAddressSource {
+    /// A committed local dial address override applies; it replaces recorded
+    /// enrollment and legacy configured addresses for dialing only.
+    Override,
+    /// No override exists; enrollment-derived and legacy configured addresses
+    /// are used unchanged.
+    Default,
+}
+
+impl NodeAddressSource {
+    /// Returns the canonical lowercase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Override => "override",
+            Self::Default => "default",
+        }
+    }
+}
+
+impl fmt::Display for NodeAddressSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Effective dial address list of one enrolled peer.
+///
+/// The view carries only the peer node id, the address source and the ordered
+/// numeric `IP:port` dial addresses. Keys, pins, tokens, relation directions
+/// and raw storage errors are never included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAddressView {
+    /// Peer node id (64 lowercase hex characters).
+    pub node_id: String,
+    /// Whether a local override or the default recorded addresses apply.
+    pub source: NodeAddressSource,
+    /// Effective dial addresses in preference order.
+    pub addresses: Vec<String>,
+}
+
 /// Machine-readable error codes returned by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -693,6 +760,21 @@ pub enum AdminResponseBody {
         /// Requested node detail.
         node: NodeDetailView,
     },
+    /// Response to a node address list request (minor >= 4).
+    NodeAddressList {
+        /// Effective dial addresses of the requested peer.
+        node: NodeAddressView,
+    },
+    /// Response to a successful node address set request (minor >= 4).
+    NodeAddressSet {
+        /// Committed effective dial addresses of the requested peer.
+        node: NodeAddressView,
+    },
+    /// Response to a successful node address clear request (minor >= 4).
+    NodeAddressClear {
+        /// Effective dial addresses after removing the override.
+        node: NodeAddressView,
+    },
     /// Error response carrying a stable code and a human-readable message.
     Error {
         /// Stable error code.
@@ -797,10 +879,11 @@ mod tests {
 
     use super::{
         ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest,
-        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, NodeConnectionState,
-        NodeDetailView, NodeOfflineReason, NodeSummaryView, NotificationStatus,
-        ServiceEndpointType, ServiceEntryView, ServiceGroupView, ServiceHealthCheck,
-        ServiceVisibility, decode_request, decode_response, encode_request, encode_response,
+        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, NodeAddressSource,
+        NodeAddressView, NodeConnectionState, NodeDetailView, NodeOfflineReason, NodeSummaryView,
+        NotificationStatus, ServiceEndpointType, ServiceEntryView, ServiceGroupView,
+        ServiceHealthCheck, ServiceVisibility, decode_request, decode_response, encode_request,
+        encode_response,
     };
 
     fn sample_node_summary(
@@ -974,15 +1057,15 @@ mod tests {
             v20.negotiate(v10),
             Err(super::AdminVersionError::IncompatibleMajor { .. })
         ));
-        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 3));
-        let v13 = AdminProtocolVersion::new(1, 3);
+        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 4));
+        let v14 = AdminProtocolVersion::new(1, 4);
         assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v10), Ok(v10));
         assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v11), Ok(v11));
         assert_eq!(
             ADMIN_PROTOCOL_VERSION.negotiate(AdminProtocolVersion::new(1, 2)),
             Ok(AdminProtocolVersion::new(1, 2))
         );
-        assert_eq!(v13.negotiate(v13), Ok(v13));
+        assert_eq!(v14.negotiate(v14), Ok(v14));
     }
 
     #[test]
@@ -1017,6 +1100,32 @@ mod tests {
             }
             .min_minor(),
             3
+        );
+    }
+
+    #[test]
+    fn node_address_requests_require_minor_four() {
+        assert_eq!(
+            AdminRequestBody::NodeAddressList {
+                peer: "a".repeat(64)
+            }
+            .min_minor(),
+            4
+        );
+        assert_eq!(
+            AdminRequestBody::NodeAddressSet {
+                peer: "a".repeat(64),
+                addresses: vec!["127.0.0.1:5022".to_owned()],
+            }
+            .min_minor(),
+            4
+        );
+        assert_eq!(
+            AdminRequestBody::NodeAddressClear {
+                peer: "a".repeat(64)
+            }
+            .min_minor(),
+            4
         );
     }
 
@@ -1097,6 +1206,16 @@ mod tests {
             },
             AdminRequestBody::NodeList,
             AdminRequestBody::NodeShow {
+                peer: "b".repeat(64),
+            },
+            AdminRequestBody::NodeAddressList {
+                peer: "b".repeat(64),
+            },
+            AdminRequestBody::NodeAddressSet {
+                peer: "b".repeat(64),
+                addresses: vec!["127.0.0.1:5022".to_owned(), "[::1]:5023".to_owned()],
+            },
+            AdminRequestBody::NodeAddressClear {
                 peer: "b".repeat(64),
             },
         ] {
@@ -1191,6 +1310,36 @@ mod tests {
                         name: None,
                         state: NodeConnectionState::Offline,
                         offline_reason: Some(NodeOfflineReason::SessionClosed),
+                    },
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::NodeAddressList {
+                    node: NodeAddressView {
+                        node_id: "b".repeat(64),
+                        source: NodeAddressSource::Default,
+                        addresses: vec!["127.0.0.1:5022".to_owned()],
+                    },
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::NodeAddressSet {
+                    node: NodeAddressView {
+                        node_id: "b".repeat(64),
+                        source: NodeAddressSource::Override,
+                        addresses: vec!["127.0.0.1:5023".to_owned()],
+                    },
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::NodeAddressClear {
+                    node: NodeAddressView {
+                        node_id: "b".repeat(64),
+                        source: NodeAddressSource::Default,
+                        addresses: vec![],
                     },
                 },
             },

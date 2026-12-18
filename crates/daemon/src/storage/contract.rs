@@ -19,6 +19,7 @@ pub(super) fn run_contract(
         MigrationContract::DirectorySnapshotsV1 => validate_directory_snapshots_v1(connection),
         MigrationContract::EnrollmentV2 => validate_enrollment_v2(connection),
         MigrationContract::DirectorySyncV3 => validate_directory_sync_v3(connection),
+        MigrationContract::PeerAddressesV4 => validate_peer_addresses_v4(connection),
     }
 }
 
@@ -35,6 +36,8 @@ const V3_TABLES: [&str; 3] = [
     "remote_directory_watermarks",
     "remote_directory_projections",
 ];
+
+const V4_TABLES: [&str; 1] = ["peer_dial_addresses"];
 
 fn is_v2_schema_object(row: &CatalogRow) -> bool {
     if row.object_type == "table" && V2_TABLES.contains(&row.name.as_str()) {
@@ -58,6 +61,50 @@ fn is_v3_schema_object(row: &CatalogRow) -> bool {
         });
     }
     false
+}
+
+fn is_v4_schema_object(row: &CatalogRow) -> bool {
+    if row.object_type == "table" && V4_TABLES.contains(&row.name.as_str()) {
+        return row.table_name == row.name;
+    }
+    if row.object_type == "index" && row.sql.is_none() {
+        return V4_TABLES.iter().any(|table| {
+            row.table_name == *table && row.name.starts_with(&format!("sqlite_autoindex_{table}_"))
+        });
+    }
+    false
+}
+
+fn validate_peer_addresses_v4(connection: &Connection) -> Result<(), StorageError> {
+    validate_directory_sync_v3(connection)?;
+    let catalog = load_catalog(connection)?;
+    let mut seen_table = false;
+    for row in &catalog {
+        if row.object_type == "table" && V4_TABLES.contains(&row.name.as_str()) {
+            if row.table_name != row.name || row.sql.is_none() {
+                return Err(incompatible(format!(
+                    "v4 table {} has an invalid catalog entry",
+                    row.name
+                )));
+            }
+            seen_table = true;
+        } else if is_v4_schema_object(row) {
+            continue;
+        }
+    }
+    if !seen_table {
+        return Err(incompatible("v4 table peer_dial_addresses is missing"));
+    }
+    validate_contract_table(
+        connection,
+        "peer_dial_addresses",
+        &[
+            ("peer", "TEXT", true, 1),
+            ("addresses", "TEXT", true, 0),
+            ("updated_at", "INTEGER", true, 0),
+        ],
+    )?;
+    Ok(())
 }
 
 fn validate_directory_sync_v3(connection: &Connection) -> Result<(), StorageError> {
@@ -293,6 +340,7 @@ fn validate_directory_snapshots_v1(connection: &Connection) -> Result<(), Storag
         if is_confirmed_sqlite_statistics_table(&row)
             || is_v2_schema_object(&row)
             || is_v3_schema_object(&row)
+            || is_v4_schema_object(&row)
         {
             continue;
         }

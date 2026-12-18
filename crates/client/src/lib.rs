@@ -11,9 +11,9 @@ use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminDecodeError, AdminEncodeError, AdminErrorCode,
     AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponse, AdminResponseBody,
-    DaemonStatus, NodeDetailView, NodeInviteResult, NodeOperationView, NodeRelationView,
-    NodeSummaryView, ServiceChange, ServiceListResult, ServiceShowResult, decode_response,
-    encode_request,
+    DaemonStatus, NodeAddressView, NodeDetailView, NodeInviteResult, NodeOperationView,
+    NodeRelationView, NodeSummaryView, ServiceChange, ServiceListResult, ServiceShowResult,
+    decode_response, encode_request,
 };
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
@@ -298,6 +298,41 @@ impl AdminClient {
             peer: peer.to_owned(),
         })? {
             AdminResponseBody::NodeShow { node } => Ok(node),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Lists the effective dial addresses of one enrolled peer.
+    pub fn node_address_list(&mut self, peer: &str) -> Result<NodeAddressView, AdminError> {
+        match self.request(AdminRequestBody::NodeAddressList {
+            peer: peer.to_owned(),
+        })? {
+            AdminResponseBody::NodeAddressList { node } => Ok(node),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Replaces the local dial address override of one enrolled peer.
+    pub fn node_address_set(
+        &mut self,
+        peer: &str,
+        addresses: &[String],
+    ) -> Result<NodeAddressView, AdminError> {
+        match self.request(AdminRequestBody::NodeAddressSet {
+            peer: peer.to_owned(),
+            addresses: addresses.to_vec(),
+        })? {
+            AdminResponseBody::NodeAddressSet { node } => Ok(node),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Removes the local dial address override of one enrolled peer.
+    pub fn node_address_clear(&mut self, peer: &str) -> Result<NodeAddressView, AdminError> {
+        match self.request(AdminRequestBody::NodeAddressClear {
+            peer: peer.to_owned(),
+        })? {
+            AdminResponseBody::NodeAddressClear { node } => Ok(node),
             _ => Err(AdminError::UnexpectedResponse),
         }
     }

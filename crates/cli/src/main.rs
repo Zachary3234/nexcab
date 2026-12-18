@@ -6,7 +6,8 @@
 //! errors, a daemon that is not running, an incompatible management protocol
 //! version, and failed admin requests. The interface supports service registration
 //! commands (`service add|update|remove|enable|disable|show|list`) and
-//! `reload`, node diagnostics and local peer aliases.
+//! `reload`, node diagnostics, per-peer dial address maintenance and local
+//! peer aliases.
 //!
 //! Commands that address a peer resolve the reference locally before contacting
 //! the daemon: a full 64-character lowercase hex node id is used unchanged,
@@ -24,9 +25,9 @@ use std::process::ExitCode;
 use nexcab_client::{AdminClient, AdminError};
 use nexcab_platform::{AdminEndpoint, IpcError};
 use nexcab_protocol::admin::{
-    AdminErrorCode, DaemonStatus, NodeDetailView, NodeInviteResult, NodeOperationView,
-    NodeRelationView, NodeSummaryView, ServiceChange, ServiceGroupView, ServiceHealthCheck,
-    ServiceListResult,
+    AdminErrorCode, DaemonStatus, NodeAddressView, NodeDetailView, NodeInviteResult,
+    NodeOperationView, NodeRelationView, NodeSummaryView, ServiceChange, ServiceGroupView,
+    ServiceHealthCheck, ServiceListResult,
 };
 
 use alias::{AliasError, AliasLock, AliasStore, validate_alias};
@@ -57,6 +58,9 @@ Usage: nexcab status
        nexcab node alias list
        nexcab node alias set <PEER> <ALIAS>
        nexcab node alias remove <ALIAS>
+       nexcab node address list <PEER>
+       nexcab node address set <PEER> <ADDRESS>...
+       nexcab node address clear <PEER>
        nexcab --version
        nexcab --help
 
@@ -80,6 +84,10 @@ Commands:
   node alias set <PEER> <ALIAS>
                                Bind a local alias to one node
   node alias remove <ALIAS>    Remove a local alias
+  node address list <PEER>     List the effective dial addresses of one node
+  node address set <PEER> <ADDRESS>...
+                               Replace the dial address list of one node
+  node address clear <PEER>    Restore the recorded enrollment addresses
 
 Peer references:
   <PEER> accepts a full 64-character lowercase hex node id, a short id
@@ -133,6 +141,16 @@ enum Command {
     },
     NodeAliasRemove {
         alias: String,
+    },
+    NodeAddressList {
+        peer: String,
+    },
+    NodeAddressSet {
+        peer: String,
+        addresses: Vec<String>,
+    },
+    NodeAddressClear {
+        peer: String,
     },
     Version,
     Help,
@@ -314,7 +332,61 @@ fn parse_node_args(args: &[OsString]) -> Result<Command, String> {
             _ => Err("unexpected extra arguments".to_owned()),
         },
         "alias" => parse_node_alias_args(rest),
+        "address" => parse_node_address_args(rest),
         other => Err(format!("unknown node subcommand: {other}")),
+    }
+}
+
+fn parse_node_address_args(args: &[OsString]) -> Result<Command, String> {
+    let Some(subcommand) = args.first() else {
+        return Err("node address requires list, set or clear".to_owned());
+    };
+    let rest = &args[1..];
+    match subcommand.to_string_lossy().as_ref() {
+        "list" => match rest {
+            [peer] => {
+                let peer = peer.to_string_lossy().into_owned();
+                validate_peer_reference(&peer)?;
+                Ok(Command::NodeAddressList { peer })
+            }
+            [] => Err("node address list requires a peer reference".to_owned()),
+            _ => Err("unexpected extra arguments".to_owned()),
+        },
+        "set" => {
+            let Some(peer) = rest.first() else {
+                return Err("node address set requires <PEER> <ADDRESS>...".to_owned());
+            };
+            let peer = peer.to_string_lossy().into_owned();
+            validate_peer_reference(&peer)?;
+            let values = &rest[1..];
+            if values.is_empty() {
+                return Err("node address set requires at least one address".to_owned());
+            }
+            let mut addresses = Vec::with_capacity(values.len());
+            for value in values {
+                let address = value.to_string_lossy().into_owned();
+                if address.is_empty() || address.chars().any(char::is_control) {
+                    return Err(
+                        "address must not be empty or contain control characters".to_owned()
+                    );
+                }
+                if address.starts_with("--") {
+                    return Err(format!("unknown node address argument: {address}"));
+                }
+                addresses.push(address);
+            }
+            Ok(Command::NodeAddressSet { peer, addresses })
+        }
+        "clear" => match rest {
+            [peer] => {
+                let peer = peer.to_string_lossy().into_owned();
+                validate_peer_reference(&peer)?;
+                Ok(Command::NodeAddressClear { peer })
+            }
+            [] => Err("node address clear requires a peer reference".to_owned()),
+            _ => Err("unexpected extra arguments".to_owned()),
+        },
+        other => Err(format!("unknown node address subcommand: {other}")),
     }
 }
 
@@ -462,6 +534,11 @@ fn run_command(command: Command) -> ExitCode {
         Command::NodeAliasSet { peer, alias } => return run_alias_set(peer, alias),
         Command::NodeShow { peer } => return run_node_show(peer),
         Command::Unlink { peer, direction } => return run_unlink(peer, direction.as_deref()),
+        Command::NodeAddressList { peer } => return run_node_address_list(peer),
+        Command::NodeAddressSet { peer, addresses } => {
+            return run_node_address_set(peer, addresses);
+        }
+        Command::NodeAddressClear { peer } => return run_node_address_clear(peer),
         _ => {}
     }
     let mut client = match connect() {
@@ -528,7 +605,10 @@ fn run_command(command: Command) -> ExitCode {
         | Command::NodeAliasRemove { .. }
         | Command::NodeAliasSet { .. }
         | Command::NodeShow { .. }
-        | Command::Unlink { .. } => unreachable!("handled before connecting"),
+        | Command::Unlink { .. }
+        | Command::NodeAddressList { .. }
+        | Command::NodeAddressSet { .. }
+        | Command::NodeAddressClear { .. } => unreachable!("handled before connecting"),
         Command::Version | Command::Help => unreachable!("handled before connecting"),
     }
 }
@@ -553,13 +633,24 @@ fn resolve_reference_locked(
     peer_ref::resolve_peer(reference, &nodes, aliases).map_err(report_resolution_error)
 }
 
-fn run_node_show(peer: &str) -> ExitCode {
+/// Runs one peer-addressed command after resolving the reference to a full
+/// node id.
+///
+/// A full node id connects directly without touching the alias store. Any
+/// other reference holds the alias lock across loading `aliases.toml`, the
+/// read-only `node list` query and the requested command, so alias writes
+/// cannot commit between the node snapshot and the mapping, and the lock is
+/// released when the closure returns.
+fn run_with_resolved_peer(
+    peer: &str,
+    action: impl FnOnce(&mut AdminClient, &str) -> ExitCode,
+) -> ExitCode {
     if is_full_node_id(peer) {
         let mut client = match connect() {
             Ok(client) => client,
             Err(code) => return code,
         };
-        return show_node(&mut client, peer);
+        return action(&mut client, peer);
     }
     // Hold the alias lock before connecting and querying the node list so the
     // node snapshot and the alias mapping belong to one consistent state and
@@ -580,7 +671,11 @@ fn run_node_show(peer: &str) -> ExitCode {
         Ok(node_id) => node_id,
         Err(code) => return code,
     };
-    show_node(&mut client, &node_id)
+    action(&mut client, &node_id)
+}
+
+fn run_node_show(peer: &str) -> ExitCode {
+    run_with_resolved_peer(peer, show_node)
 }
 
 fn show_node(client: &mut AdminClient, node_id: &str) -> ExitCode {
@@ -594,30 +689,45 @@ fn show_node(client: &mut AdminClient, node_id: &str) -> ExitCode {
 }
 
 fn run_unlink(peer: &str, direction: Option<&str>) -> ExitCode {
-    if is_full_node_id(peer) {
-        let mut client = match connect() {
-            Ok(client) => client,
-            Err(code) => return code,
-        };
-        return unlink_peer(&mut client, peer, direction);
-    }
-    let _lock = match AliasLock::acquire_default() {
-        Ok(lock) => lock,
-        Err(error) => return report_alias_error(error),
-    };
-    let aliases = match AliasStore::load_default() {
-        Ok(store) => store,
-        Err(error) => return report_alias_error(error),
-    };
-    let mut client = match connect() {
-        Ok(client) => client,
-        Err(code) => return code,
-    };
-    let node_id = match resolve_reference_locked(&mut client, peer, &aliases) {
-        Ok(node_id) => node_id,
-        Err(code) => return code,
-    };
-    unlink_peer(&mut client, &node_id, direction)
+    run_with_resolved_peer(peer, |client, node_id| {
+        unlink_peer(client, node_id, direction)
+    })
+}
+
+fn run_node_address_list(peer: &str) -> ExitCode {
+    run_with_resolved_peer(peer, |client, node_id| {
+        match client.node_address_list(node_id) {
+            Ok(view) => {
+                print_node_address(&view);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_node_address_error(error),
+        }
+    })
+}
+
+fn run_node_address_set(peer: &str, addresses: &[String]) -> ExitCode {
+    run_with_resolved_peer(peer, |client, node_id| {
+        match client.node_address_set(node_id, addresses) {
+            Ok(view) => {
+                print_node_address(&view);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_node_address_error(error),
+        }
+    })
+}
+
+fn run_node_address_clear(peer: &str) -> ExitCode {
+    run_with_resolved_peer(peer, |client, node_id| {
+        match client.node_address_clear(node_id) {
+            Ok(view) => {
+                print_node_address(&view);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_node_address_error(error),
+        }
+    })
 }
 
 fn unlink_peer(client: &mut AdminClient, peer: &str, direction: Option<&str>) -> ExitCode {
@@ -831,6 +941,30 @@ fn report_node_error(error: AdminError) -> ExitCode {
     }
 }
 
+/// Reports a node address maintenance failure using fixed text keyed by error
+/// code. Server-provided messages (which may carry storage diagnostics) are
+/// never echoed; exit codes stay 3 not running, 4 incompatible, 5 failed.
+fn report_node_address_error(error: AdminError) -> ExitCode {
+    match error {
+        AdminError::ServerError { code, .. } => {
+            let label = match code {
+                AdminErrorCode::NodeNotFound => "node not found",
+                AdminErrorCode::InvalidNodeRequest => "invalid node request",
+                AdminErrorCode::UnsupportedRequest => {
+                    "node address maintenance is not supported by the daemon"
+                }
+                AdminErrorCode::ResponseTooLarge => {
+                    "node address response exceeds management frame limit"
+                }
+                _ => "node address maintenance is unavailable",
+            };
+            eprintln!("nexcab: {label} ({code})");
+            ExitCode::from(EXIT_REQUEST_FAILED)
+        }
+        other => report_error(other),
+    }
+}
+
 fn report_error(error: AdminError) -> ExitCode {
     match error {
         AdminError::Ipc(IpcError::NotRunning) => {
@@ -891,6 +1025,14 @@ fn print_node_summary(node: &NodeSummaryView) {
             .map(|reason| reason.as_str())
             .unwrap_or("-")
     );
+}
+
+fn print_node_address(view: &NodeAddressView) {
+    println!("node: {}", view.node_id);
+    println!("source: {}", view.source.as_str());
+    for address in &view.addresses {
+        println!("address: {address}");
+    }
 }
 
 fn print_node_detail(node: &NodeDetailView) {

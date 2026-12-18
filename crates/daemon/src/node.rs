@@ -4,6 +4,7 @@
 
 pub mod session;
 
+mod addresses;
 mod authority;
 mod link;
 mod listener;

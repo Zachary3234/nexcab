@@ -39,7 +39,10 @@ pub struct PeerEnvironment {
     pub mode: NodeMode,
     /// Whether at least one active relation exists for this peer.
     pub has_active_grant: bool,
-    /// Dial addresses in preference order (configured list first).
+    /// Effective dial addresses in preference order: an explicit local
+    /// override list replaces recorded addresses; otherwise legacy configured
+    /// addresses come first followed by enrollment-derived addresses. Empty
+    /// while the committed override state cannot be read, which pauses dialing.
     pub addresses: Vec<SocketAddr>,
     /// Bound dial credential; `None` means dialing is refused.
     pub credential: Option<DialCredential>,
@@ -105,7 +108,7 @@ impl PeerDirectory for StorePeerDirectory {
     }
 
     fn environment(&self, peer: &str) -> PeerEnvironment {
-        let (has_active_grant, hints) = {
+        let (has_active_grant, hints, override_addresses) = {
             let mut store = match self.store.lock() {
                 Ok(store) => store,
                 Err(_) => {
@@ -124,16 +127,25 @@ impl PeerDirectory for StorePeerDirectory {
             let hints = store
                 .peer_dial_hints(&self.local_node_id, peer)
                 .unwrap_or_default();
-            (grant, hints)
-        };
-        let mut addresses = self.configured.get(peer).cloned().unwrap_or_default();
-        for text in &hints.addresses {
-            if let Ok(address) = text.parse::<SocketAddr>() {
-                if !addresses.contains(&address) {
-                    addresses.push(address);
+            let override_addresses = match store.peer_address_override(peer) {
+                Ok(value) => value,
+                Err(_) => {
+                    // The committed override state cannot be read. Pause
+                    // dialing instead of treating the error as "no override"
+                    // and falling back to recorded or configured addresses.
+                    return PeerEnvironment {
+                        mode: self.mode,
+                        has_active_grant: grant,
+                        addresses: Vec::new(),
+                        credential: resolve_credential(&hints),
+                    };
                 }
-            }
-        }
+            };
+            (grant, hints, override_addresses)
+        };
+        let configured = self.configured.get(peer).map(Vec::as_slice).unwrap_or(&[]);
+        let addresses =
+            effective_dial_addresses(configured, &hints.addresses, override_addresses.as_deref());
         let credential = resolve_credential(&hints);
         PeerEnvironment {
             mode: self.mode,
@@ -142,6 +154,38 @@ impl PeerDirectory for StorePeerDirectory {
             credential,
         }
     }
+}
+
+/// Resolves the effective dial address list for one peer.
+///
+/// A committed local override replaces both legacy configured addresses and
+/// enrollment-derived addresses, so an edited address is the only target the
+/// worker dials. Without an override the configured addresses come first and
+/// enrollment-derived addresses are appended without duplicates; an unreadable
+/// override table pauses dialing (empty list) instead of falling back to the
+/// default addresses. Unparsable recorded entries are ignored; the credential
+/// that authenticates the peer is resolved independently and is never affected
+/// by address edits.
+pub fn effective_dial_addresses(
+    configured: &[SocketAddr],
+    hint_addresses: &[String],
+    override_addresses: Option<&[String]>,
+) -> Vec<SocketAddr> {
+    if let Some(override_addresses) = override_addresses {
+        return override_addresses
+            .iter()
+            .filter_map(|text| text.parse::<SocketAddr>().ok())
+            .collect();
+    }
+    let mut addresses = configured.to_vec();
+    for text in hint_addresses {
+        if let Ok(address) = text.parse::<SocketAddr>() {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
 }
 
 fn resolve_credential(hints: &PeerDialHints) -> Option<DialCredential> {

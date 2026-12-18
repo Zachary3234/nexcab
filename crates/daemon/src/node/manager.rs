@@ -1,5 +1,7 @@
 //! Daemon-side enrollment manager: construction, invitations and revocation.
 
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use nexcab_protocol::admin::{NodeInviteResult, NodeRelationView};
@@ -24,6 +26,9 @@ pub struct NodeManager {
     pub(super) local_key_openssh: String,
     pub(super) peer_manager: Arc<Mutex<Option<PeerManager>>>,
     pub(super) invoke: Arc<Mutex<Option<Arc<InvocationCoordinator>>>>,
+    /// Legacy `[node.peers]` dial addresses attached at startup; recorded
+    /// enrollment addresses are appended after these by `node address list`.
+    pub(super) configured_peers: BTreeMap<String, Vec<SocketAddr>>,
 }
 
 impl std::fmt::Debug for NodeManager {
@@ -50,7 +55,15 @@ impl NodeManager {
             local_key_openssh,
             peer_manager: Arc::new(Mutex::new(None)),
             invoke: Arc::new(Mutex::new(None)),
+            configured_peers: BTreeMap::new(),
         })
+    }
+
+    /// Attaches the legacy configured dial addresses so address listing and
+    /// the peer directory resolve the same effective address list.
+    pub fn with_configured_peers(mut self, peers: BTreeMap<String, Vec<SocketAddr>>) -> Self {
+        self.configured_peers = peers;
+        self
     }
 
     /// Attaches the cross-node invocation coordinator so `unlink` serializes

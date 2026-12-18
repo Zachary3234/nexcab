@@ -75,6 +75,10 @@ impl EnrollmentStore {
              WHERE peer = ?1 AND direction = ?2 AND grant_id = ?3",
             params![peer, direction, grant_id],
         )?;
+        // A local dial address override never outlives the last active edge of
+        // the peer: removing it in the same transaction keeps revocation and
+        // concurrent address updates serialized with no ghost override row.
+        Self::clear_override_if_no_active_relation(tx, peer)?;
         if let Some(mut op) = Self::load_op(tx, operation_id)? {
             for edge in &mut op.grants {
                 if edge.grant.grant_id == grant_id {

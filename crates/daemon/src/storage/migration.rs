@@ -7,7 +7,7 @@ use super::connection::{schema_version, verify_connection};
 use super::contract::run_contract;
 
 /// Schema version this build expects after running all migrations.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// One versioned migration step.
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +39,9 @@ pub enum MigrationContract {
     /// v3 contract adding directory publication, watermark and projection
     /// tables while keeping the v1 and v2 contracts.
     DirectorySyncV3,
+    /// v4 contract adding the local per-peer dial address override table while
+    /// keeping the v1, v2 and v3 contracts.
+    PeerAddressesV4,
 }
 
 const INITIAL_SCHEMA_SQL: &str = "\
@@ -118,6 +121,15 @@ CREATE TABLE remote_directory_projections (
     snapshot BLOB NOT NULL
 )";
 
+/// v4 DDL adding local per-peer dial address overrides. It is additive and
+/// leaves enrollment relations, recorded addresses and v1-v3 data untouched.
+const PEER_ADDRESSES_V4_SQL: &str = "\
+CREATE TABLE peer_dial_addresses (
+    peer TEXT PRIMARY KEY NOT NULL,
+    addresses TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+)";
+
 /// Ordered migrations applied to every daemon database.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -137,6 +149,12 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "directory_sync_v3",
         sql: DIRECTORY_SYNC_V3_SQL,
         contract: MigrationContract::DirectorySyncV3,
+    },
+    Migration {
+        version: 4,
+        name: "peer_dial_addresses_v4",
+        sql: PEER_ADDRESSES_V4_SQL,
+        contract: MigrationContract::PeerAddressesV4,
     },
 ];
 

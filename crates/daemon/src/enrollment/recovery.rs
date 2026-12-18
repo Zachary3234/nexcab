@@ -252,6 +252,7 @@ impl EnrollmentStore {
                 params![issuer_node, dir.as_str(), item.grant.grant_id, operation_id],
             )?;
         }
+        Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
         tx.commit()?;
         Ok(())
     }
@@ -587,6 +588,7 @@ impl EnrollmentStore {
                 operation_id
             ],
         )?;
+        Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
         tx.commit()?;
         Ok(view_for(&op))
     }

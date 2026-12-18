@@ -6,7 +6,7 @@
 
 `nexcab-cli` 生成按需启动的命令行可执行文件 `nexcab`，负责命令解析、读取服务 TOML 文件、调用本机管理客户端并呈现结果。它通过本机管理 IPC 与常驻进程 `nexcabd` 通信，不是网络客户端，也不直接访问 SQLite、服务文件（除读取待导入文件）、HTTP 网关或守护进程配置；唯一的本地持久化是用户 home 下的别名文件 `aliases.toml`。
 
-当前实现的命令覆盖状态查询、本机服务注册、CAB-009 节点邀请/入网/撤销（`invite`/`link`/`unlink`）、只读节点诊断（`node list`/`node show`：节点在线状态与归类离线原因）以及节点引用的本地名称解析与别名存储（`node alias list|set|remove`）；HTTP 网关监听地址来自 `nexcabd` 启动日志与 `config.toml`，CLI 不提供网关配置/端口命令。目录同步/健康查询/TCP 端口映射等能力属于后续任务。
+当前实现的命令覆盖状态查询、本机服务注册、CAB-009 节点邀请/入网/撤销（`invite`/`link`/`unlink`）、只读节点诊断（`node list`/`node show`：节点在线状态与归类离线原因）、对端拨号地址维护（`node address list|set|clear`，管理协议 1.4，本地覆盖保存在守护进程 SQLite，不写 CLI home）、以及节点引用的本地名称解析与别名存储（`node alias list|set|remove`）；HTTP 网关监听地址来自 `nexcabd` 启动日志与 `config.toml`，CLI 不提供网关配置/端口命令。目录同步/健康查询/TCP 端口映射等能力属于后续任务。
 
 ## 主要公开接口与二进制入口
 
@@ -30,6 +30,9 @@ Usage: nexcab status
        nexcab node alias list
        nexcab node alias set <PEER> <ALIAS>
        nexcab node alias remove <ALIAS>
+       nexcab node address list <PEER>
+       nexcab node address set <PEER> <ADDRESS>...
+       nexcab node address clear <PEER>
        nexcab --version
        nexcab --help
 ```
@@ -59,7 +62,7 @@ cargo run --bin nexcab -- reload
 daemon: running
 software_version: 0.1.0
 node_id: <64 lowercase hex characters>
-schema_version: 2
+schema_version: 4
 ```
 
 变更类命令输出：
@@ -83,15 +86,32 @@ offline_reason: <reason|->
 ```
 
 - 仅列出仍存在至少一条有效（`active`）入网关系的节点；未入网、已撤销或未知节点在 `node show` 返回 `node_not_found`（退出码 5）。
-- `<PEER>` 可为完整 node id、短 ID 前缀、显示名或本地别名，解析规则见下节；解析后发送给守护进程的请求始终携带完整 64 位小写 hex node id，管理协议仍为 1.3，节点协议与授权不变。完整 node id 格式非法时仍由守护进程返回 `invalid_node_request`（退出码 5）。
+- `<PEER>` 可为完整 node id、短 ID 前缀、显示名或本地别名，解析规则见下节；解析后发送给守护进程的请求始终携带完整 64 位小写 hex node id（诊断请求要求协商 minor >= 3，地址维护请求要求 minor >= 4；当前客户端宣告管理协议 1.4），节点协议与授权不变。完整 node id 格式非法时仍由守护进程返回 `invalid_node_request`（退出码 5）。
 - 状态取值：`online`（存在 Ready 会话）、`connecting`（拨号/握手进行中）、`offline`（附归类原因）、`unavailable`（该节点尚无已发布连接状态，例如无连接 worker）。`online`/`connecting`/`unavailable` 时 `offline_reason` 恒为 `-`，重连恢复在线后不保留旧原因。
 - 归类离线原因：`stopped`、`passive_only`、`no_active_grant`、`missing_address`、`missing_credential`、`dial_failed`、`handshake_failed`、`credential_rejected`、`protocol_incompatible`、`heartbeat_expired`、`session_closed`。
 - 输出脱敏：只包含 node id、已有安全显示名、状态与归类原因；不输出关系方向、地址、pin、密钥、令牌或原始错误文本。
 - 错误输出按错误码固定（不打印服务端 `message`，保留退出码 5）：`node not found (node_not_found)`、`invalid node request (invalid_node_request)`、`node diagnostics are not supported by the daemon (unsupported_request)`、`node list response exceeds management frame limit (response_too_large)`，其余服务端错误统一 `node diagnostics are unavailable (<code>)`；未启动（3）/版本不兼容（4）沿用既有映射。
 
+对端拨号地址维护输出（管理协议 1.4）：
+
+```text
+# nexcab node address list <PEER>
+# nexcab node address set <PEER> <ADDRESS>...
+# nexcab node address clear <PEER>
+node: <64 位小写 hex>
+source: <override|default>
+address: <ip:port>        # 0 至多行，按拨号优先顺序；无地址时只输出前两行
+```
+
+- `list` 读取有效拨号地址：`source = override` 表示存在本地覆盖（仅使用覆盖列表），`default` 表示无覆盖（先 legacy `[node].peers` 配置地址，再入网记录地址，去重保序）。`set` 以给定地址列表原子替换覆盖（至少 1 项、至多 16 项）；`clear` 删除覆盖并恢复入网记录地址（幂等，无覆盖也成功）。三条命令都要求目标节点当前至少有一条有效入网关系（`node_not_found` 退出码 5）。
+- 地址校验由守护进程完成：每项必须是数值 `IP:port`（IPv4 或 `[IPv6]:port`），拒绝端口 0、未指定地址、超长/超限列表；按 `SocketAddr` 标准文本规范化并保序去重。CLI 在解析阶段只要求至少一个地址、非空且无控制字符、不以 `--` 开头（语法错误退出码 2）；非法数值地址由守护进程返回 `invalid_node_request`（退出码 5），不修改旧地址。
+- 覆盖只影响拨号目标，不改写入网信息（关系、公钥、pin、grant 与操作元数据）也不改变身份校验凭据；写入失败（校验或存储错误）时旧覆盖在内存与磁盘均保留，重启后覆盖与入网关系保持不变。守护进程读取覆盖状态失败时暂停该对端拨号（不退回默认地址），存储恢复后继续只用已提交覆盖；`clear` 在删除前先解析默认视图，预读失败保留覆盖行、返回固定错误且不刷新连接 worker，仅成功删除后刷新；任何使该对端最后一条有效入网关系失效的路径（本地/远端撤销、恢复状态应用、待处理拒绝、邀请过期、重新入网把 active 降级为 pending）都在同一事务内移除本地覆盖（仅撤销部分方向时保留），清理失败时关系与覆盖一起回滚；撤销后 `node address` 命令返回 `node not found (node_not_found)`，不会留下或在新入网时复活旧覆盖。把地址改指其他节点身份时对端主机密钥校验失败，连接被拒绝（`node show` 显示 `offline credential_rejected`），不会建立 Ready 会话。成功后守护进程触发对端刷新；已 Ready 会话的连接生命周期不在本命令范围（网络切换属于后续任务）。
+- `<PEER>` 支持完整 node id、短 ID 前缀、显示名与本地别名（解析规则见下节）；非完整引用会先只读 `node list`（管理协议 1.3）再发送携带完整 64 位 node id 的地址请求，整个解析与命令执行持有别名锁以保持节点列表与别名映射一致。
+- 错误输出同样按错误码固定（丢弃服务端 `message`，退出码 5）：`node not found (node_not_found)`、`invalid node request (invalid_node_request)`、`node address maintenance is not supported by the daemon (unsupported_request)`、`node address response exceeds management frame limit (response_too_large)`，其余服务端错误统一 `node address maintenance is unavailable (<code>)`；未启动（3）/版本不兼容（4）沿用既有映射。
+
 ## 节点引用解析与本地别名
 
-接收 `<PEER>` 的命令（`node show`、`unlink`、`node alias set`）在本地解析引用，解析结果与输出格式如下：
+接收 `<PEER>` 的命令（`node show`、`unlink`、`node alias set`、`node address list|set|clear`）在本地解析引用，解析结果与输出格式如下：
 
 ```text
 # nexcab node alias list（按 alias 升序；空存储输出为空，退出码 0）
@@ -111,8 +131,8 @@ alias removed: <alias>
 - 显示名：精确匹配 `node list` 的 `name` 字段（复用守护进程已有的节点显示名/配置名称，不新增名称字段或写入）。
 - 本地别名：读取 `<home>/aliases.toml` 中 `alias -> node_id` 映射。别名目标不要求在 `node list` 当前结果中（仍须为完整 node id），目标不存在或无有效关系时由守护进程按既有错误返回。
 - 以上来源（别名、显示名、短 ID 前缀）取并集后必须恰好对应一个节点：0 个匹配输出 `nexcab: peer not found: <PEER>`（退出码 5）；多个不同节点匹配输出 `nexcab: ambiguous peer reference "<PEER>": matches <id>, <id>...`（按完整 node id 升序，退出码 5）。两者都不发送任何变更请求、不修改别名文件，无副作用。重名（多个节点同显示名）、短 ID 前缀冲突、别名与另一节点短 ID 或显示名同值均拒绝；若所有匹配都指向同一节点（如别名与自身短 ID 同值）则解析为该节点。
-- 非完整 id 引用需要只读 `node list`（管理协议 1.3）；旧守护进程返回 `unsupported_request` 时输出 `nexcab: node diagnostics are not supported by the daemon (unsupported_request)`（退出码 5），不发送变更请求。解析期间 CLI 先取得 `<home>/aliases.lock` 独占锁，再读取别名映射并发起该 `node list` 查询，使节点列表快照与别名映射始终对应同一状态：别名写者不能在这两者之间提交，也不会用旧节点列表拼接新别名映射而误选节点。
-- 信任始终绑定完整身份：别名、显示名与短 ID 只用于本地定位，发往守护进程的 `node_show`/`unlink` 请求始终携带解析后的完整 64 位 node id；`link --pin` 指纹校验与授权判断不变。
+- 非完整 id 引用需要只读 `node list`（管理协议 1.3）；旧守护进程返回 `unsupported_request` 时 `node show`/`unlink` 输出 `nexcab: node diagnostics are not supported by the daemon (unsupported_request)`，`node address` 输出 `nexcab: node address maintenance is not supported by the daemon (unsupported_request)`（均退出码 5），不发送变更请求。解析期间 CLI 先取得 `<home>/aliases.lock` 独占锁，再读取别名映射并发起该 `node list` 查询，使节点列表快照与别名映射始终对应同一状态：别名写者不能在这两者之间提交，也不会用旧节点列表拼接新别名映射而误选节点。
+- 信任始终绑定完整身份：别名、显示名与短 ID 只用于本地定位，发往守护进程的 `node_show`/`unlink`/`node_address_*` 请求始终携带解析后的完整 64 位 node id；`link --pin` 指纹校验、授权判断与拨号凭据（入网绑定公钥/pin）不因地址修改改变。
 - 引用语法在解析参数时校验（非空、最多 255 字符、不含控制字符），非法按用法错误退出 2；`<ALIAS>` 须为 1 至 64 个 ASCII 字母、数字、`-`、`_` 或 `.`，且不得是 64 位小写 hex（否则用法错误退出 2）。
 
 本地别名存储：
@@ -140,10 +160,11 @@ alias removed: <alias>
 
 | 文件 | 职责 |
 |---|---|
-| [`src/main.rs`](src/main.rs) | 命令解析（`parse_args`/`parse_service_args`/`parse_node_args`/`parse_node_alias_args`）、`main` 版本/帮助/用法映射、`connect` 解析默认用户管理端点、`run_command` 分派命令、`resolve_reference_locked`/`run_node_show`/`run_unlink`/`run_alias_*` 锁内一致解析与别名命令、`run_service_file`、`print_*` 输出、`report_*_error` 退出码映射 |
+| [`src/main.rs`](src/main.rs) | 命令解析（`parse_args`/`parse_service_args`/`parse_node_args`/`parse_node_address_args`/`parse_node_alias_args`）、`main` 版本/帮助/用法映射、`connect` 解析默认用户管理端点、`run_command` 分派命令、`run_with_resolved_peer`/`resolve_reference_locked`/`run_node_show`/`run_unlink`/`run_node_address_*`/`run_alias_*` 锁内一致解析与命令、`run_service_file`、`print_*` 输出、`report_*_error` 退出码映射 |
 | [`src/alias.rs`](src/alias.rs) | 本地别名存储：`AliasStore` 加载/校验/序列化、原子写入、别名与节点单射约束、`NEXCAB_HOME`/默认 home 路径解析；`AliasLock` 跨进程独占锁（Unix `flock`、Windows `LockFileEx`）；含格式、权限、写入失败保留旧值、锁排他与持锁进程被强杀后恢复单测 |
 | [`src/peer_ref.rs`](src/peer_ref.rs) | 节点引用解析：完整 node id 优先、短 ID 前缀、显示名与别名合并为候选集合，未找到/歧义拒绝；含解析矩阵单测 |
 | [`tests/status_cli.rs`](tests/status_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：真实 `AdminServer` 状态往返；用 `UnixListener` 模拟协议响应/断连；无服务或端点不可用（无监听、残留 socket、缺 `XDG_RUNTIME_DIR`）；纯参数/帮助/版本输出 |
+| [`tests/node_address_cli.rs`](tests/node_address_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：`node address list|set|clear` 输出与请求编码（含 IPv6/保序/空地址列表）、完整 id/别名/显示名/短 ID 解析后发送完整 node id、用法错误退出码 2 且不连接、未启动退出码 3、1.4 协议版本与固定错误文本（丢弃服务端原始 message，含 `unsupported_request`/`node_not_found`/`invalid_node_request`/`response_too_large`/`internal`） |
 | [`tests/node_cli.rs`](tests/node_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：模拟管理响应覆盖 `invite`/`link`/`unlink` 与 `node list`/`node show` 的输出、空列表、`node_not_found`/旧 daemon 拒绝的退出码 5 与用法错误退出码 2；节点引用按显示名/短 ID/别名解析为完整 node id、歧义（含 `unlink`）拒绝且不发送变更请求、别名跨进程持久化/改名/删除/冲突/写入失败保留旧值/损坏文件不覆盖；双进程并发同名异节点仅一方成功且落盘一致、不同别名不丢更新、删除不被旧快照复活、持锁等待后按最新映射复核引用与冲突；可控门控服务端验证 `alias set`/`node show`/`unlink` 先取锁再查询节点列表、等待期间写者提交后按同快照拒绝跨快照误选且保留 `prod`、不生成 `new`、不发送 `NodeShow`/`Unlink`、查询失败释放锁使等待写者继续；服务端不回包时等待者约 2 秒有界退出 6（无落盘、无守护进程连接/请求）、释放后重试成功、短等待继续成功、系统错误即时退出 5 而非 6；等待者被 `SIGSTOP` 挂起跨过截止后恢复（锁已空闲）仍退出 6、无落盘、非完整引用无 IPC、立即重试成功；`lock_with_deadline` 单测覆盖过期重试取锁成功时释放锁 |
 | [`tests/service_cli.rs`](tests/service_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：真实 `AdminServer` + `ServiceRegistry`（服务 CRUD/reload、`response_too_large`/`reload_required`、超长错误回退）；纯参数/用法错误且不连接服务端 |
 | [`Cargo.toml`](Cargo.toml) | 二进制目标 `nexcab`；依赖 `nexcab-client`、`nexcab-platform`、`nexcab-protocol`、`toml_edit 0.22.27`（`parse`+`display`），Unix 目标依赖 `libc 0.2`（`flock`），Windows 目标依赖 `windows-sys 0.61.2`（`LockFileEx`）；开发依赖 `nexcab-daemon`、`tempfile 3.27` |
@@ -166,14 +187,15 @@ alias removed: <alias>
 
 - `--version`（输出 `nexcab 0.1.0`）与 `--help`/`-h`。
 - `status` 查询守护进程状态四行输出；`invite` 输出 token/mode/expires_at/issuer；`link` 输出 operation_id/mode/state 与逐边 grant；`unlink` 逐行输出被撤销 relation；`node list`/`node show` 输出只读节点诊断（node id、已有安全名称、在线状态与归类离线原因），错误按错误码固定输出、不回显服务端消息。
-- `node show`/`unlink`/`node alias set` 的 `<PEER>` 支持完整 node id、短 ID 前缀、显示名与本地别名，歧义或未找到拒绝且无副作用；`node alias list|set|remove` 持久化到 `<home>/aliases.toml`，原子替换，失败保留旧值；`set`/`remove` 与非完整引用解析通过 `<home>/aliases.lock` 跨进程独占锁串行化，并在锁内读取同一份 `aliases.toml` 与 `node list` 快照后再解析、复核冲突、保存或发送请求；取锁等待有界（2 秒），忙时退出码 6 并可重试，不绕锁。
+- `node address list|set|clear` 列出、替换和清除对端拨号地址覆盖（管理协议 1.4），输出 `node`/`source`/`address` 行；错误按错误码固定，退出码沿用 0/2/3/4/5/6；
+- `node show`/`unlink`/`node alias set`/`node address ...` 的 `<PEER>` 支持完整 node id、短 ID 前缀、显示名与本地别名，歧义或未找到拒绝且无副作用；`node alias list|set|remove` 持久化到 `<home>/aliases.toml`，原子替换，失败保留旧值；`set`/`remove` 与非完整引用解析通过 `<home>/aliases.lock` 跨进程独占锁串行化，并在锁内读取同一份 `aliases.toml` 与 `node list` 快照后再解析、复核冲突、保存或发送请求；取锁等待有界（2 秒），忙时退出码 6 并可重试，不绕锁。
 - `service add|update|remove|enable|disable|show|list` 与 `reload` 全部管理命令。
 - 文件读取、组 ID 从 `.toml` 文件名推导、TOML 内容经管理帧发送。
 - 成功/用法/未启动/版本不兼容/请求失败五类退出码映射与 stderr 诊断。
 
 ## 部分实现 / 原型 / 未实现项
 
-- 仅提供本机管理命令；没有 `nexcab init`、身份显示、`hello` 原始状态、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。节点诊断/撤销不提供节点增删改，也不修改节点显示名（显示名只读取 `node list` 已有字段）。
+- 仅提供本机管理命令；没有 `nexcab init`、身份显示、`hello` 原始状态、目录查询（除服务列表视图外）、健康检查（CAB-013）、TCP 端口命令（CAB-016）或网关端口/监听配置命令。节点诊断/撤销不提供节点增删改，也不修改节点显示名（显示名只读取 `node list` 已有字段）。拨号地址命令只接受数值 `IP:port`，不支持域名/DNS 解析或自动发现；只允许修改当前有有效入网关系的对端；不提供清除全部覆盖的批量命令。
 - 显示名与短 ID 前缀只在当前有效入网节点（`node list` 结果）内解析；别名可指向任意完整 node id，由守护进程按既有规则返回 `node_not_found`。本地解析不校验集群内名称唯一性，只在解析时对重名/冲突拒绝；别名仅存于本机本用户 home，不同机或不同 home 不共享。非完整引用解析需要可解析的 home（`NEXCAB_HOME` 或平台默认）与可写私有 home 目录来创建/使用锁文件。
 - 不提供 `--home` 或端点覆盖选项；`nexcabd --home` 仅改变守护进程 home，CLI 仍使用当前用户默认管理端点（测试通过设置 `XDG_RUNTIME_DIR` 控制端点）；别名文件位置由 `NEXCAB_HOME` 或平台默认 home 决定，可能与 `nexcabd --home` 指向的目录不同。
 - 无机器可读输出格式（如 JSON）、无交互式 shell、无批量导入命令。
@@ -190,7 +212,7 @@ alias removed: <alias>
 - 未提供重试/超时选项；连接/读写阻塞行为由平台 IPC 决定。
 - 不读取或管理守护进程日志/配置文件；不启动或停止 `nexcabd`。
 - 别名文件不保证断电原子性（临时文件 + `flush`+`sync_all` 后 `rename`，Unix 目录同步尽力而为、Windows 无目录同步）。并发写与非完整引用解析由 `aliases.lock` 的本机文件锁串行化；锁仅对同一 home 所在的本机文件系统生效，网络文件系统/跨主机的锁语义未验证。非完整引用解析在锁内查询 `node list`，守护进程响应慢或挂起会阻塞持锁进程自身（CLI 未提供 IPC 超时选项，沿用平台 IPC 阻塞行为）；同 home 的其它别名写/非完整解析最长等待 2 秒后以退出码 6 有界失败并可重试，不会无限等待也不会绕锁执行。`node alias list` 与完整 node id 路径不加锁（`list` 依赖原子 `rename` 读到完整旧/新快照）。
-- Windows 真机未验证（留阶段验收）；`LockFileEx` 路径已通过 `cargo check --bin nexcab --target x86_64-pc-windows-gnu` 与 `x86_64-pc-windows-msvc`，但锁与别名的原生运行未验证；Unix 集成测试覆盖的别名与解析矩阵在 Windows 使用同一源码路径但需原生复核。
+- Windows 真机未验证（留阶段验收）；`LockFileEx` 路径已通过 `cargo check --bin nexcab --target x86_64-pc-windows-gnu` 与 `x86_64-pc-windows-msvc`，但锁、别名与地址命令的原生运行未验证；Unix 集成测试覆盖的别名与解析矩阵在 Windows 使用同一源码路径但需原生复核。
 
 ## 相关文档
 

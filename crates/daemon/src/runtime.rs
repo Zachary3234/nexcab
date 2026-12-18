@@ -329,7 +329,10 @@ impl DaemonRuntime {
         let enrollment_store = Arc::new(std::sync::Mutex::new(EnrollmentStore::open(
             &home.database_path(),
         )?));
-        let nodes = Arc::new(NodeManager::new(enrollment_store, &identity)?);
+        let nodes = Arc::new(
+            NodeManager::new(enrollment_store, &identity)?
+                .with_configured_peers(config.node_peers.clone()),
+        );
 
         let (services, route_changes) =
             ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
