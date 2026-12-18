@@ -46,6 +46,9 @@ use windows_sys::Win32::System::Threading::{
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
 const PIPE_BUFFER_BYTES: u32 = 4_096;
+// Schema version `nexcab-daemon` migrates every database to
+// (`SCHEMA_VERSION` in `crates/daemon/src/storage/migration.rs`).
+const EXPECTED_SQLITE_USER_VERSION: i64 = 4;
 
 type ProbeResult<T> = Result<T, String>;
 
@@ -2389,8 +2392,10 @@ fn case_persistence_restart(probe: &mut Probe) -> ProbeResult<String> {
         let user_version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|e| format!("user_version: {e}"))?;
-        if user_version != 1 {
-            return Err(format!("sqlite user_version={user_version}"));
+        if user_version != EXPECTED_SQLITE_USER_VERSION {
+            return Err(format!(
+                "sqlite user_version={user_version} expected={EXPECTED_SQLITE_USER_VERSION}"
+            ));
         }
         drop(connection);
 
@@ -2443,7 +2448,7 @@ fn case_persistence_restart(probe: &mut Probe) -> ProbeResult<String> {
         drop(restart);
         probe.verify_released(case, Some(port))?;
         Ok(format!(
-            "node_id_stable={} same_home_same_port_same_identity=true sqlite_integrity=ok user_version=1 confirmed_service=web unconfirmed_invalid_unchanged=true restarted=true first_timing=[{timing}] second_timing=[{timing2}]",
+            "node_id_stable={} same_home_same_port_same_identity=true sqlite_integrity=ok user_version={EXPECTED_SQLITE_USER_VERSION} confirmed_service=web unconfirmed_invalid_unchanged=true restarted=true first_timing=[{timing}] second_timing=[{timing2}]",
             status_after.node_id
         ))
     })();
