@@ -38,7 +38,22 @@ impl NodeManager {
         pin: &str,
     ) -> Result<NodeOperationView, NodeError> {
         let issuer = parse_invite_token_claims(token).map(|claims| claims.issuer);
-        let result = self.link_inner(address, token, pin);
+        // One join attempt at a time: the lookup of an existing operation
+        // for the invitation digest, its creation and the issuer round trip
+        // form a single critical section, so two concurrent requests for the
+        // same invitation cannot both persist an unbound operation (which
+        // would offer two grant ids and leave a stale pending row shadowing
+        // the committed one). The second request observes the first result.
+        let result = {
+            // Recover a poisoned gate so one failed attempt (for example a
+            // panic while another invitation was in flight) cannot block
+            // every later join on this node.
+            let _gate = self
+                .link_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.link_inner(address, token, pin)
+        };
         if result.is_ok() {
             if let Ok(issuer) = issuer {
                 self.refresh_peer(&issuer);

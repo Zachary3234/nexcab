@@ -29,6 +29,10 @@ pub struct NodeManager {
     /// Legacy `[node.peers]` dial addresses attached at startup; recorded
     /// enrollment addresses are appended after these by `node address list`.
     pub(super) configured_peers: BTreeMap<String, Vec<SocketAddr>>,
+    /// Single-flight gate for applicant join attempts. Duplicate concurrent
+    /// joins for one invitation must observe the first attempt's persisted
+    /// operation instead of creating a second unbound operation.
+    pub(super) link_gate: Mutex<()>,
 }
 
 impl std::fmt::Debug for NodeManager {
@@ -56,6 +60,7 @@ impl NodeManager {
             peer_manager: Arc::new(Mutex::new(None)),
             invoke: Arc::new(Mutex::new(None)),
             configured_peers: BTreeMap::new(),
+            link_gate: Mutex::new(()),
         })
     }
 

@@ -480,9 +480,10 @@ fn node_diagnostics_usage_errors_exit_two() {
 #[test]
 fn node_command_usage_errors_exit_two() {
     for args in [
-        vec!["invite"],
         vec!["invite", "--mode", "bad"],
         vec!["invite", "--mode", "mutual", "--ttl", "zero"],
+        vec!["invite", "--ttl", "0"],
+        vec!["invite", "--ttl", "3601"],
         vec!["link", "127.0.0.1:5022", "--token", "t"],
         vec![
             "link",

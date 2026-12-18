@@ -6,8 +6,11 @@
 //! errors, a daemon that is not running, an incompatible management protocol
 //! version, and failed admin requests. The interface supports service registration
 //! commands (`service add|update|remove|enable|disable|show|list`) and
-//! `reload`, node diagnostics, per-peer dial address maintenance and local
-//! peer aliases.
+//! `reload`, node diagnostics, per-peer dial address maintenance, local peer
+//! aliases, and node enrollment commands (`invite`, `join`, `remove`; `link`
+//! and `unlink` remain accepted as compatibility aliases of `join` and
+//! `remove`). Enrollment failures are reported with fixed text keyed by error
+//! code so invitation tokens and daemon diagnostics never reach the terminal.
 //!
 //! Commands that address a peer resolve the reference locally before contacting
 //! the daemon: a full 64-character lowercase hex node id is used unchanged,
@@ -50,9 +53,9 @@ Usage: nexcab status
        nexcab service show <GROUP>
        nexcab service list
        nexcab reload
-       nexcab invite --mode <outbound|mutual> [--ttl <SECONDS>]
-       nexcab link <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
-       nexcab unlink <PEER> [--direction <outbound|inbound>]
+       nexcab invite [--mode <mutual|outbound>] [--ttl <SECONDS>]
+       nexcab join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
+       nexcab remove <PEER> [--direction <outbound|inbound>]
        nexcab node list
        nexcab node show <PEER>
        nexcab node alias list
@@ -74,10 +77,13 @@ Commands:
   service show <GROUP>         Show one service group from the current snapshot
   service list                 List service groups from the current snapshot
   reload                       Reload service files from disk
-  invite --mode <MODE>         Create a node invitation token (default ttl 600s)
-  link <ADDRESS> --token <T> --pin <P>
+  invite [--mode <MODE>] [--ttl <SECONDS>]
+                               Create a node invitation token
+                               (default mode mutual, ttl 600s, 1..=3600)
+  join <ADDRESS> --token <T> --pin <P>
                                Join a peer using an invitation token
-  unlink <PEER> [--direction D] Revoke one or both directed relation edges
+  remove <PEER> [--direction D] Revoke one or both directed relation edges
+  link, unlink                 Compatibility aliases of `join` and `remove`
   node list                    List nodes with an active enrollment relation
   node show <PEER>             Show diagnostics for one enrolled node
   node alias list              List locally persisted peer aliases
@@ -167,8 +173,10 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
         }
         "service" => parse_service_args(&args[1..]),
         "invite" => parse_invite_args(&args[1..]),
-        "link" => parse_link_args(&args[1..]),
-        "unlink" => parse_unlink_args(&args[1..]),
+        "join" => parse_join_args("join", &args[1..]),
+        "link" => parse_join_args("link", &args[1..]),
+        "remove" => parse_remove_args("remove", &args[1..]),
+        "unlink" => parse_remove_args("unlink", &args[1..]),
         "node" => parse_node_args(&args[1..]),
         "reload" => {
             reject_extra(args)?;
@@ -194,14 +202,23 @@ fn reject_extra(args: &[OsString]) -> Result<(), String> {
     }
 }
 
+/// Maximum accepted invitation token length in bytes (matches the transport
+/// limit), checked before connecting so oversized input is a usage error.
+const MAX_INVITE_TOKEN_BYTES: usize = 8 * 1024;
+/// Maximum accepted host key fingerprint length in bytes.
+const MAX_PIN_BYTES: usize = 256;
+
 fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
     let mut mode: Option<String> = None;
-    let mut ttl_secs = 600u64;
+    let mut ttl_secs: Option<u64> = None;
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].to_string_lossy();
         match flag.as_ref() {
             "--mode" => {
+                if mode.is_some() {
+                    return Err("invite --mode may be given only once".to_owned());
+                }
                 let Some(value) = args.get(index + 1) else {
                     return Err("invite --mode requires a value".to_owned());
                 };
@@ -209,28 +226,75 @@ fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
                 index += 2;
             }
             "--ttl" => {
+                if ttl_secs.is_some() {
+                    return Err("invite --ttl may be given only once".to_owned());
+                }
                 let Some(value) = args.get(index + 1) else {
                     return Err("invite --ttl requires a value".to_owned());
                 };
-                ttl_secs = value
+                let parsed = value
                     .to_string_lossy()
                     .parse::<u64>()
                     .map_err(|_| "invite --ttl must be a positive integer".to_owned())?;
+                if !(1..=3600).contains(&parsed) {
+                    return Err("invite --ttl must be between 1 and 3600 seconds".to_owned());
+                }
+                ttl_secs = Some(parsed);
                 index += 2;
             }
-            other => return Err(format!("unknown invite argument: {other}")),
+            // Argument values are never echoed: a mistyped flag must not
+            // print a token or other secret to the terminal.
+            _ => return Err("unknown invite argument".to_owned()),
         }
     }
-    let Some(mode) = mode else {
-        return Err("invite requires --mode outbound|mutual".to_owned());
-    };
+    // Mutual is the common case: both sides can call each other afterwards.
+    let mode = mode.unwrap_or_else(|| "mutual".to_owned());
     if mode != "outbound" && mode != "mutual" {
         return Err("invite --mode must be outbound or mutual".to_owned());
     }
-    Ok(Command::Invite { mode, ttl_secs })
+    Ok(Command::Invite {
+        mode,
+        ttl_secs: ttl_secs.unwrap_or(600),
+    })
 }
 
-fn parse_link_args(args: &[OsString]) -> Result<Command, String> {
+fn validate_join_address(address: &str) -> Result<(), String> {
+    if address.is_empty()
+        || address.contains(char::is_whitespace)
+        || address.chars().any(char::is_control)
+    {
+        return Err(
+            "address must not be empty or contain whitespace or control characters".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_join_token(token: &str) -> Result<(), String> {
+    if token.is_empty()
+        || token.len() > MAX_INVITE_TOKEN_BYTES
+        || token.contains(char::is_whitespace)
+        || token.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "--token must be 1..={MAX_INVITE_TOKEN_BYTES} bytes without whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_join_pin(pin: &str) -> Result<(), String> {
+    if pin.len() > MAX_PIN_BYTES
+        || pin.chars().any(char::is_control)
+        || !pin.starts_with("SHA256:")
+        || pin.len() <= "SHA256:".len()
+    {
+        return Err("pin must be an SSH SHA-256 fingerprint (SHA256:...)".to_owned());
+    }
+    Ok(())
+}
+
+fn parse_join_args(verb: &str, args: &[OsString]) -> Result<Command, String> {
     let mut address: Option<String> = None;
     let mut token: Option<String> = None;
     let mut pin: Option<String> = None;
@@ -239,23 +303,31 @@ fn parse_link_args(args: &[OsString]) -> Result<Command, String> {
         let arg = args[index].to_string_lossy().into_owned();
         match arg.as_str() {
             "--token" => {
+                if token.is_some() {
+                    return Err(format!("{verb} --token may be given only once"));
+                }
                 let Some(value) = args.get(index + 1) else {
-                    return Err("link --token requires a value".to_owned());
+                    return Err(format!("{verb} --token requires a value"));
                 };
                 token = Some(value.to_string_lossy().into_owned());
                 index += 2;
             }
             "--pin" => {
+                if pin.is_some() {
+                    return Err(format!("{verb} --pin may be given only once"));
+                }
                 let Some(value) = args.get(index + 1) else {
-                    return Err("link --pin requires a value".to_owned());
+                    return Err(format!("{verb} --pin requires a value"));
                 };
                 pin = Some(value.to_string_lossy().into_owned());
                 index += 2;
             }
-            _ if arg.starts_with("--") => return Err(format!("unknown link argument: {arg}")),
+            _ if arg.starts_with("--") => {
+                return Err(format!("unknown {verb} argument"));
+            }
             _ => {
                 if address.is_some() {
-                    return Err("link accepts exactly one address".to_owned());
+                    return Err(format!("{verb} accepts exactly one address"));
                 }
                 address = Some(arg);
                 index += 1;
@@ -263,10 +335,13 @@ fn parse_link_args(args: &[OsString]) -> Result<Command, String> {
         }
     }
     let (Some(address), Some(token), Some(pin)) = (address, token, pin) else {
-        return Err(
-            "link requires <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>".to_owned(),
-        );
+        return Err(format!(
+            "{verb} requires <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>"
+        ));
     };
+    validate_join_address(&address)?;
+    validate_join_token(&token)?;
+    validate_join_pin(&pin)?;
     Ok(Command::Link {
         address,
         token,
@@ -274,7 +349,7 @@ fn parse_link_args(args: &[OsString]) -> Result<Command, String> {
     })
 }
 
-fn parse_unlink_args(args: &[OsString]) -> Result<Command, String> {
+fn parse_remove_args(verb: &str, args: &[OsString]) -> Result<Command, String> {
     let mut peer: Option<String> = None;
     let mut direction: Option<String> = None;
     let mut index = 0;
@@ -282,20 +357,25 @@ fn parse_unlink_args(args: &[OsString]) -> Result<Command, String> {
         let arg = args[index].to_string_lossy().into_owned();
         match arg.as_str() {
             "--direction" => {
+                if direction.is_some() {
+                    return Err(format!("{verb} --direction may be given only once"));
+                }
                 let Some(value) = args.get(index + 1) else {
-                    return Err("unlink --direction requires a value".to_owned());
+                    return Err(format!("{verb} --direction requires a value"));
                 };
                 let value = value.to_string_lossy().into_owned();
                 if value != "outbound" && value != "inbound" {
-                    return Err("unlink --direction must be outbound or inbound".to_owned());
+                    return Err(format!("{verb} --direction must be outbound or inbound"));
                 }
                 direction = Some(value);
                 index += 2;
             }
-            _ if arg.starts_with("--") => return Err(format!("unknown unlink argument: {arg}")),
+            _ if arg.starts_with("--") => {
+                return Err(format!("unknown {verb} argument"));
+            }
             _ => {
                 if peer.is_some() {
-                    return Err("unlink accepts exactly one peer".to_owned());
+                    return Err(format!("{verb} accepts exactly one peer"));
                 }
                 peer = Some(arg);
                 index += 1;
@@ -303,7 +383,7 @@ fn parse_unlink_args(args: &[OsString]) -> Result<Command, String> {
         }
     }
     let Some(peer) = peer else {
-        return Err("unlink requires <PEER>".to_owned());
+        return Err(format!("{verb} requires <PEER>"));
     };
     validate_peer_reference(&peer)?;
     Ok(Command::Unlink { peer, direction })
@@ -579,7 +659,7 @@ fn run_command(command: Command) -> ExitCode {
                 print_invite(&invite);
                 ExitCode::from(EXIT_OK)
             }
-            Err(error) => report_error(error),
+            Err(error) => report_enrollment_error(error),
         },
         Command::Link {
             address,
@@ -590,7 +670,7 @@ fn run_command(command: Command) -> ExitCode {
                 print_operation(&operation);
                 ExitCode::from(EXIT_OK)
             }
-            Err(error) => report_error(error),
+            Err(error) => report_enrollment_error(error),
         },
         Command::NodeList => match client.node_list() {
             Ok(nodes) => {
@@ -738,7 +818,7 @@ fn unlink_peer(client: &mut AdminClient, peer: &str, direction: Option<&str>) ->
             }
             ExitCode::from(EXIT_OK)
         }
-        Err(error) => report_error(error),
+        Err(error) => report_enrollment_error(error),
     }
 }
 
@@ -957,6 +1037,38 @@ fn report_node_address_error(error: AdminError) -> ExitCode {
                     "node address response exceeds management frame limit"
                 }
                 _ => "node address maintenance is unavailable",
+            };
+            eprintln!("nexcab: {label} ({code})");
+            ExitCode::from(EXIT_REQUEST_FAILED)
+        }
+        other => report_error(other),
+    }
+}
+
+/// Reports an enrollment failure (`invite`, `join`/`link`, `remove`/`unlink`)
+/// using fixed text keyed by error code.
+///
+/// Server-provided messages are never echoed: they may carry raw transport or
+/// storage diagnostics, and an invitation token must never be repeated on
+/// stderr. Exit codes stay 3 not running, 4 incompatible version, 5 failed.
+fn report_enrollment_error(error: AdminError) -> ExitCode {
+    match error {
+        AdminError::ServerError { code, .. } => {
+            let label = match code {
+                AdminErrorCode::NodeConflict => "node enrollment conflict",
+                AdminErrorCode::NodeExpired => "invitation or operation expired",
+                AdminErrorCode::NodeTokenInvalid => "invitation token is invalid",
+                AdminErrorCode::NodeIdentityMismatch => "node identity mismatch",
+                AdminErrorCode::NodeNotFound => "node not found",
+                AdminErrorCode::NodeNetwork => "node network is unavailable",
+                AdminErrorCode::InvalidNodeRequest => "invalid node request",
+                AdminErrorCode::UnsupportedRequest => {
+                    "node enrollment is not supported by the daemon"
+                }
+                AdminErrorCode::ResponseTooLarge => {
+                    "node enrollment response exceeds management frame limit"
+                }
+                _ => "node enrollment is unavailable",
             };
             eprintln!("nexcab: {label} ({code})");
             ExitCode::from(EXIT_REQUEST_FAILED)
