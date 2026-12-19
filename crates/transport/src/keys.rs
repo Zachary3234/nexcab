@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use russh::keys::ssh_key::rand_core::RngCore;
+use russh::keys::ssh_key::rand_core::Rng;
 use russh::keys::ssh_key::{LineEnding, SshSig};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
@@ -83,7 +83,7 @@ pub fn public_key_openssh(pubkey: &PublicKey) -> Result<String, TransportError> 
 }
 
 fn hex_decode(text: &str) -> Result<Vec<u8>, TransportError> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(TransportError::InvalidInput("odd hex length".to_owned()));
     }
     let mut out = Vec::with_capacity(text.len() / 2);

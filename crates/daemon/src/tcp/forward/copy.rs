@@ -383,21 +383,21 @@ where
             // Graceful completion of the owner side: the entry is the
             // designated closer, so the owner keeps the channel and its lease
             // alive until the entry closes after finishing its own drain.
-            if !aborted {
-                if let Some((signal, ChannelSide::Left)) = peer_closed.as_mut() {
-                    if signal.is_expected() && !signal.is_fired() {
-                        let cancelled = tokio::select! {
-                            biased;
-                            _ = wait_cancel(&mut cancel) => true,
-                            _ = signal.wait() => false,
-                        };
-                        if cancelled {
-                            return CopyOutcome::Cancelled {
-                                left_to_right,
-                                right_to_left,
-                            };
-                        }
-                    }
+            if !aborted
+                && let Some((signal, ChannelSide::Left)) = peer_closed.as_mut()
+                && signal.is_expected()
+                && !signal.is_fired()
+            {
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = wait_cancel(&mut cancel) => true,
+                    _ = signal.wait() => false,
+                };
+                if cancelled {
+                    return CopyOutcome::Cancelled {
+                        left_to_right,
+                        right_to_left,
+                    };
                 }
             }
             return if aborted {

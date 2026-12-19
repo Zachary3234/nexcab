@@ -190,8 +190,15 @@ impl ClientHandlerTrait for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = server_public_key
+        else {
+            return Ok(false);
+        };
         let matches = match &self.pin {
             ServerKeyPin::PublicKey(expected) => server_public_key == expected,
             ServerKeyPin::Fingerprint(pin) => &public_key_fingerprint(server_public_key) == pin,
@@ -211,13 +218,15 @@ impl ClientHandlerTrait for ClientHandler {
     async fn server_channel_open_session(
         &mut self,
         channel: Channel<ClientMsg>,
+        reply: russh::client::ChannelOpenHandle,
         _session: &mut ClientSession,
     ) -> Result<(), Self::Error> {
-        // russh confirms a server-initiated channel before invoking this
-        // callback, so a full queue is handled by closing the excess channel
+        // Confirm the server-initiated channel before delivering it. A full
+        // queue is handled by closing the excess channel
         // immediately instead of awaiting capacity in the session event loop.
         // On `Err`, the rejected stream is dropped here and sends
         // CHANNEL_CLOSE for this channel only.
+        reply.accept().await;
         let open_seq = self.order.register_peer_channel(channel.id());
         let _ = self.incoming.try_send(TransportStream::from_client(
             channel,

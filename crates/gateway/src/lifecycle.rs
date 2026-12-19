@@ -192,10 +192,10 @@ impl StopCoordinator {
 
     /// Observes the shared signal flag and publishes a Signal stop if set.
     pub fn observe_signal(&self) -> bool {
-        if let Some(check) = self.signal_check.as_ref() {
-            if check() {
-                self.request_stop(StopCause::Signal);
-            }
+        if let Some(check) = self.signal_check.as_ref()
+            && check()
+        {
+            self.request_stop(StopCause::Signal);
         }
         self.is_stopped()
     }

@@ -1022,6 +1022,6 @@ fn is_port_unique_violation(error: &rusqlite::Error) -> bool {
         error,
         rusqlite::Error::SqliteFailure(code, _)
             if code.code == rusqlite::ErrorCode::ConstraintViolation
-                && code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
     )
 }

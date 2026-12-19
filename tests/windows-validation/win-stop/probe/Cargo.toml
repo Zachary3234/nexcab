@@ -2,6 +2,7 @@
 name = "nexcab-win-stop-probe"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
 
 [workspace]
 
@@ -9,8 +10,8 @@ edition = "2021"
 nexcab-client = { path = "../../../../crates/client" }
 nexcab-platform = { path = "../../../../crates/platform" }
 nexcab-protocol = { path = "../../../../crates/protocol" }
-rusqlite = { version = "0.37", features = ["bundled"] }
-windows-sys = { version = "0.61.2", features = [
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -20,3 +21,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+
+[patch.crates-io]
+russh = { path = "../../../../target/russh-patched/russh-0.66.2" }

@@ -1,7 +1,6 @@
 //! Authenticated transport session and on-demand business streams.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -545,8 +544,7 @@ pub struct TransportStream {
     read_task: JoinHandle<()>,
     current: Option<(Vec<u8>, usize)>,
     read_eof: bool,
-    write_pending: Option<Pin<Box<dyn Future<Output = io::Result<usize>> + Send + Sync>>>,
-    shutdown_pending: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
+    writer: Pin<Box<dyn AsyncWrite + Send + Sync>>,
     shutdown_done: bool,
     open_event_seq: Option<u64>,
     entry: Arc<ChannelEntry>,
@@ -558,7 +556,7 @@ pub struct TransportStream {
 /// plus the packet held by the read task while it awaits a free slot bounds
 /// the bridge's extra read-side buffering to 64 KiB per direction.
 const BRIDGE_INBOUND_CAPACITY: usize = 1;
-/// Maximum chunk copied into one pending transport write operation.
+/// Maximum chunk accepted by one transport write operation.
 const BRIDGE_WRITE_CHUNK: usize = 32 * 1024;
 /// Custom SSH signal name used by the SSH-client side as the same-channel
 /// TCP completion marker.
@@ -610,14 +608,17 @@ impl TransportStream {
     ) -> Self {
         let (inbound_tx, inbound_rx) = mpsc::channel(BRIDGE_INBOUND_CAPACITY);
         let read_task = tokio::spawn(forward_channel_reads(read_half, inbound_tx));
+        let writer: Pin<Box<dyn AsyncWrite + Send + Sync>> = match &write {
+            StreamWrite::Client(half) => Box::pin(half.make_writer_ext(None)),
+            StreamWrite::Server(half) => Box::pin(half.make_writer_ext(None)),
+        };
         Self {
             write,
             inbound: inbound_rx,
             read_task,
             current: None,
             read_eof: false,
-            write_pending: None,
-            shutdown_pending: None,
+            writer,
             shutdown_done: false,
             open_event_seq,
             entry,
@@ -699,51 +700,6 @@ impl TransportStream {
                 .map_err(TransportError::Ssh),
         }
     }
-
-    fn start_write(
-        &self,
-        owned: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + Sync>> {
-        match &self.write {
-            StreamWrite::Client(write_half) => {
-                let write_half = Arc::clone(write_half);
-                Box::pin(async move {
-                    let len = owned.len();
-                    let mut writer = write_half.make_writer_ext(None);
-                    writer.write_all(&owned).await?;
-                    Ok(len)
-                })
-            }
-            StreamWrite::Server(write_half) => {
-                let write_half = Arc::clone(write_half);
-                Box::pin(async move {
-                    let len = owned.len();
-                    let mut writer = write_half.make_writer_ext(None);
-                    writer.write_all(&owned).await?;
-                    Ok(len)
-                })
-            }
-        }
-    }
-
-    fn start_shutdown(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>> {
-        match &self.write {
-            StreamWrite::Client(write_half) => {
-                let write_half = Arc::clone(write_half);
-                Box::pin(async move {
-                    let mut writer = write_half.make_writer_ext(None);
-                    writer.shutdown().await
-                })
-            }
-            StreamWrite::Server(write_half) => {
-                let write_half = Arc::clone(write_half);
-                Box::pin(async move {
-                    let mut writer = write_half.make_writer_ext(None);
-                    writer.shutdown().await
-                })
-            }
-        }
-    }
 }
 
 impl Drop for TransportStream {
@@ -813,27 +769,12 @@ impl AsyncWrite for TransportStream {
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
         let this = &mut *self;
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if this.write_pending.is_none() {
-            let len = buf.len().min(BRIDGE_WRITE_CHUNK);
-            let owned = buf[..len].to_vec();
-            this.write_pending = Some(this.start_write(owned));
-        }
-        let result = match this.write_pending.as_mut() {
-            Some(future) => match future.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result,
-            },
-            None => unreachable!("pending write future was just created"),
-        };
-        this.write_pending = None;
-        Poll::Ready(result)
+        let len = buf.len().min(BRIDGE_WRITE_CHUNK);
+        this.writer.as_mut().poll_write(cx, &buf[..len])
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        self.writer.as_mut().poll_flush(cx)
     }
 
     fn poll_shutdown(
@@ -844,34 +785,13 @@ impl AsyncWrite for TransportStream {
         if this.shutdown_done {
             return Poll::Ready(Ok(()));
         }
-        // A shutdown must never overtake a pending data write.
-        if let Some(future) = this.write_pending.as_mut() {
-            match future.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(_)) => {
-                    this.write_pending = None;
-                }
-                Poll::Ready(Err(error)) => {
-                    this.write_pending = None;
-                    return Poll::Ready(Err(error));
-                }
+        match this.writer.as_mut().poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => {
+                this.shutdown_done = true;
+                Poll::Ready(Ok(()))
             }
+            result => result,
         }
-        if this.shutdown_pending.is_none() {
-            this.shutdown_pending = Some(this.start_shutdown());
-        }
-        let result = match this.shutdown_pending.as_mut() {
-            Some(future) => match future.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result,
-            },
-            None => unreachable!("pending shutdown future was just created"),
-        };
-        this.shutdown_pending = None;
-        if result.is_ok() {
-            this.shutdown_done = true;
-        }
-        Poll::Ready(result)
     }
 }
 
@@ -1061,6 +981,73 @@ impl TransportSession {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn stream_writer_cancellation_uses_current_buffer_and_preserves_chunk_limit() {
+        use crate::{ClientConfig, NodeKeypair, ServerConfig, TransportListener, dial};
+        use std::task::Poll;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let server_key = NodeKeypair::generate().unwrap();
+            let client_key = NodeKeypair::generate().unwrap();
+            let listener = TransportListener::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                ServerConfig::new(
+                    server_key.private_key().clone(),
+                    vec![client_key.public_key().clone()],
+                ),
+            )
+            .await
+            .unwrap();
+            let config = ClientConfig::new(
+                client_key.private_key().clone(),
+                server_key.public_key().clone(),
+            );
+            let (client, server) = tokio::join!(
+                dial(listener.local_addr().unwrap(), config),
+                listener.accept()
+            );
+            let client = client.unwrap();
+            let mut server = server.unwrap();
+            let (stream, peer) = tokio::join!(client.open_stream(), server.accept_stream());
+            let mut stream = stream.unwrap();
+            let _peer = peer.unwrap();
+
+            // A mature bounded writer makes backpressure deterministic while
+            // exercising TransportStream's actual AsyncWrite implementation.
+            let (writer, mut reader) = tokio::io::duplex(1);
+            stream.writer = Box::pin(writer);
+            stream.write_all(b"s").await.unwrap();
+            {
+                let pending = stream.write(b"123456789");
+                tokio::pin!(pending);
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            let mut byte = [0];
+            reader.read_exact(&mut byte).await.unwrap();
+            assert_eq!(&byte, b"s");
+            assert_eq!(stream.write(b"x").await.unwrap(), 1);
+            reader.read_exact(&mut byte).await.unwrap();
+            assert_eq!(&byte, b"x");
+            stream.shutdown().await.unwrap();
+            assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
+
+            let (writer, _reader) = tokio::io::duplex(64 * 1024);
+            stream.writer = Box::pin(writer);
+            stream.shutdown_done = false;
+            assert_eq!(
+                stream.write(&vec![1; 40 * 1024]).await.unwrap(),
+                super::BRIDGE_WRITE_CHUNK
+            );
+        })
+        .await
+        .expect("bounded stream test");
+    }
+
     use super::{
         ChannelCloseWatcher, ChannelEntry, ChannelPeerState, ChannelPeerStates,
         MAX_PENDING_CHANNEL_EVENTS,

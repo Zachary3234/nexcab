@@ -33,10 +33,10 @@ pub fn trigger_path() -> Option<PathBuf> {
 
 #[cfg(unix)]
 pub fn mark_admin_read_stage() {
-    if let Some(path) = hooks().and_then(|hooks| hooks.stage.as_ref()) {
-        if !path.exists() {
-            let _ = fs::write(path, b"admin_read_entered");
-        }
+    if let Some(path) = hooks().and_then(|hooks| hooks.stage.as_ref())
+        && !path.exists()
+    {
+        let _ = fs::write(path, b"admin_read_entered");
     }
 }
 

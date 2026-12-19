@@ -268,10 +268,10 @@ impl Worker {
                     }
                     self.retire(io_id);
                 }
-                if directive.cancel_dial {
-                    if let Some(io_id) = self.dial_io.take() {
-                        self.retire(io_id);
-                    }
+                if directive.cancel_dial
+                    && let Some(io_id) = self.dial_io.take()
+                {
+                    self.retire(io_id);
                 }
                 if let Some(generation) = directive.close_generation {
                     self.close_generation_driver(generation);
@@ -300,13 +300,11 @@ impl Worker {
                             self.accept_session(session);
                         }
                         Some(PeerCommand::PushDirectory) => {
-                            if let Some(io_id) = self.current_io {
-                                if let Some(slot) = self.drivers.get(&io_id) {
-                                    if let Some(push_tx) = &slot.push_tx {
+                            if let Some(io_id) = self.current_io
+                                && let Some(slot) = self.drivers.get(&io_id)
+                                    && let Some(push_tx) = &slot.push_tx {
                                         let _ = push_tx.try_send(());
                                     }
-                                }
-                            }
                         }
                         Some(PeerCommand::OpenInvoke { generation, request }) => {
                             let target = self
@@ -652,14 +650,12 @@ impl Worker {
             } => {
                 // Only the current Ready generation may report a rollback.
                 let current = self.core.current_generation() == Some(generation);
-                if current {
-                    if let Some(sink) = &self.log_sink {
-                        sink(&directory_rollback_line(
-                            &self.peer_id,
-                            local_version,
-                            received_version,
-                        ));
-                    }
+                if current && let Some(sink) = &self.log_sink {
+                    sink(&directory_rollback_line(
+                        &self.peer_id,
+                        local_version,
+                        received_version,
+                    ));
                 }
             }
         }

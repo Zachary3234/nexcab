@@ -186,7 +186,7 @@ alias removed: <alias>
 | [`tests/membership_cli.rs`](tests/membership_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：`invite` 默认 mutual 与 600 秒、仅 `--ttl`/显式 `--mode`、越界 ttl 退出 2 不连接；`join`/`remove` 与 `link`/`unlink` 别名发送同一请求并输出；单值选项重复（同值、冲突值、逆序、含别名）退出 2 不连接、不写别名文件、不回显参数值；各错误码映射为固定文本且丢弃含 token/SQLite 错误的服务端 `message`；`remove` 按显示名解析为完整 node id；歧义引用不发送 `unlink`、不写别名文件；帮助文本列出简化命令与别名 |
 | [`tests/node_cli.rs`](tests/node_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：模拟管理响应覆盖 `invite`/`link`/`unlink` 与 `node list`/`node show` 的输出、空列表、`node_not_found`/旧 daemon 拒绝的退出码 5 与用法错误退出码 2；节点引用按显示名/短 ID/别名解析为完整 node id、歧义（含 `unlink`）拒绝且不发送变更请求、别名跨进程持久化/改名/删除/冲突/写入失败保留旧值/损坏文件不覆盖；双进程并发同名异节点仅一方成功且落盘一致、不同别名不丢更新、删除不被旧快照复活、持锁等待后按最新映射复核引用与冲突；可控门控服务端验证 `alias set`/`node show`/`unlink` 先取锁再查询节点列表、等待期间写者提交后按同快照拒绝跨快照误选且保留 `prod`、不生成 `new`、不发送 `NodeShow`/`Unlink`、查询失败释放锁使等待写者继续；服务端不回包时等待者约 2 秒有界退出 6（无落盘、无守护进程连接/请求）、释放后重试成功、短等待继续成功、系统错误即时退出 5 而非 6；等待者被 `SIGSTOP` 挂起跨过截止后恢复（锁已空闲）仍退出 6、无落盘、非完整引用无 IPC、立即重试成功；`lock_with_deadline` 单测覆盖过期重试取锁成功时释放锁 |
 | [`tests/service_cli.rs`](tests/service_cli.rs) | Unix 集成测试（均启动 `nexcab` 子进程）：真实 `AdminServer` + `ServiceRegistry`（服务 CRUD/reload、`response_too_large`/`reload_required`、超长错误回退）；纯参数/用法错误且不连接服务端 |
-| [`Cargo.toml`](Cargo.toml) | 二进制目标 `nexcab`；依赖 `nexcab-client`、`nexcab-platform`、`nexcab-protocol`、`toml_edit 0.22.27`（`parse`+`display`），Unix 目标依赖 `libc 0.2`（`flock`），Windows 目标依赖 `windows-sys 0.61.2`（`LockFileEx`）；开发依赖 `nexcab-daemon`、`tempfile 3.27` |
+| [`Cargo.toml`](Cargo.toml) | 二进制目标 `nexcab`；依赖 `nexcab-client`、`nexcab-platform`、`nexcab-protocol`、`toml_edit 0.25.22`（`parse`+`display`），Unix 目标依赖 `libc 0.2`（`flock`），Windows 目标依赖 `windows-sys 0.101.0`（`LockFileEx`）；开发依赖 `nexcab-daemon`、`tempfile 3.27` |
 
 实现细节：
 
@@ -198,7 +198,7 @@ alias removed: <alias>
 
 ## 上下游依赖关系
 
-- **依赖**：`nexcab-client`（`AdminClient`、`AdminError`）、`nexcab-platform`（`AdminEndpoint`、`IpcError`、`HomeLayout`、`ensure_directory`）、`nexcab-protocol`（`DaemonStatus`、服务与节点视图类型）、`toml_edit 0.22.27`（解析别名 TOML，feature `parse`+`display`，与 `nexcabd` 配置解析同库同版本）、Unix `libc 0.2`（`flock`）、Windows `windows-sys 0.61.2`（`LockFileEx`/`OVERLAPPED`，feature `Win32_Foundation`+`Win32_Storage_FileSystem`+`Win32_System_IO`，与 `nexcab-platform` 同版本）。开发依赖 `nexcab-daemon` 与 `tempfile`。
+- **依赖**：`nexcab-client`（`AdminClient`、`AdminError`）、`nexcab-platform`（`AdminEndpoint`、`IpcError`、`HomeLayout`、`ensure_directory`）、`nexcab-protocol`（`DaemonStatus`、服务与节点视图类型）、`toml_edit 0.25.22`（解析别名 TOML，feature `parse`+`display`，与 `nexcabd` 配置解析同库同版本）、Unix `libc 0.2`（`flock`）、Windows `windows-sys 0.101.0`（`LockFileEx`/`OVERLAPPED`，feature `Win32_Foundation`+`Win32_Storage_FileSystem`+`Win32_System_IO`，与 `nexcab-platform` 同版本）。开发依赖 `nexcab-daemon` 与 `tempfile`。
 - **上游调用方**：无（可执行文件，由用户或真实进程测试 `crates/daemon/tests/gateway_daemon_e2e.rs` 等调用）。
 - **不依赖**：`nexcab-gateway`、`nexcab-transport`、`nexcab-core`（生产依赖中均不包含）。CLI 不直接调用网关 HTTP 数据面，也不管理 `nexcabd` 进程生命周期。
 

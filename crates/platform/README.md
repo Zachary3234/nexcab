@@ -86,11 +86,11 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 | [`src/ipc/error.rs`](src/ipc/error.rs) | `IpcError` 定义与显示文本 |
 | [`src/ipc/unix.rs`](src/ipc/unix.rs) | Unix 域套接字监听/连接、权限校验、非阻塞等待与端点清理 |
 | [`src/ipc/windows.rs`](src/ipc/windows.rs) | Windows 命名管道监听/连接、显式 DACL、忙碌/占用分类、每操作独立事件/OVERLAPPED 的可取消服务端流、`CancelIoEx` 完成竞态核实、停止/致命错误标记与句柄清理 |
-| [`Cargo.toml`](Cargo.toml) | Unix `libc 0.2`；Windows `windows-sys 0.61.2`（Foundation/Security/Security_Authorization/Storage_FileSystem/System_IO/System_Pipes/System_Threading）；测试 `tempfile 3.27` |
+| [`Cargo.toml`](Cargo.toml) | Unix `libc 0.2`；Windows `windows-sys 0.101.0`（Foundation/Security/Security_Authorization/Storage_FileSystem/System_IO/System_Pipes/System_Threading）；测试 `tempfile 3.27` |
 
 ## 上下游依赖关系
 
-- **依赖**：Unix `libc 0.2`（直接依赖）；Windows `windows-sys 0.61.2`；测试 `tempfile 3.27`。不依赖任何工作区 crate。
+- **依赖**：Unix `libc 0.2`（直接依赖）；Windows `windows-sys 0.101.0`；测试 `tempfile 3.27`。不依赖任何工作区 crate。
 - **上游调用方**：`nexcab-daemon`（home 布局、IPC 监听、`ShutdownAwareStream` 的 Unix 非阻塞等待）、`nexcab-client`（端点解析与连接）、`nexcab-cli`（端点解析与错误分类）。
 - **不依赖**：`nexcab-protocol`、`nexcab-core`、`nexcab-transport`、`nexcab-gateway`。
 

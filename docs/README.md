@@ -18,7 +18,12 @@
 - 文档内不记录修订历史，修订历史由 Git 记录；文档不嵌入提交号或验收流水。
 - 引用使用仓内相对链接，文件名大小写一致；可链接标题或源码行号。
 
+依赖和工具链见[选型说明](development/2026-12-19-依赖与工具链选型.md)。
+
 ## 维护文档
+
+首次构建前运行 `python3 scripts/prepare-russh.py`，以校验并准备 russh；已有归档时可使用 `--offline`。Windows 可用 `python` 替代 `python3`。
+
 
 提交前启用[提交前检查](../.githooks/pre-commit)与[提交消息检查](../.githooks/commit-msg)，并运行[引用检查器](../scripts/check-docs.js)（需 Node.js 20 或更高版本，依赖见 [package.json](../package.json)）：
 
@@ -29,3 +34,5 @@ node scripts/check-docs.js
 ```
 
 引用检查器读取 Git 暂存区，未跟踪的文件不能作为依据；命令示例、运行时路径和设计论断仍需人工核实。
+
+准备 russh 必须在 Cargo 构建或测试开始前完成，不可与 Cargo 并行执行。

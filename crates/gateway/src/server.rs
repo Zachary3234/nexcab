@@ -877,10 +877,10 @@ fn local_error_response(
         .headers_mut()
         .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
     for (name, value) in extra_headers {
-        if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
-            if let Ok(value) = HeaderValue::from_str(value) {
-                response.headers_mut().append(name, value);
-            }
+        if let Ok(name) = HeaderName::from_bytes(name.as_bytes())
+            && let Ok(value) = HeaderValue::from_str(value)
+        {
+            response.headers_mut().append(name, value);
         }
     }
     let _ = reason;
@@ -1479,22 +1479,19 @@ enum UpstreamFrame {
 }
 
 fn upstream_response_frame(response: &Response<Incoming>) -> UpstreamFrame {
-    if let Some(value) = response.headers().get(hyper::header::TRANSFER_ENCODING) {
-        if let Ok(text) = value.to_str() {
-            if text
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
-            {
-                return UpstreamFrame::Chunked;
-            }
-        }
+    if let Some(value) = response.headers().get(hyper::header::TRANSFER_ENCODING)
+        && let Ok(text) = value.to_str()
+        && text
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+    {
+        return UpstreamFrame::Chunked;
     }
-    if let Some(value) = response.headers().get(hyper::header::CONTENT_LENGTH) {
-        if let Ok(text) = value.to_str() {
-            if let Ok(length) = text.trim().parse::<u64>() {
-                return UpstreamFrame::ContentLength(length);
-            }
-        }
+    if let Some(value) = response.headers().get(hyper::header::CONTENT_LENGTH)
+        && let Ok(text) = value.to_str()
+        && let Ok(length) = text.trim().parse::<u64>()
+    {
+        return UpstreamFrame::ContentLength(length);
     }
     UpstreamFrame::UntilEof
 }

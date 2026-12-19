@@ -549,11 +549,9 @@ fn concurrent_unlink_and_node_queries_never_expose_revoked_node_after_completion
         let mut a_ever_absent = false;
         let mut observed = 0usize;
         let revoked = loop {
-            if !unlink_done {
-                if let Ok(count) = done_rx.try_recv() {
-                    unlink_done = true;
-                    assert_eq!(count, 2, "both directed edges revoked");
-                }
+            if !unlink_done && let Ok(count) = done_rx.try_recv() {
+                unlink_done = true;
+                assert_eq!(count, 2, "both directed edges revoked");
             }
             if unlink_done && post_done_queries >= 8 {
                 break 2usize;

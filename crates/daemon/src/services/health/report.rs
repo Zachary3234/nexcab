@@ -294,16 +294,17 @@ impl HealthCoordinator {
                     reported: report.directory_version,
                 });
             }
-            if let Some((version, last_seq)) = peer_health.last_seq {
-                if version == current_version && report_seq <= last_seq {
-                    self.log(&format!(
+            if let Some((version, last_seq)) = peer_health.last_seq
+                && version == current_version
+                && report_seq <= last_seq
+            {
+                self.log(&format!(
                         "health: report peer={peer} generation={generation} outcome=replay last_seq={last_seq} reported={report_seq}"
                     ));
-                    return Ok(ReportOutcome::Replay {
-                        last_seq,
-                        reported: report_seq,
-                    });
-                }
+                return Ok(ReportOutcome::Replay {
+                    last_seq,
+                    reported: report_seq,
+                });
             }
         }
 

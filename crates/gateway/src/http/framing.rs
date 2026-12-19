@@ -641,10 +641,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for ResponseFramingRead<S> {
                 }
                 return Poll::Ready(Ok(()));
             }
-            if self.out_pos == self.out.len() {
-                if let Some(error) = self.pending_error.take() {
-                    return Poll::Ready(Err(error));
-                }
+            if self.out_pos == self.out.len()
+                && let Some(error) = self.pending_error.take()
+            {
+                return Poll::Ready(Err(error));
             }
             if self.raw_pos < self.raw.len() {
                 if self.pause_feed {

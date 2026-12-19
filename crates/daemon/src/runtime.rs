@@ -698,17 +698,16 @@ impl DaemonRuntime {
         }
         self.request_component_stop();
         let mut first_error: Option<RuntimeError> = None;
-        if let Some(service) = self.node_service.take() {
-            if let Err(error) = service.stop_and_join() {
-                first_error = Some(RuntimeError::NodeService(error));
-            }
+        if let Some(service) = self.node_service.take()
+            && let Err(error) = service.stop_and_join()
+        {
+            first_error = Some(RuntimeError::NodeService(error));
         }
-        if let Some(mut probe) = self.health_probe.take() {
-            if let Err(error) = probe.stop_and_join() {
-                if first_error.is_none() {
-                    first_error = Some(RuntimeError::HealthProbe(error));
-                }
-            }
+        if let Some(mut probe) = self.health_probe.take()
+            && let Err(error) = probe.stop_and_join()
+            && first_error.is_none()
+        {
+            first_error = Some(RuntimeError::HealthProbe(error));
         }
         let close_result = self.take_closables().close_storage_and_log();
         match first_error {

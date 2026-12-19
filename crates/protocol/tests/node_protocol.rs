@@ -35,7 +35,7 @@ fn decode_hex(text: &str) -> Vec<u8> {
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
     assert!(
-        digits.len() % 2 == 0,
+        digits.len().is_multiple_of(2),
         "hex fixture has an odd number of digits"
     );
     digits

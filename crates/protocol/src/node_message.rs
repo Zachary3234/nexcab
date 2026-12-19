@@ -485,10 +485,10 @@ pub struct HealthReport {
 impl HealthReport {
     fn validate(&self) -> Result<(), ValidationError> {
         validate_node_id("health_report.node_id", &self.node_id)?;
-        if let Some(report_seq) = self.report_seq {
-            if report_seq == 0 {
-                return Err(ValidationError::InvalidReportSeq);
-            }
+        if let Some(report_seq) = self.report_seq
+            && report_seq == 0
+        {
+            return Err(ValidationError::InvalidReportSeq);
         }
         if let Some(grant_id) = &self.grant_id {
             validate_grant_id(grant_id)?;

@@ -147,30 +147,30 @@ impl DirectorySyncCoordinator {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some((stored_version, stored_digest)) = &existing {
-            if !force_new && stored_digest == &digest {
-                let version = u64::try_from(*stored_version).map_err(|_| {
-                    DirectorySyncError::InvalidVersion {
-                        version: *stored_version as u64,
-                    }
+        if let Some((stored_version, stored_digest)) = &existing
+            && !force_new
+            && stored_digest == &digest
+        {
+            let version =
+                u64::try_from(*stored_version).map_err(|_| DirectorySyncError::InvalidVersion {
+                    version: *stored_version as u64,
                 })?;
-                tx.commit()?;
-                let mut snapshot = normalized.clone();
-                snapshot.version = version;
-                return Ok((
-                    PublishOutcome::Unchanged {
-                        version,
-                        digest: digest.clone(),
-                    },
-                    PublishedDirectory {
-                        node_id: self.local_node_id.clone(),
-                        version,
-                        digest,
-                        snapshot,
-                    },
-                    false,
-                ));
-            }
+            tx.commit()?;
+            let mut snapshot = normalized.clone();
+            snapshot.version = version;
+            return Ok((
+                PublishOutcome::Unchanged {
+                    version,
+                    digest: digest.clone(),
+                },
+                PublishedDirectory {
+                    node_id: self.local_node_id.clone(),
+                    version,
+                    digest,
+                    snapshot,
+                },
+                false,
+            ));
         }
         let version = match existing {
             Some((stored_version, _)) => {

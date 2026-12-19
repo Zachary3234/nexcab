@@ -2,11 +2,12 @@
 name = "nexcab-win-stop-micro"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
 
 [workspace]
 
 [dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -15,3 +16,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+[patch.crates-io]
+russh = { path = "../../../../target/russh-patched/russh-0.66.2" }

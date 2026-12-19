@@ -131,10 +131,10 @@ pub(super) fn finalize_daemon(
     } else {
         tasks_collected_instant
     };
-    if let Some(collected_at) = tasks_collected_instant {
-        if deadline_exceeded(collected_at, task_collection_deadline_for(t0)) {
-            coordinator.mark_failure(FAILURE_TASK_COLLECT_TIMEOUT);
-        }
+    if let Some(collected_at) = tasks_collected_instant
+        && deadline_exceeded(collected_at, task_collection_deadline_for(t0))
+    {
+        coordinator.mark_failure(FAILURE_TASK_COLLECT_TIMEOUT);
     }
     if joined_gateway && deadline_exceeded(join_returned_at, thread_target_for(t0)) {
         coordinator.mark_failure(FAILURE_THREAD_TARGET);
@@ -185,13 +185,12 @@ pub(super) fn finalize_daemon(
 
     let has_failure = coordinator.has_failure();
     if let Some(diagnostics) = runtime.as_mut() {
-        if let Some(message) = startup_failure.as_ref() {
-            if diagnostics
+        if let Some(message) = startup_failure.as_ref()
+            && diagnostics
                 .log_error_flush(&format!("startup failure: {message}"))
                 .is_err()
-            {
-                coordinator.mark_failure(FAILURE_LOG_FLUSH);
-            }
+        {
+            coordinator.mark_failure(FAILURE_LOG_FLUSH);
         }
         if has_failure {
             let outcome_fields = match gateway_outcome.as_ref() {
@@ -237,13 +236,11 @@ pub(super) fn finalize_daemon(
     let had_admin_server = server.is_some();
     drop(server.take());
     let admin_released_at = Instant::now();
-    if had_admin_server {
-        if let Some(diagnostics) = runtime.as_mut() {
-            let _ = diagnostics.log_info_flush(&format!(
-                "shutdown: admin endpoint released admin_released_at_t0={:?}",
-                elapsed_since(t0, admin_released_at)
-            ));
-        }
+    if had_admin_server && let Some(diagnostics) = runtime.as_mut() {
+        let _ = diagnostics.log_info_flush(&format!(
+            "shutdown: admin endpoint released admin_released_at_t0={:?}",
+            elapsed_since(t0, admin_released_at)
+        ));
     }
     // Close storage/log on a dedicated worker so the blocking close can
     // overlap the tail of the shared budget. Normal closes finish in a few

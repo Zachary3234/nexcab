@@ -161,11 +161,11 @@ impl PeerManager {
         if let Some(coordinator) = directory_sync {
             let weak = Arc::downgrade(&inner);
             coordinator.subscribe(Arc::new(move |_published| {
-                if let Some(inner) = weak.upgrade() {
-                    if let Ok(state) = inner.state.lock() {
-                        for handle in state.workers.values() {
-                            let _ = handle.command.try_send(PeerCommand::PushDirectory);
-                        }
+                if let Some(inner) = weak.upgrade()
+                    && let Ok(state) = inner.state.lock()
+                {
+                    for handle in state.workers.values() {
+                        let _ = handle.command.try_send(PeerCommand::PushDirectory);
                     }
                 }
             }));
@@ -250,10 +250,10 @@ impl PeerManager {
             let _ = session.disconnect().await;
             return;
         };
-        if let Err(error) = handle.command.send(PeerCommand::Accepted(session)).await {
-            if let PeerCommand::Accepted(session) = error.0 {
-                let _ = session.disconnect().await;
-            }
+        if let Err(error) = handle.command.send(PeerCommand::Accepted(session)).await
+            && let PeerCommand::Accepted(session) = error.0
+        {
+            let _ = session.disconnect().await;
         }
     }
 

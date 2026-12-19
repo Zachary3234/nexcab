@@ -1,6 +1,7 @@
 //! Unit tests for TCP forwarding admission, deadlines, budgets and copying.
 
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,76 @@ const OWNER_ID: &str = "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f
 const PEER_ID: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 const GRANT: &str = "c7d8e9f00123456789abcdef0123456789abcdef0123456789abcdef01234567";
 const OTHER_GRANT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[tokio::test]
+async fn completion_marker_pending_is_cancelled() {
+    let (tx, mut rx) = watch::channel(false);
+    let mut peer = PeerClosedSignal::never();
+    let future =
+        super::entry::wait_completion_marker(std::future::pending::<()>(), &mut rx, &mut peer);
+    tokio::pin!(future);
+    std::future::poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    tx.send_replace(true);
+    let result = tokio::time::timeout(Duration::from_secs(1), future)
+        .await
+        .expect("cancel wakes marker");
+    assert_eq!(result, None);
+}
+
+#[tokio::test]
+async fn completion_marker_pending_is_stopped_by_peer_close() {
+    let (_tx, mut rx) = watch::channel(false);
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut peer = PeerClosedSignal::from_future(
+        PeerCloseKind::WithoutPeerEof,
+        Box::pin(async {
+            let _ = close_rx.await;
+        }),
+    );
+    let future =
+        super::entry::wait_completion_marker(std::future::pending::<()>(), &mut rx, &mut peer);
+    tokio::pin!(future);
+    std::future::poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    close_tx.send(()).expect("peer watcher alive");
+    let result = tokio::time::timeout(Duration::from_secs(1), future)
+        .await
+        .expect("peer close wakes marker");
+    assert_eq!(result, None);
+}
+
+#[tokio::test]
+async fn session_close_cancels_only_matching_owner_leases() {
+    let fixture = OwnerFixture::new(TcpLimits::default());
+    let mut receivers = Vec::new();
+    for (id, peer, generation) in [(1, "peer", 7), (2, "peer", 8), (3, "other", 7)] {
+        let (cancel, rx) = watch::channel(false);
+        fixture.coord.leases.lock().unwrap().insert(
+            id,
+            super::LeaseRecord {
+                peer: peer.into(),
+                grant_id: "grant".into(),
+                epoch: 1,
+                entry_id: "entry".into(),
+                generation,
+                cancel,
+                grace: Arc::new(std::sync::Mutex::new(None)),
+            },
+        );
+        receivers.push(rx);
+    }
+    fixture.coord.on_session_closed("peer", 7);
+    assert!(*receivers[0].borrow());
+    assert!(!*receivers[1].borrow());
+    assert!(!*receivers[2].borrow());
+}
 
 fn negotiated(protocol: ProtocolVersion, tcp_version: Option<u32>) -> NegotiatedSession {
     let mut capabilities: nexcab_protocol::version::NegotiatedCapabilities =
@@ -267,6 +338,14 @@ impl UpstreamDialer for GatedDialer {
                 .map_err(|_| io::Error::other("gate closed"))?;
             TcpStream::connect(addr).await
         })
+    }
+}
+
+struct ImmediateFailDialer;
+
+impl UpstreamDialer for ImmediateFailDialer {
+    fn dial(&self, _addr: SocketAddr) -> DialFuture {
+        Box::pin(async { Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused")) })
     }
 }
 
@@ -533,16 +612,11 @@ async fn owner_upstream_failure_and_dial_deadline_release_once() {
         reply_write_timeout: Duration::from_secs(1),
         ..TcpLimits::default()
     };
-    let fixture = OwnerFixture::new(limits.clone());
-    // Reserve then drop a listener to get a closed loopback port.
-    let closed_port = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        listener.local_addr().expect("addr").port()
-    };
+    let fixture = OwnerFixture::with_dialer(limits.clone(), Some(Arc::new(ImmediateFailDialer)));
     fixture.set_inbound_grant(PEER_ID, GRANT);
     fixture
         .registry
-        .add_group("g", &tcp_group_toml("webui-tcp", "shared", closed_port))
+        .add_group("g", &tcp_group_toml("webui-tcp", "shared", 9))
         .expect("add group");
     fixture.coord.on_session_ready(PEER_ID, 2, &ready_tcp());
 
@@ -566,6 +640,37 @@ async fn owner_upstream_failure_and_dial_deadline_release_once() {
     join.await.expect("join");
     assert_closed_without_frame(&mut peer).await;
     assert_eq!(upstream.accepts(), 0);
+    assert_resources_released(&fixture.coord);
+}
+
+#[tokio::test]
+async fn owner_real_closed_upstream_is_rejected_with_default_timeout() {
+    let limits = TcpLimits::default();
+    let reply_timeout = limits.connect_timeout + Duration::from_secs(2);
+    let fixture = OwnerFixture::new(limits);
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("addr").port()
+    };
+    fixture.set_inbound_grant(PEER_ID, GRANT);
+    fixture.add_tcp_group("g", "webui-tcp", closed_port);
+    fixture.coord.on_session_ready(PEER_ID, 2, &ready_tcp());
+    let (mut peer, join) = spawn_owner(&fixture.coord, 2, ready_tcp(), "webui-tcp", GRANT);
+    let reply = tokio::time::timeout(reply_timeout, read_node_message(&mut peer))
+        .await
+        .expect("reply bound")
+        .expect("reply read");
+    assert!(matches!(
+        reply,
+        Some((
+            NodeMessage::TcpReject(TcpReject {
+                code: ServiceRejectCode::UpstreamFailure
+            }),
+            _
+        ))
+    ));
+    join.await.expect("join");
+    assert_closed_without_frame(&mut peer).await;
     assert_resources_released(&fixture.coord);
 }
 

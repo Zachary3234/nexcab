@@ -116,10 +116,11 @@ impl Drop for IpcListener {
             return;
         };
         let path = self.endpoint.as_path();
-        if let Ok(metadata) = fs::symlink_metadata(path) {
-            if metadata.dev() == device && metadata.ino() == inode {
-                let _ = fs::remove_file(path);
-            }
+        if let Ok(metadata) = fs::symlink_metadata(path)
+            && metadata.dev() == device
+            && metadata.ino() == inode
+        {
+            let _ = fs::remove_file(path);
         }
     }
 }

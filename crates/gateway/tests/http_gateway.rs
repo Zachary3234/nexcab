@@ -1878,11 +1878,12 @@ async fn client_cancel_while_upstream_is_silent_releases_upstream_connection() {
                     let _ = closed.send(());
                     return;
                 };
-                if let Some(length) = content_length {
-                    if length > 0 && reader.read_exact(length).await.is_err() {
-                        let _ = closed.send(());
-                        return;
-                    }
+                if let Some(length) = content_length
+                    && length > 0
+                    && reader.read_exact(length).await.is_err()
+                {
+                    let _ = closed.send(());
+                    return;
                 }
                 let _ = accepted.send(());
                 let mut probe = [0u8; 1];

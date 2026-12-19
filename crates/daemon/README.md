@@ -270,7 +270,7 @@ shutdown: closing storage and log
 | [`src/tcp/forward/copy.rs`](src/tcp/forward/copy.rs) | 双向有界复制：缓冲恒 ≤64 KiB（clamp 上界）、写阻塞反压、干净 EOF 半关闭、错误/强制取消/对端完全关闭（`ForwardStream`/`PeerClosedSignal`/`ChannelSide`/`PeerCloseKind`，按角色与三条件语义处理：入口为关闭方且仅在 `Completed` 后发送协商的完成标记、发送失败按中止处理；owner 正常完成等待入口关闭；owner 仅在「对端 EOF + 本端通道 EOF 实发 + 对端完成标记确认」时优雅排空，缺任一条件一律中止立即停止，无计时与进度猜测）结束双方向 |
 | [`src/tcp/forward/tests.rs`](src/tcp/forward/tests.rs) | 准入拒绝不拨上游、accept 前零转发、宽限复核、写窗口为零、取消释放一次、半关闭与背压、入口侧对端关闭立即中止、owner 侧无 EOF 关闭立即中止、owner 侧仅对端 EOF 但本端未发 EOF 时立即中止、owner 侧双方 EOF 已发但缺完成标记时立即中止（R6 反例）、owner 侧本端 EOF 发送瞬间收到关闭仍优雅排空、owner 侧双向 EOF 后优雅关闭无限期排空暂停接收端、owner 完成等待入口关闭及取消可中断、缺 `tcp.complete` 时入口/owner 协议门禁禁用、完成标记发送失败按中止处理、缓冲上界 clamp 与连续拒绝有界回归 |
 | [`tests/`](tests) | 集成测试，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务、入网/会话与真实进程 E2E；`peer_lifecycle` 覆盖 CAB-011 双平台对端状态机（真实 SSH 传输、回环端口、可注入目录与短间隔） |
-| [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.37`（`bundled`）、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.22.27`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
+| [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.44`（`bundled`）、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.25.22`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
 
 ## 上下游依赖关系
 

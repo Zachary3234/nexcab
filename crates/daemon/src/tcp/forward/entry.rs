@@ -99,6 +99,23 @@ pub enum EntryOutcome {
     EstablishFailed,
 }
 
+/// Waits for the marker unless cancellation or peer closure interrupts it.
+pub(super) async fn wait_completion_marker<F, T>(
+    marker: F,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    peer: &mut PeerClosedSignal,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        _ = super::copy::wait_cancel_receiver(cancel) => None,
+        _ = peer.wait() => None,
+        result = marker => Some(result),
+    }
+}
+
 /// Maps the completion-marker send result to the entry outcome.
 ///
 /// Only a successfully enqueued completion marker confirms a forwarded tunnel;
@@ -336,11 +353,19 @@ impl TcpCoordinator {
                 // The marker is enqueued on the same channel after the EOF
                 // shutdown and before this stream's CHANNEL_CLOSE; a send
                 // failure is treated as an abort (no completion confirmation).
-                completed_after_marker(
-                    stream.send_completion_marker().await,
-                    left_to_right,
-                    right_to_left,
+                let marker = wait_completion_marker(
+                    stream.send_completion_marker(),
+                    &mut cancel_rx,
+                    &mut peer_closed,
                 )
+                .await;
+                match marker {
+                    Some(result) => completed_after_marker(result, left_to_right, right_to_left),
+                    None => EntryOutcome::Interrupted {
+                        uploaded: left_to_right,
+                        downloaded: right_to_left,
+                    },
+                }
             }
             CopyOutcome::Cancelled {
                 left_to_right,

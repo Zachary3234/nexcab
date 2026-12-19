@@ -6,12 +6,15 @@ NexCab 让你用一个本机 HTTP 地址访问多个服务。它面向可信局�
 
 ## 快速开始
 
-在仓库根目录使用 Rust 1.85 或更高版本。Windows 需要 MSVC C++ 构建工具和已附加的控制台。Linux 两个终端须使用同一用户和相同的 `XDG_RUNTIME_DIR`。
+在仓库根目录使用 Rust 1.100.0；工具链由 `rust-toolchain.toml` 固定，最低支持版本为 Rust 1.100。首次准备源码还需要 Python 3 和 Git。Windows 需要 MSVC C++ 构建工具和已附加的控制台。Linux 两个终端须使用同一用户和相同的 `XDG_RUNTIME_DIR`。
 
 ```sh
+python3 scripts/prepare-russh.py
 cargo build --workspace --locked
 ./target/debug/nexcabd
 ```
+
+Windows x64 未安装 NASM 时，可在构建前于 PowerShell 设置 `$env:AWS_LC_SYS_PREBUILT_NASM = "1"`，使用依赖随包提供的预编译对象。
 
 保持守护进程运行，在另一个终端查询状态和服务列表。
 
@@ -24,3 +27,5 @@ curl http://127.0.0.1:5080/api/directory
 网关默认只监听本机。按[服务配置示例](crates/daemon/README.md#服务文件示例)登记上游，用 `./target/debug/nexcab reload` 重新读取配置。在守护进程终端按 Ctrl+C 停止。
 
 [命令行用法](crates/cli/README.md) · [网关路由](docs/api/2026-12-14-本机HTTP网关协议.md) · [工程文档](docs/README.md)
+
+准备 russh 必须在 Cargo 构建或测试开始前完成，不可与 Cargo 并行执行。

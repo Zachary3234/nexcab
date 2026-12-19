@@ -750,6 +750,7 @@ mod tests {
         c.to_string().repeat(64)
     }
 
+    #[cfg(unix)]
     fn error_waited(error: &AliasError) -> Duration {
         match error {
             AliasError::Busy { waited, .. } => *waited,

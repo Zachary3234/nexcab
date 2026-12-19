@@ -13,13 +13,13 @@ path = "src/main.rs"
 nexcab-client = { path = "../client" }
 nexcab-platform = { path = "../platform" }
 nexcab-protocol = { path = "../protocol" }
-toml_edit = { version = "0.22.27", default-features = false, features = ["parse", "display"] }
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
@@ -27,4 +27,4 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 nexcab-daemon = { path = "../daemon" }
-tempfile = "3.27"
+tempfile = "3.27.0"

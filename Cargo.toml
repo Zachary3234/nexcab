@@ -1,6 +1,7 @@
-# nexcab Cargo workspace: eight packages with a unified version, no third-party dependencies yet.
+# nexcab Cargo workspace: eight packages with a unified version.
 [workspace]
 resolver = "3"
+exclude = ["target/russh-patched/russh-0.66.2"]
 members = [
     "crates/cli",
     "crates/daemon",
@@ -15,4 +16,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
+
+[patch.crates-io]
+russh = { path = "target/russh-patched/russh-0.66.2" }

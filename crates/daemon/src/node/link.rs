@@ -54,10 +54,10 @@ impl NodeManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.link_inner(address, token, pin)
         };
-        if result.is_ok() {
-            if let Ok(issuer) = issuer {
-                self.refresh_peer(&issuer);
-            }
+        if result.is_ok()
+            && let Ok(issuer) = issuer
+        {
+            self.refresh_peer(&issuer);
         }
         result
     }

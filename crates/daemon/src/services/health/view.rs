@@ -86,15 +86,15 @@ impl HealthCoordinator {
         };
         let mut invalidated = false;
         let mut revoked_by_grant_change = false;
-        if let Some(peer_health) = state.peers.get_mut(peer) {
-            if peer_health.grant_id.as_deref() != Some(active_grant.as_str()) {
-                invalidated |= !peer_health.views.is_empty();
-                peer_health.views.clear();
-                peer_health.last_seq = None;
-                peer_health.previous_directory_version = None;
-                peer_health.grant_id = Some(active_grant);
-                revoked_by_grant_change = true;
-            }
+        if let Some(peer_health) = state.peers.get_mut(peer)
+            && peer_health.grant_id.as_deref() != Some(active_grant.as_str())
+        {
+            invalidated |= !peer_health.views.is_empty();
+            peer_health.views.clear();
+            peer_health.last_seq = None;
+            peer_health.previous_directory_version = None;
+            peer_health.grant_id = Some(active_grant);
+            revoked_by_grant_change = true;
         }
         let Some(version) = current_version else {
             // Confirmed missing projection hides reads but keeps the replay
@@ -107,13 +107,13 @@ impl HealthCoordinator {
             }
             return ReadAuthorization::Hidden;
         };
-        if let Some(peer_health) = state.peers.get_mut(peer) {
-            if peer_health.previous_directory_version != Some(version) {
-                invalidated |= !peer_health.views.is_empty();
-                peer_health.views.clear();
-                peer_health.last_seq = None;
-                peer_health.previous_directory_version = Some(version);
-            }
+        if let Some(peer_health) = state.peers.get_mut(peer)
+            && peer_health.previous_directory_version != Some(version)
+        {
+            invalidated |= !peer_health.views.is_empty();
+            peer_health.views.clear();
+            peer_health.last_seq = None;
+            peer_health.previous_directory_version = Some(version);
         }
         if invalidated {
             let reason = if revoked_by_grant_change {

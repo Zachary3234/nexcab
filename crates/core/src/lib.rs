@@ -132,13 +132,13 @@ impl HealthCheck {
                         reason: "tcp port must be between 1 and 65535".to_owned(),
                     });
                 }
-                if let Some(payload) = payload {
-                    if payload.len() > MAX_HEALTH_PAYLOAD_BYTES {
-                        return Err(ValidationError::InvalidHealthCheck {
-                            field: field.to_owned(),
-                            reason: format!("tcp payload exceeds {MAX_HEALTH_PAYLOAD_BYTES} bytes"),
-                        });
-                    }
+                if let Some(payload) = payload
+                    && payload.len() > MAX_HEALTH_PAYLOAD_BYTES
+                {
+                    return Err(ValidationError::InvalidHealthCheck {
+                        field: field.to_owned(),
+                        reason: format!("tcp payload exceeds {MAX_HEALTH_PAYLOAD_BYTES} bytes"),
+                    });
                 }
                 Ok(())
             }
@@ -818,10 +818,10 @@ impl RouteSnapshot {
                         entry_id: entry.entry_id.clone(),
                     });
                 }
-                if entry.endpoint_type == EndpointType::HttpPath {
-                    if let Some(endpoint) = &entry.endpoint {
-                        http_endpoints.push((entry.entry_id.clone(), endpoint.clone()));
-                    }
+                if entry.endpoint_type == EndpointType::HttpPath
+                    && let Some(endpoint) = &entry.endpoint
+                {
+                    http_endpoints.push((entry.entry_id.clone(), endpoint.clone()));
                 }
             }
         }

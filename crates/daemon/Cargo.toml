@@ -10,7 +10,7 @@ name = "nexcabd"
 path = "src/main.rs"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = "0.2.191"
 
 [dependencies]
 bytes = "=1.12.2"
@@ -22,12 +22,12 @@ nexcab-gateway = { path = "../gateway" }
 nexcab-platform = { path = "../platform" }
 nexcab-protocol = { path = "../protocol" }
 nexcab-transport = { path = "../transport" }
-rusqlite = { version = "0.37", features = ["bundled"] }
-sha2 = "0.10"
-tokio = { version = "1.54", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
-toml_edit = { version = "0.22.27", default-features = false, features = ["parse", "display"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
 nexcab-client = { path = "../client" }
-tempfile = "3.27"
-tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

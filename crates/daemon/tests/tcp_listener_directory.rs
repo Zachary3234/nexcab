@@ -421,11 +421,11 @@ impl AllocationSource for FakeAllocator {
 
     fn remove_mapping(&mut self, key: &MappingKey) -> Result<bool, AllocationError> {
         self.removed.push(key.clone());
-        if let Some(left) = self.remove_failures_left.get_mut(key) {
-            if *left > 0 {
-                *left -= 1;
-                return Err(AllocationError::new("injected mapping delete failure"));
-            }
+        if let Some(left) = self.remove_failures_left.get_mut(key)
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(AllocationError::new("injected mapping delete failure"));
         }
         Ok(self.records.remove(key).is_some())
     }

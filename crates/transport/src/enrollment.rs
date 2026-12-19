@@ -119,14 +119,13 @@ impl RecoveryRateLimiter {
         // Keep the failure map bounded: drop expired entries first, then
         // evict the oldest entry when the cap is reached.
         entries.retain(|_, entry| now.duration_since(entry.since) < self.window);
-        if entries.len() >= MAX_TRACKED_RECOVERY_KEYS {
-            if let Some(oldest) = entries
+        if entries.len() >= MAX_TRACKED_RECOVERY_KEYS
+            && let Some(oldest) = entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.since)
                 .map(|(key, _)| key.clone())
-            {
-                entries.remove(&oldest);
-            }
+        {
+            entries.remove(&oldest);
         }
         entries.insert(
             key.to_owned(),
@@ -379,10 +378,10 @@ impl EnrollmentServer {
         let mut last_degraded: Option<io::Error> = None;
         for address in addresses {
             let mut target = *address;
-            if target.port() == 0 {
-                if let Some(port) = shared_port {
-                    target.set_port(port);
-                }
+            if target.port() == 0
+                && let Some(port) = shared_port
+            {
+                target.set_port(port);
             }
             match bind_one(target) {
                 Ok(listener) => {
@@ -660,8 +659,9 @@ impl ServerHandlerTrait for ServerHandlerImpl {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        public_key: russh::server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
+        let public_key = public_key.public_key;
         let key = public_key.to_openssh().unwrap_or_default();
         match user {
             RECOVERY_USER => {
@@ -689,8 +689,9 @@ impl ServerHandlerTrait for ServerHandlerImpl {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        public_key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        let public_key = public_key.public_key;
         let key = public_key.to_openssh().unwrap_or_default();
         match user {
             RECOVERY_USER => {
@@ -724,14 +725,12 @@ impl ServerHandlerTrait for ServerHandlerImpl {
     }
 
     async fn auth_succeeded(&mut self, session: &mut ServerSession) -> Result<(), Self::Error> {
-        if matches!(self.role, Role::Ready) {
-            if let (Some(established), Some(key)) =
+        if matches!(self.role, Role::Ready)
+            && let (Some(established), Some(key)) =
                 (self.established.take(), self.authenticated.as_ref())
-            {
-                if let Ok(peer) = AuthenticatedPeer::from_public_key(key) {
-                    let _ = established.send((session.handle(), peer));
-                }
-            }
+            && let Ok(peer) = AuthenticatedPeer::from_public_key(key)
+        {
+            let _ = established.send((session.handle(), peer));
         }
         Ok(())
     }
@@ -782,65 +781,65 @@ impl ServerHandlerTrait for ServerHandlerImpl {
     async fn channel_open_session(
         &mut self,
         channel: Channel<ServerMsg>,
+        reply: russh::server::ChannelOpenHandle,
         _session: &mut ServerSession,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         match self.role.clone() {
             Role::Enrollment {
                 applicant_node,
                 operation_id,
-            } => {
-                if self.control_open {
-                    return Ok(false);
-                }
+            } if !self.control_open => {
                 self.control_open = true;
                 let config = Arc::clone(&self.config);
-                let role = Role::Enrollment {
-                    applicant_node,
-                    operation_id,
-                };
+                reply.accept().await;
                 tokio::spawn(async move {
-                    serve_control(channel.into_stream(), role, config).await;
+                    serve_control(
+                        channel.into_stream(),
+                        Role::Enrollment {
+                            applicant_node,
+                            operation_id,
+                        },
+                        config,
+                    )
+                    .await;
                 });
-                Ok(true)
             }
             Role::Recovery {
                 applicant_node,
                 key_openssh,
-            } => {
-                if self.control_open {
-                    return Ok(false);
-                }
+            } if !self.control_open => {
                 self.control_open = true;
                 let config = Arc::clone(&self.config);
-                let role = Role::Recovery {
-                    applicant_node,
-                    key_openssh,
-                };
+                reply.accept().await;
                 tokio::spawn(async move {
-                    serve_control(channel.into_stream(), role, config).await;
+                    serve_control(
+                        channel.into_stream(),
+                        Role::Recovery {
+                            applicant_node,
+                            key_openssh,
+                        },
+                        config,
+                    )
+                    .await;
                 });
-                Ok(true)
             }
             Role::Ready => {
-                // Ready-role channels belong to CAB-010; enrollment and recovery
-                // roles never expose streams to business consumers.
-                match &self.incoming {
-                    Some(incoming) => {
-                        let open_seq = self.order.register_peer_channel(channel.id());
-                        match incoming.try_send(TransportStream::from_server(
-                            channel,
-                            Some(open_seq),
-                            Arc::clone(&self.states),
-                        )) {
-                            Ok(()) => Ok(true),
-                            Err(_) => Ok(false),
-                        }
-                    }
-                    None => Ok(false),
+                if let Some(incoming) = &self.incoming
+                    && let Ok(permit) = incoming.try_reserve()
+                {
+                    let open_seq = self.order.register_peer_channel(channel.id());
+                    reply.accept().await;
+                    permit.send(TransportStream::from_server(
+                        channel,
+                        Some(open_seq),
+                        Arc::clone(&self.states),
+                    ));
                 }
             }
-            Role::Pending => Ok(false),
+            _ => {}
         }
+
+        Ok(())
     }
 }
 
@@ -1186,8 +1185,15 @@ impl ClientHandlerTrait for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = server_public_key
+        else {
+            return Ok(false);
+        };
         let ok = match (&self.expected_server_key, &self.expected_fingerprint) {
             (Some(expected), _) => server_public_key == expected,
             (None, Some(expected)) => &public_key_fingerprint(server_public_key) == expected,
@@ -1207,6 +1213,7 @@ impl ClientHandlerTrait for ClientHandler {
     async fn server_channel_open_session(
         &mut self,
         _channel: Channel<ClientMsg>,
+        _reply: russh::client::ChannelOpenHandle,
         _session: &mut ClientSession,
     ) -> Result<(), Self::Error> {
         Ok(())

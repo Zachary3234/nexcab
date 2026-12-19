@@ -55,12 +55,12 @@ impl<W: AsyncWrite + Unpin> RequestTrailerWriter<W> {
         let end = head.len().saturating_sub(2);
         let text = String::from_utf8_lossy(&head[..end]);
         for line in text.split("\r\n").skip(1) {
-            if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("transfer-encoding") {
-                    return value
-                        .split(',')
-                        .any(|token| token.trim().eq_ignore_ascii_case("chunked"));
-                }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("transfer-encoding")
+            {
+                return value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"));
             }
         }
         false

@@ -170,8 +170,9 @@ impl ServerHandler for ServerHandlerImpl {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        public_key: russh::server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
+        let public_key = public_key.public_key;
         if user == AUTH_USER && self.is_authorized(public_key) {
             Ok(Auth::Accept)
         } else {
@@ -182,8 +183,9 @@ impl ServerHandler for ServerHandlerImpl {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        public_key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        let public_key = public_key.public_key;
         if user == AUTH_USER && self.is_authorized(public_key) {
             self.authenticated = Some(public_key.clone());
             Ok(Auth::Accept)
@@ -206,21 +208,20 @@ impl ServerHandler for ServerHandlerImpl {
     async fn channel_open_session(
         &mut self,
         channel: Channel<ServerMsg>,
+        reply: russh::server::ChannelOpenHandle,
         _session: &mut ServerSession,
-    ) -> Result<bool, Self::Error> {
-        // Never await on the bounded queue inside the SSH callback: a full
-        // queue would stall the session event loop and all existing streams.
-        // Reject the excess channel instead so the opener gets
-        // CHANNEL_OPEN_FAILURE and the session keeps running.
-        let open_seq = self.order.register_peer_channel(channel.id());
-        match self.incoming.try_send(TransportStream::from_server(
-            channel,
-            Some(open_seq),
-            Arc::clone(&self.states),
-        )) {
-            Ok(()) => Ok(true),
-            Err(_) => Ok(false),
+    ) -> Result<(), Self::Error> {
+        if let Ok(permit) = self.incoming.try_reserve() {
+            let open_seq = self.order.register_peer_channel(channel.id());
+            reply.accept().await;
+            permit.send(TransportStream::from_server(
+                channel,
+                Some(open_seq),
+                Arc::clone(&self.states),
+            ));
         }
+
+        Ok(())
     }
 
     async fn data(

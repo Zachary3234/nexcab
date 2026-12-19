@@ -19,7 +19,7 @@ fn decode_hex(text: &str) -> Vec<u8> {
         .bytes()
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
-    assert!(digits.len() % 2 == 0);
+    assert!(digits.len().is_multiple_of(2));
     digits
         .chunks(2)
         .map(|pair| {

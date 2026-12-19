@@ -4,7 +4,7 @@
 name = "nexcab-hyper-adapter"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 publish = false
 
 [dependencies]
@@ -15,3 +15,6 @@ hyper-util = { version = "=0.1.22", features = ["tokio"] }
 http-body-util = "=0.1.5"
 bytes = "=1.12.2"
 httparse = "=1.10.1"
+
+[patch.crates-io]
+russh = { path = "../../target/russh-patched/russh-0.66.2" }

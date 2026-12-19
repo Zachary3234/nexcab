@@ -1540,10 +1540,9 @@ async fn wait_for_revocation_fired(
             .revocations()
             .into_iter()
             .find(|snapshot| snapshot.id == id)
+            && snapshot.fired_at.is_some()
         {
-            if snapshot.fired_at.is_some() {
-                return snapshot;
-            }
+            return snapshot;
         }
         assert!(
             std::time::Instant::now() < deadline,

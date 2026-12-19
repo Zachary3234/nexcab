@@ -43,10 +43,10 @@ impl EnrollmentStore {
             let Some(dir) = Direction::parse(&dir_name) else {
                 continue;
             };
-            if let Some(filter) = direction {
-                if filter != dir {
-                    continue;
-                }
+            if let Some(filter) = direction
+                && filter != dir
+            {
+                continue;
             }
             Self::revoke_relation_edge(&tx, &peer_id, &dir_name, &grant_id, &operation_id, now)?;
             removed.push(RelationRecord {
@@ -243,19 +243,17 @@ impl EnrollmentStore {
             if let Some(address) = metadata.get("address") {
                 push_address_hints(&mut hints.addresses, address);
             }
-            if hints.public_key_openssh.is_none() {
-                if let Some(key) = metadata.get("issuer_key") {
-                    if !key.trim().is_empty() {
-                        hints.public_key_openssh = Some(key.clone());
-                    }
-                }
+            if hints.public_key_openssh.is_none()
+                && let Some(key) = metadata.get("issuer_key")
+                && !key.trim().is_empty()
+            {
+                hints.public_key_openssh = Some(key.clone());
             }
-            if hints.fingerprint_pin.is_none() {
-                if let Some(pin) = metadata.get("pin") {
-                    if !pin.is_empty() {
-                        hints.fingerprint_pin = Some(pin.clone());
-                    }
-                }
+            if hints.fingerprint_pin.is_none()
+                && let Some(pin) = metadata.get("pin")
+                && !pin.is_empty()
+            {
+                hints.fingerprint_pin = Some(pin.clone());
             }
         }
         Ok(hints)

@@ -256,30 +256,33 @@ impl EnrollmentStore {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if let Some((old_op, old_grant, old_state)) = previous {
-                if old_op != operation_id && old_state != "revoked" && old_state != "superseded" {
-                    tx.execute(
+            if let Some((old_op, old_grant, old_state)) = previous
+                && old_op != operation_id
+                && old_state != "revoked"
+                && old_state != "superseded"
+            {
+                tx.execute(
                     "INSERT OR REPLACE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
                      VALUES (?1, ?2, ?3, ?4, 'superseded')",
                     params![old_grant, edge.grant.caller, edge.grant.owner, old_op],
                 )?;
-                    // Replace per-edge state in the old operation.
-                    if let Some(mut old) = Self::load_op(&tx, &old_op)? {
-                        for item in &mut old.grants {
-                            if item.grant.grant_id == old_grant {
-                                item.state = GrantState::Superseded;
-                            }
+                // Replace per-edge state in the old operation.
+                if let Some(mut old) = Self::load_op(&tx, &old_op)? {
+                    for item in &mut old.grants {
+                        if item.grant.grant_id == old_grant {
+                            item.state = GrantState::Superseded;
                         }
-                        let all_superseded = old
-                            .grants
-                            .iter()
-                            .all(|item| item.state == GrantState::Superseded);
-                        let new_state = if all_superseded {
-                            GrantState::Superseded
-                        } else {
-                            old.state
-                        };
-                        tx.execute(
+                    }
+                    let all_superseded = old
+                        .grants
+                        .iter()
+                        .all(|item| item.state == GrantState::Superseded);
+                    let new_state = if all_superseded {
+                        GrantState::Superseded
+                    } else {
+                        old.state
+                    };
+                    tx.execute(
                         "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
                         params![
                             new_state.as_str(),
@@ -289,7 +292,6 @@ impl EnrollmentStore {
                             old_op
                         ],
                     )?;
-                    }
                 }
             }
         }

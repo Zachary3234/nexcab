@@ -97,11 +97,11 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | [`src/connection.rs`](src/connection.rs) | TCP 连接关闭句柄 `ConnectionCloser`，保证取消/超时/释放时有界关闭连接 |
 | [`tests/ssh_transport.rs`](tests/ssh_transport.rs) | Tokio 集成测试：双端并发流、单流关闭隔离、通道时序、大负载、未授权密钥、未固定 host key、握手超时、版本交换后拨号超时、取消拨号/接受、释放会话对端 EOF、重复失败拨号不积累描述符（Linux）、双向满队列隔离与恢复、半关闭不触发完全关闭 watcher 且反向仍可传输（`channel_close_watcher_distinguishes_half_close_from_full_close`）、连续开关/队列拒绝/主被动异常断线后通道记录回到基线（`channel_records_reclaim_across_switches_rejections_and_abrupt_disconnects`）、关闭回调与最后引用释放并发竞态后记录归零且同会话可继续开流（`channel_callbacks_race_with_last_reference_release_and_session_stays_usable`） |
 | [`tests/enrollment_isolation.rs`](tests/enrollment_isolation.rs) | 入网/恢复通道隔离、恢复限流与 Ready 角色移交隔离（`ready_role_handoff_is_isolated_from_enrollment_and_recovery`） |
-| [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.52.1`、`nexcab-protocol`、`sha2 0.10`、`socket2 =0.6.7`（监听套接字选项，独立双栈 `IPV6_V6ONLY`）、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；Unix `libc 0.2`（原生地址族错误码识别）；开发依赖 tokio 额外特性 |
+| [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.66.2`、`nexcab-protocol`、`sha2 0.11.3`、`socket2 =0.6.7`（监听套接字选项，独立双栈 `IPV6_V6ONLY`）、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；Unix `libc 0.2`（原生地址族错误码识别）；开发依赖 tokio 额外特性 |
 
 ## 上下游依赖关系
 
-- **依赖**：`russh 0.52.1`（SSH 协议、密钥与通道实现）、`nexcab-protocol`（入网控制消息）、`sha2 0.10`（nonce 哈希）、`socket2 =0.6.7`（监听套接字绑定与 `IPV6_V6ONLY`）、`tokio 1.54`（异步 I/O、时间、通道）与 Unix `libc 0.2`（原生地址族错误码）。
+- **依赖**：`russh 0.66.2`（SSH 协议、密钥与通道实现）、`nexcab-protocol`（入网控制消息）、`sha2 0.11.3`（nonce 哈希）、`socket2 =0.6.7`（监听套接字绑定与 `IPV6_V6ONLY`）、`tokio 1.54`（异步 I/O、时间、通道）与 Unix `libc 0.2`（原生地址族错误码）。
 - **上游调用方**：`nexcab-daemon` 直接依赖本 crate 的 `NodeKeypair` 做身份密钥编解码（`crates/daemon/src/runtime/identity.rs` 通过 `NodeKeypair::generate`/`write_openssh`/`from_openssh`/`node_id` 管理本机身份）；`crates/daemon/src/node.rs` 为监听配置 Ready 会话 sink 并在 `crates/daemon/src/node/session.rs` 使用本 crate 的 `AuthenticatedPeer`、`TransportSession`/`TransportStream` 执行 hello 握手、heartbeat 收发与业务流分类；`crates/daemon/src/peer.rs` 使用 `ClientConfig`/`dial`（含指纹 pin）发起主动拨号。
 - **不依赖**：本 crate 不依赖 `nexcab-core`、`nexcab-platform`、`nexcab-gateway`；协议编解码在 `nexcab-protocol`，连接状态机/重连属于 `nexcab-daemon::peer`。
 
@@ -131,6 +131,8 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。
 
+构建前先运行 `python3 scripts/prepare-russh.py`；补丁评估见[依赖与工具链选型](../../docs/development/2026-12-19-依赖与工具链选型.md)。
+
 ## 测试
 
 `cargo test --locked -p nexcab-transport`
@@ -153,3 +155,5 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - [核心语言与节点传输决策](../../.agents/notes/decisions/2026-12-14-核心语言与节点传输.md)
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
+
+准备 russh 必须在 Cargo 构建或测试开始前完成，不可与 Cargo 并行执行。

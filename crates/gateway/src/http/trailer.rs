@@ -16,10 +16,10 @@ pub(super) fn filter_outgoing_head(head: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(head.len());
     for (index, line) in text.split("\r\n").enumerate() {
         if index > 0 {
-            if let Some((name, _)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("trailer") {
-                    continue;
-                }
+            if let Some((name, _)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("trailer")
+            {
+                continue;
             }
         } else if let Some(rest) = line.strip_prefix("HTTP/1.0 ") {
             output.extend_from_slice(format!("HTTP/1.1 {rest}").as_bytes());

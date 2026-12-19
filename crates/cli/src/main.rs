@@ -601,12 +601,12 @@ fn connect() -> Result<AdminClient, ExitCode> {
 }
 
 fn run_command(command: Command) -> ExitCode {
-    if let Command::ServiceAdd(path) | Command::ServiceUpdate(path) = &command {
-        if let Err(message) = group_id_from_path(path) {
-            eprintln!("nexcab: {message}");
-            eprint!("{USAGE}");
-            return ExitCode::from(EXIT_USAGE);
-        }
+    if let Command::ServiceAdd(path) | Command::ServiceUpdate(path) = &command
+        && let Err(message) = group_id_from_path(path)
+    {
+        eprintln!("nexcab: {message}");
+        eprint!("{USAGE}");
+        return ExitCode::from(EXIT_USAGE);
     }
     match &command {
         Command::NodeAliasList => return run_alias_list(),

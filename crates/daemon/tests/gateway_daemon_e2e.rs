@@ -89,12 +89,11 @@ impl TestDaemon {
     fn wait_ready(&mut self) -> SocketAddr {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         loop {
-            if let Ok(log) = std::fs::read_to_string(self.log_path()) {
-                if let Some(addr) = parse_gateway_log(&log, self.pid) {
-                    if admin_socket(&self.runtime_dir).exists() {
-                        return addr;
-                    }
-                }
+            if let Ok(log) = std::fs::read_to_string(self.log_path())
+                && let Some(addr) = parse_gateway_log(&log, self.pid)
+                && admin_socket(&self.runtime_dir).exists()
+            {
+                return addr;
             }
             if let Some(status) = self
                 .child

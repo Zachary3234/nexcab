@@ -249,9 +249,9 @@ pub(super) async fn run_ready_session(
                     } => {
                         // Serve an authorized inbound full directory snapshot on
                         // the same stream; violating streams are closed only.
-                        if let Some(coordinator) = &directory_sync {
-                            if event_generation == generation {
-                                if let Ok(update) = coordinator.serve_directory_sync(
+                        if let Some(coordinator) = &directory_sync
+                            && event_generation == generation
+                                && let Ok(update) = coordinator.serve_directory_sync(
                                     &peer_node_id,
                                     event_generation,
                                     &grant_id,
@@ -262,8 +262,6 @@ pub(super) async fn run_ready_session(
                                     )
                                     .await;
                                 }
-                            }
-                        }
                         let _ = stream.shutdown().await;
                     }
                     SessionEvent::DirectoryUpdateStream {
@@ -272,9 +270,9 @@ pub(super) async fn run_ready_session(
                         update,
                         mut stream,
                     } => {
-                        if let Some(coordinator) = &directory_sync {
-                            if event_generation == generation {
-                                if let Some(grant_id) = update.grant_id.as_deref() {
+                        if let Some(coordinator) = &directory_sync
+                            && event_generation == generation
+                                && let Some(grant_id) = update.grant_id.as_deref() {
                                     // Pushed snapshots use the push delivery
                                     // route so same-generation out-of-order
                                     // older pushes are ignored without raising
@@ -286,8 +284,6 @@ pub(super) async fn run_ready_session(
                                         &update,
                                     );
                                 }
-                            }
-                        }
                         let _ = stream.shutdown().await;
                     }
                     SessionEvent::HealthReportStream {
@@ -296,8 +292,8 @@ pub(super) async fn run_ready_session(
                         report,
                         mut stream,
                     } => {
-                        if event_generation == generation {
-                            if let (Some(directory), Some(health_coordinator)) =
+                        if event_generation == generation
+                            && let (Some(directory), Some(health_coordinator)) =
                                 (&directory_sync, &health)
                             {
                                 let outcome = health_coordinator.apply_report_at(
@@ -325,7 +321,6 @@ pub(super) async fn run_ready_session(
                                     .await;
                                 }
                             }
-                        }
                         let _ = stream.shutdown().await;
                     }
                     SessionEvent::RelationRevoke {

@@ -11,6 +11,6 @@
     "test-docs": "node --test scripts/test-docs.js"
   },
   "devDependencies": {
-    "markdown-it": "14.3.4"
+    "markdown-it": "15.1.1"
   }
 }

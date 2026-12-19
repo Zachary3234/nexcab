@@ -43,12 +43,11 @@ fn wait_gateway_ready(
 ) -> std::net::SocketAddr {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(log) = std::fs::read_to_string(log_path) {
-            if let Some(addr) = parse_gateway_addr(&log, child.id()) {
-                if admin_socket.exists() {
-                    return addr;
-                }
-            }
+        if let Ok(log) = std::fs::read_to_string(log_path)
+            && let Some(addr) = parse_gateway_addr(&log, child.id())
+            && admin_socket.exists()
+        {
+            return addr;
         }
         if let Ok(Some(status)) = child.try_wait() {
             panic!("child exited before gateway ready: {status}");

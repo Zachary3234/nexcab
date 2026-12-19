@@ -1,0 +1,367 @@
+--- a/src/channels/io/tx.rs
++++ b/src/channels/io/tx.rs
+@@ -20,7 +20,7 @@
+
+ type BoxedThreadsafeFuture<T> = Pin<Box<dyn Sync + Send + std::future::Future<Output = T>>>;
+ type OwnedPermitFuture<S> =
+-    BoxedThreadsafeFuture<Result<(OwnedPermit<S>, ChannelMsg, usize), SendError<()>>>;
++    BoxedThreadsafeFuture<Result<OwnedPermit<S>, SendError<()>>>;
+
+ struct WatchNotification(Pin<Box<dyn Sync + Send + Future<Output = ()>>>);
+
+@@ -52,6 +52,7 @@
+     window_size_notication: WatchNotification,
+     max_packet_size: u32,
+     ext: Option<u32>,
++    shutdown_done: bool,
+ }
+
+ impl<S> ChannelTx<S>
+@@ -76,6 +77,7 @@
+             window_size_fut: None,
+             max_packet_size,
+             ext,
++            shutdown_done: false,
+         }
+     }
+
+@@ -125,29 +127,15 @@
+         Poll::Ready((msg, writable))
+     }
+
+-    fn activate(&mut self, msg: ChannelMsg, writable: usize) -> &mut OwnedPermitFuture<S> {
+-        use futures::TryFutureExt;
+-        self.send_fut.insert(Box::pin(
+-            self.sender
+-                .clone()
+-                .reserve_owned()
+-                .map_ok(move |p| (p, msg, writable)),
+-        ))
+-    }
+-
+-    fn handle_write_result(
+-        &mut self,
+-        r: Result<(OwnedPermit<S>, ChannelMsg, usize), SendError<()>>,
+-    ) -> Result<usize, io::Error> {
++    fn poll_permit(&mut self, cx: &mut Context<'_>) -> Poll<Result<OwnedPermit<S>, io::Error>> {
++        let future = self.send_fut.get_or_insert_with(|| {
++            Box::pin(self.sender.clone().reserve_owned())
++        });
++        let result = ready!(future.as_mut().poll(cx));
+         self.send_fut = None;
+-        match r {
+-            Ok((permit, msg, writable)) => {
+-                permit.send((self.id, msg).into());
+-                Ok(writable)
+-            }
+-            Err(SendError(())) => Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel closed")),
+-        }
+-    }
++        Poll::Ready(result.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "channel closed")))
++    }
++
+ }
+
+ impl<S> AsyncWrite for ChannelTx<S>
+@@ -160,23 +148,25 @@
+         cx: &mut Context<'_>,
+         buf: &[u8],
+     ) -> Poll<Result<usize, io::Error>> {
++        if self.shutdown_done {
++            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel shut down")));
++        }
+         if buf.is_empty() {
+-            return Poll::Ready(Err(io::Error::new(
+-                io::ErrorKind::WriteZero,
+-                "cannot send empty buffer",
+-            )));
+-        }
+-        let send_fut = if let Some(x) = self.send_fut.as_mut() {
+-            x
+-        } else {
+-            let (msg, writable) = ready!(self.poll_mk_msg(cx, buf));
+-            self.activate(msg, writable.into())
+-        };
+-        let r = ready!(send_fut.as_mut().poll_unpin(cx));
+-        Poll::Ready(self.handle_write_result(r))
+-    }
+-
+-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
++            self.send_fut = None;
++            self.window_size_fut = None;
++            return Poll::Ready(Ok(0));
++        }
++        // Only capacity is retained across polls, never the caller's bytes.
++        let permit = ready!(self.poll_permit(cx))?;
++        // A blocked window drops the permit rather than retaining a session slot.
++        let (msg, writable) = ready!(self.poll_mk_msg(cx, buf));
++        permit.send((self.id, msg).into());
++        Poll::Ready(Ok(writable.into()))
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
++        self.send_fut = None;
++        self.window_size_fut = None;
+         Poll::Ready(Ok(()))
+     }
+
+@@ -184,14 +174,16 @@
+         mut self: Pin<&mut Self>,
+         cx: &mut Context<'_>,
+     ) -> Poll<Result<(), io::Error>> {
+-        let send_fut = if let Some(x) = self.send_fut.as_mut() {
+-            x
+-        } else {
+-            self.activate(ChannelMsg::Eof, 0)
+-        };
+-        let r = ready!(send_fut.as_mut().poll_unpin(cx)).map(|(p, _, _)| (p, ChannelMsg::Eof, 0));
+-        Poll::Ready(self.handle_write_result(r).map(drop))
+-    }
++        if self.shutdown_done {
++            return Poll::Ready(Ok(()));
++        }
++        self.window_size_fut = None;
++        let permit = ready!(self.poll_permit(cx))?;
++        permit.send((self.id, ChannelMsg::Eof).into());
++        self.shutdown_done = true;
++        Poll::Ready(Ok(()))
++    }
++
+ }
+
+ impl<S> Drop for ChannelTx<S> {
+@@ -200,3 +192,76 @@
+         self.notify.notify_one();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio::io::AsyncWriteExt;
++
++    fn fixture(ext: Option<u32>) -> (ChannelTx<(ChannelId, ChannelMsg)>, mpsc::Receiver<(ChannelId, ChannelMsg)>, Arc<Mutex<u32>>) {
++        let (sender, receiver) = mpsc::channel(1);
++        let window = Arc::new(Mutex::new(64));
++        (ChannelTx::new(sender, ChannelId(7), window.clone(), Arc::new(Notify::new()), 64, ext), receiver, window)
++    }
++
++    async fn pending_write(writer: &mut ChannelTx<(ChannelId, ChannelMsg)>) {
++        std::future::poll_fn(|cx| {
++            assert!(Pin::new(&mut *writer).poll_write(cx, b"123456789").is_pending());
++            Poll::Ready(())
++        }).await;
++    }
++
++    #[tokio::test]
++    async fn cancelled_pending_write_uses_current_buffer_and_window() {
++        for ext in [None, Some(1)] {
++            let (mut writer, mut receiver, window) = fixture(ext);
++            writer.sender.send((ChannelId(7), ChannelMsg::Eof)).await.unwrap();
++            pending_write(&mut writer).await;
++            assert_eq!(*window.lock().await, 64);
++            receiver.recv().await.unwrap();
++            assert_eq!(writer.write(b"x").await.unwrap(), 1);
++            assert_eq!(*window.lock().await, 63);
++            match receiver.recv().await.unwrap().1 {
++                ChannelMsg::Data { data } if ext.is_none() => assert_eq!(&data[..], b"x"),
++                ChannelMsg::ExtendedData { data, ext: 1 } if ext == Some(1) => assert_eq!(&data[..], b"x"),
++                _ => panic!("unexpected payload"),
++            }
++            assert!(receiver.try_recv().is_err());
++        }
++    }
++
++    #[tokio::test]
++    async fn shutdown_after_pending_write_sends_only_eof() {
++        let (mut writer, mut receiver, window) = fixture(None);
++        writer.sender.send((ChannelId(7), ChannelMsg::Eof)).await.unwrap();
++        pending_write(&mut writer).await;
++        receiver.recv().await.unwrap();
++        writer.shutdown().await.unwrap();
++        assert!(matches!(receiver.recv().await.unwrap().1, ChannelMsg::Eof));
++        writer.shutdown().await.unwrap();
++        assert!(receiver.try_recv().is_err());
++        assert_eq!(*window.lock().await, 64);
++        assert_eq!(writer.write(b"x").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
++    }
++
++    #[tokio::test]
++    async fn closed_sender_does_not_consume_window() {
++        let (mut writer, receiver, window) = fixture(None);
++        drop(receiver);
++        assert_eq!(writer.write(b"x").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
++        assert_eq!(*window.lock().await, 64);
++    }
++
++    #[tokio::test]
++    async fn zero_window_releases_session_capacity() {
++        let (mut writer, mut receiver, window) = fixture(None);
++        *window.lock().await = 0;
++        pending_write(&mut writer).await;
++        writer.sender.try_send((ChannelId(7), ChannelMsg::Eof)).unwrap();
++        receiver.recv().await.unwrap();
++        *window.lock().await = 64;
++        writer.notify.notify_one();
++        assert_eq!(writer.write(b"x").await.unwrap(), 1);
++        assert_eq!(*window.lock().await, 63);
++    }
++}
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -295,6 +295,10 @@
+     }
+
+     pub fn close(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
++        // An unconfirmed open has no valid peer recipient yet.
++        if self.channels.get(&channel).is_some_and(|ch| !ch.confirmed) {
++            return Ok(());
++        }
+         if let Some(channel) = self.has_pending_data_mut(channel) {
+             channel.pending_close = true;
+         } else {
+@@ -304,10 +308,23 @@
+         Ok(())
+     }
+
+-    pub(crate) fn close_from_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
++    /// Return whether the session should deliver the peer's CLOSE.
++    pub(crate) fn close_from_peer(
++        &mut self,
++        channel: ChannelId,
++        has_channel_ref: bool,
++    ) -> Result<bool, crate::Error> {
++        let Some(params) = self.channels.get(&channel) else {
++            // Only a local CLOSE leaves a ChannelRef without protocol state.
++            // Deliver the peer's reply once without sending another CLOSE.
++            return Ok(has_channel_ref);
++        };
++        if !params.confirmed {
++            return Ok(false);
++        }
+         self.byte(channel, msg::CHANNEL_CLOSE)?;
+         self.channels.remove(&channel);
+-        Ok(())
++        Ok(true)
+     }
+
+     pub fn sender_window_size(&self, channel: ChannelId) -> usize {
+--- a/src/client/encrypted.rs
++++ b/src/client/encrypted.rs
+@@ -559,13 +559,11 @@
+                 debug!("channel_close");
+                 let channel_num = map_err!(ChannelId::decode(&mut r))?;
+                 map_err!(ensure_end(&r))?;
+-                if !self.common.is_established_channel(channel_num) {
++                let Some(enc) = self.common.encrypted.as_mut() else {
+                     return Ok(());
+-                }
+-                if let Some(ref mut enc) = self.common.encrypted {
+-                    // The CHANNEL_CLOSE message must be sent to the server at this point or the session
+-                    // will not be released.
+-                    enc.close_from_peer(channel_num)?;
++                };
++                if !enc.close_from_peer(channel_num, self.channels.contains_key(&channel_num))? {
++                    return Ok(());
+                 }
+                 // Forward the close to the channel before removing it, so that
+                 // consumers waiting on `Channel::wait()` receive an explicit
+--- a/src/server/encrypted.rs
++++ b/src/server/encrypted.rs
+@@ -778,14 +778,79 @@
+         assert!(!handler.exec_called, "exec_request fired after channel_close");
+     }
+
++    #[tokio::test]
++    async fn close_requires_confirmation_and_delivers_peer_close_once() {
++        for local_first in [false, true] {
++            let mut session = test_authenticated_session();
++            let mut handler = ChannelCallbackProbe::default();
++            let channel = insert_unconfirmed_server_open(&mut session);
++            let mut close = vec![msg::CHANNEL_CLOSE];
++            channel.encode(&mut close).unwrap();
++            let mut unknown = vec![msg::CHANNEL_CLOSE];
++            u32::MAX.encode(&mut unknown).unwrap();
++            let output = |s: &Session| s.common.encrypted.as_ref().unwrap().write.len();
++            let before = output(&session);
++            session.close(channel).unwrap();
++            session.process_packet(&mut handler, &unknown).await.unwrap();
++            session.process_packet(&mut handler, &close).await.unwrap();
++            assert!(session.common.is_pending_channel_open(channel));
++            assert!(session.channels.contains_key(&channel));
++            assert_eq!(output(&session), before);
++            assert_eq!(handler.closes, 0);
++
++            let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
++            for x in [channel.0, 100, 1 << 20, 32768] {
++                x.encode(&mut confirmation).unwrap();
++            }
++            session
++                .process_packet(&mut handler, &confirmation)
++                .await
++                .unwrap();
++            let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
++            session
++                .channels
++                .insert(channel, crate::channels::ChannelRef::new(sender));
++            let before = output(&session);
++            if local_first {
++                session.close(channel).unwrap();
++                assert!(!session.common.is_established_channel(channel));
++                assert_eq!(handler.closes, 0);
++                assert!(receiver.try_recv().is_err());
++            }
++            session.process_packet(&mut handler, &close).await.unwrap();
++            session.process_packet(&mut handler, &close).await.unwrap();
++            assert_eq!(handler.closes, 1);
++            assert!(matches!(receiver.try_recv(), Ok(crate::ChannelMsg::Close)));
++            assert!(receiver.try_recv().is_err());
++            assert!(!session.channels.contains_key(&channel));
++            let enc = session.common.encrypted.as_ref().unwrap();
++            assert!(!enc.channels.contains_key(&channel));
++            // One length-prefixed CLOSE addressed to the peer's channel.
++            assert_eq!(
++                &enc.write[before..],
++                &[0, 0, 0, 5, msg::CHANNEL_CLOSE, 0, 0, 0, 100]
++            );
++        }
++    }
++
+     #[derive(Default)]
+     struct ChannelCallbackProbe {
++        closes: usize,
+         exec_called: bool,
+         window_adjusted_called: bool,
+     }
+
+     impl Handler for ChannelCallbackProbe {
+         type Error = Error;
++
++        async fn channel_close(
++            &mut self,
++            _channel: ChannelId,
++            _session: &mut Session,
++        ) -> Result<(), Self::Error> {
++            self.closes += 1;
++            Ok(())
++        }
+
+         async fn exec_request(
+             &mut self,
+@@ -1528,12 +1593,11 @@
+             msg::CHANNEL_CLOSE => {
+                 let channel_num = map_err!(ChannelId::decode(r))?;
+                 map_err!(ensure_end(r))?;
+-                if !self.common.is_established_channel(channel_num) {
++                let Some(enc) = self.common.encrypted.as_mut() else {
+                     return Ok(());
+-                }
+-                if let Some(ref mut enc) = self.common.encrypted {
+-                    // Reply with CHANNEL_CLOSE per RFC 4254 Section 5.3.
+-                    enc.close_from_peer(channel_num)?;
++                };
++                if !enc.close_from_peer(channel_num, self.channels.contains_key(&channel_num))? {
++                    return Ok(());
+                 }
+                 // Forward the close to the channel before removing it, so that
+                 // consumers waiting on `Channel::wait()` receive an explicit

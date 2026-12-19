@@ -282,24 +282,25 @@ impl<S: AsyncRead + Unpin> AsyncRead for PreflightRead<S> {
                     format!("preflight deferred head error detail={detail}"),
                 )));
             }
-            if let Some(stop) = &self.stop {
-                if stop.is_stopped() && matches!(self.state, RequestState::Head) {
-                    let accepted = self.shared.accepted_heads.load(Ordering::SeqCst);
-                    let flushed = self
-                        .shared
-                        .flushed_complete_responses
-                        .load(Ordering::SeqCst);
-                    if flushed >= accepted {
-                        self.eof_returned = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                    // Let an accepted in-flight response finish within the
-                    // drain budget; the listener aborts the task at the hard
-                    // cutoff if it is still pending.
-                    self.shared.register_response_waker(cx.waker());
-                    stop.register(cx.waker());
-                    return Poll::Pending;
+            if let Some(stop) = &self.stop
+                && stop.is_stopped()
+                && matches!(self.state, RequestState::Head)
+            {
+                let accepted = self.shared.accepted_heads.load(Ordering::SeqCst);
+                let flushed = self
+                    .shared
+                    .flushed_complete_responses
+                    .load(Ordering::SeqCst);
+                if flushed >= accepted {
+                    self.eof_returned = true;
+                    return Poll::Ready(Ok(()));
                 }
+                // Let an accepted in-flight response finish within the
+                // drain budget; the listener aborts the task at the hard
+                // cutoff if it is still pending.
+                self.shared.register_response_waker(cx.waker());
+                stop.register(cx.waker());
+                return Poll::Pending;
             }
             if self.raw_pos < self.raw.len() {
                 if self.pause_feed {
@@ -540,16 +541,16 @@ fn normalize_http10_chunked_head(head: &[u8]) -> Vec<u8> {
         if line.is_empty() {
             continue;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("connection") {
-                connection_lines.push(value.to_owned());
-                for token in value.split(',') {
-                    if token.trim().eq_ignore_ascii_case("keep-alive") {
-                        keep_alive = true;
-                    }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("connection")
+        {
+            connection_lines.push(value.to_owned());
+            for token in value.split(',') {
+                if token.trim().eq_ignore_ascii_case("keep-alive") {
+                    keep_alive = true;
                 }
-                continue;
             }
+            continue;
         }
         other_lines.push(line.to_owned());
     }

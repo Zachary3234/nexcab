@@ -147,14 +147,17 @@ impl ClientHandlerTrait for PinnedHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(server_public_key == &self.expected)
+        Ok(
+            matches!(server_public_key, russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if key == &self.expected),
+        )
     }
 
     async fn server_channel_open_session(
         &mut self,
         _channel: Channel<ClientMsg>,
+        _reply: russh::client::ChannelOpenHandle,
         _session: &mut ClientSession,
     ) -> Result<(), Self::Error> {
         Ok(())

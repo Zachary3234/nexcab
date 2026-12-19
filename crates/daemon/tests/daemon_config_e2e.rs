@@ -630,10 +630,10 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
     let wait_state = |endpoint: &AdminEndpoint, peer: &str, expected: NodeConnectionState| {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if let Ok(detail) = connect(endpoint).node_show(peer) {
-                if detail.state == expected {
-                    return detail;
-                }
+            if let Ok(detail) = connect(endpoint).node_show(peer)
+                && detail.state == expected
+            {
+                return detail;
             }
             assert!(
                 Instant::now() < deadline,
@@ -680,10 +680,11 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let listed = connect(&daemon_a.endpoint()).node_list().expect("list a");
-            if let Some(node) = listed.first() {
-                if node.state == NodeConnectionState::Offline && node.offline_reason.is_some() {
-                    break node.clone();
-                }
+            if let Some(node) = listed.first()
+                && node.state == NodeConnectionState::Offline
+                && node.offline_reason.is_some()
+            {
+                break node.clone();
             }
             assert!(
                 Instant::now() < deadline,

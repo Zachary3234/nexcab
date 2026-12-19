@@ -99,10 +99,10 @@ impl StorePeerDirectory {
 impl PeerDirectory for StorePeerDirectory {
     fn peers(&self) -> Vec<String> {
         let mut peers: BTreeSet<String> = self.configured.keys().cloned().collect();
-        if let Ok(mut store) = self.store.lock() {
-            if let Ok(active) = store.active_relation_peers() {
-                peers.extend(active);
-            }
+        if let Ok(mut store) = self.store.lock()
+            && let Ok(active) = store.active_relation_peers()
+        {
+            peers.extend(active);
         }
         peers.into_iter().collect()
     }
@@ -179,10 +179,10 @@ pub fn effective_dial_addresses(
     }
     let mut addresses = configured.to_vec();
     for text in hint_addresses {
-        if let Ok(address) = text.parse::<SocketAddr>() {
-            if !addresses.contains(&address) {
-                addresses.push(address);
-            }
+        if let Ok(address) = text.parse::<SocketAddr>()
+            && !addresses.contains(&address)
+        {
+            addresses.push(address);
         }
     }
     addresses
@@ -191,16 +191,16 @@ pub fn effective_dial_addresses(
 fn resolve_credential(hints: &PeerDialHints) -> Option<DialCredential> {
     if let Some(key) = hints.public_key_openssh.as_deref() {
         let key = key.trim();
-        if !key.is_empty() {
-            if let Ok(parsed) = nexcab_transport::parse_public_key(key) {
-                return Some(DialCredential::PublicKey(parsed));
-            }
+        if !key.is_empty()
+            && let Ok(parsed) = nexcab_transport::parse_public_key(key)
+        {
+            return Some(DialCredential::PublicKey(parsed));
         }
     }
-    if let Some(pin) = hints.fingerprint_pin.as_deref() {
-        if pin.starts_with("SHA256:") {
-            return Some(DialCredential::Fingerprint(pin.to_owned()));
-        }
+    if let Some(pin) = hints.fingerprint_pin.as_deref()
+        && pin.starts_with("SHA256:")
+    {
+        return Some(DialCredential::Fingerprint(pin.to_owned()));
     }
     None
 }

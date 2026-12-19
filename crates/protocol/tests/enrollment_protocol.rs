@@ -38,7 +38,7 @@ fn frame_bytes(name: &str) -> Vec<u8> {
         other => panic!("unknown sample {other}"),
     };
     let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(digits.len() % 2 == 0);
+    assert!(digits.len().is_multiple_of(2));
     digits
         .chunks(2)
         .map(|pair| {

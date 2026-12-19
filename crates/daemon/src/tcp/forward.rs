@@ -353,9 +353,8 @@ impl TcpCoordinator {
 
     /// Clears the session fence when the matching generation closed.
     ///
-    /// Entry-side tunnels established on the closing generation are cancelled
-    /// so their local connections close and their permits are released even
-    /// when the local client stays idle.
+    /// Entry-side tunnels and owner leases on the closing generation are
+    /// cancelled so their connections and permits can be released.
     pub fn on_session_closed(&self, peer: &str, generation: u64) {
         let mut sessions = self.sessions.lock().expect("tcp sessions");
         if sessions
@@ -367,6 +366,13 @@ impl TcpCoordinator {
         drop(sessions);
         let tunnels = self.entry_tunnels.lock().expect("tcp entry tunnels");
         for record in tunnels.values() {
+            if record.peer == peer && record.generation == generation {
+                record.cancel.send_replace(true);
+            }
+        }
+        drop(tunnels);
+        let leases = self.leases.lock().expect("tcp leases");
+        for record in leases.values() {
             if record.peer == peer && record.generation == generation {
                 record.cancel.send_replace(true);
             }
