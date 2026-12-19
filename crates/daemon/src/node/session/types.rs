@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use nexcab_protocol::node_frame::NodeFrameError;
 use nexcab_protocol::node_message::{
-    DirectoryUpdate, HealthReport, MessageError, RelationRevoke, ServiceInvoke,
+    DirectoryUpdate, HealthReport, MessageError, RelationRevoke, ServiceInvoke, TcpOpen,
 };
 use nexcab_protocol::version::{
     CapabilityError, CapabilityMap, NegotiatedCapabilities, ProtocolVersion, VersionError,
@@ -159,6 +159,21 @@ pub enum SessionEvent {
         /// Stream that carried the update.
         stream: Box<TransportStream>,
     },
+    /// A peer-opened business stream starting with protocol 1.2 `tcp.open`.
+    ///
+    /// Only produced when the session negotiated protocol minor at least 1.2
+    /// and the `tcp` capability version exactly 3; other sessions close the
+    /// violating stream without any reply frame.
+    TcpStream {
+        /// Session generation the stream belongs to.
+        generation: u64,
+        /// Authenticated peer node id.
+        peer_node_id: String,
+        /// Validated `tcp.open` request frame.
+        open: TcpOpen,
+        /// Stream awaiting the one-time `tcp.accept` or `tcp.reject` reply.
+        stream: Box<TransportStream>,
+    },
     /// A peer-opened stream carrying a display-only `health.report`.
     HealthReportStream {
         /// Session generation the stream belongs to.
@@ -237,6 +252,17 @@ impl fmt::Debug for SessionEvent {
                 .field("peer_node_id", peer_node_id)
                 .field("version", &update.version)
                 .field("grant_id", &update.grant_id)
+                .finish_non_exhaustive(),
+            Self::TcpStream {
+                generation,
+                peer_node_id,
+                open,
+                ..
+            } => formatter
+                .debug_struct("TcpStream")
+                .field("generation", generation)
+                .field("peer_node_id", peer_node_id)
+                .field("entry_id", &open.entry_id)
                 .finish_non_exhaustive(),
             Self::HealthReportStream {
                 generation,

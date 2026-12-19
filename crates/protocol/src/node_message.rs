@@ -63,6 +63,15 @@ pub enum NodeMessage {
     /// Protocol 1.1 owner admission rejection for one service invocation.
     #[serde(rename = "service.reject")]
     ServiceReject(ServiceReject),
+    /// Protocol 1.2 request to open one TCP forwarding channel to a service.
+    #[serde(rename = "tcp.open")]
+    TcpOpen(TcpOpen),
+    /// Protocol 1.2 owner acceptance of one TCP forwarding channel.
+    #[serde(rename = "tcp.accept")]
+    TcpAccept(TcpAccept),
+    /// Protocol 1.2 owner rejection of one TCP forwarding channel.
+    #[serde(rename = "tcp.reject")]
+    TcpReject(TcpReject),
     /// Protocol 1.1 directed relation revocation notification.
     #[serde(rename = "relation.revoke")]
     RelationRevoke(RelationRevoke),
@@ -82,6 +91,9 @@ impl NodeMessage {
             Self::SessionHeartbeat(_) => "session.heartbeat",
             Self::ServiceAccept(_) => "service.accept",
             Self::ServiceReject(_) => "service.reject",
+            Self::TcpOpen(_) => "tcp.open",
+            Self::TcpAccept(_) => "tcp.accept",
+            Self::TcpReject(_) => "tcp.reject",
             Self::RelationRevoke(_) => "relation.revoke",
         }
     }
@@ -99,6 +111,9 @@ impl NodeMessage {
             Self::SessionHeartbeat(heartbeat) => heartbeat.validate(),
             Self::ServiceAccept(accept) => accept.validate(),
             Self::ServiceReject(reject) => reject.validate(),
+            Self::TcpOpen(open) => open.validate(),
+            Self::TcpAccept(accept) => accept.validate(),
+            Self::TcpReject(reject) => reject.validate(),
             Self::RelationRevoke(revoke) => revoke.validate(),
         }
     }
@@ -359,6 +374,58 @@ pub struct ServiceReject {
 }
 
 impl ServiceReject {
+    fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Protocol 1.2 request to open one TCP forwarding channel.
+///
+/// Carried as the first and only frame of a new business channel. The target
+/// is the owner-local service entry id; identity comes from the authenticated
+/// SSH session, so no node id, upstream or port is carried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpOpen {
+    /// Service entry id inside the owner node (1..=256 bytes, non-blank).
+    pub entry_id: String,
+    /// Outbound grant id for the entry-to-owner direction (64 lowercase hex).
+    pub grant_id: String,
+}
+
+impl TcpOpen {
+    fn validate(&self) -> Result<(), ValidationError> {
+        validate_text("tcp.open.entry_id", &self.entry_id, 256)?;
+        validate_grant_id(&self.grant_id)?;
+        Ok(())
+    }
+}
+
+/// Protocol 1.2 one-time owner acceptance of one TCP forwarding channel.
+///
+/// After this frame the same channel carries raw TCP bytes in both directions
+/// and no further control frame is parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TcpAccept {}
+
+impl TcpAccept {
+    fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Protocol 1.2 rejection code for one TCP forwarding channel.
+///
+/// Uses the same enumeration and wire names as `service.reject`.
+pub type TcpRejectCode = ServiceRejectCode;
+
+/// Protocol 1.2 one-time owner rejection of one TCP forwarding channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpReject {
+    /// Machine-readable rejection code.
+    pub code: TcpRejectCode,
+}
+
+impl TcpReject {
     fn validate(&self) -> Result<(), ValidationError> {
         Ok(())
     }
@@ -760,6 +827,9 @@ pub fn decode_message(bytes: &[u8]) -> Result<NodeMessage, MessageError> {
             | "session.heartbeat"
             | "service.accept"
             | "service.reject"
+            | "tcp.open"
+            | "tcp.accept"
+            | "tcp.reject"
             | "relation.revoke"
     );
     if !known {
@@ -820,6 +890,9 @@ fn validate_message_shape(kind: &str, body: &RawValue) -> Result<(), MessageErro
         "session.heartbeat" => validate_session_heartbeat_shape(body),
         "service.accept" => validate_service_accept_shape(body),
         "service.reject" => validate_service_reject_shape(body),
+        "tcp.open" => validate_tcp_open_shape(body),
+        "tcp.accept" => validate_tcp_accept_shape(body),
+        "tcp.reject" => validate_tcp_reject_shape(body),
         "relation.revoke" => validate_relation_revoke_shape(body),
         _ => unreachable!("unknown message kind is rejected before shape validation"),
     }
@@ -1029,6 +1102,35 @@ fn validate_service_reject_shape(body: &RawValue) -> Result<(), MessageError> {
     for (key, value) in expect_string_map(body, "service.reject.body")? {
         if key == "code" {
             expect_str(value, "service.reject.code")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_tcp_open_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "tcp.open.body")? {
+        match key {
+            "entry_id" => {
+                expect_str(value, "tcp.open.entry_id")?;
+            }
+            "grant_id" => {
+                expect_str(value, "tcp.open.grant_id")?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_tcp_accept_shape(body: &RawValue) -> Result<(), MessageError> {
+    expect_string_map(body, "tcp.accept.body")?;
+    Ok(())
+}
+
+fn validate_tcp_reject_shape(body: &RawValue) -> Result<(), MessageError> {
+    for (key, value) in expect_string_map(body, "tcp.reject.body")? {
+        if key == "code" {
+            expect_str(value, "tcp.reject.code")?;
         }
     }
     Ok(())

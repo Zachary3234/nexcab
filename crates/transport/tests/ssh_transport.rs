@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nexcab_transport::{
-    ClientConfig, INCOMING_STREAM_QUEUE, NodeKeypair, ServerConfig, TransportError,
-    TransportListener, TransportSession, TransportStream, dial,
+    ChannelPeerState, ClientConfig, INCOMING_STREAM_QUEUE, NodeKeypair, ServerConfig,
+    TransportError, TransportListener, TransportSession, TransportStream, dial,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -62,6 +62,14 @@ async fn echo_loop(mut stream: TransportStream) {
             }
             Err(_) => break,
         }
+    }
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -836,4 +844,479 @@ async fn full_incoming_queues_isolate_excess_channels_and_keep_existing_streams_
     assert_eq!(listener.accepted_connections(), 1);
     assert!(!client.is_closed());
     assert!(!server.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_close_watcher_distinguishes_half_close_from_full_close() {
+    let server_key = NodeKeypair::generate().unwrap();
+    let client_key = NodeKeypair::generate().unwrap();
+    let (_listener, client_session, mut server_session) = establish(&server_key, &client_key).await;
+    let mut client_stream = client_session.open_stream().await.unwrap();
+    let mut server_stream = timeout(IO_TIMEOUT, server_session.accept_stream())
+        .await
+        .expect("accept bound")
+        .expect("accepted stream");
+    let watcher = server_stream.closed_watcher();
+    assert_eq!(watcher.peer_state(), ChannelPeerState::Open);
+    assert!(!watcher.is_closed());
+
+    // Peer half-close (CHANNEL_EOF): server reads EOF but the watcher stays
+    // pending and the reverse direction keeps working.
+    client_stream.shutdown().await.unwrap();
+    let mut buf = [0u8; 8];
+    let read = timeout(IO_TIMEOUT, server_stream.read(&mut buf))
+        .await
+        .expect("eof bound")
+        .unwrap();
+    assert_eq!(read, 0);
+    assert_eq!(watcher.peer_state(), ChannelPeerState::HalfClosed);
+    assert!(!watcher.is_closed());
+    assert!(
+        timeout(Duration::from_millis(250), watcher.closed())
+            .await
+            .is_err(),
+        "half-close must not resolve the full-close watcher"
+    );
+    server_stream.write_all(b"pong").await.unwrap();
+    server_stream.flush().await.unwrap();
+    let mut pong = [0u8; 4];
+    timeout(IO_TIMEOUT, client_stream.read_exact(&mut pong))
+        .await
+        .expect("reverse transfer bound")
+        .unwrap();
+    assert_eq!(&pong, b"pong");
+
+    // Peer full close (CHANNEL_CLOSE): the watcher resolves.
+    drop(client_stream);
+    timeout(IO_TIMEOUT, watcher.closed())
+        .await
+        .expect("full close must resolve the watcher");
+    assert!(watcher.is_closed());
+    assert_eq!(watcher.peer_state(), ChannelPeerState::Closed);
+
+    // The SSH session and new channels stay usable after one full close.
+    let mut next_client = client_session.open_stream().await.unwrap();
+    let mut next_server = timeout(IO_TIMEOUT, server_session.accept_stream())
+        .await
+        .expect("next accept bound")
+        .expect("next stream");
+    next_client.write_all(b"after-close").await.unwrap();
+    next_client.flush().await.unwrap();
+    let mut got = [0u8; 11];
+    timeout(IO_TIMEOUT, next_server.read_exact(&mut got))
+        .await
+        .expect("next stream bound")
+        .unwrap();
+    assert_eq!(&got, b"after-close");
+}
+
+async fn wait_records_baseline(client: &TransportSession, server: &TransportSession) {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        let client_records = client.tracked_channel_records();
+        let server_records = server.tracked_channel_records();
+        if client_records == 0 && server_records == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "channel records did not return to baseline: client={client_records} server={server_records}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_records_reclaim_across_switches_rejections_and_abrupt_disconnects() {
+    let server_key = NodeKeypair::generate().unwrap();
+    let client_key = NodeKeypair::generate().unwrap();
+    let (_listener, client_session, mut server_session) = establish(&server_key, &client_key).await;
+    assert_eq!(client_session.tracked_channel_records(), 0);
+    assert_eq!(server_session.tracked_channel_records(), 0);
+
+    // Continuous open/close with live watchers returns records to baseline.
+    for round in 0..20 {
+        let mut client_stream = client_session.open_stream().await.unwrap();
+        let mut server_stream = timeout(IO_TIMEOUT, server_session.accept_stream())
+            .await
+            .expect("accept bound")
+            .expect("accepted stream");
+        let watcher = server_stream.closed_watcher();
+        client_stream.write_all(b"ping").await.unwrap();
+        client_stream.flush().await.unwrap();
+        let mut payload = [0u8; 4];
+        timeout(IO_TIMEOUT, server_stream.read_exact(&mut payload))
+            .await
+            .expect("roundtrip bound")
+            .unwrap();
+        assert_eq!(&payload, b"ping", "round {round}");
+        drop(client_stream);
+        drop(server_stream);
+        timeout(IO_TIMEOUT, watcher.closed())
+            .await
+            .expect("watcher resolves on peer close");
+        assert!(watcher.is_closed());
+        drop(watcher);
+        wait_records_baseline(&client_session, &server_session).await;
+    }
+
+    // Queue overflow rejections leave no channel records behind.
+    let mut opened = Vec::new();
+    for _ in 0..(INCOMING_STREAM_QUEUE + 8) {
+        if let Ok(stream) = client_session.open_stream().await {
+            opened.push(stream);
+        }
+    }
+    while let Some(mut stream) = server_session.try_accept_stream() {
+        let _ = stream.shutdown().await;
+        drop(stream);
+    }
+    drop(opened);
+    wait_records_baseline(&client_session, &server_session).await;
+
+    // Active side observes abrupt passive session loss: the watcher resolves
+    // through the client handler drop (session end close_all), not polling.
+    let mut client_stream = client_session.open_stream().await.unwrap();
+    let server_stream = timeout(IO_TIMEOUT, server_session.accept_stream())
+        .await
+        .expect("accept bound")
+        .expect("accepted stream");
+    let active_watcher = client_stream.closed_watcher();
+    assert_eq!(active_watcher.peer_state(), ChannelPeerState::Open);
+    drop(server_stream);
+    drop(server_session);
+    timeout(IO_TIMEOUT, active_watcher.closed())
+        .await
+        .expect("active side must observe abrupt session loss");
+    assert!(active_watcher.is_closed());
+    let mut sink = [0u8; 8];
+    let _ = timeout(IO_TIMEOUT, client_stream.read(&mut sink))
+        .await
+        .expect("active stream read must not hang after session loss");
+    drop(client_stream);
+    drop(active_watcher);
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while client_session.tracked_channel_records() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "client records leaked after session loss: {}",
+            client_session.tracked_channel_records()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Passive side observes abrupt active session loss and reclaims records.
+    let (_listener2, client_session2, mut server_session2) =
+        establish(&server_key, &client_key).await;
+    let _client_stream2 = client_session2.open_stream().await.unwrap();
+    let server_stream2 = timeout(IO_TIMEOUT, server_session2.accept_stream())
+        .await
+        .expect("accept bound")
+        .expect("accepted stream");
+    let passive_watcher = server_stream2.closed_watcher();
+    drop(client_session2);
+    timeout(IO_TIMEOUT, passive_watcher.closed())
+        .await
+        .expect("passive side must observe abrupt session loss");
+    assert!(passive_watcher.is_closed());
+    drop(server_stream2);
+    drop(passive_watcher);
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while server_session2.tracked_channel_records() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "server records leaked after session loss: {}",
+            server_session2.tracked_channel_records()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_callbacks_race_with_last_reference_release_and_session_stays_usable() {
+    let server_key = NodeKeypair::generate().unwrap();
+    let client_key = NodeKeypair::generate().unwrap();
+    let (_listener, client_session, mut server_session) = establish(&server_key, &client_key).await;
+    for round in 0..25u32 {
+        let mut client_stream = client_session.open_stream().await.unwrap();
+        let mut server_stream = timeout(IO_TIMEOUT, server_session.accept_stream())
+            .await
+            .expect("accept bound")
+            .expect("accepted stream");
+        let client_watcher = client_stream.closed_watcher();
+        let server_watcher = server_stream.closed_watcher();
+        client_stream.write_all(b"ping").await.unwrap();
+        client_stream.flush().await.unwrap();
+        let mut payload = [0u8; 4];
+        timeout(IO_TIMEOUT, server_stream.read_exact(&mut payload))
+            .await
+            .expect("roundtrip bound")
+            .unwrap();
+        assert_eq!(&payload, b"ping", "round {round}");
+        // Drop the peer stream (triggering the close callback on the other
+        // side) while the local side releases its stream and watchers: the
+        // callback races with the last strong reference release.
+        drop(server_stream);
+        drop(server_watcher);
+        drop(client_stream);
+        drop(client_watcher);
+        wait_records_baseline(&client_session, &server_session).await;
+    }
+    // The same session stays usable: a fresh channel still round-trips.
+    let mut client_stream = client_session.open_stream().await.unwrap();
+    let mut server_stream = timeout(IO_TIMEOUT, server_session.accept_stream())
+        .await
+        .expect("accept bound")
+        .expect("accepted stream");
+    client_stream.write_all(b"after-race").await.unwrap();
+    client_stream.flush().await.unwrap();
+    let mut payload = [0u8; 10];
+    timeout(IO_TIMEOUT, server_stream.read_exact(&mut payload))
+        .await
+        .expect("final roundtrip bound")
+        .unwrap();
+    assert_eq!(&payload, b"after-race");
+    drop(client_stream);
+    drop(server_stream);
+    wait_records_baseline(&client_session, &server_session).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completion_marker_orders_after_eof_before_close_in_both_ssh_roles() {
+    let server_key = NodeKeypair::generate().unwrap();
+    let client_key = NodeKeypair::generate().unwrap();
+    let (_listener, mut client, server) = establish(&server_key, &client_key).await;
+    let mut server = server;
+
+    // Role 1: entry is the SSH client (dialer) -> standard "signal" request.
+    let mut client_stream = client.open_stream().await.unwrap();
+    let mut server_stream = timeout(IO_TIMEOUT, server.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let server_watch = server_stream.closed_watcher();
+    client_stream.write_all(b"payload").await.unwrap();
+    client_stream.shutdown().await.unwrap();
+    let mut got = [0u8; 7];
+    timeout(IO_TIMEOUT, server_stream.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"payload");
+    let mut eof = [0u8; 1];
+    assert_eq!(
+        timeout(IO_TIMEOUT, server_stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "peer EOF must reach the raw read side with no marker bytes"
+    );
+    wait_until(|| server_watch.peer_eof_seen(), "client-role peer EOF").await;
+    assert!(
+        !server_watch.peer_completion_confirmed(),
+        "EOF alone must not confirm completion before the marker arrives"
+    );
+    assert!(!server_watch.is_closed());
+    client_stream.send_completion_marker().await.unwrap();
+    wait_until(
+        || server_watch.peer_completion_confirmed(),
+        "client-role completion marker",
+    )
+    .await;
+    assert!(!server_watch.is_closed(), "marker must precede CLOSE");
+    drop(client_stream);
+    timeout(IO_TIMEOUT, server_watch.closed()).await.unwrap();
+    assert!(server_watch.peer_eof_seen());
+    assert!(server_watch.peer_completion_confirmed());
+    assert!(server_watch.is_closed());
+    drop(server_stream);
+
+    // Role 2: entry is the SSH server (accepted side) -> standard
+    // "exit-status" request. Same session stays usable.
+    let mut server_stream = server.open_stream().await.unwrap();
+    let mut client_stream = timeout(IO_TIMEOUT, client.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let client_watch = client_stream.closed_watcher();
+    server_stream.write_all(b"reply").await.unwrap();
+    server_stream.shutdown().await.unwrap();
+    let mut got = [0u8; 5];
+    timeout(IO_TIMEOUT, client_stream.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"reply");
+    let mut eof = [0u8; 1];
+    assert_eq!(
+        timeout(IO_TIMEOUT, client_stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "server-role EOF must carry no marker bytes"
+    );
+    wait_until(|| client_watch.peer_eof_seen(), "server-role peer EOF").await;
+    assert!(!client_watch.peer_completion_confirmed());
+    server_stream.send_completion_marker().await.unwrap();
+    wait_until(
+        || client_watch.peer_completion_confirmed(),
+        "server-role completion marker",
+    )
+    .await;
+    assert!(!client_watch.is_closed());
+    drop(server_stream);
+    timeout(IO_TIMEOUT, client_watch.closed()).await.unwrap();
+    assert!(client_watch.peer_eof_seen());
+    assert!(client_watch.peer_completion_confirmed());
+    assert!(client_watch.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_and_other_channel_completion_markers_never_confirm_a_channel() {
+    let server_key = NodeKeypair::generate().unwrap();
+    let client_key = NodeKeypair::generate().unwrap();
+    let (_listener, client, server) = establish(&server_key, &client_key).await;
+    let mut server = server;
+
+    // Early marker on channel A (before its EOF) is ignored even after A later
+    // sends EOF and closes.
+    let mut a_client = client.open_stream().await.unwrap();
+    let a_server = timeout(IO_TIMEOUT, server.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let a_watch = a_server.closed_watcher();
+    a_client.send_completion_marker().await.unwrap();
+    a_client.shutdown().await.unwrap();
+    drop(a_client);
+    timeout(IO_TIMEOUT, a_watch.closed()).await.unwrap();
+    assert!(a_watch.peer_eof_seen());
+    assert!(
+        !a_watch.peer_completion_confirmed(),
+        "early marker before EOF must not confirm the channel"
+    );
+    drop(a_server);
+
+    // Marker on channel B must not confirm channel A; A closes with EOF only
+    // and remains unconfirmed while B is confirmed.
+    let mut a_client = client.open_stream().await.unwrap();
+    let a_server = timeout(IO_TIMEOUT, server.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let a_watch = a_server.closed_watcher();
+    let mut b_client = client.open_stream().await.unwrap();
+    let b_server = timeout(IO_TIMEOUT, server.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let b_watch = b_server.closed_watcher();
+    b_client.shutdown().await.unwrap();
+    b_client.send_completion_marker().await.unwrap();
+    wait_until(
+        || b_watch.peer_eof_seen() && b_watch.peer_completion_confirmed(),
+        "channel B completion",
+    )
+    .await;
+    a_client.shutdown().await.unwrap();
+    drop(a_client);
+    timeout(IO_TIMEOUT, a_watch.closed()).await.unwrap();
+    assert!(a_watch.peer_eof_seen());
+    assert!(
+        !a_watch.peer_completion_confirmed(),
+        "marker on another channel must never confirm channel A"
+    );
+    drop(b_client);
+    timeout(IO_TIMEOUT, b_watch.closed()).await.unwrap();
+    assert!(b_watch.peer_completion_confirmed());
+    drop(a_server);
+    drop(b_server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completion_marker_and_close_queue_behind_undrained_data_probe() {
+    let server_key = NodeKeypair::generate().unwrap();
+    let client_key = NodeKeypair::generate().unwrap();
+    let (_listener, client, server) = establish(&server_key, &client_key).await;
+    let mut server = server;
+    let mut sender = client.open_stream().await.unwrap();
+    let mut receiver = timeout(IO_TIMEOUT, server.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let watch = receiver.closed_watcher();
+    let payload = vec![0x5au8; 4 * 1024 * 1024];
+    let expected_len = payload.len();
+    let send_task = tokio::spawn(async move {
+        let started = Instant::now();
+        sender.write_all(&payload).await.unwrap();
+        sender.shutdown().await.unwrap();
+        sender.send_completion_marker().await.unwrap();
+        drop(sender);
+        started.elapsed()
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !watch.peer_eof_seen(),
+        "undrained backlog must keep EOF queued behind data"
+    );
+    assert!(!watch.peer_completion_confirmed());
+    assert!(!watch.is_closed());
+    let drain_started = Instant::now();
+    let mut received = 0usize;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = timeout(IO_TIMEOUT, receiver.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        if read == 0 {
+            break;
+        }
+        received += read;
+        if received > expected_len {
+            break;
+        }
+    }
+    let sender_elapsed = timeout(IO_TIMEOUT, send_task).await.unwrap().unwrap();
+    timeout(IO_TIMEOUT, watch.closed()).await.unwrap();
+    eprintln!(
+        "PROBE r7 marker-after-drain received={received} sender_elapsed={sender_elapsed:?} drain_elapsed={:?} eof_seen={} completion={} closed={}",
+        drain_started.elapsed(),
+        watch.peer_eof_seen(),
+        watch.peer_completion_confirmed(),
+        watch.is_closed()
+    );
+    assert_eq!(received, expected_len);
+    assert!(watch.peer_eof_seen());
+    assert!(watch.peer_completion_confirmed());
+    assert!(watch.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completion_marker_send_fails_after_session_closed() {
+    let server_key = NodeKeypair::generate().unwrap();
+    let client_key = NodeKeypair::generate().unwrap();
+    let (_listener, client, mut server) = establish(&server_key, &client_key).await;
+    let mut client_stream = client.open_stream().await.unwrap();
+    let server_stream = timeout(IO_TIMEOUT, server.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(server_stream);
+    drop(server);
+    let mut send_result = Ok(());
+    for _ in 0..200 {
+        send_result = client_stream.send_completion_marker().await;
+        if send_result.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        send_result.is_err(),
+        "marker send must fail after the session/channel closed"
+    );
 }

@@ -172,7 +172,8 @@ async fn run_server(addr: SocketAddr, server_key: NodeKeypair, client_pubkey: St
                 SessionEvent::RelationRevoke { .. } => {}
                 SessionEvent::DirectorySyncStream { stream, .. }
                 | SessionEvent::DirectoryUpdateStream { stream, .. }
-                | SessionEvent::HealthReportStream { stream, .. } => drop(stream),
+                | SessionEvent::HealthReportStream { stream, .. }
+                | SessionEvent::TcpStream { stream, .. } => drop(stream),
                 SessionEvent::BusinessStream {
                     invoke,
                     stream,
@@ -263,7 +264,8 @@ async fn run_server(addr: SocketAddr, server_key: NodeKeypair, client_pubkey: St
                 | SessionEvent::BusinessStream { .. }
                 | SessionEvent::DirectorySyncStream { .. }
                 | SessionEvent::DirectoryUpdateStream { .. }
-                | SessionEvent::HealthReportStream { .. } => {}
+                | SessionEvent::HealthReportStream { .. }
+                | SessionEvent::TcpStream { .. } => {}
             }
         }
         assert!(saw_heartbeat, "session 2 heartbeat before abrupt drop");
@@ -359,7 +361,8 @@ async fn run_client(addr: SocketAddr, client_key: NodeKeypair, server_pubkey: St
             SessionEvent::RelationRevoke { .. } => {}
             SessionEvent::DirectorySyncStream { stream, .. }
             | SessionEvent::DirectoryUpdateStream { stream, .. }
-            | SessionEvent::HealthReportStream { stream, .. } => {
+            | SessionEvent::HealthReportStream { stream, .. }
+            | SessionEvent::TcpStream { stream, .. } => {
                 drop(stream);
             }
             SessionEvent::Closed { reason, .. } => {

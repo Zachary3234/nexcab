@@ -1,4 +1,5 @@
-//! TCP service mapping persistence and loopback listener lifecycle.
+//! TCP service mapping persistence, listeners and forwarding.
 
-pub mod mapping;
+pub mod forward;
 pub mod listener;
+pub mod mapping;

@@ -17,6 +17,7 @@
 | `hello_v1_0.frame.hex` | 正向 / 兼容 | `hello`，节点 `a3f8…4567`，协议 1.0，能力 `file.transfer:[1,2]`、`tcp:[1,2]` | 解码/重编码一致 |
 | `hello_v1_1.frame.hex` | 正向 / 兼容 | `hello`，协议 1.1，能力 `file.transfer:[2]`、`tcp:[2,3]` | 与 1.0 兼容，协商 1.0；能力选 `file.transfer:2`、`tcp:2` |
 | `hello_v2_0.frame.hex` | 兼容拒绝 | `hello`，协议 2.0，空能力 | 消息可解码，协议协商 `IncompatibleMajor` |
+| `hello_v1_2_tcp_complete.frame.hex` | 正向 / 1.2 握手 | `hello`，协议 1.2，能力 `file.transfer:[2]`、`tcp:[3]`、`tcp.complete:[1]` | 解码/重编码字节一致；与本地 `tcp_capability_map()` 协商 `tcp:3, tcp.complete:1` 后启用 TCP（`crates/protocol/tests/tcp_protocol.rs`） |
 | `directory_sync.frame.hex` | 正向 | 目录完整快照请求 | 解码/重编码一致 |
 | `directory_update.frame.hex` | 正向 / SQLite 样本 | 来源 `gpu-01` 版本 7，两个服务（`ollama-http` HTTP 与 `webui-tcp` TCP） | 解码/重编码一致；SQLite 重启往返一致；不含 `upstream` |
 | `service_invoke.frame.hex` | 正向 | `service_path: /v1/chat/completions` | 解码/重编码一致 |
@@ -52,6 +53,10 @@
 | `reject_duplicate_protocol_key.frame.hex` | 重复键拒绝 | `protocol` 重复 `major`（1 后 0） | `DuplicateKey { path: "hello.protocol", key: "major" }` |
 | `reject_duplicate_service_key.frame.hex` | 重复键拒绝 | `service` 重复 `group_name` | `DuplicateKey { path: "directory.update.entries[].service", key: "group_name" }` |
 | `reject_duplicate_envelope_key.frame.hex` | 重复键拒绝 | 信封重复 `type` | `DuplicateKey { path: "envelope", key: "type" }` |
+
+## 1.2 TCP 转发契约样本
+
+协议 1.2 的 `tcp.open`、`tcp.accept`、`tcp.reject`、`tcp.reject(overloaded)`、`hello_v1_2_tcp2`、`hello_v1_2_tcp3`、`hello_v1_2_tcp4` 与 `reject_tcp_*` 样本以十六进制内嵌在 `crates/protocol/tests/tcp_protocol.rs` 中核对（设计文件集中的独立十六进制文件随集成分支合并）；仓库已提供 `hello_v1_2_tcp_complete.frame.hex` 覆盖完成标记能力协商。TCP 启用要求协商协议 1.2+、`tcp:3` 且 `tcp.complete:1`；仅 `tcp:[3]`（如 `hello_v1_2_tcp3`）或缺 `tcp.complete` 时在开通道前禁用 TCP。
 
 ## 1.1 契约样本
 

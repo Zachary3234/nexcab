@@ -70,7 +70,10 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | `AuthenticatedPeer` | SSH 认证成功后由对端公钥导出的不可伪造身份：`node_id()`（64 位小写 hex）、`public_key_openssh()`；`from_public_key(&PublicKey)` |
 | `TransportSession` | `peer()`、`open_stream()`、`accept_stream()`、`try_accept_stream()`、`close_streams_opened_before_ready_control_bytes(control_bytes_read)`、`is_closed()`、`disconnect()`、`close()`；Drop 时关闭底层 TCP 连接 |
 | `TransportStream::open_event_seq()` | 对端开流时记录的 SSH 包序事件序号（本端打开的流为 `None`），供分发器按线序区分握手期违规流与 Ready 后立即打开的业务流 |
-| `TransportStream` | `AsyncRead + AsyncWrite`；关闭/释放只影响对应通道 |
+| `TransportStream` | `AsyncRead + AsyncWrite`；关闭/释放只影响对应通道；`closed_watcher()` 返回 `ChannelCloseWatcher`，`is_closed_by_peer()` 查询对端通道状态；`send_completion_marker()` 发送同通道 TCP 完成标记（SSH client 侧用标准 `"signal"` 请求 + 保留名 `nexcab-tcp-complete`，SSH server 侧用标准 `"exit-status"` 请求 + 保留值 `0x4E435443`；仅在 EOF 之后、CLOSE 之前按会话 FIFO 发送，不写入原始字节流） |
+| `ChannelCloseWatcher` / `ChannelPeerState` | 区分单向半关闭（对端 `CHANNEL_EOF` → `HalfClosed`，`closed()` 不触发）与完全关闭（对端 `CHANNEL_CLOSE` 或 SSH 会话结束 → `Closed`，`closed()` 立即完成）；`peer_eof_seen()` 记录完全关闭前是否收到过对端 `CHANNEL_EOF`；`peer_completion_confirmed()` 仅在对端 EOF 之后、完全关闭之前收到精确同通道完成标记时置真（通道未注册时的提前标记、EOFF 前标记、其他通道标记、已释放/关闭后标记一律忽略）；基于每会话 `ChannelPeerStates`、每通道 `ChannelEntry` 与 `channel_eof`/`channel_close`/`signal`/`exit_status` 回调/watcher 版本，不依赖空闲超时或轮询 |
+| `TransportSession::tracked_channel_records()` | 诊断：当前保留的通道记录数（存活 `ChannelEntry` + 有界早到回调缓冲）；记录随流/watcher 生命周期回收，无存活通道时回到 0 |
+| `TransportStream::is_closed_by_peer()` | 对端是否已完全关闭该通道（`ChannelPeerState::Closed`） |
 | `TransportError` | `Io`、`Ssh`、`Key`、`UnsupportedKeyAlgorithm`、`AuthenticationRejected`、`PinMismatch`、`HandshakeFailed`、`HandshakeTimeout`、`SessionClosed`、`InvalidInput` |
 | 常量 | `INCOMING_STREAM_QUEUE = 64`；`DEFAULT_HANDSHAKE_TIMEOUT = 10s`；认证用户名固定为 `nexcab`（内部常量） |
 
@@ -90,9 +93,9 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 | [`src/keys.rs`](src/keys.rs) | `NodeKeypair`：Ed25519 生成/解析/导出、指纹与 node_id |
 | [`src/client.rs`](src/client.rs) | `ClientConfig`、`ServerKeyPin`、`dial`、`ClientHandler`：主动拨号、阶段超时、公钥/指纹 host key pin 校验、认证身份取自实际校验的 host key、被动端开流回调 |
 | [`src/server.rs`](src/server.rs) | `ServerConfig`、`TransportListener`、`ServerHandlerImpl`：监听、握手超时、授权公钥校验、认证完成信号、通道开流/拒绝 |
-| [`src/session.rs`](src/session.rs) | `AuthenticatedPeer`、`TransportSession`、`TransportStream`、`SessionHandle`、`StreamOrder`：认证身份、双向按需开流、接收队列、包序违规流清理、关闭与会话状态 |
+| [`src/session.rs`](src/session.rs) | `AuthenticatedPeer`、`TransportSession`、`TransportStream`、`SessionHandle`、`StreamOrder`、`ChannelPeerStates`/`ChannelCloseWatcher`/`ChannelPeerState`：认证身份、双向按需开流、接收队列、包序违规流清理、对端通道半关闭/完全关闭跟踪、关闭与会话状态 |
 | [`src/connection.rs`](src/connection.rs) | TCP 连接关闭句柄 `ConnectionCloser`，保证取消/超时/释放时有界关闭连接 |
-| [`tests/ssh_transport.rs`](tests/ssh_transport.rs) | Tokio 集成测试：双端并发流、单流关闭隔离、通道时序、大负载、未授权密钥、未固定 host key、握手超时、版本交换后拨号超时、取消拨号/接受、释放会话对端 EOF、重复失败拨号不积累描述符（Linux）、双向满队列隔离与恢复 |
+| [`tests/ssh_transport.rs`](tests/ssh_transport.rs) | Tokio 集成测试：双端并发流、单流关闭隔离、通道时序、大负载、未授权密钥、未固定 host key、握手超时、版本交换后拨号超时、取消拨号/接受、释放会话对端 EOF、重复失败拨号不积累描述符（Linux）、双向满队列隔离与恢复、半关闭不触发完全关闭 watcher 且反向仍可传输（`channel_close_watcher_distinguishes_half_close_from_full_close`）、连续开关/队列拒绝/主被动异常断线后通道记录回到基线（`channel_records_reclaim_across_switches_rejections_and_abrupt_disconnects`）、关闭回调与最后引用释放并发竞态后记录归零且同会话可继续开流（`channel_callbacks_race_with_last_reference_release_and_session_stays_usable`） |
 | [`tests/enrollment_isolation.rs`](tests/enrollment_isolation.rs) | 入网/恢复通道隔离、恢复限流与 Ready 角色移交隔离（`ready_role_handoff_is_isolated_from_enrollment_and_recovery`） |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `russh 0.52.1`、`nexcab-protocol`、`sha2 0.10`、`socket2 =0.6.7`（监听套接字选项，独立双栈 `IPV6_V6ONLY`）、`tokio 1.54`（`io-util`/`net`/`rt`/`sync`/`time`）；Unix `libc 0.2`（原生地址族错误码识别）；开发依赖 tokio 额外特性 |
 
@@ -108,9 +111,15 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 仅授权公钥列表可认证；用户名为固定的 `nexcab`。
 - 会话内任一端按需开通 `session` 通道作为业务流；`TransportStream` 读写与关闭隔离。
 - `AuthenticatedPeer` 认证身份与 `TransportSession::peer()`；`try_accept_stream()`/`close_streams_opened_before_ready_control_bytes()` 供 dispatcher 按 SSH 包序关闭对端 `session.ready` 之前打开的违规流（不误关 Ready 后立即打开的流）；`disconnect()` 供 dispatcher 关闭协议错误会话。
+- `ChannelCloseWatcher`（`TransportStream::closed_watcher()`）区分对端单向半关闭（`CHANNEL_EOF`，watcher 不触发、反向仍可传输）与完全关闭（`CHANNEL_CLOSE` 或 SSH 会话结束，watcher 立即完成）；供协议 1.2 TCP 转发在完全关闭时打断空闲读/阻塞写且不靠空闲超时。
+- **有界最小桥接**：`TransportStream` 读侧由每流一个任务消费 `ChannelMsg`（Data→容量 1 的入站队列，任务在队满时最多再持 1 个包；单包 ≤32 KiB 最大包长，故桥接读缓冲 ≤64 KiB/方向；Eof/Close→EOF；`Signal`/`ExitStatus`/窗口调整等控制消息不进入原始字节流），写侧不设常驻队列：每次 `poll_write` 以 ≤32 KiB 分块持有单个待写 future，`poll_shutdown` 先清空待写块再完成 EOF 发送，Drop 中止读任务并对该通道发送 `CHANNEL_CLOSE`；完成标记经 `ChannelWriteHalf::signal`/`exit_status` 在同一会话发送队列中排在已发送 EOF 之后。
+- **通道记录按生命周期回收**：每通道状态存于 `ChannelEntry`（由 `ChannelPeerStates` 用 `Weak` 登记），`TransportStream` 与每个 watcher 持有强引用；最后一个引用释放时 `ChannelEntry::drop` 立即从登记表移除并记入有界已释放 ID 环（128），使流/监听关闭后记录数回到基线。晚到回调（对应已释放 ID）被忽略而不重建记录；早到回调（流对象注册前到达）进入有界待消费缓冲（32），注册时消费。
+- **锁外通知与释放**：`record_id`（EOF/CLOSE 回调）只在登记表锁内取出/升级通道条目或更新待消费缓冲，watcher 通知（`entry.upgrade`）与局部强引用释放都在释放登记表锁之后进行；最后引用析构触发的 `release` 重入登记表锁时锁已空闲，关闭回调不再自锁。`close_all` 同样在锁外通知与释放。
+- **断线终态不可逆**：`close_all()` 设定会话终态并清空待消费缓冲与已释放 ID 环；此后 `record_*` 不再缓冲任何事件，任何迟注册的流直接以 `Closed` 起始，其 watcher 立即完成（注册与断线并发两种顺序结果一致）。`ClientHandler`/`ServerHandlerImpl`（client/server/enrollment）在 `Drop` 时调用 `close_all()`，因此主动端与被动端在正常或异常断线时都能让 watcher 完成并回收记录。
 - 连接级 `StreamOrder`：handler 的 `channel_open_session` 与 `data` 回调按 SSH 包序记录事件序号及控制流累计字节；会话首选本地或对端打开的通道视为控制流；分发器读取对端 `session.ready` 帧后以对应控制数据事件为界。
 - Ready 角色监听移交：`EnrollmentServerConfig::with_ready_sessions` 将认证成功的 Ready 会话（含认证身份与通道队列）交给 daemon；入网/恢复路径不产生 Ready 会话。
 - 单会话多维并发流、超过初始窗口的大负载传输。
+- **已知限制（R7 背压探针，待方案裁定）**：同会话/同 TCP 连接内，通道控制消息（EOF/CLOSE/完成标记）与数据按 SSH 包序排队，接收端未消费数据超过通道缓冲时控制包会被队头阻塞；`ChannelCloseOnDrop`/本地 `CHANNEL_CLOSE` 会立刻从 russh 通道表移除该通道，对端随后到达的 `CHANNEL_WINDOW_ADJUST` 会触发 russh `WrongChannel` 并使整个 SSH 会话退出（重连后资源才归零）。4/8 MB 未读入口中止探针已复现该会话下线（`ClientHandler disconnected reason=Error(Ssh(WrongChannel))`）；详见 `r7-backpressure-session-drop.log` 与 R7 检查点报告。
 - 主动拨号自 TCP 连接起、被动端自 TCP 接入后起的握手/认证共享截止时间超时处理；超时/取消/释放时有界关闭底层连接并用同步关闭句柄使对端观察到 EOF。
 - 有界待接收流队列（64）与满队列行为：被动端拒绝超额通道，主动端立即关闭超额通道，不阻塞事件循环，排空后恢复。
 - `NodeKeypair` 生成、OpenSSH PEM 导出/导入、只接受 Ed25519、`node_id`/指纹派生、`Debug` 不泄露私钥。

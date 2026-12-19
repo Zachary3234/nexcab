@@ -19,7 +19,8 @@ use crate::connection::split_shutdown_handle;
 use crate::keys::public_key_fingerprint;
 use crate::server::DEFAULT_HANDSHAKE_TIMEOUT;
 use crate::session::{
-    AuthenticatedPeer, SessionHandle, StreamOrder, TransportSession, TransportStream,
+    AuthenticatedPeer, ChannelPeerStates, SessionHandle, StreamOrder, TransportSession,
+    TransportStream,
 };
 use crate::{AUTH_USER, INCOMING_STREAM_QUEUE, TransportError};
 
@@ -101,6 +102,7 @@ pub async fn dial(
 ) -> Result<TransportSession, TransportError> {
     let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_STREAM_QUEUE);
     let order = Arc::new(StreamOrder::new());
+    let states = Arc::new(ChannelPeerStates::new());
     let observed_server_key = Arc::new(Mutex::new(None));
     let pin_mismatch = Arc::new(AtomicBool::new(false));
     let handler = ClientHandler {
@@ -109,6 +111,7 @@ pub async fn dial(
         pin_mismatch: Arc::clone(&pin_mismatch),
         incoming: incoming_tx,
         order: Arc::clone(&order),
+        states: Arc::clone(&states),
     };
     let ssh_config = Arc::new(ClientSshConfig::default());
 
@@ -160,6 +163,7 @@ pub async fn dial(
         closer.take(),
         peer,
         order,
+        states,
     ))
 }
 
@@ -169,6 +173,16 @@ pub(crate) struct ClientHandler {
     pin_mismatch: Arc<AtomicBool>,
     incoming: mpsc::Sender<TransportStream>,
     order: Arc<StreamOrder>,
+    states: Arc<ChannelPeerStates>,
+}
+
+impl Drop for ClientHandler {
+    fn drop(&mut self) {
+        // Runs when the russh client session task ends (normal or abnormal
+        // disconnect): every channel watcher resolves and tracking records
+        // are reclaimed.
+        self.states.close_all();
+    }
 }
 
 impl ClientHandlerTrait for ClientHandler {
@@ -205,9 +219,11 @@ impl ClientHandlerTrait for ClientHandler {
         // On `Err`, the rejected stream is dropped here and sends
         // CHANNEL_CLOSE for this channel only.
         let open_seq = self.order.register_peer_channel(channel.id());
-        let _ = self
-            .incoming
-            .try_send(TransportStream::from_client(channel, Some(open_seq)));
+        let _ = self.incoming.try_send(TransportStream::from_client(
+            channel,
+            Some(open_seq),
+            Arc::clone(&self.states),
+        ));
         Ok(())
     }
 
@@ -218,6 +234,40 @@ impl ClientHandlerTrait for ClientHandler {
         _session: &mut ClientSession,
     ) -> Result<(), Self::Error> {
         self.order.on_data(channel, data.len());
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut ClientSession,
+    ) -> Result<(), Self::Error> {
+        // Peer half-close: the channel stays open in the reverse direction.
+        self.states.record_eof(channel);
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut ClientSession,
+    ) -> Result<(), Self::Error> {
+        // Peer full close: both directions are gone.
+        self.states.record_close(channel);
+        Ok(())
+    }
+
+    async fn exit_status(
+        &mut self,
+        channel: russh::ChannelId,
+        exit_status: u32,
+        _session: &mut ClientSession,
+    ) -> Result<(), Self::Error> {
+        // SSH-server side (entry) sends the reserved completion status after
+        // its EOF and before CHANNEL_CLOSE; early/wrong values are ignored.
+        if exit_status == crate::session::TCP_COMPLETION_EXIT_STATUS {
+            self.states.record_completion(channel);
+        }
         Ok(())
     }
 }

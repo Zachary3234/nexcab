@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use nexcab_protocol::node_message::{
     DirectorySync, DirectoryUpdate, HealthReport, NodeMessage, RelationRevoke, ServiceInvoke,
-    SessionHeartbeat, decode_message,
+    SessionHeartbeat, TcpOpen, decode_message,
 };
+use nexcab_protocol::version::tcp_channel_enabled;
 use nexcab_transport::{TransportSession, TransportStream};
 use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::sync::mpsc;
@@ -38,6 +39,10 @@ enum ClassifiedStream {
         report: HealthReport,
         stream: TransportStream,
     },
+    TcpOpen {
+        open: TcpOpen,
+        stream: TransportStream,
+    },
 }
 
 /// One Ready session managed by the dispatcher.
@@ -49,6 +54,8 @@ pub struct DispatchedSession {
     transport: TransportSession,
     classifiers: JoinSet<Result<ClassifiedStream, ()>>,
     classify_timeout: Duration,
+    /// Whether negotiated protocol minor >= 1.2 and `tcp` capability == 3.
+    tcp_enabled: bool,
     last_heartbeat_seq: u64,
     closed: Option<CloseReason>,
 }
@@ -58,6 +65,7 @@ impl fmt::Debug for DispatchedSession {
         formatter
             .debug_struct("DispatchedSession")
             .field("ready", &self.ready)
+            .field("tcp_enabled", &self.tcp_enabled)
             .field("last_heartbeat_seq", &self.last_heartbeat_seq)
             .field("closed", &self.closed)
             .finish_non_exhaustive()
@@ -101,6 +109,8 @@ impl DispatchedSession {
                 }
             }
         });
+        let tcp_enabled =
+            tcp_channel_enabled(ready.negotiated.protocol, &ready.negotiated.capabilities);
         Self {
             ready,
             control_write: writer,
@@ -109,6 +119,7 @@ impl DispatchedSession {
             transport,
             classifiers: JoinSet::new(),
             classify_timeout,
+            tcp_enabled,
             last_heartbeat_seq: 0,
             closed: None,
         }
@@ -136,6 +147,20 @@ impl DispatchedSession {
     ) -> Result<(), SessionError> {
         let message = NodeMessage::RelationRevoke(revoke.clone());
         write_node_message(&mut self.control_write, &message).await
+    }
+
+    /// Opens an empty business stream on this session without writing a frame.
+    ///
+    /// Protocol 1.2 TCP forwarding writes its own `tcp.open` frame inside a
+    /// bounded establishment deadline; callers must bound this call.
+    pub async fn open_stream(&self) -> Result<TransportStream, SessionError> {
+        if self.closed.is_some() {
+            return Err(SessionError::StreamClosed);
+        }
+        self.transport
+            .open_stream()
+            .await
+            .map_err(SessionError::Transport)
     }
 
     /// Opens a business stream and writes its initial `service.invoke` frame.
@@ -290,8 +315,10 @@ impl DispatchedSession {
                 }
                 Step::Incoming(Some(stream)) => {
                     let timeout = self.classify_timeout;
-                    self.classifiers
-                        .spawn(async move { classify_business_stream(stream, timeout).await });
+                    let tcp_enabled = self.tcp_enabled;
+                    self.classifiers.spawn(async move {
+                        classify_business_stream(stream, timeout, tcp_enabled).await
+                    });
                 }
                 Step::Incoming(None) => {
                     return self.finish_closed(CloseReason::PeerClosed).await;
@@ -326,6 +353,14 @@ impl DispatchedSession {
                             generation: self.ready.generation,
                             peer_node_id: self.ready.peer.node_id().to_owned(),
                             report,
+                            stream: Box::new(stream),
+                        };
+                    }
+                    ClassifiedStream::TcpOpen { open, stream } => {
+                        return SessionEvent::TcpStream {
+                            generation: self.ready.generation,
+                            peer_node_id: self.ready.peer.node_id().to_owned(),
+                            open,
                             stream: Box::new(stream),
                         };
                     }
@@ -377,6 +412,7 @@ impl DispatchedSession {
 async fn classify_business_stream(
     mut stream: TransportStream,
     timeout: Duration,
+    tcp_enabled: bool,
 ) -> Result<ClassifiedStream, ()> {
     let payload = match tokio::time::timeout(timeout, read_node_frame_async(&mut stream)).await {
         Ok(Ok(Some(payload))) => payload,
@@ -407,6 +443,14 @@ async fn classify_business_stream(
                 && report.grant_id.as_deref().is_some_and(is_valid_grant_id) =>
         {
             Ok(ClassifiedStream::HealthReport { report, stream })
+        }
+        // Protocol 1.2 `tcp.open` is accepted only when the session negotiated
+        // minor >= 1.2 and `tcp` capability exactly 3. Any `tcp.*` message on
+        // an incompatible session closes the channel without any reply frame
+        // (no `tcp.reject`); `tcp.accept`/`tcp.reject` from a peer on a
+        // business stream are protocol errors and also close the channel.
+        Ok(NodeMessage::TcpOpen(open)) if tcp_enabled => {
+            Ok(ClassifiedStream::TcpOpen { open, stream })
         }
         _ => {
             let _ = stream.shutdown().await;

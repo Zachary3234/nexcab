@@ -15,12 +15,14 @@ use crate::directory_sync::DirectorySyncCoordinator;
 use crate::health::HealthCoordinator;
 use crate::invoke::InvocationCoordinator;
 use crate::session::SessionDispatcher;
+use crate::tcp::forward::TcpCoordinator;
 
 use super::config::{PeerLogSink, PeerRuntimeConfig};
 use super::directory::PeerDirectory;
 use super::state::{PeerConnectionState, PeerStatus, PeerTransition};
 use super::worker::{
-    InvokeOpenRequest, InvokeStreamError, PeerCommand, RefreshSignal, Worker, WorkerHandle,
+    InvokeOpenRequest, InvokeStreamError, OpenStreamError, OpenStreamRequest, PeerCommand,
+    RefreshSignal, Worker, WorkerHandle,
 };
 
 #[derive(Default)]
@@ -37,6 +39,7 @@ struct ManagerInner {
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
     invoke: Mutex<Option<std::sync::Weak<InvocationCoordinator>>>,
+    tcp: Mutex<Option<std::sync::Weak<TcpCoordinator>>>,
     revocation: Mutex<Option<Arc<dyn RemoteRevocationHandler>>>,
     directory: Arc<dyn PeerDirectory>,
     cfg: PeerRuntimeConfig,
@@ -144,6 +147,7 @@ impl PeerManager {
             directory_sync: directory_sync.clone(),
             health,
             invoke: Mutex::new(None),
+            tcp: Mutex::new(None),
             revocation: Mutex::new(None),
             directory,
             cfg: cfg.normalized(),
@@ -206,6 +210,11 @@ impl PeerManager {
             self.inner.health.clone(),
             self.inner
                 .invoke
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().and_then(|weak| weak.upgrade())),
+            self.inner
+                .tcp
                 .lock()
                 .ok()
                 .and_then(|slot| slot.as_ref().and_then(|weak| weak.upgrade())),
@@ -313,6 +322,50 @@ impl PeerManager {
         {
             let _ = handle.command.try_send(PeerCommand::EnsureConnected);
         }
+    }
+
+    /// Attaches the TCP forwarding coordinator used for inbound protocol 1.2
+    /// TCP channels and entry-side tunnel establishment.
+    ///
+    /// Must be called before [`PeerManager::start`] so new workers inherit it.
+    pub fn attach_tcp(&self, coordinator: Arc<TcpCoordinator>) {
+        if let Ok(mut slot) = self.inner.tcp.lock() {
+            *slot = Some(Arc::downgrade(&coordinator));
+        }
+        for handle in self
+            .inner
+            .state
+            .lock()
+            .map(|state| state.workers.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
+            let _ = handle.command.try_send(PeerCommand::EnsureConnected);
+        }
+    }
+
+    /// Opens one empty business stream on the current Ready session of `peer`
+    /// at the expected generation.
+    ///
+    /// The caller writes the first frame itself; protocol 1.2 TCP forwarding
+    /// writes `tcp.open` under its bounded establishment deadline.
+    pub async fn open_stream(
+        &self,
+        peer: &str,
+        generation: u64,
+    ) -> Result<TransportStream, OpenStreamError> {
+        let Some(handle) = self.ensure_worker(peer) else {
+            return Err(OpenStreamError::Unavailable);
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .command
+            .send(PeerCommand::OpenStream {
+                generation,
+                request: OpenStreamRequest { reply: reply_tx },
+            })
+            .await
+            .map_err(|_| OpenStreamError::Unavailable)?;
+        reply_rx.await.map_err(|_| OpenStreamError::Unavailable)?
     }
 
     /// Returns the current Ready session generation of one peer, if any.

@@ -37,4 +37,4 @@ pub use state::{
     CoreDirective, DialFailure, OfflineReason, PeerConnectionState, PeerCore, PeerStatus,
     PeerTransition, ReadyOutcome,
 };
-pub use worker::InvokeStreamError;
+pub use worker::{InvokeStreamError, OpenStreamError};

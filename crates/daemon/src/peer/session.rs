@@ -13,10 +13,11 @@ use crate::directory_sync::DirectorySyncCoordinator;
 use crate::health::{HealthCoordinator, ReportOutcome, monotonic_now_ms, wall_clock_ms};
 use crate::invoke::InvocationCoordinator;
 use crate::session::{DispatchedSession, SessionEvent, write_node_message};
+use crate::tcp::forward::TcpCoordinator;
 
 use super::driver::DriverEvent;
 use super::sync::{push_directory_snapshot, send_health_report, spawn_directory_pull};
-use super::worker::{InvokeOpenRequest, InvokeStreamError};
+use super::worker::{InvokeOpenRequest, InvokeStreamError, OpenStreamError, OpenStreamRequest};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ready_session(
@@ -26,16 +27,20 @@ pub(super) async fn run_ready_session(
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
     invoke: Option<Arc<InvocationCoordinator>>,
+    tcp: Option<Arc<TcpCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     mut push_rx: mpsc::Receiver<()>,
     mut invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
+    mut stream_rx: mpsc::Receiver<OpenStreamRequest>,
     mut revoke_rx: mpsc::Receiver<RelationRevoke>,
     heartbeat_interval: Duration,
 ) {
     let mut inbound_invocations: JoinSet<()> = JoinSet::new();
+    let mut inbound_tcp: JoinSet<()> = JoinSet::new();
     let generation = dispatched.ready().generation;
     let peer_id = dispatched.ready().peer.node_id().to_owned();
+    let negotiated = dispatched.ready().negotiated.clone();
     if events_tx
         .send(DriverEvent::Ready {
             io_id,
@@ -77,6 +82,9 @@ pub(super) async fn run_ready_session(
     if let Some(coordinator) = &invoke {
         coordinator.on_session_ready(&peer_id, generation);
     }
+    if let Some(coordinator) = &tcp {
+        coordinator.on_session_ready(&peer_id, generation, &negotiated);
+    }
     loop {
         tokio::select! {
             _ = close_rx.recv() => {
@@ -89,8 +97,13 @@ pub(super) async fn run_ready_session(
                 if let Some(coordinator) = &invoke {
                     coordinator.on_session_closed(&peer_id, generation);
                 }
+                if let Some(coordinator) = &tcp {
+                    coordinator.on_session_closed(&peer_id, generation);
+                }
                 inbound_invocations.abort_all();
                 while inbound_invocations.join_next().await.is_some() {}
+                inbound_tcp.abort_all();
+                while inbound_tcp.join_next().await.is_some() {}
                 if let Some(handle) = pull_handle.take() {
                     handle.abort();
                 }
@@ -109,8 +122,13 @@ pub(super) async fn run_ready_session(
                     if let Some(coordinator) = &invoke {
                         coordinator.on_session_closed(&peer_id, generation);
                     }
+                    if let Some(coordinator) = &tcp {
+                        coordinator.on_session_closed(&peer_id, generation);
+                    }
                     inbound_invocations.abort_all();
                     while inbound_invocations.join_next().await.is_some() {}
+                    inbound_tcp.abort_all();
+                    while inbound_tcp.join_next().await.is_some() {}
                     if let Some(handle) = pull_handle.take() {
                         handle.abort();
                     }
@@ -147,10 +165,18 @@ pub(super) async fn run_ready_session(
                     .map_err(|error| InvokeStreamError::Session(error.to_string()));
                 let _ = request.reply.send(result);
             }
+            Some(request) = stream_rx.recv() => {
+                let result = dispatched
+                    .open_stream()
+                    .await
+                    .map_err(|error| OpenStreamError::Session(error.to_string()));
+                let _ = request.reply.send(result);
+            }
             Some(message) = revoke_rx.recv() => {
                 let _ = dispatched.send_relation_revoke(&message).await;
             }
             _ = inbound_invocations.join_next(), if !inbound_invocations.is_empty() => {}
+            _ = inbound_tcp.join_next(), if !inbound_tcp.is_empty() => {}
             event = dispatched.next_event() => {
                 match event {
                     SessionEvent::Heartbeat { generation: event_generation, seq, .. } => {
@@ -182,6 +208,34 @@ pub(super) async fn run_ready_session(
                                         )
                                         .await;
                                 });
+                            }
+                        } else {
+                            drop(stream);
+                        }
+                    }
+                    SessionEvent::TcpStream {
+                        generation: event_generation,
+                        peer_node_id: event_peer,
+                        open,
+                        stream,
+                    } => {
+                        if let Some(coordinator) = &tcp {
+                            if event_generation == generation {
+                                let coordinator = Arc::clone(coordinator);
+                                let negotiated = negotiated.clone();
+                                inbound_tcp.spawn(async move {
+                                    coordinator
+                                        .serve_inbound(
+                                            event_peer,
+                                            event_generation,
+                                            &negotiated,
+                                            open,
+                                            *stream,
+                                        )
+                                        .await;
+                                });
+                            } else {
+                                drop(stream);
                             }
                         } else {
                             drop(stream);
@@ -299,8 +353,13 @@ pub(super) async fn run_ready_session(
                         if let Some(coordinator) = &invoke {
                             coordinator.on_session_closed(&peer_id, generation);
                         }
+                        if let Some(coordinator) = &tcp {
+                            coordinator.on_session_closed(&peer_id, generation);
+                        }
                         inbound_invocations.abort_all();
                         while inbound_invocations.join_next().await.is_some() {}
+                        inbound_tcp.abort_all();
+                        while inbound_tcp.join_next().await.is_some() {}
                         if let Some(handle) = pull_handle.take() {
                             handle.abort();
                         }

@@ -48,7 +48,9 @@ pub use keys::{
 };
 pub use russh::keys::PublicKey;
 pub use server::{ServerConfig, TransportListener};
-pub use session::{AuthenticatedPeer, TransportSession, TransportStream};
+pub use session::{
+    AuthenticatedPeer, ChannelCloseWatcher, ChannelPeerState, TransportSession, TransportStream,
+};
 
 /// SSH user name used by the prototype for public-key authentication.
 pub(crate) const AUTH_USER: &str = "nexcab";

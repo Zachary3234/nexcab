@@ -114,7 +114,8 @@ impl SessionHub {
                 SessionEvent::BusinessStream { stream, .. }
                 | SessionEvent::DirectorySyncStream { stream, .. }
                 | SessionEvent::DirectoryUpdateStream { stream, .. }
-                | SessionEvent::HealthReportStream { stream, .. } => {
+                | SessionEvent::HealthReportStream { stream, .. }
+                | SessionEvent::TcpStream { stream, .. } => {
                     // CAB-014 owns admission and call replies; the peer driver
                     // owns directory sync serving. Close unhandled streams.
                     drop(stream);

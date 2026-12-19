@@ -561,6 +561,9 @@ fn all_positive_samples_decode_and_reencode_canonically() {
                 NodeMessage::SessionHeartbeat(_) => "session.heartbeat",
                 NodeMessage::ServiceAccept(_) => "service.accept",
                 NodeMessage::ServiceReject(_) => "service.reject",
+                NodeMessage::TcpOpen(_) => "tcp.open",
+                NodeMessage::TcpAccept(_) => "tcp.accept",
+                NodeMessage::TcpReject(_) => "tcp.reject",
                 NodeMessage::RelationRevoke(_) => "relation.revoke",
             }
         );

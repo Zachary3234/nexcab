@@ -40,7 +40,8 @@ use crate::keys::{
     verify_invite_token,
 };
 use crate::session::{
-    AuthenticatedPeer, SessionHandle, StreamOrder, TransportSession, TransportStream,
+    AuthenticatedPeer, ChannelPeerStates, SessionHandle, StreamOrder, TransportSession,
+    TransportStream,
 };
 use crate::{INCOMING_STREAM_QUEUE, TransportError};
 
@@ -476,11 +477,13 @@ async fn serve_listener(
                     let (established_tx, established_rx) = oneshot::channel();
                     let (closed_tx, closed_rx) = watch::channel(false);
                     let order = Arc::new(StreamOrder::new());
+                    let states = Arc::new(ChannelPeerStates::new());
                     let handler = ServerHandlerImpl::new(
                         config.clone(),
                         Some(incoming_tx),
                         Some(established_tx),
                         Arc::clone(&order),
+                        Arc::clone(&states),
                     );
                     let mut methods = MethodSet::empty();
                     methods.push(MethodKind::PublicKey);
@@ -493,8 +496,10 @@ async fn serve_listener(
                     let Ok(running) = russh::server::run_stream(ssh_config, stream, handler).await else {
                         return;
                     };
+                    let states_for_task = Arc::clone(&states);
                     let running = tokio::spawn(async move {
                         let _ = running.await;
+                        states_for_task.close_all();
                         let _ = closed_tx.send(true);
                     });
                     // Ready sessions are handed to the dispatcher queue; other
@@ -508,6 +513,7 @@ async fn serve_listener(
                             ConnectionCloser::none(),
                             peer,
                             order,
+                            states,
                         );
                         match &config.ready_sessions {
                             Some(ready) => {
@@ -551,6 +557,7 @@ struct ServerHandlerImpl {
     established: Option<oneshot::Sender<(russh::server::Handle, AuthenticatedPeer)>>,
     authenticated: Option<PublicKey>,
     order: Arc<StreamOrder>,
+    states: Arc<ChannelPeerStates>,
 }
 
 impl ServerHandlerImpl {
@@ -559,6 +566,7 @@ impl ServerHandlerImpl {
         incoming: Option<mpsc::Sender<TransportStream>>,
         established: Option<oneshot::Sender<(russh::server::Handle, AuthenticatedPeer)>>,
         order: Arc<StreamOrder>,
+        states: Arc<ChannelPeerStates>,
     ) -> Self {
         Self {
             config,
@@ -570,7 +578,14 @@ impl ServerHandlerImpl {
             established,
             authenticated: None,
             order,
+            states,
         }
+    }
+}
+
+impl Drop for ServerHandlerImpl {
+    fn drop(&mut self) {
+        self.states.close_all();
     }
 }
 
@@ -731,6 +746,39 @@ impl ServerHandlerTrait for ServerHandlerImpl {
         Ok(())
     }
 
+    async fn channel_eof(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.states.record_eof(channel);
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.states.record_close(channel);
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        channel: russh::ChannelId,
+        signal: russh::Sig,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        if matches!(
+            signal,
+            russh::Sig::Custom(ref name) if name == crate::session::TCP_COMPLETION_SIGNAL
+        ) {
+            self.states.record_completion(channel);
+        }
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<ServerMsg>,
@@ -779,9 +827,11 @@ impl ServerHandlerTrait for ServerHandlerImpl {
                 match &self.incoming {
                     Some(incoming) => {
                         let open_seq = self.order.register_peer_channel(channel.id());
-                        match incoming
-                            .try_send(TransportStream::from_server(channel, Some(open_seq)))
-                        {
+                        match incoming.try_send(TransportStream::from_server(
+                            channel,
+                            Some(open_seq),
+                            Arc::clone(&self.states),
+                        )) {
                             Ok(()) => Ok(true),
                             Err(_) => Ok(false),
                         }

@@ -27,6 +27,58 @@ pub struct ProtocolVersion {
 /// Node protocol baseline version.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
 
+/// Protocol 1.2 minor version that introduces TCP forwarding messages.
+pub const MINOR_TCP_FORWARDING: u16 = 2;
+
+/// Capability name negotiated for TCP service forwarding.
+pub const CAPABILITY_TCP: &str = "tcp";
+
+/// The only TCP capability version implemented by this node.
+pub const TCP_CAPABILITY_VERSION: u32 = 3;
+
+/// Capability name negotiated for the same-channel TCP completion marker.
+pub const CAPABILITY_TCP_COMPLETE: &str = "tcp.complete";
+
+/// The only TCP completion-marker capability version implemented here.
+pub const TCP_COMPLETE_CAPABILITY_VERSION: u32 = 1;
+
+/// Returns whether a session may send or accept protocol 1.2 `tcp.*` messages.
+///
+/// TCP forwarding requires all gates: the negotiated protocol minor is at
+/// least 1.2, the negotiated `tcp` capability version is exactly 3, and the
+/// negotiated `tcp.complete` capability version is exactly 1. A `tcp` version
+/// of 2, 4 or anything else disables TCP forwarding, and a peer that does not
+/// negotiate `tcp.complete:1` disables TCP before any channel is opened (mixed
+/// versions must not open tunnels whose abort/close release depends on an
+/// unnegotiated completion marker). Higher or unknown versions never imply
+/// support for the implemented versions.
+pub fn tcp_channel_enabled(
+    protocol: ProtocolVersion,
+    capabilities: &NegotiatedCapabilities,
+) -> bool {
+    protocol.major == 1
+        && protocol.minor >= MINOR_TCP_FORWARDING
+        && capabilities.get(CAPABILITY_TCP) == Some(&TCP_CAPABILITY_VERSION)
+        && capabilities.get(CAPABILITY_TCP_COMPLETE) == Some(&TCP_COMPLETE_CAPABILITY_VERSION)
+}
+
+/// Returns whether the negotiated session supports the same-channel TCP
+/// completion marker (`tcp.complete:1`).
+pub fn tcp_completion_enabled(capabilities: &NegotiatedCapabilities) -> bool {
+    capabilities.get(CAPABILITY_TCP_COMPLETE) == Some(&TCP_COMPLETE_CAPABILITY_VERSION)
+}
+
+/// Returns the capability map announcing local TCP forwarding support.
+pub fn tcp_capability_map() -> CapabilityMap {
+    let mut map = CapabilityMap::new();
+    map.insert(CAPABILITY_TCP.to_owned(), vec![TCP_CAPABILITY_VERSION]);
+    map.insert(
+        CAPABILITY_TCP_COMPLETE.to_owned(),
+        vec![TCP_COMPLETE_CAPABILITY_VERSION],
+    );
+    map
+}
+
 /// Capability name mapped to the positive versions supported for that capability.
 pub type CapabilityMap = BTreeMap<String, Vec<u32>>;
 
@@ -243,6 +295,53 @@ mod tests {
         let local = ProtocolVersion::new(1, 0);
         let peer = ProtocolVersion::new(2, 0);
         assert!(local.negotiate(peer).is_err());
+    }
+
+    #[test]
+    fn tcp_channel_requires_protocol_1_2_tcp_version_3_and_tcp_complete_1() {
+        use super::{
+            CAPABILITY_TCP as TCP_CAPABILITY, CAPABILITY_TCP_COMPLETE as TCP_COMPLETE,
+            tcp_channel_enabled,
+        };
+        let ready: std::collections::BTreeMap<String, u32> = [
+            (TCP_CAPABILITY.to_string(), 3u32),
+            (TCP_COMPLETE.to_string(), 1u32),
+        ]
+        .into_iter()
+        .collect();
+        let tcp3_without_complete: std::collections::BTreeMap<String, u32> =
+            [(TCP_CAPABILITY.to_string(), 3u32)].into_iter().collect();
+        let tcp2 = [
+            (TCP_CAPABILITY.to_string(), 2u32),
+            (TCP_COMPLETE.to_string(), 1u32),
+        ]
+        .into_iter()
+        .collect();
+        let tcp4 = [
+            (TCP_CAPABILITY.to_string(), 4u32),
+            (TCP_COMPLETE.to_string(), 1u32),
+        ]
+        .into_iter()
+        .collect();
+        let complete2 = [
+            (TCP_CAPABILITY.to_string(), 3u32),
+            (TCP_COMPLETE.to_string(), 2u32),
+        ]
+        .into_iter()
+        .collect();
+        let none = Default::default();
+        assert!(tcp_channel_enabled(ProtocolVersion::new(1, 2), &ready));
+        assert!(tcp_channel_enabled(ProtocolVersion::new(1, 3), &ready));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 1), &ready));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 2), &tcp2));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 2), &tcp4));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 2), &complete2));
+        assert!(!tcp_channel_enabled(
+            ProtocolVersion::new(1, 2),
+            &tcp3_without_complete
+        ));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 2), &none));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(2, 2), &ready));
     }
 
     #[test]

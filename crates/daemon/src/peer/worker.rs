@@ -18,6 +18,7 @@ use crate::directory_sync::DirectorySyncCoordinator;
 use crate::health::HealthCoordinator;
 use crate::invoke::InvocationCoordinator;
 use crate::session::SessionDispatcher;
+use crate::tcp::forward::TcpCoordinator;
 
 use super::config::{MAX_TRANSITION_RECORDS, PeerLogSink, PeerRuntimeConfig};
 use super::directory::{PeerDirectory, PeerEnvironment};
@@ -38,6 +39,12 @@ pub(super) enum PeerCommand {
         generation: u64,
         request: InvokeOpenRequest,
     },
+    /// Open one empty business stream on the current Ready session of the
+    /// given generation (protocol 1.2 TCP forwarding writes its own frame).
+    OpenStream {
+        generation: u64,
+        request: OpenStreamRequest,
+    },
     /// Send one best-effort `relation.revoke` notification on the current
     /// Ready session control stream.
     NotifyRevoke {
@@ -54,6 +61,20 @@ pub(super) struct InvokeOpenRequest {
 /// Why opening a service business stream failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvokeStreamError {
+    /// No current Ready session matches the expected generation.
+    Unavailable,
+    /// The session ended or stream opening failed.
+    Session(String),
+}
+
+/// One request to open an empty business stream on a Ready session.
+pub(super) struct OpenStreamRequest {
+    pub(super) reply: oneshot::Sender<Result<TransportStream, OpenStreamError>>,
+}
+
+/// Why opening an empty business stream failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenStreamError {
     /// No current Ready session matches the expected generation.
     Unavailable,
     /// The session ended or stream opening failed.
@@ -97,6 +118,7 @@ struct DriverSlot {
     close_tx: Option<mpsc::Sender<()>>,
     push_tx: Option<mpsc::Sender<()>>,
     invoke_tx: Option<mpsc::Sender<InvokeOpenRequest>>,
+    stream_tx: Option<mpsc::Sender<OpenStreamRequest>>,
     revoke_tx: Option<mpsc::Sender<RelationRevoke>>,
     join: JoinHandle<()>,
     generation: Option<u64>,
@@ -116,6 +138,7 @@ pub(super) struct Worker {
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
     invoke: Option<Arc<InvocationCoordinator>>,
+    tcp: Option<Arc<TcpCoordinator>>,
     revocation: Option<Arc<dyn RemoteRevocationHandler>>,
     local_key: NodeKeypair,
     directory: Arc<dyn PeerDirectory>,
@@ -155,6 +178,7 @@ impl Worker {
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
         health: Option<Arc<HealthCoordinator>>,
         invoke: Option<Arc<InvocationCoordinator>>,
+        tcp: Option<Arc<TcpCoordinator>>,
         revocation: Option<Arc<dyn RemoteRevocationHandler>>,
         local_key: NodeKeypair,
         directory: Arc<dyn PeerDirectory>,
@@ -175,6 +199,7 @@ impl Worker {
             directory_sync,
             health,
             invoke,
+            tcp,
             revocation,
             local_key,
             directory,
@@ -302,6 +327,26 @@ impl Worker {
                                 }
                             }
                         }
+                        Some(PeerCommand::OpenStream { generation, request }) => {
+                            let target = self
+                                .current_io
+                                .and_then(|io_id| self.drivers.get(&io_id))
+                                .filter(|slot| slot.generation == Some(generation))
+                                .and_then(|slot| slot.stream_tx.clone());
+                            match target {
+                                Some(tx) => {
+                                    if let Err(error) = tx.send(request).await {
+                                        let _ = error
+                                            .0
+                                            .reply
+                                            .send(Err(OpenStreamError::Unavailable));
+                                    }
+                                }
+                                None => {
+                                    let _ = request.reply.send(Err(OpenStreamError::Unavailable));
+                                }
+                            }
+                        }
                         Some(PeerCommand::NotifyRevoke { message }) => {
                             let target = self
                                 .current_io
@@ -359,11 +404,13 @@ impl Worker {
         let (close_tx, close_rx) = mpsc::channel(1);
         let (push_tx, push_rx) = mpsc::channel(8);
         let (invoke_tx, invoke_rx) = mpsc::channel(8);
+        let (stream_tx, stream_rx) = mpsc::channel(8);
         let (revoke_tx, revoke_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
         let directory_sync = self.directory_sync.clone();
         let health = self.health.clone();
         let invoke = self.invoke.clone();
+        let tcp = self.tcp.clone();
         let local_key = self.local_key.clone();
         let events_tx = self.events_tx.clone();
         let heartbeat_interval = self.cfg.heartbeat_interval;
@@ -377,10 +424,12 @@ impl Worker {
                 directory_sync,
                 health,
                 invoke,
+                tcp,
                 events_tx,
                 close_rx,
                 push_rx,
                 invoke_rx,
+                stream_rx,
                 revoke_rx,
                 heartbeat_interval,
             )
@@ -392,6 +441,7 @@ impl Worker {
                 close_tx: Some(close_tx),
                 push_tx: Some(push_tx),
                 invoke_tx: Some(invoke_tx),
+                stream_tx: Some(stream_tx),
                 revoke_tx: Some(revoke_tx),
                 join,
                 generation: None,
@@ -414,11 +464,13 @@ impl Worker {
         let (close_tx, close_rx) = mpsc::channel(1);
         let (push_tx, push_rx) = mpsc::channel(8);
         let (invoke_tx, invoke_rx) = mpsc::channel(8);
+        let (stream_tx, stream_rx) = mpsc::channel(8);
         let (revoke_tx, revoke_rx) = mpsc::channel(8);
         let dispatcher = Arc::clone(&self.dispatcher);
         let directory_sync = self.directory_sync.clone();
         let health = self.health.clone();
         let invoke = self.invoke.clone();
+        let tcp = self.tcp.clone();
         let events_tx = self.events_tx.clone();
         let heartbeat_interval = self.cfg.heartbeat_interval;
         let join = tokio::spawn(async move {
@@ -429,10 +481,12 @@ impl Worker {
                 directory_sync,
                 health,
                 invoke,
+                tcp,
                 events_tx,
                 close_rx,
                 push_rx,
                 invoke_rx,
+                stream_rx,
                 revoke_rx,
                 heartbeat_interval,
             )
@@ -444,6 +498,7 @@ impl Worker {
                 close_tx: Some(close_tx),
                 push_tx: Some(push_tx),
                 invoke_tx: Some(invoke_tx),
+                stream_tx: Some(stream_tx),
                 revoke_tx: Some(revoke_tx),
                 join,
                 generation: None,

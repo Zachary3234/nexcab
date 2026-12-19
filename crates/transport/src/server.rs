@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use russh::Sig;
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{
     Auth, Config as ServerSshConfig, Handler as ServerHandler, Msg as ServerMsg,
@@ -16,7 +17,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::connection::split_shutdown_handle;
 use crate::session::{
-    AuthenticatedPeer, SessionHandle, StreamOrder, TransportSession, TransportStream,
+    AuthenticatedPeer, ChannelPeerStates, SessionHandle, StreamOrder, TransportSession,
+    TransportStream,
 };
 use crate::{AUTH_USER, INCOMING_STREAM_QUEUE, TransportError};
 
@@ -98,6 +100,7 @@ impl TransportListener {
 
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_STREAM_QUEUE);
         let order = Arc::new(StreamOrder::new());
+        let states = Arc::new(ChannelPeerStates::new());
         let (established_tx, established_rx) = oneshot::channel();
         let (closed_tx, closed_rx) = watch::channel(false);
 
@@ -107,6 +110,7 @@ impl TransportListener {
             established: Some(established_tx),
             authenticated: None,
             order: Arc::clone(&order),
+            states: Arc::clone(&states),
         };
         let ssh_config = Arc::new(self.config.ssh_config());
         let running = tokio::time::timeout_at(
@@ -115,8 +119,11 @@ impl TransportListener {
         )
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
+        let states_for_task = Arc::clone(&states);
         tokio::spawn(async move {
             let _ = running.await;
+            // Session end closes every channel in both directions.
+            states_for_task.close_all();
             let _ = closed_tx.send(true);
         });
 
@@ -128,6 +135,7 @@ impl TransportListener {
                 closer.take(),
                 peer,
                 order,
+                states,
             )),
             Ok(Err(_)) => Err(TransportError::HandshakeFailed),
             Err(_) => Err(TransportError::HandshakeTimeout),
@@ -141,11 +149,18 @@ struct ServerHandlerImpl {
     established: Option<oneshot::Sender<(russh::server::Handle, AuthenticatedPeer)>>,
     authenticated: Option<PublicKey>,
     order: Arc<StreamOrder>,
+    states: Arc<ChannelPeerStates>,
 }
 
 impl ServerHandlerImpl {
     fn is_authorized(&self, public_key: &PublicKey) -> bool {
         self.authorized_keys.iter().any(|key| key == public_key)
+    }
+}
+
+impl Drop for ServerHandlerImpl {
+    fn drop(&mut self) {
+        self.states.close_all();
     }
 }
 
@@ -198,10 +213,11 @@ impl ServerHandler for ServerHandlerImpl {
         // Reject the excess channel instead so the opener gets
         // CHANNEL_OPEN_FAILURE and the session keeps running.
         let open_seq = self.order.register_peer_channel(channel.id());
-        match self
-            .incoming
-            .try_send(TransportStream::from_server(channel, Some(open_seq)))
-        {
+        match self.incoming.try_send(TransportStream::from_server(
+            channel,
+            Some(open_seq),
+            Arc::clone(&self.states),
+        )) {
             Ok(()) => Ok(true),
             Err(_) => Ok(false),
         }
@@ -214,6 +230,41 @@ impl ServerHandler for ServerHandlerImpl {
         _session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
         self.order.on_data(channel, data.len());
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.states.record_eof(channel);
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: russh::ChannelId,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.states.record_close(channel);
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        channel: russh::ChannelId,
+        signal: Sig,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        // SSH-client side (entry) sends the reserved custom signal after its
+        // EOF and before CHANNEL_CLOSE; early/wrong values are ignored.
+        if matches!(
+            signal,
+            Sig::Custom(ref name) if name == crate::session::TCP_COMPLETION_SIGNAL
+        ) {
+            self.states.record_completion(channel);
+        }
         Ok(())
     }
 }

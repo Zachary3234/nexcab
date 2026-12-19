@@ -12,11 +12,12 @@ use crate::directory_sync::DirectorySyncCoordinator;
 use crate::health::HealthCoordinator;
 use crate::invoke::InvocationCoordinator;
 use crate::session::SessionDispatcher;
+use crate::tcp::forward::TcpCoordinator;
 
 use super::directory::DialCredential;
 use super::session::run_ready_session;
 use super::state::DialFailure;
-use super::worker::InvokeOpenRequest;
+use super::worker::{InvokeOpenRequest, OpenStreamRequest};
 
 #[derive(Debug)]
 pub(super) enum DriverEvent {
@@ -91,10 +92,12 @@ pub(super) async fn run_dial_driver(
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
     invoke: Option<Arc<InvocationCoordinator>>,
+    tcp: Option<Arc<TcpCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     push_rx: mpsc::Receiver<()>,
     invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
+    stream_rx: mpsc::Receiver<OpenStreamRequest>,
     revoke_rx: mpsc::Receiver<RelationRevoke>,
     heartbeat_interval: Duration,
 ) {
@@ -143,10 +146,12 @@ pub(super) async fn run_dial_driver(
                 directory_sync,
                 health,
                 invoke,
+                tcp,
                 events_tx,
                 close_rx,
                 push_rx,
                 invoke_rx,
+                stream_rx,
                 revoke_rx,
                 heartbeat_interval,
             )
@@ -171,10 +176,12 @@ pub(super) async fn run_accept_driver(
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
     invoke: Option<Arc<InvocationCoordinator>>,
+    tcp: Option<Arc<TcpCoordinator>>,
     events_tx: mpsc::Sender<DriverEvent>,
     mut close_rx: mpsc::Receiver<()>,
     push_rx: mpsc::Receiver<()>,
     invoke_rx: mpsc::Receiver<InvokeOpenRequest>,
+    stream_rx: mpsc::Receiver<OpenStreamRequest>,
     revoke_rx: mpsc::Receiver<RelationRevoke>,
     heartbeat_interval: Duration,
 ) {
@@ -191,10 +198,12 @@ pub(super) async fn run_accept_driver(
                 directory_sync,
                 health,
                 invoke,
+                tcp,
                 events_tx,
                 close_rx,
                 push_rx,
                 invoke_rx,
+                stream_rx,
                 revoke_rx,
                 heartbeat_interval,
             )
