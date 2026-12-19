@@ -12,6 +12,7 @@ pub mod peer;
 pub mod runtime;
 pub mod services;
 pub mod storage;
+pub mod tcp;
 pub use runtime::config;
 pub use runtime::identity;
 pub use runtime::logging;

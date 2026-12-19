@@ -7,7 +7,7 @@ use super::connection::{schema_version, verify_connection};
 use super::contract::run_contract;
 
 /// Schema version this build expects after running all migrations.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// One versioned migration step.
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +42,9 @@ pub enum MigrationContract {
     /// v4 contract adding the local per-peer dial address override table while
     /// keeping the v1, v2 and v3 contracts.
     PeerAddressesV4,
+    /// v5 contract adding the persistent TCP service mapping table while
+    /// keeping the v1, v2, v3 and v4 contracts.
+    TcpMappingsV5,
 }
 
 const INITIAL_SCHEMA_SQL: &str = "\
@@ -130,6 +133,27 @@ CREATE TABLE peer_dial_addresses (
     updated_at INTEGER NOT NULL
 )";
 
+/// v5 DDL adding persistent TCP service mappings for remote `tcp_port`
+/// entries. It is additive: v1-v4 tables and data are untouched, and the
+/// composite primary key isolates mappings per source node and entry id while
+/// the partial unique index keeps one port per row.
+const TCP_MAPPINGS_V5_SQL: &str = "\
+CREATE TABLE tcp_mappings (
+    source_node_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    assigned_port INTEGER,
+    mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')),
+    state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')),
+    last_error TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source_node_id, entry_id),
+    CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)),
+    CHECK (mode = 'auto' OR assigned_port IS NOT NULL),
+    CHECK ((state = 'unallocated') = (assigned_port IS NULL))
+);
+CREATE UNIQUE INDEX tcp_mappings_port_unique
+    ON tcp_mappings (assigned_port) WHERE assigned_port IS NOT NULL";
+
 /// Ordered migrations applied to every daemon database.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -155,6 +179,12 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "peer_dial_addresses_v4",
         sql: PEER_ADDRESSES_V4_SQL,
         contract: MigrationContract::PeerAddressesV4,
+    },
+    Migration {
+        version: 5,
+        name: "tcp_mappings_v5",
+        sql: TCP_MAPPINGS_V5_SQL,
+        contract: MigrationContract::TcpMappingsV5,
     },
 ];
 

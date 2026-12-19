@@ -62,7 +62,7 @@ cargo run --bin nexcab -- reload
 daemon: running
 software_version: 0.1.0
 node_id: <64 lowercase hex characters>
-schema_version: 4
+schema_version: 5
 ```
 
 变更类命令输出：

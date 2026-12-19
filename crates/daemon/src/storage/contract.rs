@@ -20,6 +20,7 @@ pub(super) fn run_contract(
         MigrationContract::EnrollmentV2 => validate_enrollment_v2(connection),
         MigrationContract::DirectorySyncV3 => validate_directory_sync_v3(connection),
         MigrationContract::PeerAddressesV4 => validate_peer_addresses_v4(connection),
+        MigrationContract::TcpMappingsV5 => validate_tcp_mappings_v5(connection),
     }
 }
 
@@ -38,6 +39,13 @@ const V3_TABLES: [&str; 3] = [
 ];
 
 const V4_TABLES: [&str; 1] = ["peer_dial_addresses"];
+
+const V5_TABLES: [&str; 1] = ["tcp_mappings"];
+
+const V5_TCP_MAPPINGS_PORT_INDEX: &str = "tcp_mappings_port_unique";
+
+/// Expected normalized predicate of the partial unique port index.
+const V5_TCP_MAPPINGS_PORT_PREDICATE: &str = "assigned_portisnotnull";
 
 fn is_v2_schema_object(row: &CatalogRow) -> bool {
     if row.object_type == "table" && V2_TABLES.contains(&row.name.as_str()) {
@@ -73,6 +81,141 @@ fn is_v4_schema_object(row: &CatalogRow) -> bool {
         });
     }
     false
+}
+
+fn is_v5_schema_object(row: &CatalogRow) -> bool {
+    if row.object_type == "table" && V5_TABLES.contains(&row.name.as_str()) {
+        return row.table_name == row.name;
+    }
+    if row.object_type == "index" && row.table_name == "tcp_mappings" {
+        if row.name == V5_TCP_MAPPINGS_PORT_INDEX {
+            return true;
+        }
+        if row.sql.is_none() && row.name.starts_with("sqlite_autoindex_tcp_mappings_") {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_tcp_mappings_v5(connection: &Connection) -> Result<(), StorageError> {
+    validate_peer_addresses_v4(connection)?;
+    let catalog = load_catalog(connection)?;
+    let mut seen_table = false;
+    for row in &catalog {
+        if row.object_type == "table" && V5_TABLES.contains(&row.name.as_str()) {
+            if row.table_name != row.name || row.sql.is_none() {
+                return Err(incompatible(format!(
+                    "v5 table {} has an invalid catalog entry",
+                    row.name
+                )));
+            }
+            seen_table = true;
+        } else if is_v5_schema_object(row) {
+            continue;
+        }
+    }
+    if !seen_table {
+        return Err(incompatible("v5 table tcp_mappings is missing"));
+    }
+    validate_contract_table(
+        connection,
+        "tcp_mappings",
+        &[
+            ("source_node_id", "TEXT", true, 1),
+            ("entry_id", "TEXT", true, 2),
+            ("assigned_port", "INTEGER", false, 0),
+            ("mode", "TEXT", true, 0),
+            ("state", "TEXT", true, 0),
+            ("last_error", "TEXT", false, 0),
+            ("updated_at", "INTEGER", true, 0),
+        ],
+    )?;
+    let mut statement = connection.prepare(
+        "SELECT name, \"unique\", \"partial\" FROM pragma_index_list(?1, ?2) ORDER BY seq",
+    )?;
+    let indexes = statement
+        .query_map(["tcp_mappings", MAIN_SCHEMA], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let Some((_, unique, partial)) = indexes
+        .iter()
+        .find(|(name, _, _)| name == V5_TCP_MAPPINGS_PORT_INDEX)
+    else {
+        return Err(incompatible(
+            "v5 unique index tcp_mappings_port_unique is missing",
+        ));
+    };
+    if *unique != 1 || *partial != 1 {
+        return Err(incompatible(
+            "v5 index tcp_mappings_port_unique must be a partial unique index",
+        ));
+    }
+    let mut index_statement =
+        connection.prepare("SELECT name FROM pragma_index_info(?1, ?2) ORDER BY seqno")?;
+    let columns = index_statement
+        .query_map([V5_TCP_MAPPINGS_PORT_INDEX, MAIN_SCHEMA], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if columns != ["assigned_port".to_owned()] {
+        return Err(incompatible(
+            "v5 index tcp_mappings_port_unique must cover exactly assigned_port",
+        ));
+    }
+    let index_sql = catalog
+        .iter()
+        .find(|row| row.object_type == "index" && row.name == V5_TCP_MAPPINGS_PORT_INDEX)
+        .and_then(|row| row.sql.as_deref());
+    let Some(index_sql) = index_sql else {
+        return Err(incompatible(
+            "v5 index tcp_mappings_port_unique has no schema definition",
+        ));
+    };
+    match normalized_partial_predicate(index_sql) {
+        Some(predicate) if predicate == V5_TCP_MAPPINGS_PORT_PREDICATE => {}
+        _ => {
+            return Err(incompatible(
+                "v5 index tcp_mappings_port_unique must be partial WHERE assigned_port IS NOT NULL",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes the `WHERE` predicate of a partial index definition for exact
+/// comparison: lowercases, drops whitespace and identifier quoting and
+/// redundant parentheses. `None` means the statement has no `WHERE` clause.
+fn normalized_partial_predicate(definition: &str) -> Option<String> {
+    let lower = definition.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    let mut predicate_start = None;
+    while let Some(offset) = lower[search_from..].find("where") {
+        let start = search_from + offset;
+        let end = start + "where".len();
+        let before_boundary =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_boundary =
+            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_boundary && after_boundary {
+            predicate_start = Some(end);
+            break;
+        }
+        search_from = end;
+    }
+    let start = predicate_start?;
+    Some(
+        lower[start..]
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && !matches!(ch, '"' | '`' | '[' | ']' | '(' | ')'))
+            .collect(),
+    )
 }
 
 fn validate_peer_addresses_v4(connection: &Connection) -> Result<(), StorageError> {
@@ -341,6 +484,7 @@ fn validate_directory_snapshots_v1(connection: &Connection) -> Result<(), Storag
             || is_v2_schema_object(&row)
             || is_v3_schema_object(&row)
             || is_v4_schema_object(&row)
+            || is_v5_schema_object(&row)
         {
             continue;
         }

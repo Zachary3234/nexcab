@@ -211,7 +211,7 @@ fn real_daemon_serves_status_reproducibly_and_shuts_down_cleanly() {
     let second = client.status().expect("query daemon status again");
     assert_eq!(first, second, "status queries must be reproducible");
     assert_eq!(first.software_version, "0.1.0");
-    assert_eq!(first.schema_version, 4);
+    assert_eq!(first.schema_version, 5);
     assert_eq!(first.node_id.len(), 64);
     assert!(
         first
@@ -472,7 +472,7 @@ fn real_daemon_stops_within_budget_with_incomplete_frame_on_sigint() {
             .status()
             .expect("status after restart")
             .schema_version,
-        4
+        5
     );
     drop(client);
     let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
@@ -568,7 +568,7 @@ fn real_daemon_serves_slow_request_without_poll_truncation() {
     match response.body {
         AdminResponseBody::Status { status } => {
             assert_eq!(status.software_version, "0.1.0");
-            assert_eq!(status.schema_version, 4);
+            assert_eq!(status.schema_version, 5);
         }
         other => panic!("unexpected slow response body: {other:?}"),
     }
@@ -589,7 +589,7 @@ fn real_daemon_serves_slow_request_without_poll_truncation() {
             .status()
             .expect("status after slow client")
             .schema_version,
-        4
+        5
     );
     drop(client);
     let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
@@ -633,7 +633,7 @@ fn real_daemon_recovers_after_unknown_request_on_same_connection() {
     match response.body {
         AdminResponseBody::Status { status } => {
             assert_eq!(status.software_version, "0.1.0");
-            assert_eq!(status.schema_version, 4);
+            assert_eq!(status.schema_version, 5);
         }
         other => panic!("unexpected recovered response body: {other:?}"),
     }
@@ -645,7 +645,7 @@ fn real_daemon_recovers_after_unknown_request_on_same_connection() {
             .status()
             .expect("status after recovery")
             .schema_version,
-        4
+        5
     );
     drop(client);
     let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
@@ -672,7 +672,7 @@ fn real_daemon_survives_truncated_frame_eof_and_keeps_serving() {
         match AdminClient::connect(&endpoint) {
             Ok(mut client) => match client.status() {
                 Ok(status) => {
-                    assert_eq!(status.schema_version, 4);
+                    assert_eq!(status.schema_version, 5);
                     break;
                 }
                 Err(error) if Instant::now() < deadline => {
@@ -731,7 +731,7 @@ fn daemon_occupied_endpoint_failure_preserves_file_and_restart_succeeds() {
             .status()
             .expect("status restarted daemon")
             .schema_version,
-        4
+        5
     );
     drop(client);
     let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
@@ -777,7 +777,7 @@ fn daemon_insecure_endpoint_directory_failure_and_restart_succeeds() {
             .status()
             .expect("status restarted daemon")
             .schema_version,
-        4
+        5
     );
     drop(client);
     let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
@@ -1021,7 +1021,7 @@ fn real_daemon_same_connection_recovers_from_oversized_error_diagnostics() {
     let status = client
         .status()
         .expect("status on same connection after error responses");
-    assert_eq!(status.schema_version, 4);
+    assert_eq!(status.schema_version, 5);
     drop(client);
 
     assert_eq!(

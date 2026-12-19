@@ -48,7 +48,7 @@ const CTRL_BREAK_EVENT: u32 = 1;
 const PIPE_BUFFER_BYTES: u32 = 4_096;
 // Schema version `nexcab-daemon` migrates every database to
 // (`SCHEMA_VERSION` in `crates/daemon/src/storage/migration.rs`).
-const EXPECTED_SQLITE_USER_VERSION: i64 = 4;
+const EXPECTED_SQLITE_USER_VERSION: i64 = 5;
 
 type ProbeResult<T> = Result<T, String>;
 
