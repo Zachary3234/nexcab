@@ -106,8 +106,13 @@ pub enum AllocationOutcome {
         handle: BoundLoopback,
     },
     /// The mapping was persisted without a handle (`unallocated` or
-    /// `conflict`), or a per-row write failed and was rolled back.
+    /// `conflict`).
     Unbound,
+    /// A single row failed without rolling back successful sibling rows.
+    Failed {
+        /// Failure diagnostic for this key.
+        error: AllocationError,
+    },
     /// An existing mapping record (active, conflict or manual) was left
     /// untouched with zero bind attempts; returned by `allocate` only.
     Unchanged,
@@ -148,7 +153,8 @@ pub trait AllocationSource {
 
     /// Returns the port currently reserved by the mapping row for `key`
     /// (`assigned_port` of an `active`, `conflict` or `manual` row), or
-    /// `None` when the row is `unallocated` or missing.
+    /// `None` when the row is `unallocated` or missing. Storage failures
+    /// retain pending cleanup and must never be treated as a missing row.
     ///
     /// The coordinator queries this before deleting a row to distinguish
     /// releasing a real port reservation from deleting a port-less row.
@@ -156,7 +162,7 @@ pub trait AllocationSource {
     /// This method is **required** and has no default implementation: an
     /// adapter that forgets to report reservations must fail to compile
     /// rather than silently suppressing release-triggered retries.
-    fn reserved_port(&self, key: &MappingKey) -> Option<u16>;
+    fn reserved_port(&self, key: &MappingKey) -> Result<Option<u16>, AllocationError>;
 }
 
 /// One desired mapping as known to the listener coordinator.
@@ -241,16 +247,20 @@ struct RetryTally {
 
 /// Listener coordinator driven by directory snapshots and grant revocations.
 pub struct DirectoryListeners {
-    registry: ListenerRegistry,
+    registry: Arc<ListenerRegistry>,
     known: BTreeMap<MappingKey, Option<u16>>,
     pending_cleanup: BTreeSet<MappingKey>,
 }
 
 impl DirectoryListeners {
+    pub(crate) fn registry_handle(&self) -> Arc<ListenerRegistry> {
+        Arc::clone(&self.registry)
+    }
+
     /// Creates an empty coordinator with the given admission gate.
     pub fn new(gate: Arc<dyn ConnectionGate>) -> Self {
         Self {
-            registry: ListenerRegistry::new(gate),
+            registry: Arc::new(ListenerRegistry::new(gate)),
             known: BTreeMap::new(),
             pending_cleanup: BTreeSet::new(),
         }
@@ -259,7 +269,7 @@ impl DirectoryListeners {
     /// Wraps an existing listener registry.
     pub fn with_registry(registry: ListenerRegistry) -> Self {
         Self {
-            registry,
+            registry: Arc::new(registry),
             known: BTreeMap::new(),
             pending_cleanup: BTreeSet::new(),
         }
@@ -331,6 +341,7 @@ impl DirectoryListeners {
                         }
                     }
                 }
+                AllocationOutcome::Failed { error } => outcome.failed.push((key, error)),
                 AllocationOutcome::Unbound | AllocationOutcome::Unchanged => {
                     self.known.insert(key.clone(), None);
                     outcome.unbound.push(key);
@@ -358,6 +369,16 @@ impl DirectoryListeners {
         &mut self,
         desired: &[MappingKey],
         alloc: &mut dyn AllocationSource,
+    ) -> SnapshotOutcome {
+        self.apply_snapshot_skipping(desired, alloc, BTreeSet::new())
+            .await
+    }
+
+    pub(crate) async fn apply_snapshot_skipping(
+        &mut self,
+        desired: &[MappingKey],
+        alloc: &mut dyn AllocationSource,
+        mut attempted: BTreeSet<MappingKey>,
     ) -> SnapshotOutcome {
         let mut outcome = SnapshotOutcome::default();
         let mut desired_set: BTreeSet<MappingKey> = BTreeSet::new();
@@ -412,8 +433,6 @@ impl DirectoryListeners {
             )
             .await;
 
-        let mut attempted: BTreeSet<MappingKey> = BTreeSet::new();
-
         // 2. Release-triggered bounded retry of unallocated records. Only an
         //    actual listener stop or port-reservation release counts; old
         //    cleanup release and this event's batch release are merged into
@@ -433,7 +452,10 @@ impl DirectoryListeners {
         // 3. New keys: exactly one allocate attempt each. Keys still pending
         //    record cleanup are skipped so their stale row is never rebound.
         for key in &ordered {
-            if self.known.contains_key(key) || self.pending_cleanup.contains(key) {
+            if self.known.contains_key(key)
+                || self.pending_cleanup.contains(key)
+                || attempted.contains(key)
+            {
                 continue;
             }
             match alloc.allocate(key) {
@@ -463,7 +485,7 @@ impl DirectoryListeners {
                     // the next step materializes its listener with one rebind.
                     self.known.insert(key.clone(), None);
                 }
-                Err(error) => {
+                Ok(AllocationOutcome::Failed { error }) | Err(error) => {
                     // Untracked so the next snapshot retries this key only.
                     outcome.failed.push((key.clone(), error));
                 }
@@ -494,7 +516,9 @@ impl DirectoryListeners {
                     }
                 }
                 Ok(AllocationOutcome::Unbound | AllocationOutcome::Unchanged) => {}
-                Err(error) => outcome.failed.push((key, error)),
+                Ok(AllocationOutcome::Failed { error }) | Err(error) => {
+                    outcome.failed.push((key, error))
+                }
             }
         }
         outcome.pending_cleanup = self.pending_cleanup.iter().cloned().collect();
@@ -513,6 +537,36 @@ impl DirectoryListeners {
         source_node_id: &str,
         alloc: &mut dyn AllocationSource,
     ) -> RevokeOutcome {
+        self.revoke_matching(|key| key.source_node_id == source_node_id, alloc, true)
+            .await
+    }
+
+    // Production combines all invalidations into one subsequent snapshot pass.
+    pub(crate) async fn retire_source(
+        &mut self,
+        source_node_id: &str,
+        alloc: &mut dyn AllocationSource,
+    ) -> RevokeOutcome {
+        self.revoke_matching(|key| key.source_node_id == source_node_id, alloc, false)
+            .await
+    }
+
+    /// Removes one invalidated entry before a later reappearance is allocated.
+    pub(crate) async fn retire_entry(
+        &mut self,
+        key: &MappingKey,
+        alloc: &mut dyn AllocationSource,
+    ) -> RevokeOutcome {
+        self.revoke_matching(|candidate| candidate == key, alloc, false)
+            .await
+    }
+
+    async fn revoke_matching(
+        &mut self,
+        matches: impl Fn(&MappingKey) -> bool,
+        alloc: &mut dyn AllocationSource,
+        retry: bool,
+    ) -> RevokeOutcome {
         let mut outcome = RevokeOutcome::default();
         // Synchronous registration phase: before the first await, move every
         // revoked key out of `known` and into `pending_cleanup`, then initiate
@@ -523,7 +577,7 @@ impl DirectoryListeners {
         let keys: Vec<MappingKey> = self
             .known
             .keys()
-            .filter(|key| key.source_node_id == source_node_id)
+            .filter(|key| matches(key))
             .cloned()
             .collect();
         for key in &keys {
@@ -553,7 +607,7 @@ impl DirectoryListeners {
                 .await
         };
         let released_this_event = old_cleanup_released || batch_released;
-        if !released_this_event {
+        if !released_this_event || !retry {
             outcome.pending_cleanup = self.pending_cleanup.iter().cloned().collect();
             return outcome;
         }
@@ -600,7 +654,13 @@ impl DirectoryListeners {
             ) {
                 released = true;
             }
-            let had_reservation = alloc.reserved_port(key).is_some();
+            let had_reservation = match alloc.reserved_port(key) {
+                Ok(port) => port.is_some(),
+                Err(error) => {
+                    failed.push((key.clone(), error));
+                    continue;
+                }
+            };
             match alloc.remove_mapping(key) {
                 Ok(existed) => {
                     if existed && had_reservation {
@@ -633,7 +693,13 @@ impl DirectoryListeners {
     ) -> bool {
         let mut released = false;
         for key in keys {
-            let had_reservation = alloc.reserved_port(key).is_some();
+            let had_reservation = match alloc.reserved_port(key) {
+                Ok(port) => port.is_some(),
+                Err(error) => {
+                    failed.push((key.clone(), error));
+                    continue;
+                }
+            };
             if matches!(
                 self.registry.remove(key).await,
                 RemoveOutcome::Removed { .. }
@@ -710,6 +776,7 @@ impl DirectoryListeners {
                         .push((key, AllocationError::new(error.to_string()))),
                 }
             }
+            AllocationOutcome::Failed { error } => tally.failed.push((key, error)),
             AllocationOutcome::Unbound | AllocationOutcome::Unchanged => {}
         }
     }

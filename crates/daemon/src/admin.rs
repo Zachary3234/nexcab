@@ -427,15 +427,13 @@ fn respond_to_with_nodes(
             Some(nodes) => match nodes.unlink(&peer, direction.as_deref()) {
                 Ok(revoked) => {
                     if direction.as_deref() != Some("inbound") {
-                        if let Some(coordinator) = directory_sync {
-                            // Losing the local outbound edge deletes the visible
-                            // projection while the watermark stays durable.
-                            let _ = coordinator.revoke_outbound(&peer);
-                        }
                         if let Some(health) = health {
                             // Revoked outbound health must disappear even when
                             // the reverse edge keeps the session open.
                             health.revoke_outbound(&peer);
+                        }
+                        if let Some(coordinator) = directory_sync {
+                            coordinator.observe_outbound_revocation(&peer);
                         }
                     }
                     AdminResponse {

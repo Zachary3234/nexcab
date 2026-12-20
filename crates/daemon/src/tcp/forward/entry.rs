@@ -178,6 +178,13 @@ impl TcpCoordinator {
         let Some(update) = projection else {
             return Err(EntryDenial::NotFound);
         };
+        if !self
+            .directory_sync
+            .is_routable(peer)
+            .map_err(|_| EntryDenial::SessionNotReady)?
+        {
+            return Err(EntryDenial::SessionNotReady);
+        }
         let listed = update.entries.iter().any(|entry| {
             entry.service.entry_id == entry_id
                 && entry.service.endpoint_type == WireEndpointType::TcpPort
@@ -199,47 +206,93 @@ impl TcpCoordinator {
         peer: String,
         entry_id: String,
         mapping_active: bool,
+        client: S,
+    ) -> EntryOutcome
+    where
+        S: ForwardStream,
+    {
+        self.serve_local_connection_checked(peer, entry_id, mapping_active, None, client)
+            .await
+    }
+
+    /// Serves a production mapping only while its installation revision remains current.
+    pub(crate) async fn serve_local_connection_at_revision<S>(
+        self: Arc<Self>,
+        peer: String,
+        entry_id: String,
+        expected: (u64, u64),
+        client: S,
+    ) -> EntryOutcome
+    where
+        S: ForwardStream,
+    {
+        self.serve_local_connection_checked(peer, entry_id, true, Some(expected), client)
+            .await
+    }
+
+    async fn serve_local_connection_checked<S>(
+        self: Arc<Self>,
+        peer: String,
+        entry_id: String,
+        mapping_active: bool,
+        expected: Option<(u64, u64)>,
         mut client: S,
     ) -> EntryOutcome
     where
         S: ForwardStream,
     {
-        let (generation, grant_id) = match self.entry_ready(&peer, &entry_id, mapping_active) {
-            Ok(values) => values,
-            Err(denial) => {
+        // Keep generation verification and tunnel registration atomic with
+        // session-close publication. No I/O or await runs under this lock.
+        let (generation, grant_id, mut cancel_rx, guard, deadline) = {
+            let _admission = self.lock_admission();
+            if expected.is_some_and(|expected| self.mapping_revision(&peer, &entry_id) != expected)
+            {
                 drop(client);
-                return EntryOutcome::Denied(denial);
+                return EntryOutcome::Denied(EntryDenial::MappingInactive);
             }
-        };
-        // Entry-side budget covers every mapped connection, including stalled
-        // establishment; denial happens before any channel is opened.
-        let budget_key = format!("{peer}/{}", entry_id);
-        let Some(permit) = self.budget.try_acquire(&budget_key) else {
-            drop(client);
-            return EntryOutcome::Denied(EntryDenial::Overloaded);
-        };
-        let deadline = Instant::now() + self.limits.establish_timeout;
-        // Register the tunnel before any channel work so a session close
-        // cancels establishment and copying immediately.
-        let tunnel_id = self
-            .next_entry_tunnel
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        self.entry_tunnels
-            .lock()
-            .expect("tcp entry tunnels")
-            .insert(
-                tunnel_id,
-                EntryTunnelRecord {
-                    peer: peer.clone(),
-                    generation,
-                    cancel: cancel_tx,
-                },
-            );
-        let guard = EntryTunnelGuard {
-            coordinator: Arc::clone(&self),
-            id: tunnel_id,
-            permit: Some(permit),
+            let (generation, grant_id) = match self.entry_ready(&peer, &entry_id, mapping_active) {
+                Ok(values) => values,
+                Err(denial) => {
+                    drop(client);
+                    return EntryOutcome::Denied(denial);
+                }
+            };
+            // Entry-side budget covers every mapped connection, including stalled
+            // establishment; denial happens before any channel is opened.
+            let budget_key = format!("{peer}/{}", entry_id);
+            let Some(permit) = self.budget.try_acquire(&budget_key) else {
+                drop(client);
+                return EntryOutcome::Denied(EntryDenial::Overloaded);
+            };
+            let deadline = Instant::now() + self.limits.establish_timeout;
+            // Register the tunnel before any channel work so a session close
+            // cancels establishment and copying immediately.
+            let tunnel_id = self
+                .next_entry_tunnel
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                | (1 << 63);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            self.entry_tunnels
+                .lock()
+                .expect("tcp entry tunnels")
+                .insert(
+                    tunnel_id,
+                    EntryTunnelRecord {
+                        grant_id: grant_id.clone(),
+                        entry_id: entry_id.clone(),
+                        grace: None,
+                        peer: peer.clone(),
+                        generation,
+                        cancel: cancel_tx,
+                    },
+                );
+            let guard = EntryTunnelGuard {
+                coordinator: Arc::clone(&self),
+                id: tunnel_id,
+                permit: Some(permit),
+            };
+
+            (generation, grant_id, cancel_rx, guard, deadline)
         };
 
         let stream = {
@@ -258,7 +311,7 @@ impl TcpCoordinator {
             let open_or_cancel = tokio::select! {
                 biased;
                 _ = wait_cancel_receiver(&mut cancel_rx) => None,
-                result = tokio::time::timeout_at(deadline, &mut open_future) => match result {
+                result = super::owner::wait_before_deadline(deadline, &mut open_future) => match result {
                     Ok(Ok(stream)) => Some(stream),
                     Ok(Err(_)) | Err(_) => None,
                 },
@@ -281,7 +334,7 @@ impl TcpCoordinator {
             tokio::select! {
                 biased;
                 _ = wait_cancel_receiver(&mut cancel_rx) => false,
-                result = tokio::time::timeout_at(deadline, write_future.as_mut()) => {
+                result = super::owner::wait_before_deadline(deadline, write_future.as_mut()) => {
                     matches!(result, Ok(Ok(())))
                 }
             }
@@ -297,7 +350,7 @@ impl TcpCoordinator {
             tokio::select! {
                 biased;
                 _ = wait_cancel_receiver(&mut cancel_rx) => None,
-                result = tokio::time::timeout_at(deadline, read_future.as_mut()) => match result {
+                result = super::owner::wait_before_deadline(deadline, read_future.as_mut()) => match result {
                     Ok(Ok(Some((message, _)))) => Some(message),
                     _ => None,
                 },

@@ -6,9 +6,11 @@ use nexcab_protocol::node_message::NodeMessage;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
-use crate::directory_sync::{ApplyOutcome, DirectorySyncCoordinator};
+use crate::directory_sync::{
+    ApplyOutcome, DirectorySyncCoordinator, DirectorySyncError, retry_sqlite_until,
+};
 use crate::health::HealthCoordinator;
-use crate::session::{DispatchedSession, read_node_message};
+use crate::session::{DispatchedSession, read_node_message, write_node_message};
 
 use super::config::DIRECTORY_SYNC_TIMEOUT;
 use super::driver::DriverEvent;
@@ -24,27 +26,45 @@ pub(super) async fn spawn_directory_pull(
     peer_id: &str,
     generation: u64,
     events_tx: &mpsc::Sender<DriverEvent>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let grant_id = coordinator.active_outbound_grant(peer_id).ok().flatten()?;
-    let mut stream = dispatched
-        .open_directory_sync_stream(&grant_id)
-        .await
-        .ok()?;
+    tasks: &mut tokio::task::JoinSet<Result<(), DirectorySyncError>>,
+) {
+    let deadline = tokio::time::Instant::now() + DIRECTORY_SYNC_TIMEOUT;
+    // Open the stream before spawning: the task owns it and can retry even
+    // when the first grant lookup encounters a database writer.
+    let Ok(Ok(mut stream)) = tokio::time::timeout_at(deadline, dispatched.open_stream()).await
+    else {
+        return;
+    };
     let coord = Arc::clone(coordinator);
     let peer = peer_id.to_owned();
     let events = events_tx.clone();
-    Some(tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + DIRECTORY_SYNC_TIMEOUT;
-        let response = tokio::time::timeout_at(deadline, read_node_message(&mut stream)).await;
-        let _ = stream.shutdown().await;
-        let Ok(Ok(Some((NodeMessage::DirectoryUpdate(update), _)))) = response else {
-            return;
+    tasks.spawn(async move {
+        let Some(grant_id) =
+            retry_sqlite_until(deadline, || coord.active_outbound_grant(&peer)).await?
+        else {
+            return Ok(());
         };
-        if let Ok(ApplyOutcome::OwnerRollback {
+        let request = NodeMessage::DirectorySync(nexcab_protocol::node_message::DirectorySync {
+            grant_id: Some(grant_id.clone()),
+        });
+        if !matches!(
+            tokio::time::timeout_at(deadline, write_node_message(&mut stream, &request)).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(());
+        }
+        let response = tokio::time::timeout_at(deadline, read_node_message(&mut stream)).await;
+        let _ = tokio::time::timeout_at(deadline, stream.shutdown()).await;
+        let Ok(Ok(Some((NodeMessage::DirectoryUpdate(update), _)))) = response else {
+            return Ok(());
+        };
+        if let ApplyOutcome::OwnerRollback {
             local_version,
             received_version,
             ..
-        }) = coord.apply_snapshot(&peer, generation, &grant_id, &update)
+        } = coord
+            .apply_snapshot_until(&peer, generation, &grant_id, &update, deadline)
+            .await?
         {
             let _ = events
                 .send(DriverEvent::DirectoryRollback {
@@ -54,7 +74,8 @@ pub(super) async fn spawn_directory_pull(
                 })
                 .await;
         }
-    }))
+        Ok(())
+    });
 }
 
 /// Sends one owner health report to an authorised direct consumer.

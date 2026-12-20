@@ -13,7 +13,7 @@ use crate::runtime::DaemonRuntime;
 
 #[cfg(windows)]
 use super::EXIT_FAILURE;
-use super::serve::serve_loop;
+use super::serve::{observe_node_failure, serve_loop};
 use super::shutdown::finalize_daemon;
 use super::signals::{install_shutdown_handlers, shutdown_event_stats, shutdown_requested};
 #[cfg(test)]
@@ -38,7 +38,14 @@ fn spawn_gateway(
     GatewayService::spawn(listen_addr, routes, router, coordinator)
 }
 
-fn startup_stop_observed(coordinator: &Arc<StopCoordinator>) -> bool {
+fn startup_stop_observed(
+    coordinator: &Arc<StopCoordinator>,
+    runtime: Option<&DaemonRuntime>,
+) -> bool {
+    let node_failure = runtime.and_then(DaemonRuntime::node_failure_flag);
+    if observe_node_failure(coordinator, node_failure.as_deref()) {
+        return true;
+    }
     coordinator.observe_signal();
     coordinator.observe_stop(StopCause::StartupFailure)
         || coordinator.has_failure()
@@ -108,7 +115,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
 
     #[cfg(test)]
     test_hooks::barrier("registered");
-    if startup_stop_observed(&coordinator) {
+    if startup_stop_observed(&coordinator, None) {
         return startup_abort(coordinator, None, None, None, "registered", None);
     }
 
@@ -120,7 +127,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             return finalize_daemon(coordinator, None, None, None, Some(error.to_string()));
         }
     };
-    if startup_stop_observed(&coordinator) {
+    if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(coordinator, Some(runtime), None, None, "initialize", None);
     }
     let endpoint = match AdminEndpoint::default_for_user() {
@@ -135,7 +142,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             );
         }
     };
-    if startup_stop_observed(&coordinator) {
+    if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(coordinator, Some(runtime), None, None, "before_bind", None);
     }
     let bind_result =
@@ -161,7 +168,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     };
     #[cfg(test)]
     test_hooks::barrier("bound");
-    if startup_stop_observed(&coordinator) {
+    if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -172,7 +179,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         );
     }
     let listen_addr = runtime.gateway_listen();
-    if startup_stop_observed(&coordinator) {
+    if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -195,7 +202,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             return finalize_daemon(coordinator, Some(runtime), Some(server), None, Some(error));
         }
     };
-    if startup_stop_observed(&coordinator) || gateway.is_finished() {
+    if startup_stop_observed(&coordinator, Some(&runtime)) || gateway.is_finished() {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -207,7 +214,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     }
     #[cfg(test)]
     test_hooks::barrier("ready_wait");
-    if startup_stop_observed(&coordinator) || gateway.is_finished() {
+    if startup_stop_observed(&coordinator, Some(&runtime)) || gateway.is_finished() {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -220,7 +227,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     let actual_addr = match gateway.wait_ready(GATEWAY_STARTUP_TIMEOUT) {
         Ok(address) => address,
         Err(error) => {
-            if startup_stop_observed(&coordinator) || gateway.is_finished() {
+            if startup_stop_observed(&coordinator, Some(&runtime)) || gateway.is_finished() {
                 return startup_abort(
                     coordinator,
                     Some(runtime),
@@ -241,7 +248,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         }
     };
     // Never accept a late ready success after stop was already observed.
-    if startup_stop_observed(&coordinator) || gateway.is_finished() {
+    if startup_stop_observed(&coordinator, Some(&runtime)) || gateway.is_finished() {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -265,7 +272,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             Some(error.to_string()),
         );
     }
-    if startup_stop_observed(&coordinator) {
+    if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -276,7 +283,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         );
     }
     let pid = std::process::id();
-    if startup_stop_observed(&coordinator) {
+    if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -303,7 +310,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             Some(error),
         );
     }
-    if startup_stop_observed(&coordinator) || gateway.is_finished() {
+    if startup_stop_observed(&coordinator, Some(&runtime)) || gateway.is_finished() {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -315,7 +322,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     }
     #[cfg(test)]
     test_hooks::barrier("between_flushes");
-    if startup_stop_observed(&coordinator) || gateway.is_finished() {
+    if startup_stop_observed(&coordinator, Some(&runtime)) || gateway.is_finished() {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -342,7 +349,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             Some(error),
         );
     }
-    if startup_stop_observed(&coordinator) || gateway.is_finished() {
+    if startup_stop_observed(&coordinator, Some(&runtime)) || gateway.is_finished() {
         return startup_abort(
             coordinator,
             Some(runtime),
@@ -355,7 +362,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     // This final stop check is the readiness boundary. A stop observed here
     // still cancels startup and exits nonzero; single listening logs are not
     // proof of readiness.
-    if startup_stop_observed(&coordinator) || gateway.is_finished() {
+    if startup_stop_observed(&coordinator, Some(&runtime)) || gateway.is_finished() {
         return startup_abort(
             coordinator,
             Some(runtime),

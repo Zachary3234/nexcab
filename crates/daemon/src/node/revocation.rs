@@ -6,7 +6,7 @@ use std::time::Instant;
 use nexcab_protocol::node_message::RelationRevoke;
 
 use crate::directory_sync::DirectorySyncCoordinator;
-use crate::enrollment::{Direction, EnrollmentStore};
+use crate::enrollment::{Direction, EnrollmentError, EnrollmentStore};
 use crate::health::HealthCoordinator;
 use crate::invoke::InvocationCoordinator;
 use crate::peer::RemoteRevocationHandler;
@@ -22,6 +22,7 @@ pub struct RemoteRevocationApplier {
     invoke: Option<std::sync::Weak<InvocationCoordinator>>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
+    tcp: Option<std::sync::Weak<crate::tcp::forward::TcpCoordinator>>,
 }
 
 impl RemoteRevocationApplier {
@@ -39,14 +40,26 @@ impl RemoteRevocationApplier {
             invoke: invoke.map(|coordinator| Arc::downgrade(&coordinator)),
             directory_sync,
             health,
+            tcp: None,
         }
+    }
+    pub(crate) fn with_tcp(
+        mut self,
+        tcp: Option<&Arc<crate::tcp::forward::TcpCoordinator>>,
+    ) -> Self {
+        self.tcp = tcp.map(Arc::downgrade);
+        self
     }
 }
 
 impl RemoteRevocationHandler for RemoteRevocationApplier {
-    fn apply_remote_revoke(&self, sender: &str, revoke: &RelationRevoke) -> Option<Instant> {
+    fn apply_remote_revoke(
+        &self,
+        sender: &str,
+        revoke: &RelationRevoke,
+    ) -> Result<Option<Instant>, EnrollmentError> {
         if revoke.node_id != sender || sender == self.local_node_id {
-            return None;
+            return Ok(None);
         }
         let grants: Vec<(String, String, String)> = revoke
             .grants
@@ -59,7 +72,12 @@ impl RemoteRevocationHandler for RemoteRevocationApplier {
                 )
             })
             .collect();
+        let tcp = self.tcp.as_ref().and_then(std::sync::Weak::upgrade);
+        let tcp_guard = tcp.as_ref().map(|tcp| tcp.lock_admission());
         let coordinator = self.invoke.as_ref().and_then(std::sync::Weak::upgrade);
+        let outbound_grace_period = coordinator
+            .as_ref()
+            .map(|coordinator| coordinator.grace_period());
         let (stored, outcome) = match coordinator {
             Some(coordinator) => coordinator.commit_revocation(sender, || {
                 let mut store = self.store.lock().expect("enrollment store");
@@ -92,27 +110,62 @@ impl RemoteRevocationHandler for RemoteRevocationApplier {
                 )
             }
         };
-        let removed = match stored {
-            Ok(removed) => removed,
-            Err(_) => return None,
-        };
+        let removed = stored?;
         if removed.is_empty() {
-            return None;
+            return Ok(None);
         }
+        // Outbound HTTP calls hold their lease at the remote owner.
+        let committed_at = std::time::Instant::now();
+        let outbound_deadline = removed
+            .iter()
+            .any(|record| record.direction == Direction::Outbound)
+            .then_some(outbound_grace_period)
+            .flatten()
+            .map(|grace| committed_at + grace);
+        let tcp_deadline = tcp.as_ref().and_then(|tcp| {
+            let t0 = outcome
+                .as_ref()
+                .map(|outcome| tokio::time::Instant::from_std(outcome.t0))
+                .unwrap_or_else(tokio::time::Instant::now);
+            let ids: Vec<_> = removed
+                .iter()
+                .flat_map(|record| {
+                    if record.direction == Direction::Outbound {
+                        return tcp.publish_outbound_revocation_locked(
+                            sender,
+                            &record.grant_id,
+                            t0,
+                        );
+                    }
+                    tcp.publish_inbound_revocation_locked(
+                        sender,
+                        &record.grant_id,
+                        record.epoch,
+                        t0,
+                    )
+                })
+                .collect();
+            tcp.schedule_captured(&ids, t0)
+        });
+        drop(tcp_guard);
         let deadline = outcome
             .filter(|outcome| outcome.captured_leases > 0)
-            .map(|outcome| outcome.t0 + outcome.grace);
+            .map(|outcome| outcome.t0 + outcome.grace)
+            .into_iter()
+            .chain(tcp_deadline)
+            .chain(outbound_deadline)
+            .max();
         if removed
             .iter()
             .any(|record| record.direction == Direction::Outbound)
         {
             if let Some(coordinator) = &self.directory_sync {
-                let _ = coordinator.revoke_outbound(sender);
+                coordinator.observe_outbound_revocation(sender);
             }
             if let Some(health) = &self.health {
                 health.revoke_outbound(sender);
             }
         }
-        deadline
+        Ok(deadline)
     }
 }

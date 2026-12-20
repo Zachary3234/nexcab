@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use crate::config::NodeMode;
-use crate::enrollment::{EnrollmentStore, PeerDialHints};
+use crate::enrollment::{EnrollmentError, EnrollmentStore, PeerDialHints};
 
 /// Dial credential bound to an existing peer relation.
 #[derive(Clone)]
@@ -54,21 +54,29 @@ pub trait PeerDirectory: Send + Sync {
     fn peers(&self) -> Vec<String>;
     /// Re-reads the current environment for `peer`.
     fn environment(&self, peer: &str) -> PeerEnvironment;
+    /// Reads peer discovery without conflating unavailable storage with an empty set.
+    fn checked_peers(&self) -> Result<Vec<String>, EnrollmentError> {
+        Ok(self.peers())
+    }
+    /// Reads an authoritative environment, preserving transient storage errors.
+    fn checked_environment(&self, peer: &str) -> Result<PeerEnvironment, EnrollmentError> {
+        Ok(self.environment(peer))
+    }
 }
 
 /// Applies a received protocol 1.1 `relation.revoke` notification to local
 /// durable state.
 ///
-/// Returns `Some(deadline)` when the revocation captured in-flight leases that
-/// must keep their SSH session alive until the monotonic grace deadline, or
+/// Returns `Some(deadline)` when local or peer-owned in-flight calls require
+/// their SSH session to survive until the monotonic grace deadline, or
 /// `None` when the connection may be re-evaluated immediately.
 pub trait RemoteRevocationHandler: Send + Sync {
-    /// Applies one authenticated notification from `sender`.
+    /// Applies one authenticated notification from `sender`, returning commit failures.
     fn apply_remote_revoke(
         &self,
         sender: &str,
         revoke: &RelationRevoke,
-    ) -> Option<std::time::Instant>;
+    ) -> Result<Option<std::time::Instant>, EnrollmentError>;
 }
 
 /// Directory backed by the daemon configuration and enrollment store.
@@ -97,6 +105,33 @@ impl StorePeerDirectory {
 }
 
 impl PeerDirectory for StorePeerDirectory {
+    fn checked_peers(&self) -> Result<Vec<String>, EnrollmentError> {
+        let mut peers: BTreeSet<String> = self.configured.keys().cloned().collect();
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| EnrollmentError::Conflict("enrollment store unavailable".into()))?;
+        peers.extend(store.active_relation_peers()?);
+        Ok(peers.into_iter().collect())
+    }
+
+    fn checked_environment(&self, peer: &str) -> Result<PeerEnvironment, EnrollmentError> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| EnrollmentError::Conflict("enrollment store unavailable".into()))?;
+        let relations = store.relations_for(peer)?;
+        let hints = store.peer_dial_hints(&self.local_node_id, peer)?;
+        let overrides = store.peer_address_override(peer)?;
+        let configured = self.configured.get(peer).map(Vec::as_slice).unwrap_or(&[]);
+        Ok(PeerEnvironment {
+            mode: self.mode,
+            has_active_grant: relations.iter().any(|record| record.state == "active"),
+            addresses: effective_dial_addresses(configured, &hints.addresses, overrides.as_deref()),
+            credential: resolve_credential(&hints),
+        })
+    }
+
     fn peers(&self) -> Vec<String> {
         let mut peers: BTreeSet<String> = self.configured.keys().cloned().collect();
         if let Ok(mut store) = self.store.lock()
@@ -203,4 +238,186 @@ fn resolve_credential(hints: &PeerDialHints) -> Option<DialCredential> {
         return Some(DialCredential::Fingerprint(pin.to_owned()));
     }
     None
+}
+
+/// Retries a received revoke only while SQLite is busy, within the message budget.
+pub(super) async fn apply_remote_revoke_until(
+    handler: &dyn RemoteRevocationHandler,
+    sender: &str,
+    revoke: &RelationRevoke,
+    deadline: tokio::time::Instant,
+) -> Result<Option<std::time::Instant>, EnrollmentError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(EnrollmentError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("revocation processing deadline expired".into()),
+        )));
+    }
+    loop {
+        let error = match handler.apply_remote_revoke(sender, revoke) {
+            Ok(result) => return Ok(result),
+            Err(EnrollmentError::Sqlite(error))
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                EnrollmentError::Sqlite(error)
+            }
+            Err(error) => return Err(error),
+        };
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + std::time::Duration::from_millis(5)).min(deadline),
+        )
+        .await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sql_revocation_tests {
+    use super::*;
+    use crate::node::RemoteRevocationApplier;
+    use nexcab_protocol::enrollment::GrantRef;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    fn setup() -> (
+        tempfile::TempDir,
+        Arc<RemoteRevocationApplier>,
+        rusqlite::Connection,
+        RelationRevoke,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("revoke.sqlite");
+        let store = EnrollmentStore::open(&path).unwrap();
+        store.use_nonblocking_busy_policy().unwrap();
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection.execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES ('sender', 'inbound', 'active', 1, 'grant', 'op')", []).unwrap();
+        let handler = Arc::new(RemoteRevocationApplier::new(
+            "local".into(),
+            Arc::new(Mutex::new(store)),
+            None,
+            None,
+            None,
+        ));
+        let revoke = RelationRevoke {
+            node_id: "sender".into(),
+            grants: vec![GrantRef {
+                caller: "sender".into(),
+                owner: "local".into(),
+                grant_id: "grant".into(),
+            }],
+        };
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        (temp, handler, connection, revoke)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_remote_revoke_busy_yields_then_commits_once() {
+        let (_temp, handler, connection, revoke) = setup();
+        let task = {
+            let handler = Arc::clone(&handler);
+            let revoke = revoke.clone();
+            tokio::spawn(async move {
+                apply_remote_revoke_until(
+                    handler.as_ref(),
+                    "sender",
+                    &revoke,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished());
+        let state: String = connection
+            .query_row("SELECT state FROM relations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state, "active");
+        connection.execute_batch("ROLLBACK").unwrap();
+        assert!(task.await.unwrap().unwrap().is_none());
+        handler.apply_remote_revoke("sender", &revoke).unwrap();
+        let result: (String, i64) = connection
+            .query_row("SELECT state, epoch FROM relations", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(result, ("revoked".into(), 2));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_remote_revoke_busy_is_abortable_and_deadline_bounded() {
+        let (_temp, handler, connection, revoke) = setup();
+        let mut tasks = tokio::task::JoinSet::new();
+        let owned_handler = Arc::clone(&handler);
+        let owned_revoke = revoke.clone();
+        tasks.spawn(async move {
+            apply_remote_revoke_until(
+                owned_handler.as_ref(),
+                "sender",
+                &owned_revoke,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tasks.abort_all();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), tasks.join_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
+        let start = Instant::now();
+        let error = apply_remote_revoke_until(
+            handler.as_ref(),
+            "sender",
+            &revoke,
+            start + Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, EnrollmentError::Sqlite(ref error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy))
+        );
+        assert!(start.elapsed() < Duration::from_millis(200));
+        connection.execute_batch("ROLLBACK").unwrap();
+        let state: String = connection
+            .query_row("SELECT state FROM relations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state, "active");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_remote_revoke_preserves_other_errors() {
+        struct FailedHandler;
+        impl RemoteRevocationHandler for FailedHandler {
+            fn apply_remote_revoke(
+                &self,
+                _: &str,
+                _: &RelationRevoke,
+            ) -> Result<Option<std::time::Instant>, EnrollmentError> {
+                Err(EnrollmentError::Sqlite(rusqlite::Error::InvalidQuery))
+            }
+        }
+        let revoke = RelationRevoke {
+            node_id: "sender".into(),
+            grants: vec![],
+        };
+        assert!(matches!(
+            apply_remote_revoke_until(
+                &FailedHandler,
+                "sender",
+                &revoke,
+                Instant::now() + Duration::from_secs(1)
+            )
+            .await,
+            Err(EnrollmentError::Sqlite(rusqlite::Error::InvalidQuery))
+        ));
+    }
 }

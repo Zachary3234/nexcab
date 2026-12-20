@@ -282,6 +282,7 @@ pub struct DaemonRuntime {
     directory_sync: Arc<DirectorySyncCoordinator>,
     health: Arc<HealthCoordinator>,
     invoke: Arc<InvocationCoordinator>,
+    tcp: Arc<crate::tcp::forward::TcpCoordinator>,
     health_probe: Option<HealthProbeService>,
     node_service: Option<EnrollmentService>,
 }
@@ -369,6 +370,14 @@ impl DaemonRuntime {
             Arc::clone(&services),
         ));
         nodes.attach_invoke(Arc::clone(&invoke));
+        let tcp = Arc::new(crate::tcp::forward::TcpCoordinator::new(
+            identity.node_id(),
+            Arc::clone(&directory_sync),
+            Arc::clone(&services),
+        ));
+        directory_sync.attach_tcp(&tcp)?;
+        nodes.attach_tcp(&tcp)?;
+        services.attach_tcp(&tcp);
         let node_service = EnrollmentService::spawn_with_coordinators(
             &config,
             &nodes,
@@ -378,6 +387,7 @@ impl DaemonRuntime {
             Some(Arc::clone(&directory_sync)),
             Some(Arc::clone(&health)),
             Some(Arc::clone(&invoke)),
+            Some((Arc::clone(&tcp), home.database_path())),
         )
         .map_err(RuntimeError::NodeService)?;
         let health_probe = HealthProbeService::spawn(
@@ -416,6 +426,7 @@ impl DaemonRuntime {
             directory_sync,
             health,
             invoke,
+            tcp,
             health_probe: Some(health_probe),
             node_service: Some(node_service),
         })
@@ -555,6 +566,11 @@ impl DaemonRuntime {
         Arc::clone(&self.invoke)
     }
 
+    /// Returns the TCP forwarding coordinator.
+    pub fn tcp(&self) -> Arc<crate::tcp::forward::TcpCoordinator> {
+        Arc::clone(&self.tcp)
+    }
+
     /// Returns the display-only health coordinator.
     pub fn health(&self) -> Arc<HealthCoordinator> {
         Arc::clone(&self.health)
@@ -592,6 +608,12 @@ impl DaemonRuntime {
     /// Returns the configured restricted enrollment node listen address.
     pub fn node_listen(&self) -> std::net::SocketAddr {
         self.config.node_listen
+    }
+
+    pub(crate) fn node_failure_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.node_service
+            .as_ref()
+            .map(EnrollmentService::failure_flag)
     }
 
     /// Returns the actual bound enrollment listener address, if running.

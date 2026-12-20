@@ -948,3 +948,115 @@ fn r2_single_edge_revoke_recovery_rebuild_stale_result_and_restart() {
             .grant_id[..8]
     );
 }
+
+#[test]
+fn applicant_single_edge_revoke_preserves_reverse_dial_metadata_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = make_identity(dir.path(), "issuer");
+    let applicant = make_identity(dir.path(), "applicant");
+    let issuer_node = issuer.node_id();
+    let applicant_node = applicant.node_id();
+    let issuer_key = public_key_openssh(issuer.keypair().public_key()).unwrap();
+    let applicant_key = public_key_openssh(applicant.keypair().public_key()).unwrap();
+    let grants = vec![
+        GrantRef {
+            caller: applicant_node.into(),
+            owner: issuer_node.into(),
+            grant_id: hex_id("a1"),
+        },
+        GrantRef {
+            caller: issuer_node.into(),
+            owner: applicant_node.into(),
+            grant_id: hex_id("b1"),
+        },
+    ];
+    let path = dir.path().join("applicant.sqlite");
+    let mut store = EnrollmentStore::open(&path).unwrap();
+    store
+        .applicant_prepare_pending(
+            "metadata-op",
+            applicant_node,
+            &applicant_key,
+            issuer_node,
+            &issuer_key,
+            "127.0.0.1:5023",
+            InviteMode::Mutual,
+            &grants,
+            100,
+        )
+        .unwrap();
+    let committed: Vec<_> = grants
+        .into_iter()
+        .map(|grant| GrantResult {
+            grant,
+            state: GrantState::Committed,
+        })
+        .collect();
+    store
+        .applicant_apply_status("metadata-op", applicant_node, issuer_node, &committed, 100)
+        .unwrap();
+    let before = store.peer_dial_hints(applicant_node, issuer_node).unwrap();
+    assert_eq!(before.addresses, ["127.0.0.1:5023"]);
+    let connection = Connection::open(&path).unwrap();
+    // The store treats encoded projection bytes as opaque during deletion.
+    connection
+        .execute(
+            "INSERT INTO remote_directory_projections VALUES (?1, 'Issuer', 1, ?2, X'00')",
+            rusqlite::params![issuer_node, hex_id("a1")],
+        )
+        .unwrap();
+    connection.execute_batch("CREATE TRIGGER fail_projection_cleanup BEFORE DELETE ON remote_directory_projections BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END;").unwrap();
+    assert!(
+        store
+            .unlink(
+                issuer_node,
+                Some(nexcab_daemon::enrollment::Direction::Outbound),
+                101
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .relations_for(issuer_node)
+            .unwrap()
+            .iter()
+            .all(|relation| relation.state == "active")
+    );
+    connection
+        .execute_batch("DROP TRIGGER fail_projection_cleanup")
+        .unwrap();
+    store
+        .unlink(
+            issuer_node,
+            Some(nexcab_daemon::enrollment::Direction::Outbound),
+            101,
+        )
+        .unwrap();
+    let projections: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM remote_directory_projections",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(projections, 0);
+    drop(connection);
+    drop(store);
+    let mut reopened = EnrollmentStore::open(&path).unwrap();
+    let after = reopened
+        .peer_dial_hints(applicant_node, issuer_node)
+        .unwrap();
+    assert_eq!(after.addresses, before.addresses);
+    assert_eq!(after.public_key_openssh, before.public_key_openssh);
+    assert_eq!(after.fingerprint_pin, before.fingerprint_pin);
+    assert!(
+        reopened
+            .relations_for(issuer_node)
+            .unwrap()
+            .iter()
+            .any(
+                |relation| relation.direction == nexcab_daemon::enrollment::Direction::Inbound
+                    && relation.state == "active"
+            )
+    );
+}

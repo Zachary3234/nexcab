@@ -9,7 +9,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::directory_sync::DirectorySyncCoordinator;
+use crate::directory_sync::{DirectorySyncCoordinator, DirectorySyncError};
+
+const MAX_DIRECTORY_APPLIES: usize = 8;
 use crate::health::{HealthCoordinator, ReportOutcome, monotonic_now_ms, wall_clock_ms};
 use crate::invoke::InvocationCoordinator;
 use crate::session::{DispatchedSession, SessionEvent, write_node_message};
@@ -38,6 +40,7 @@ pub(super) async fn run_ready_session(
 ) {
     let mut inbound_invocations: JoinSet<()> = JoinSet::new();
     let mut inbound_tcp: JoinSet<()> = JoinSet::new();
+    let mut directory_updates: JoinSet<Result<(), DirectorySyncError>> = JoinSet::new();
     let generation = dispatched.ready().generation;
     let peer_id = dispatched.ready().peer.node_id().to_owned();
     let negotiated = dispatched.ready().negotiated.clone();
@@ -65,7 +68,7 @@ pub(super) async fn run_ready_session(
         .unwrap_or(heartbeat_interval);
     let mut next_health_report = tokio::time::Instant::now();
     let mut health_sequence: (u64, u64) = (0, 0);
-    let mut pull_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pulls: JoinSet<Result<(), DirectorySyncError>> = JoinSet::new();
     if let Some(coordinator) = &directory_sync {
         coordinator.on_session_ready(&peer_id, generation);
         // Every Ready session (including reconnects at a new generation) pulls
@@ -73,8 +76,15 @@ pub(super) async fn run_ready_session(
         // own task so the event loop keeps serving the peer's `directory.sync`
         // requests concurrently; with mutual authorization both sides would
         // otherwise block waiting for each other until the pull deadline.
-        pull_handle =
-            spawn_directory_pull(&dispatched, coordinator, &peer_id, generation, &events_tx).await;
+        spawn_directory_pull(
+            &dispatched,
+            coordinator,
+            &peer_id,
+            generation,
+            &events_tx,
+            &mut pulls,
+        )
+        .await;
     }
     if let Some(coordinator) = &health {
         coordinator.on_session_ready(&peer_id, generation);
@@ -102,11 +112,12 @@ pub(super) async fn run_ready_session(
                 }
                 inbound_invocations.abort_all();
                 while inbound_invocations.join_next().await.is_some() {}
+                directory_updates.abort_all();
+                while directory_updates.join_next().await.is_some() {}
                 inbound_tcp.abort_all();
                 while inbound_tcp.join_next().await.is_some() {}
-                if let Some(handle) = pull_handle.take() {
-                    handle.abort();
-                }
+                pulls.abort_all();
+                while pulls.join_next().await.is_some() {}
                 let _ = dispatched.close().await;
                 return;
             }
@@ -127,11 +138,12 @@ pub(super) async fn run_ready_session(
                     }
                     inbound_invocations.abort_all();
                     while inbound_invocations.join_next().await.is_some() {}
+                    directory_updates.abort_all();
+                    while directory_updates.join_next().await.is_some() {}
                     inbound_tcp.abort_all();
                     while inbound_tcp.join_next().await.is_some() {}
-                    if let Some(handle) = pull_handle.take() {
-                        handle.abort();
-                    }
+                    pulls.abort_all();
+                    while pulls.join_next().await.is_some() {}
                     let _ = dispatched.close().await;
                     let _ = events_tx
                         .send(DriverEvent::SessionClosed { io_id, generation })
@@ -174,6 +186,16 @@ pub(super) async fn run_ready_session(
             }
             Some(message) = revoke_rx.recv() => {
                 let _ = dispatched.send_relation_revoke(&message).await;
+            }
+            Some(result) = pulls.join_next(), if !pulls.is_empty() => {
+                if directory_task_failed(result) {
+                    break;
+                }
+            }
+            Some(result) = directory_updates.join_next(), if !directory_updates.is_empty() => {
+                if directory_task_failed(result) {
+                    break;
+                }
             }
             _ = inbound_invocations.join_next(), if !inbound_invocations.is_empty() => {}
             _ = inbound_tcp.join_next(), if !inbound_tcp.is_empty() => {}
@@ -277,12 +299,20 @@ pub(super) async fn run_ready_session(
                                     // route so same-generation out-of-order
                                     // older pushes are ignored without raising
                                     // a rollback alarm.
-                                    let _ = coordinator.apply_push(
-                                        &peer_node_id,
-                                        event_generation,
-                                        grant_id,
-                                        &update,
-                                    );
+                                    if directory_updates.len() >= MAX_DIRECTORY_APPLIES {
+                                        break;
+                                    }
+                                    let coordinator = Arc::clone(coordinator);
+                                    let deadline = tokio::time::Instant::now() + super::config::DIRECTORY_SYNC_TIMEOUT;
+                                    let grant_id = grant_id.to_owned();
+                                    directory_updates.spawn(async move {
+                                        coordinator.apply_push_until(
+                                            &peer_node_id, event_generation, &grant_id, &update, deadline,
+                                        ).await?;
+                                        let _ = tokio::time::timeout_at(deadline, stream.shutdown()).await;
+                                        Ok(())
+                                    });
+                                    continue;
                                 }
                         let _ = stream.shutdown().await;
                     }
@@ -308,15 +338,15 @@ pub(super) async fn run_ready_session(
                                     // A future directory version triggers an
                                     // authorised full pull and never overwrites
                                     // health.
-                                    if let Some(handle) = pull_handle.take() {
-                                        handle.abort();
-                                    }
-                                    pull_handle = spawn_directory_pull(
+                                    pulls.abort_all();
+                                    while pulls.join_next().await.is_some() {}
+                                    spawn_directory_pull(
                                         &dispatched,
                                         directory,
                                         &peer_node_id,
                                         event_generation,
                                         &events_tx,
+                                        &mut pulls,
                                     )
                                     .await;
                                 }
@@ -334,6 +364,8 @@ pub(super) async fn run_ready_session(
                                     generation: event_generation,
                                     sender: peer_node_id,
                                     revoke,
+                                    // Include queueing and SQLite retries in one control-message budget.
+                                    deadline: tokio::time::Instant::now() + super::config::DIRECTORY_SYNC_TIMEOUT,
                                 })
                                 .await;
                         }
@@ -353,11 +385,12 @@ pub(super) async fn run_ready_session(
                         }
                         inbound_invocations.abort_all();
                         while inbound_invocations.join_next().await.is_some() {}
+                        directory_updates.abort_all();
+                        while directory_updates.join_next().await.is_some() {}
                         inbound_tcp.abort_all();
                         while inbound_tcp.join_next().await.is_some() {}
-                        if let Some(handle) = pull_handle.take() {
-                            handle.abort();
-                        }
+                        pulls.abort_all();
+                        while pulls.join_next().await.is_some() {}
                         let _ = events_tx
                             .send(DriverEvent::SessionClosed { io_id, generation })
                             .await;
@@ -367,8 +400,70 @@ pub(super) async fn run_ready_session(
             }
         }
     }
+    // Failed directory commits retire the session so the next generation pulls
+    // again; a failed write never publishes success or leaves a detached retry.
+    if let Some(coordinator) = &directory_sync {
+        coordinator.on_session_closed(&peer_id, generation);
+    }
+    if let Some(coordinator) = &health {
+        coordinator.on_session_closed(&peer_id, generation);
+    }
+    if let Some(coordinator) = &invoke {
+        coordinator.on_session_closed(&peer_id, generation);
+    }
+    if let Some(coordinator) = &tcp {
+        coordinator.on_session_closed(&peer_id, generation);
+    }
+    inbound_invocations.abort_all();
+    while inbound_invocations.join_next().await.is_some() {}
+    inbound_tcp.abort_all();
+    while inbound_tcp.join_next().await.is_some() {}
+    directory_updates.abort_all();
+    while directory_updates.join_next().await.is_some() {}
+    pulls.abort_all();
+    while pulls.join_next().await.is_some() {}
+    let _ = dispatched.close().await;
+    let _ = events_tx
+        .send(DriverEvent::SessionClosed { io_id, generation })
+        .await;
 }
 
 async fn wait_push(push_rx: &mut mpsc::Receiver<()>) {
     let _ = push_rx.recv().await;
+}
+
+fn directory_task_failed(
+    result: Result<Result<(), DirectorySyncError>, tokio::task::JoinError>,
+) -> bool {
+    matches!(
+        result,
+        Err(_)
+            | Ok(Err(
+                DirectorySyncError::Sqlite(_) | DirectorySyncError::Storage(_)
+            ))
+    )
+}
+
+#[cfg(test)]
+mod directory_result_tests {
+    use super::*;
+    #[test]
+    fn late_revoked_grant_is_confined_to_directory_stream() {
+        assert!(!directory_task_failed(Ok(Err(
+            DirectorySyncError::Unauthorized {
+                peer: "peer".into(),
+                grant_id: Some("old".into())
+            }
+        ))));
+        assert!(!directory_task_failed(Ok(Err(
+            DirectorySyncError::GenerationMismatch {
+                peer: "peer".into(),
+                expected: 2,
+                actual: 1
+            }
+        ))));
+        assert!(directory_task_failed(Ok(Err(DirectorySyncError::Sqlite(
+            rusqlite::Error::InvalidQuery
+        )))));
+    }
 }

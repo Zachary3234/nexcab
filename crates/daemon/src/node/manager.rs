@@ -25,6 +25,7 @@ pub struct NodeManager {
     pub(super) node_id: String,
     pub(super) local_key_openssh: String,
     pub(super) peer_manager: Arc<Mutex<Option<PeerManager>>>,
+    tcp: Mutex<Option<std::sync::Weak<crate::tcp::forward::TcpCoordinator>>>,
     pub(super) invoke: Arc<Mutex<Option<Arc<InvocationCoordinator>>>>,
     /// Legacy `[node.peers]` dial addresses attached at startup; recorded
     /// enrollment addresses are appended after these by `node address list`.
@@ -59,6 +60,7 @@ impl NodeManager {
             local_key_openssh,
             peer_manager: Arc::new(Mutex::new(None)),
             invoke: Arc::new(Mutex::new(None)),
+            tcp: Mutex::new(None),
             configured_peers: BTreeMap::new(),
             link_gate: Mutex::new(()),
         })
@@ -75,6 +77,18 @@ impl NodeManager {
     /// revocation against admission and enforces the in-flight grace period.
     pub fn attach_invoke(&self, coordinator: Arc<InvocationCoordinator>) {
         *self.invoke.lock().expect("node invoke coordinator") = Some(coordinator);
+    }
+
+    pub(crate) fn attach_tcp(
+        &self,
+        coordinator: &Arc<crate::tcp::forward::TcpCoordinator>,
+    ) -> Result<(), EnrollmentError> {
+        self.store
+            .lock()
+            .expect("enrollment store")
+            .use_nonblocking_busy_policy()?;
+        *self.tcp.lock().expect("node tcp coordinator") = Some(Arc::downgrade(coordinator));
+        Ok(())
     }
 
     fn invoke_coordinator(&self) -> Option<Arc<InvocationCoordinator>> {
@@ -181,7 +195,24 @@ impl NodeManager {
                 ));
             }
         };
+        let manager = self.peer_manager();
+        let local_revocation_signal = manager
+            .as_ref()
+            .and_then(|manager| manager.local_revocation_signal(peer));
+        let mut local_revocation = local_revocation_signal
+            .as_ref()
+            .map(|signal| signal.lock_local_revocation());
+        let tcp = self
+            .tcp
+            .lock()
+            .expect("node tcp coordinator")
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let tcp_guard = tcp.as_ref().map(|tcp| tcp.lock_admission());
         let coordinator = self.invoke_coordinator();
+        let outbound_grace_period = coordinator
+            .as_ref()
+            .map(|coordinator| coordinator.grace_period());
         let (stored, outcome) = match coordinator {
             Some(coordinator) => coordinator.commit_revocation(peer, || {
                 let mut store = self.store.lock().expect("enrollment store");
@@ -214,9 +245,44 @@ impl NodeManager {
                 "no active or pending relation for peer".to_owned(),
             ));
         }
+        // Outbound HTTP calls hold their lease at the remote owner.
+        let committed_at = std::time::Instant::now();
+        let outbound_deadline = removed
+            .iter()
+            .any(|record| record.direction == Direction::Outbound)
+            .then_some(outbound_grace_period)
+            .flatten()
+            .map(|grace| committed_at + grace);
+        let tcp_deadline = tcp.as_ref().and_then(|tcp| {
+            let t0 = outcome
+                .as_ref()
+                .map(|outcome| tokio::time::Instant::from_std(outcome.t0))
+                .unwrap_or_else(tokio::time::Instant::now);
+            let ids: Vec<_> = removed
+                .iter()
+                .flat_map(|record| {
+                    if record.direction == Direction::Outbound {
+                        return tcp.publish_outbound_revocation_locked(peer, &record.grant_id, t0);
+                    }
+                    tcp.publish_inbound_revocation_locked(peer, &record.grant_id, record.epoch, t0)
+                })
+                .collect();
+            tcp.schedule_captured(&ids, t0)
+        });
+        drop(tcp_guard);
         let defer_until = outcome
             .filter(|outcome| outcome.captured_leases > 0)
-            .map(|outcome| outcome.t0 + outcome.grace);
+            .map(|outcome| outcome.t0 + outcome.grace)
+            .into_iter()
+            .chain(tcp_deadline)
+            .chain(outbound_deadline)
+            .max();
+        if let Some(deadline) = defer_until
+            && let Some(state) = local_revocation.as_mut()
+        {
+            state.publish(deadline);
+        }
+        drop(local_revocation);
         let grant_refs: Vec<ProtocolGrantRef> = removed
             .iter()
             .map(|record| match record.direction {
@@ -240,22 +306,12 @@ impl NodeManager {
                 grants: grant_refs,
             })
         };
-        let manager = self.peer_manager();
         match (defer_until, manager, notification) {
             (Some(deadline), Some(manager), notification) => {
-                let peer_owned = peer.to_owned();
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let _ = std::thread::Builder::new()
-                    .name("nexcab-revoke-refresh".to_owned())
-                    .spawn(move || {
-                        if !remaining.is_zero() {
-                            std::thread::sleep(remaining);
-                        }
-                        if let Some(notification) = notification {
-                            manager.notify_relation_revoke(&peer_owned, notification);
-                        }
-                        manager.refresh_peer(&peer_owned);
-                    });
+                if let Some(notification) = notification {
+                    manager.notify_relation_revoke(peer, notification);
+                }
+                manager.defer_refresh(peer, deadline);
             }
             (None, Some(manager), notification) => {
                 if let Some(notification) = notification {

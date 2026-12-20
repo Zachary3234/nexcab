@@ -173,6 +173,12 @@ pub enum EnrollmentError {
     TerminalState(GrantState),
 }
 
+impl EnrollmentError {
+    pub(crate) fn is_sqlite_contention(&self) -> bool {
+        matches!(self, Self::Sqlite(error) if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+    }
+}
+
 impl fmt::Display for EnrollmentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

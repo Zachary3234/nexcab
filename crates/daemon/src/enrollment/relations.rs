@@ -75,6 +75,17 @@ impl EnrollmentStore {
              WHERE peer = ?1 AND direction = ?2 AND grant_id = ?3",
             params![peer, direction, grant_id],
         )?;
+        if direction == "outbound" {
+            // Projection and reservations share the authorizing transaction.
+            tx.execute(
+                "DELETE FROM remote_directory_projections WHERE source_node_id = ?1",
+                params![peer],
+            )?;
+            tx.execute(
+                "DELETE FROM tcp_mappings WHERE source_node_id = ?1",
+                params![peer],
+            )?;
+        }
         // A local dial address override never outlives the last active edge of
         // the peer: removing it in the same transaction keeps revocation and
         // concurrent address updates serialized with no ghost override row.
@@ -109,7 +120,7 @@ impl EnrollmentStore {
                 params![
                     op.state.as_str(),
                     encode_grants(&op.grants),
-                    op.state.as_str(),
+                    if op.state == GrantState::Committed { op.result.as_str() } else { op.state.as_str() },
                     now as i64,
                     operation_id
                 ],

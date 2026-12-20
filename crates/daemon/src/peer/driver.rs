@@ -48,6 +48,7 @@ pub(super) enum DriverEvent {
         generation: u64,
         sender: String,
         revoke: RelationRevoke,
+        deadline: tokio::time::Instant,
     },
     /// A reconnect full directory response carried an owner version below the
     /// durable watermark; routing for the peer is blocked.

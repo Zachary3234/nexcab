@@ -56,6 +56,8 @@ pub const FAILURE_HEALTH_PROBE: u64 = 1 << 16;
 pub const FAILURE_THREADS_UNJOINED: u64 = 1 << 17;
 /// Failure bit: storage/log close failed or did not complete within budget.
 pub const FAILURE_STORAGE_CLOSE: u64 = 1 << 18;
+/// Failure bit: a daemon node component failed during serving.
+pub const FAILURE_NODE: u64 = 1 << 19;
 
 /// Reason for the first stop observation or a later failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +80,8 @@ pub enum StopCause {
     GatewayFailed,
     /// A connection task panicked.
     TaskPanic,
+    /// The daemon node component failed during serving.
+    NodeFailure,
 }
 
 impl StopCause {
@@ -94,6 +98,7 @@ impl StopCause {
             Self::StartupFailure => Some(FAILURE_STARTUP),
             Self::GatewayFailed => Some(FAILURE_THREAD_EXIT),
             Self::TaskPanic => Some(FAILURE_TASK_PANIC),
+            Self::NodeFailure => Some(FAILURE_NODE),
         }
     }
 
@@ -109,6 +114,7 @@ impl StopCause {
             Self::StartupFailure => "startup_failure",
             Self::GatewayFailed => "gateway_failed",
             Self::TaskPanic => "task_panic",
+            Self::NodeFailure => "node_failure",
         }
     }
 }
@@ -302,6 +308,7 @@ impl StopCoordinator {
             (FAILURE_HEALTH_PROBE, "health_probe"),
             (FAILURE_THREADS_UNJOINED, "threads_unjoined"),
             (FAILURE_STORAGE_CLOSE, "storage_close"),
+            (FAILURE_NODE, "node"),
         ];
         let mut output = Vec::new();
         for (bit, name) in names {

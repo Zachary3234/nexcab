@@ -88,12 +88,45 @@ pub enum OpenStreamError {
 /// can never be dropped when ordinary requests fill the channel. Multiple
 /// refresh requests collapse into one pending refresh until the worker runs.
 #[derive(Debug, Default)]
-pub(super) struct RefreshSignal {
+pub(crate) struct RefreshSignal {
     requested: AtomicBool,
     notify: tokio::sync::Notify,
+    local_revocation: Mutex<LocalRevocationState>,
+}
+
+/// Serializes local relation commits with worker environment decisions.
+#[derive(Debug, Default)]
+pub(crate) struct LocalRevocationState {
+    generation: Option<u64>,
+    grace: Option<(u64, Instant)>,
+}
+
+impl LocalRevocationState {
+    pub(crate) fn publish(&mut self, deadline: std::time::Instant) {
+        if let Some(generation) = self.generation {
+            let deadline = Instant::from_std(deadline);
+            self.grace = Some((
+                generation,
+                self.grace
+                    .filter(|(g, _)| *g == generation)
+                    .map(|(_, previous)| previous.max(deadline))
+                    .unwrap_or(deadline),
+            ));
+        }
+    }
+    fn set_generation(&mut self, generation: Option<u64>) {
+        if self.generation != generation {
+            self.grace = None;
+        }
+        self.generation = generation;
+    }
 }
 
 impl RefreshSignal {
+    pub(crate) fn lock_local_revocation(&self) -> std::sync::MutexGuard<'_, LocalRevocationState> {
+        self.local_revocation.lock().expect("local revocation gate")
+    }
+
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -153,12 +186,22 @@ pub(super) struct Worker {
     current_io: Option<u64>,
     dial_io: Option<u64>,
     reaping: JoinSet<()>,
+    revocations: JoinSet<RevocationResult>,
+    revocation_grace: Option<(u64, Instant)>,
+    pending_revocations: BTreeMap<tokio::task::Id, (u64, RelationRevoke)>,
+    environment_retry_deadline: Option<Instant>,
+    environment_retry_at: Option<Instant>,
     next_io_id: u64,
     last_published: Option<PeerStatus>,
     last_env: Option<PeerEnvironment>,
     last_transition: Option<PeerTransition>,
     last_log_key: Option<PeerLogKey>,
 }
+
+type RevocationResult = (
+    u64,
+    Result<Option<std::time::Instant>, crate::enrollment::EnrollmentError>,
+);
 
 type PeerLogKey = (
     PeerConnectionState,
@@ -214,6 +257,11 @@ impl Worker {
             current_io: None,
             dial_io: None,
             reaping: JoinSet::new(),
+            revocations: JoinSet::new(),
+            revocation_grace: None,
+            pending_revocations: BTreeMap::new(),
+            environment_retry_deadline: None,
+            environment_retry_at: None,
             next_io_id: 1,
             last_published: None,
             last_env: None,
@@ -241,43 +289,46 @@ impl Worker {
                 if self.refresh.take() {
                     self.core.on_refresh(Instant::now());
                 }
-                let env = self.directory.environment(&self.peer_id);
-                let directive = self.core.plan(&env, now);
-                self.last_env = Some(env.clone());
-                // Retire every in-flight dial/handshake whose target address
-                // left the effective dial address list, independently of the
-                // core's `connecting` flag. A Ready session accepted from the
-                // peer clears `connecting` while our own dial may still be in
-                // flight; after an address change that stale driver must be
-                // cancelled so the new list is dialed immediately and its late
-                // events cannot install a session.
-                let stale_dials: Vec<u64> = self
-                    .drivers
-                    .iter()
-                    .filter(|(_, slot)| {
-                        slot.generation.is_none()
-                            && slot
-                                .dial_address
-                                .is_some_and(|address| !env.addresses.contains(&address))
-                    })
-                    .map(|(io_id, _)| *io_id)
-                    .collect();
-                for io_id in stale_dials {
-                    if self.dial_io == Some(io_id) {
-                        self.dial_io = None;
+                if let Some(env) = self.read_environment(now) {
+                    let refresh = Arc::clone(&self.refresh);
+                    let local_revocation = refresh.lock_local_revocation();
+                    let directive = self.plan_environment_locked(&env, now, &local_revocation);
+                    self.last_env = Some(env.clone());
+                    // Retire every in-flight dial/handshake whose target address
+                    // left the effective dial address list, independently of the
+                    // core's `connecting` flag. A Ready session accepted from the
+                    // peer clears `connecting` while our own dial may still be in
+                    // flight; after an address change that stale driver must be
+                    // cancelled so the new list is dialed immediately and its late
+                    // events cannot install a session.
+                    let stale_dials: Vec<u64> = self
+                        .drivers
+                        .iter()
+                        .filter(|(_, slot)| {
+                            slot.generation.is_none()
+                                && slot
+                                    .dial_address
+                                    .is_some_and(|address| !env.addresses.contains(&address))
+                        })
+                        .map(|(io_id, _)| *io_id)
+                        .collect();
+                    for io_id in stale_dials {
+                        if self.dial_io == Some(io_id) {
+                            self.dial_io = None;
+                        }
+                        self.retire(io_id);
                     }
-                    self.retire(io_id);
-                }
-                if directive.cancel_dial
-                    && let Some(io_id) = self.dial_io.take()
-                {
-                    self.retire(io_id);
-                }
-                if let Some(generation) = directive.close_generation {
-                    self.close_generation_driver(generation);
-                }
-                if directive.dial {
-                    self.start_dial(&env);
+                    if directive.cancel_dial
+                        && let Some(io_id) = self.dial_io.take()
+                    {
+                        self.retire(io_id);
+                    }
+                    if let Some(generation) = directive.close_generation {
+                        self.close_generation_driver(generation);
+                    }
+                    if directive.dial {
+                        self.start_dial(&env);
+                    }
                 }
                 if let Some(generation) = self.core.on_ttl_expired(now) {
                     self.close_generation_driver(generation);
@@ -285,7 +336,27 @@ impl Worker {
                 self.publish();
             }
 
-            let wake = self.core.next_wake();
+            let wake = self
+                .core
+                .next_wake()
+                .filter(|_| {
+                    self.environment_retry_at.is_none() || self.core.current_generation().is_some()
+                })
+                .into_iter()
+                .chain(self.environment_retry_at)
+                .chain(
+                    self.revocation_grace
+                        .map(|(_, deadline)| deadline)
+                        .filter(|deadline| *deadline > Instant::now()),
+                )
+                .chain(
+                    self.refresh
+                        .lock_local_revocation()
+                        .grace
+                        .map(|(_, deadline)| deadline)
+                        .filter(|deadline| *deadline > Instant::now()),
+                )
+                .min();
             tokio::select! {
                 command = cmd_rx.recv() => {
                     match command {
@@ -366,6 +437,9 @@ impl Worker {
                         self.handle_event(event);
                     }
                 }
+                Some(joined) = self.revocations.join_next_with_id(), if !self.revocations.is_empty() => {
+                    self.finish_revocation_task(joined);
+                }
                 joined = self.reaping.join_next(), if !self.reaping.is_empty() => {
                     let _ = joined;
                 }
@@ -377,6 +451,142 @@ impl Worker {
             }
         }
         self.shutdown().await;
+    }
+
+    fn read_environment(&mut self, now: Instant) -> Option<PeerEnvironment> {
+        match self.directory.checked_environment(&self.peer_id) {
+            Ok(env) => {
+                self.environment_retry_deadline = None;
+                self.environment_retry_at = None;
+                Some(env)
+            }
+            Err(error) if error.is_sqlite_contention() => {
+                // Preserve the current transport while authority is unknown.
+                // No cached grant or address may start a new session.
+                self.last_env = None;
+                let deadline = *self
+                    .environment_retry_deadline
+                    .get_or_insert(now + super::config::DIRECTORY_SYNC_TIMEOUT);
+                if now >= deadline
+                    && let Some(generation) = self.core.current_generation()
+                {
+                    if let Some(sink) = &self.log_sink {
+                        sink(&format!(
+                            "peer {} environment_storage_unavailable",
+                            self.peer_id
+                        ));
+                    }
+                    self.core.on_session_closed(generation, now);
+                    self.close_generation_driver(generation);
+                }
+                self.environment_retry_at = Some(now + Duration::from_millis(5));
+                None
+            }
+            Err(_) => {
+                self.environment_retry_deadline = None;
+                self.environment_retry_at = None;
+                // Preserve the existing fail-closed behavior for confirmed
+                // non-contention failures, including unavailable overrides.
+                Some(self.directory.environment(&self.peer_id))
+            }
+        }
+    }
+
+    fn finish_revocation_task(
+        &mut self,
+        joined: Result<(tokio::task::Id, RevocationResult), tokio::task::JoinError>,
+    ) {
+        let id = match &joined {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        let pending = self.pending_revocations.remove(&id);
+        if joined.is_err()
+            && pending
+                .is_some_and(|(generation, _)| self.core.current_generation() != Some(generation))
+        {
+            return;
+        }
+        self.finish_revocation(joined.map(|(_, result)| result));
+    }
+
+    fn finish_revocation(&mut self, joined: Result<RevocationResult, tokio::task::JoinError>) {
+        if let Ok((generation, _)) = &joined
+            && self.core.current_generation() != Some(*generation)
+        {
+            return;
+        }
+        match joined {
+            Ok((generation, Ok(Some(deadline))))
+                if self.core.current_generation() == Some(generation) =>
+            {
+                let deadline = Instant::from_std(deadline);
+                self.revocation_grace = Some((
+                    generation,
+                    self.revocation_grace
+                        .filter(|(g, _)| *g == generation)
+                        .map(|(_, previous)| previous.max(deadline))
+                        .unwrap_or(deadline),
+                ));
+            }
+            Ok((_, Ok(_))) => self.refresh.request(),
+            Ok((generation, Err(_))) => {
+                if let Some(sink) = &self.log_sink {
+                    sink(&format!(
+                        "peer {} remote_revocation_commit_failed",
+                        self.peer_id
+                    ));
+                }
+                self.core.on_session_closed(generation, Instant::now());
+                self.close_generation_driver(generation);
+            }
+            Err(_) => {
+                if let Some(generation) = self.core.current_generation() {
+                    self.core.on_session_closed(generation, Instant::now());
+                    self.close_generation_driver(generation);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn plan_environment(
+        &mut self,
+        env: &PeerEnvironment,
+        now: Instant,
+    ) -> super::state::CoreDirective {
+        let refresh = Arc::clone(&self.refresh);
+        let local = refresh.lock_local_revocation();
+        self.plan_environment_locked(env, now, &local)
+    }
+
+    fn plan_environment_locked(
+        &mut self,
+        env: &PeerEnvironment,
+        now: Instant,
+        local: &LocalRevocationState,
+    ) -> super::state::CoreDirective {
+        let generation = self.core.current_generation();
+        let in_grace = self
+            .revocation_grace
+            .into_iter()
+            .chain(local.grace)
+            .any(|(g, deadline)| generation == Some(g) && now < deadline);
+        // Only loss of the final relation is deferred. Address changes, active
+        // reverse relations and a replacement generation use ordinary planning.
+        let pending = generation.is_some_and(|generation| {
+            self.pending_revocations
+                .values()
+                .any(|(g, _)| *g == generation)
+        });
+        if !env.has_active_grant && (in_grace || pending) {
+            super::state::CoreDirective::default()
+        } else {
+            if !in_grace {
+                self.revocation_grace = None;
+            }
+            self.core.plan(env, now)
+        }
     }
 
     fn start_dial(&mut self, env: &PeerEnvironment) {
@@ -535,6 +745,10 @@ impl Worker {
                 if !grant_active {
                     if self.dial_io == Some(io_id) {
                         self.dial_io = None;
+                        if self.environment_retry_at.is_some() {
+                            self.core
+                                .on_dial_failed(super::state::DialFailure::Transport, now);
+                        }
                     }
                     self.retire(io_id);
                     self.publish();
@@ -621,26 +835,36 @@ impl Worker {
                 generation,
                 sender,
                 revoke,
+                deadline,
             } => {
-                if self.core.current_generation() == Some(generation) {
-                    let deadline = self
-                        .revocation
-                        .as_ref()
-                        .map(|handler| handler.apply_remote_revoke(&sender, &revoke));
-                    match deadline {
-                        Some(Some(deadline)) => {
-                            let refresh = Arc::clone(&self.refresh);
-                            tokio::spawn(async move {
-                                let remaining =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                if !remaining.is_zero() {
-                                    tokio::time::sleep(remaining).await;
-                                }
-                                refresh.request();
-                            });
-                        }
-                        _ => self.refresh.request(),
+                if self.core.current_generation() == Some(generation)
+                    && let Some(handler) = self.revocation.as_ref().cloned()
+                {
+                    if self
+                        .pending_revocations
+                        .values()
+                        .any(|(g, frame)| *g == generation && *frame == revoke)
+                    {
+                        return;
                     }
+                    if self.revocations.len() >= 8 {
+                        self.core.on_session_closed(generation, Instant::now());
+                        self.close_generation_driver(generation);
+                        return;
+                    }
+                    let pending_frame = revoke.clone();
+                    let task = self.revocations.spawn(async move {
+                        let result = super::directory::apply_remote_revoke_until(
+                            handler.as_ref(),
+                            &sender,
+                            &revoke,
+                            deadline,
+                        )
+                        .await;
+                        (generation, result)
+                    });
+                    self.pending_revocations
+                        .insert(task.id(), (generation, pending_frame));
                 }
             }
             DriverEvent::DirectoryRollback {
@@ -659,6 +883,9 @@ impl Worker {
                 }
             }
         }
+        self.refresh
+            .lock_local_revocation()
+            .set_generation(self.core.current_generation());
         self.publish();
     }
 
@@ -698,6 +925,8 @@ impl Worker {
     }
 
     async fn shutdown(&mut self) {
+        self.revocations.abort_all();
+        while self.revocations.join_next().await.is_some() {}
         if let Some(generation) = self.core.on_stop() {
             self.close_generation_driver(generation);
         }
@@ -777,5 +1006,398 @@ impl Worker {
             }
             self.last_published = Some(status);
         }
+    }
+}
+
+#[cfg(test)]
+mod revocation_lifecycle_tests {
+    use super::*;
+    struct NoPeers;
+    impl PeerDirectory for NoPeers {
+        fn peers(&self) -> Vec<String> {
+            vec![]
+        }
+        fn environment(&self, _: &str) -> PeerEnvironment {
+            unreachable!()
+        }
+    }
+    fn worker() -> Worker {
+        let local_key = NodeKeypair::generate().unwrap();
+        let local = local_key.node_id().to_owned();
+        let peer_id = "peer".to_owned();
+        let cfg = PeerRuntimeConfig::default();
+        let (events_tx, events_rx) = mpsc::channel(64);
+        Worker {
+            core: PeerCore::new(local.clone(), peer_id.clone(), cfg.clone()),
+            peer_id,
+            cfg,
+            dispatcher: Arc::new(SessionDispatcher::new(
+                crate::session::HandshakeConfig::new(local),
+            )),
+            directory_sync: None,
+            health: None,
+            invoke: None,
+            tcp: None,
+            revocation: None,
+            local_key,
+            directory: Arc::new(NoPeers),
+            statuses: Arc::new(Mutex::new(BTreeMap::new())),
+            transitions: Arc::new(Mutex::new(VecDeque::new())),
+            log_sink: None,
+            refresh: Arc::new(RefreshSignal::default()),
+            stop_gate: Arc::new(Mutex::new(false)),
+            events_tx,
+            events_rx,
+            drivers: BTreeMap::new(),
+            current_io: None,
+            dial_io: None,
+            reaping: JoinSet::new(),
+            revocations: JoinSet::new(),
+            revocation_grace: None,
+            pending_revocations: BTreeMap::new(),
+            environment_retry_deadline: None,
+            environment_retry_at: None,
+            next_io_id: 1,
+            last_published: None,
+            last_env: None,
+            last_transition: None,
+            last_log_key: None,
+        }
+    }
+    fn revoked_environment() -> PeerEnvironment {
+        PeerEnvironment {
+            has_active_grant: false,
+            addresses: vec![],
+            credential: None,
+            mode: crate::config::NodeMode::Passive,
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_remote_revoke_result_and_original_grace_keep_ready_until_deadline() {
+        let mut worker = worker();
+        let now = Instant::now();
+        worker.core.on_ready(1, true, vec![], now);
+        let task = worker.revocations.spawn(async { (1, Ok(None)) });
+        worker.pending_revocations.insert(
+            task.id(),
+            (
+                1,
+                RelationRevoke {
+                    node_id: "peer".into(),
+                    grants: vec![],
+                },
+            ),
+        );
+        // Even a completed-but-unconsumed result must prevent premature close.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            worker
+                .plan_environment(&revoked_environment(), now)
+                .close_generation,
+            None
+        );
+        let completed = worker.revocations.join_next_with_id().await.unwrap();
+        worker.finish_revocation_task(completed);
+        let original_deadline = now + Duration::from_millis(100);
+        worker.finish_revocation(Ok((1, Ok(Some(original_deadline.into_std())))));
+        worker.finish_revocation(Ok((1, Ok(None))));
+        assert_eq!(worker.revocation_grace, Some((1, original_deadline)));
+        assert_eq!(
+            worker
+                .plan_environment(
+                    &revoked_environment(),
+                    original_deadline - Duration::from_millis(1)
+                )
+                .close_generation,
+            None
+        );
+        assert_eq!(worker.core.current_generation(), Some(1));
+        assert_eq!(
+            worker
+                .plan_environment(&revoked_environment(), original_deadline)
+                .close_generation,
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_remote_revoke_worker_stop_aborts_and_joins_retry() {
+        let mut worker = worker();
+        let abort = worker.revocations.spawn(std::future::pending());
+        tokio::time::timeout(Duration::from_millis(100), worker.shutdown())
+            .await
+            .unwrap();
+        assert!(abort.is_finished());
+        assert!(worker.revocations.is_empty());
+    }
+    #[tokio::test]
+    async fn local_grace_commit_gate_covers_environment_read_until_publication() {
+        let mut worker = worker();
+        let now = Instant::now();
+        worker.core.on_ready(1, true, vec![], now);
+        worker
+            .refresh
+            .lock_local_revocation()
+            .set_generation(Some(1));
+        let refresh = Arc::clone(&worker.refresh);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let deadline = now + Duration::from_secs(5);
+        let publisher = std::thread::spawn(move || {
+            let mut gate = refresh.lock_local_revocation();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            gate.publish(deadline.into_std());
+        });
+        locked_rx.recv().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let planner = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let directive = worker.plan_environment(&revoked_environment(), now);
+            done_tx.send(()).unwrap();
+            (worker, directive)
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.try_recv().is_err());
+        release_tx.send(()).unwrap();
+        publisher.join().unwrap();
+        let (mut worker, directive) = planner.join().unwrap();
+        assert_eq!(directive.close_generation, None);
+        assert_eq!(
+            worker
+                .plan_environment(&revoked_environment(), deadline)
+                .close_generation,
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn local_grace_does_not_defer_address_changes_replacement_or_ttl() {
+        let mut worker = worker();
+        let now = Instant::now();
+        worker.core.on_ready(1, true, vec![], now);
+        {
+            let mut gate = worker.refresh.lock_local_revocation();
+            gate.set_generation(Some(1));
+            gate.publish((now + Duration::from_secs(1000)).into_std());
+        }
+        let mut changed = revoked_environment();
+        changed.has_active_grant = true;
+        changed.addresses = vec!["127.0.0.1:12345".parse().unwrap()];
+        assert_eq!(
+            worker.plan_environment(&changed, now).close_generation,
+            Some(1)
+        );
+        worker.core.on_ready(2, true, vec![], now);
+        assert_eq!(
+            worker
+                .plan_environment(&revoked_environment(), now)
+                .close_generation,
+            Some(2)
+        );
+        worker.core.on_ready(1, true, vec![], now);
+        assert_eq!(
+            worker.core.on_ttl_expired(now + worker.cfg.heartbeat_ttl),
+            Some(1)
+        );
+        worker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn busy_environment_preserves_transport_and_recovers_authoritatively() {
+        use crate::enrollment::EnrollmentStore;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("environment.sqlite");
+        let store = EnrollmentStore::open(&path).unwrap();
+        store.use_nonblocking_busy_policy().unwrap();
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker.execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES ('peer', 'inbound', 'active', 1, 'grant', 'op')", []).unwrap();
+        let mut worker = worker();
+        worker.directory = Arc::new(super::super::directory::StorePeerDirectory::new(
+            Arc::new(Mutex::new(store)),
+            "local".into(),
+            crate::config::NodeMode::Passive,
+            BTreeMap::new(),
+        ));
+        let now = Instant::now();
+        worker.core.on_ready(1, true, vec![], now);
+        worker.last_env = worker.read_environment(now);
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(worker.read_environment(now).is_none());
+        assert_eq!(worker.core.current_generation(), Some(1));
+        assert!(worker.last_env.is_none());
+        assert!(worker.environment_retry_at.is_some());
+        let original_deadline = worker.environment_retry_deadline;
+        assert!(
+            worker
+                .read_environment(now + Duration::from_millis(5))
+                .is_none()
+        );
+        assert_eq!(worker.environment_retry_deadline, original_deadline);
+        blocker.execute_batch("ROLLBACK").unwrap();
+        let env = worker
+            .read_environment(now + Duration::from_millis(10))
+            .unwrap();
+        assert!(env.has_active_grant);
+        assert_eq!(worker.plan_environment(&env, now).close_generation, None);
+        blocker
+            .execute("UPDATE relations SET state = 'revoked'", [])
+            .unwrap();
+        let env = worker.read_environment(now).unwrap();
+        assert!(!env.has_active_grant);
+        assert_eq!(worker.plan_environment(&env, now).close_generation, Some(1));
+    }
+    #[tokio::test]
+    async fn pending_old_revocation_does_not_defer_new_generation_and_is_bounded() {
+        struct BusyHandler;
+        impl RemoteRevocationHandler for BusyHandler {
+            fn apply_remote_revoke(
+                &self,
+                _: &str,
+                _: &RelationRevoke,
+            ) -> Result<Option<std::time::Instant>, crate::enrollment::EnrollmentError>
+            {
+                Err(crate::enrollment::EnrollmentError::Sqlite(
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    ),
+                ))
+            }
+        }
+        let mut worker = worker();
+        worker.revocation = Some(Arc::new(BusyHandler));
+        let now = Instant::now();
+        for generation in 1..=8 {
+            if let Some(old) = worker.core.current_generation() {
+                worker.core.on_session_closed(old, now);
+            }
+            worker.core.on_ready(generation, true, vec![], now);
+            worker.handle_event(DriverEvent::RelationRevoke {
+                generation,
+                sender: "peer".into(),
+                revoke: RelationRevoke {
+                    node_id: "peer".into(),
+                    grants: vec![],
+                },
+                deadline: now + Duration::from_secs(10),
+            });
+        }
+        assert_eq!(worker.revocations.len(), 8);
+        worker.core.on_session_closed(8, now);
+        worker.core.on_ready(9, true, vec![], now);
+        assert_eq!(
+            worker
+                .plan_environment(&revoked_environment(), now)
+                .close_generation,
+            Some(9)
+        );
+        worker.core.on_ready(9, true, vec![], now);
+        worker.handle_event(DriverEvent::RelationRevoke {
+            generation: 9,
+            sender: "peer".into(),
+            revoke: RelationRevoke {
+                node_id: "peer".into(),
+                grants: vec![],
+            },
+            deadline: now + Duration::from_secs(10),
+        });
+        assert_eq!(worker.revocations.len(), 8);
+        assert_eq!(worker.core.current_generation(), None);
+        tokio::time::timeout(Duration::from_millis(100), worker.shutdown())
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn duplicate_pending_revoke_is_coalesced_and_distinct_frames_are_bounded() {
+        struct UnusedHandler;
+        impl RemoteRevocationHandler for UnusedHandler {
+            fn apply_remote_revoke(
+                &self,
+                _: &str,
+                _: &RelationRevoke,
+            ) -> Result<Option<std::time::Instant>, crate::enrollment::EnrollmentError>
+            {
+                Ok(None)
+            }
+        }
+        let mut worker = worker();
+        worker.revocation = Some(Arc::new(UnusedHandler));
+        let now = Instant::now();
+        worker.core.on_ready(1, true, vec![], now);
+        let frame = RelationRevoke {
+            node_id: "peer".into(),
+            grants: vec![],
+        };
+        for _ in 0..100 {
+            worker.handle_event(DriverEvent::RelationRevoke {
+                generation: 1,
+                sender: "peer".into(),
+                revoke: frame.clone(),
+                deadline: now + Duration::from_secs(10),
+            });
+        }
+        assert_eq!(worker.revocations.len(), 1);
+        assert_eq!(worker.core.current_generation(), Some(1));
+        let mut different = frame;
+        different
+            .grants
+            .push(nexcab_protocol::enrollment::GrantRef {
+                caller: "caller".into(),
+                owner: "owner".into(),
+                grant_id: "other".into(),
+            });
+        worker.handle_event(DriverEvent::RelationRevoke {
+            generation: 1,
+            sender: "peer".into(),
+            revoke: different,
+            deadline: now + Duration::from_secs(10),
+        });
+        assert_eq!(worker.revocations.len(), 2);
+        assert_eq!(worker.core.current_generation(), Some(1));
+        worker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn busy_ready_rejection_clears_connecting_for_retry() {
+        let mut worker = worker();
+        let now = Instant::now();
+        let env = PeerEnvironment {
+            mode: crate::config::NodeMode::Active,
+            has_active_grant: true,
+            addresses: vec!["127.0.0.1:12345".parse().unwrap()],
+            credential: Some(super::super::directory::DialCredential::Fingerprint(
+                "pin".into(),
+            )),
+        };
+        assert!(worker.core.plan(&env, now).dial);
+        worker.core.set_dial_address(env.addresses[0]);
+        worker.dial_io = Some(1);
+        worker.drivers.insert(
+            1,
+            DriverSlot {
+                close_tx: None,
+                push_tx: None,
+                invoke_tx: None,
+                stream_tx: None,
+                revoke_tx: None,
+                join: tokio::spawn(async {}),
+                generation: None,
+                dial_address: Some(env.addresses[0]),
+                dial_addresses: Some(env.addresses.clone()),
+            },
+        );
+        worker.last_env = None;
+        worker.environment_retry_at = Some(now + Duration::from_millis(5));
+        worker.handle_event(DriverEvent::Ready {
+            io_id: 1,
+            generation: 1,
+            initiated_by_local: true,
+        });
+        assert_eq!(worker.dial_io, None);
+        assert!(worker.core.plan(&env, now + Duration::from_secs(2)).dial);
+        worker.shutdown().await;
     }
 }

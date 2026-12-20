@@ -587,12 +587,14 @@ struct TokioBound {
 pub struct ListenerRegistry {
     shared: Arc<RegistryShared>,
     state: Mutex<RegistryState>,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl ListenerRegistry {
     /// Creates an empty registry with the given admission gate.
     pub fn new(gate: Arc<dyn ConnectionGate>) -> Self {
         Self {
+            runtime: None,
             shared: Arc::new(RegistryShared {
                 gate,
                 sink: Mutex::new(None),
@@ -605,6 +607,16 @@ impl ListenerRegistry {
                 closed: false,
             }),
         }
+    }
+
+    /// Creates a registry whose sockets and accept tasks use `runtime`.
+    pub(crate) fn with_runtime(
+        gate: Arc<dyn ConnectionGate>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        let mut registry = Self::new(gate);
+        registry.runtime = Some(runtime);
+        registry
     }
 
     /// Attaches the sink that receives admitted connections.
@@ -686,7 +698,10 @@ impl ListenerRegistry {
         key: MappingKey,
         bound: BoundLoopback,
     ) -> Result<InstallOutcome, InstallError> {
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| InstallError::NoRuntime)?;
+        let handle = match &self.runtime {
+            Some(runtime) => runtime.clone(),
+            None => tokio::runtime::Handle::try_current().map_err(|_| InstallError::NoRuntime)?,
+        };
         let port = bound.port();
         let has_ipv6 = bound.has_ipv6();
         let entry_key = key.clone();
@@ -704,9 +719,12 @@ impl ListenerRegistry {
             {
                 return Err(InstallError::PortConflict { existing_key });
             }
-            let tokio_bound = bound
-                .into_tokio()
-                .map_err(|error| InstallError::RuntimeUnavailable { kind: error.kind() })?;
+            let tokio_bound = {
+                let _entered = handle.enter();
+                bound
+                    .into_tokio()
+                    .map_err(|error| InstallError::RuntimeUnavailable { kind: error.kind() })?
+            };
             let (aborts, done) = spawn_accept_loops(&handle, &self.shared, &key, tokio_bound);
             match state.entries.insert(
                 key,

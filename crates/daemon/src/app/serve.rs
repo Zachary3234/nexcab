@@ -1,6 +1,7 @@
 //! Admin connection serving loop for the running daemon.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::admin::{AdminServer, ServeError};
 use crate::gateway::GatewayService;
@@ -14,20 +15,34 @@ use super::signals::SHUTDOWN_POLL_INTERVAL;
 #[cfg(test)]
 use crate::app::test_hooks;
 
+pub(super) fn observe_node_failure(
+    coordinator: &StopCoordinator,
+    failure: Option<&AtomicBool>,
+) -> bool {
+    if failure.is_some_and(|failure| failure.load(Ordering::Acquire)) {
+        coordinator.request_stop(StopCause::NodeFailure);
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn serve_loop(
     runtime: &mut DaemonRuntime,
     server: &AdminServer,
     gateway: &GatewayService,
     coordinator: &Arc<StopCoordinator>,
 ) {
+    let node_failure = runtime.node_failure_flag();
     loop {
-        if coordinator.observe_stop(StopCause::GatewayFailed)
+        if observe_node_failure(coordinator, node_failure.as_deref())
+            || coordinator.observe_stop(StopCause::GatewayFailed)
             || coordinator.thread_exited()
             || gateway.is_finished()
         {
             return;
         }
-        match accept_and_serve(server, coordinator, gateway) {
+        match accept_and_serve(server, coordinator, gateway, node_failure.as_deref()) {
             Ok(_answered) => {}
             Err(ServeError::Ipc(IpcError::Io(error)))
                 if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -47,7 +62,8 @@ pub(super) fn serve_loop(
                 if error.is_shutdown_cancelled() {
                     return;
                 }
-                if coordinator.observe_stop(StopCause::GatewayFailed)
+                if observe_node_failure(coordinator, node_failure.as_deref())
+                    || coordinator.observe_stop(StopCause::GatewayFailed)
                     || coordinator.thread_exited()
                     || gateway.is_finished()
                 {
@@ -67,11 +83,13 @@ fn accept_and_serve(
     server: &AdminServer,
     coordinator: &Arc<StopCoordinator>,
     gateway: &GatewayService,
+    node_failure: Option<&AtomicBool>,
 ) -> Result<Option<usize>, ServeError> {
     let Some(stream) = server.accept_timeout(SHUTDOWN_POLL_INTERVAL)? else {
         return Ok(None);
     };
-    if coordinator.observe_stop(StopCause::GatewayFailed)
+    if observe_node_failure(coordinator, node_failure)
+        || coordinator.observe_stop(StopCause::GatewayFailed)
         || coordinator.thread_exited()
         || gateway.is_finished()
     {
@@ -89,7 +107,8 @@ fn accept_and_serve(
                 test_hooks::mark_admin_read_stage();
             }
         }
-        coordinator.observe_stop(StopCause::GatewayFailed)
+        observe_node_failure(&coordinator, node_failure)
+            || coordinator.observe_stop(StopCause::GatewayFailed)
             || coordinator.thread_exited()
             || coordinator.has_failure()
             || coordinator.is_stopped()
@@ -106,6 +125,7 @@ fn accept_and_serve(
     server: &AdminServer,
     coordinator: &Arc<StopCoordinator>,
     gateway: &GatewayService,
+    node_failure: Option<&AtomicBool>,
 ) -> Result<Option<usize>, ServeError> {
     #[cfg(test)]
     if test_hooks::fault_enabled("admin_wait_error") {
@@ -114,7 +134,8 @@ fn accept_and_serve(
         )));
     }
     let requested = || {
-        coordinator.observe_stop(StopCause::GatewayFailed)
+        observe_node_failure(coordinator, node_failure)
+            || coordinator.observe_stop(StopCause::GatewayFailed)
             || coordinator.thread_exited()
             || coordinator.has_failure()
             || coordinator.is_stopped()
@@ -131,7 +152,8 @@ fn accept_and_serve(
     let Some(mut stream) = accepted else {
         return Ok(None);
     };
-    if coordinator.observe_stop(StopCause::GatewayFailed)
+    if observe_node_failure(coordinator, node_failure)
+        || coordinator.observe_stop(StopCause::GatewayFailed)
         || coordinator.thread_exited()
         || coordinator.has_failure()
         || coordinator.is_stopped()

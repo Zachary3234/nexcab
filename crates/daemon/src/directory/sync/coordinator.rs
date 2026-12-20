@@ -15,6 +15,9 @@ use super::types::{CoordinatorState, DirectorySyncError, PeerFence, PublicationL
 pub struct DirectorySyncCoordinator {
     pub(super) local_node_id: String,
     pub(super) state: Mutex<CoordinatorState>,
+    projection_cleanup_failures: Mutex<std::collections::BTreeSet<String>>,
+    pub(super) tcp: Mutex<Option<std::sync::Weak<crate::tcp::forward::TcpCoordinator>>>,
+    pub(super) projection_changes: tokio::sync::watch::Sender<u64>,
     pub(super) listeners: Mutex<Vec<PublicationListener>>,
 }
 
@@ -43,6 +46,9 @@ impl DirectorySyncCoordinator {
                 publication_failure: None,
             }),
             listeners: Mutex::new(Vec::new()),
+            tcp: Mutex::new(None),
+            projection_cleanup_failures: Mutex::new(std::collections::BTreeSet::new()),
+            projection_changes: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -55,6 +61,29 @@ impl DirectorySyncCoordinator {
             .lock()
             .expect("directory sync listeners")
             .push(listener);
+    }
+
+    /// Subscribes to committed consumer projection changes. Notifications coalesce.
+    pub(crate) fn subscribe_projection(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.projection_changes.subscribe()
+    }
+
+    pub(crate) fn attach_tcp(
+        &self,
+        tcp: &std::sync::Arc<crate::tcp::forward::TcpCoordinator>,
+    ) -> Result<(), DirectorySyncError> {
+        self.state
+            .lock()
+            .expect("directory sync state")
+            .connection
+            .busy_timeout(std::time::Duration::ZERO)?;
+        *self.tcp.lock().expect("directory tcp") = Some(std::sync::Arc::downgrade(tcp));
+        Ok(())
+    }
+
+    pub(crate) fn notify_projection_change(&self) {
+        self.projection_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     /// Releases the SQLite file handle held by this coordinator.
@@ -200,7 +229,41 @@ impl DirectorySyncCoordinator {
     /// digest are retained; a later re-authorization may rebuild the
     /// projection only with a new grant on the current generation.
     pub fn revoke_outbound(&self, peer: &str) -> Result<bool, DirectorySyncError> {
+        let result = self.revoke_outbound_inner(peer);
+        let mut failures = self
+            .projection_cleanup_failures
+            .lock()
+            .expect("projection cleanup failures");
+        if result.is_err() {
+            if failures.len() < 64 {
+                failures.insert(peer.to_owned());
+            }
+        } else {
+            failures.remove(peer);
+        }
+        result
+    }
+
+    /// Publishes a revocation whose projection deletion already committed in
+    /// the enrollment transaction. No second database write is required.
+    pub(crate) fn observe_outbound_revocation(&self, peer: &str) {
+        self.state
+            .lock()
+            .expect("directory sync state")
+            .sync
+            .entry(peer.to_owned())
+            .or_default()
+            .synced = false;
+        self.projection_cleanup_failures
+            .lock()
+            .expect("projection cleanup failures")
+            .remove(peer);
+        self.notify_projection_change();
+    }
+
+    fn revoke_outbound_inner(&self, peer: &str) -> Result<bool, DirectorySyncError> {
         let mut state = self.state.lock().expect("directory sync state");
+        state.sync.entry(peer.to_owned()).or_default().synced = false;
         let tx = state
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -210,6 +273,9 @@ impl DirectorySyncCoordinator {
         )?;
         tx.commit()?;
         state.sync.entry(peer.to_owned()).or_default().synced = false;
+        drop(state);
+        self.projection_changes
+            .send_modify(|version| *version = version.wrapping_add(1));
         Ok(deleted > 0)
     }
 }

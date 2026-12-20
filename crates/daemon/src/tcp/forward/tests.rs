@@ -1721,3 +1721,279 @@ fn completion_marker_send_failure_is_treated_as_aborted() {
         }
     );
 }
+
+#[tokio::test]
+async fn production_registry_disable_captures_and_cancels_tcp_without_manual_event() {
+    let fixture = OwnerFixture::new(TcpLimits {
+        revocation_grace: Duration::from_millis(40),
+        ..TcpLimits::default()
+    });
+    fixture.registry.attach_tcp(&fixture.coord);
+    let mut runtime = crate::tcp::runtime::TcpRuntime::start(
+        &fixture.db,
+        crate::config::TcpPool::default(),
+        fixture.coord.clone(),
+    )
+    .await
+    .unwrap();
+    let upstream = EchoUpstream::start().await;
+    fixture.set_inbound_grant(PEER_ID, GRANT);
+    fixture.add_tcp_group("g", "webui-tcp", upstream.addr.port());
+    fixture.coord.on_session_ready(PEER_ID, 1, &ready_tcp());
+    let (mut peer, join) = spawn_owner(&fixture.coord, 1, ready_tcp(), "webui-tcp", GRANT);
+    assert!(matches!(
+        read_node_message(&mut peer).await.unwrap(),
+        Some((NodeMessage::TcpAccept(_), _))
+    ));
+    assert_eq!(fixture.coord.in_flight(), 1);
+    fixture.registry.set_enabled("g", false).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), join)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_closed_without_frame(&mut peer).await;
+    assert_resources_released(&fixture.coord);
+    let (mut peer, join) = spawn_owner(&fixture.coord, 1, ready_tcp(), "webui-tcp", GRANT);
+    assert_eq!(read_reject(&mut peer).await, ServiceRejectCode::NotFound);
+    join.await.unwrap();
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn production_repeated_grace_uses_one_scheduler_and_shutdown_joins_pending_timer() {
+    let fixture = OwnerFixture::new(TcpLimits {
+        revocation_grace: Duration::from_secs(60),
+        ..TcpLimits::default()
+    });
+    let mut runtime = crate::tcp::runtime::TcpRuntime::start(
+        &fixture.db,
+        crate::config::TcpPool::default(),
+        fixture.coord.clone(),
+    )
+    .await
+    .unwrap();
+    let task_id = runtime.grace_task_id().unwrap();
+    let upstream = EchoUpstream::start().await;
+    fixture.set_inbound_grant(PEER_ID, GRANT);
+    fixture.add_tcp_group("g", "webui-tcp", upstream.addr.port());
+    fixture.coord.on_session_ready(PEER_ID, 1, &ready_tcp());
+    let (mut peer, join) = spawn_owner(&fixture.coord, 1, ready_tcp(), "webui-tcp", GRANT);
+    assert!(matches!(
+        read_node_message(&mut peer).await.unwrap(),
+        Some((NodeMessage::TcpAccept(_), _))
+    ));
+    let t0 = Instant::now();
+    let ids = fixture.coord.publish_entry_change("webui-tcp", t0);
+    let deadline = fixture.coord.schedule_captured(&ids, t0).unwrap();
+    for _ in 0..1000 {
+        let later = t0 + Duration::from_secs(30);
+        let ids = fixture.coord.publish_entry_change("webui-tcp", later);
+        assert_eq!(fixture.coord.schedule_captured(&ids, later), Some(deadline));
+    }
+    assert_eq!(runtime.grace_task_id(), Some(task_id));
+    assert_eq!(
+        fixture.coord.next_grace_deadline().unwrap().into_std(),
+        deadline
+    );
+    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_millis(100), runtime.shutdown())
+        .await
+        .unwrap();
+    assert!(runtime.grace_task_id().is_none());
+    // The scheduler is joined while a real owner lease still has pending grace.
+    assert_eq!(fixture.coord.in_flight(), 1);
+    fixture.coord.on_session_closed(PEER_ID, 1);
+    join.await.unwrap();
+    assert_resources_released(&fixture.coord);
+}
+
+#[tokio::test]
+async fn production_outbound_capture_is_local_and_old_grant_does_not_cancel_regrant() {
+    let fixture = OwnerFixture::new(TcpLimits {
+        revocation_grace: Duration::from_millis(20),
+        ..TcpLimits::default()
+    });
+    let mut runtime = crate::tcp::runtime::TcpRuntime::start(
+        &fixture.db,
+        crate::config::TcpPool::default(),
+        fixture.coord.clone(),
+    )
+    .await
+    .unwrap();
+    let (old_tx, mut old_cancel) = watch::channel(false);
+    let (new_tx, new_cancel) = watch::channel(false);
+    for (id, grant, generation, cancel) in [
+        (1u64 << 63, GRANT, 1, old_tx),
+        ((1u64 << 63) + 1, OTHER_GRANT, 2, new_tx),
+    ] {
+        fixture.coord.entry_tunnels.lock().unwrap().insert(
+            id,
+            super::EntryTunnelRecord {
+                peer: PEER_ID.into(),
+                entry_id: "tcp".into(),
+                grant_id: grant.into(),
+                generation,
+                cancel,
+                grace: None,
+            },
+        );
+    }
+    {
+        let _lock = fixture.coord.lock_admission();
+        let t0 = Instant::now();
+        let ids = fixture
+            .coord
+            .publish_outbound_revocation_locked(PEER_ID, GRANT, t0);
+        assert_eq!(ids, vec![1u64 << 63]);
+        fixture.coord.schedule_captured(&ids, t0);
+    }
+    tokio::time::timeout(Duration::from_secs(1), old_cancel.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(*old_cancel.borrow());
+    assert!(!*new_cancel.borrow());
+    assert_eq!(fixture.coord.invalidated_sources().get(PEER_ID), Some(&1));
+    fixture.coord.entry_tunnels.lock().unwrap().clear();
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn production_projection_removal_captures_only_removed_entry() {
+    let fixture = OwnerFixture::new(TcpLimits::default());
+    for (id, entry) in [(1u64 << 63, "removed"), ((1u64 << 63) + 1, "retained")] {
+        let (cancel, _) = watch::channel(false);
+        fixture.coord.entry_tunnels.lock().unwrap().insert(
+            id,
+            super::EntryTunnelRecord {
+                peer: PEER_ID.into(),
+                entry_id: entry.into(),
+                grant_id: GRANT.into(),
+                generation: 1,
+                cancel,
+                grace: None,
+            },
+        );
+    }
+    {
+        let _lock = fixture.coord.lock_admission();
+        fixture
+            .coord
+            .publish_remote_entries_locked(PEER_ID, &["retained".into()]);
+    }
+    let entries = fixture.coord.entry_tunnels.lock().unwrap();
+    assert!(entries.get(&(1u64 << 63)).unwrap().grace.is_some());
+    assert!(entries.get(&((1u64 << 63) + 1)).unwrap().grace.is_none());
+}
+
+#[tokio::test]
+async fn production_registry_metadata_and_upstream_change_preserve_existing_tunnel() {
+    let fixture = OwnerFixture::new(TcpLimits::default());
+    fixture.registry.attach_tcp(&fixture.coord);
+    let upstream = EchoUpstream::start().await;
+    fixture.set_inbound_grant(PEER_ID, GRANT);
+    fixture.add_tcp_group("g", "webui-tcp", upstream.addr.port());
+    fixture.coord.on_session_ready(PEER_ID, 1, &ready_tcp());
+    let (mut peer, join) = spawn_owner(&fixture.coord, 1, ready_tcp(), "webui-tcp", GRANT);
+    assert!(matches!(
+        read_node_message(&mut peer).await.unwrap(),
+        Some((NodeMessage::TcpAccept(_), _))
+    ));
+    fixture
+        .registry
+        .update_group(
+            "g",
+            &tcp_group_toml("webui-tcp", "shared", 9).replace("Group", "Renamed"),
+        )
+        .unwrap();
+    assert!(fixture.coord.next_grace_deadline().is_none());
+    peer.write_all(b"still alive").await.unwrap();
+    let mut bytes = [0; 11];
+    tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"still alive");
+    fixture.coord.on_session_closed(PEER_ID, 1);
+    join.await.unwrap();
+    assert_resources_released(&fixture.coord);
+}
+
+#[tokio::test]
+async fn production_old_mapping_revision_is_refused_before_session_or_payload() {
+    let fixture = OwnerFixture::new(TcpLimits::default());
+    let stamp = fixture.coord.mapping_revision(PEER_ID, "tcp");
+    {
+        let _lock = fixture.coord.lock_admission();
+        fixture
+            .coord
+            .publish_outbound_revocation_locked(PEER_ID, GRANT, Instant::now());
+    }
+    let (client, mut app) = tokio::io::duplex(16);
+    let outcome = fixture
+        .coord
+        .clone()
+        .serve_local_connection_at_revision(PEER_ID.into(), "tcp".into(), stamp, client)
+        .await;
+    assert_eq!(outcome, EntryOutcome::Denied(EntryDenial::MappingInactive));
+    assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+    let stamp = fixture.coord.mapping_revision(PEER_ID, "tcp");
+    {
+        let _lock = fixture.coord.lock_admission();
+        fixture
+            .coord
+            .invalidate_remote_entries_locked(PEER_ID, &["tcp".into()]);
+    }
+    let (client, _) = tokio::io::duplex(16);
+    let outcome = fixture
+        .coord
+        .clone()
+        .serve_local_connection_at_revision(PEER_ID.into(), "tcp".into(), stamp, client)
+        .await;
+    assert_eq!(outcome, EntryOutcome::Denied(EntryDenial::MappingInactive));
+    assert_eq!(
+        fixture
+            .coord
+            .invalidated_entries()
+            .get(&crate::tcp::listener::MappingKey::new(PEER_ID, "tcp")),
+        Some(&1)
+    );
+}
+
+#[tokio::test]
+async fn production_directory_remove_readd_keeps_invalidation_and_drops_manual_row() {
+    let fixture = OwnerFixture::new(TcpLimits::default());
+    fixture.add_tcp_group("g", "webui-tcp", 9);
+    let directory = &fixture.coord.directory_sync;
+    directory.attach_tcp(&fixture.coord).expect("attach TCP");
+    set_relation(&fixture.db, PEER_ID, "outbound", GRANT);
+    directory.on_session_ready(PEER_ID, 1);
+    let mut update = nexcab_protocol::node_message::DirectoryUpdate {
+        node_id: PEER_ID.into(),
+        node_name: "Peer".into(),
+        version: 1,
+        grant_id: Some(GRANT.into()),
+        entries: crate::directory_sync::shared_entries(&fixture.registry.current_snapshot()),
+    };
+    directory
+        .apply_snapshot(PEER_ID, 1, GRANT, &update)
+        .unwrap();
+    let connection = Connection::open(&fixture.db).unwrap();
+    connection.execute("INSERT INTO tcp_mappings(source_node_id,entry_id,assigned_port,mode,state,last_error,updated_at) VALUES (?1,'webui-tcp',45678,'manual','active',NULL,0)", params![PEER_ID]).unwrap();
+    let entries = std::mem::take(&mut update.entries);
+    update.version = 2;
+    directory
+        .apply_snapshot(PEER_ID, 1, GRANT, &update)
+        .unwrap();
+    update.version = 3;
+    update.entries = entries;
+    directory
+        .apply_snapshot(PEER_ID, 1, GRANT, &update)
+        .unwrap();
+    assert_eq!(fixture.coord.mapping_revision(PEER_ID, "webui-tcp"), (0, 1));
+    assert!(
+        crate::tcp::mapping::load_mapping(&connection, PEER_ID, "webui-tcp")
+            .unwrap()
+            .is_none()
+    );
+}

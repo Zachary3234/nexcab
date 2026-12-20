@@ -104,6 +104,9 @@ impl UpstreamDialer for LoopbackDialer {
 
 /// Entry-side tunnel record enabling session-close cancellation.
 struct EntryTunnelRecord {
+    grant_id: String,
+    entry_id: String,
+    grace: Option<Instant>,
     peer: String,
     generation: u64,
     cancel: watch::Sender<bool>,
@@ -245,6 +248,9 @@ pub struct TcpCoordinator {
     admission_lock: Mutex<()>,
     revoked_inbound: Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
     entry_rejections: Mutex<VecDeque<EntryRejection>>,
+    grace_changes: watch::Sender<u64>,
+    invalidated_sources: Mutex<BTreeMap<String, u64>>,
+    invalidated_entries: Mutex<BTreeMap<super::listener::MappingKey, u64>>,
     dialer: Arc<dyn UpstreamDialer>,
 }
 
@@ -314,6 +320,9 @@ impl TcpCoordinator {
             admission_lock: Mutex::new(()),
             revoked_inbound: Mutex::new(BTreeMap::new()),
             entry_rejections: Mutex::new(VecDeque::new()),
+            grace_changes: watch::channel(0).0,
+            invalidated_sources: Mutex::new(BTreeMap::new()),
+            invalidated_entries: Mutex::new(BTreeMap::new()),
             dialer,
         }
     }
@@ -342,6 +351,7 @@ impl TcpCoordinator {
 
     /// Records that the peer session became Ready at `generation`.
     pub fn on_session_ready(&self, peer: &str, generation: u64, negotiated: &NegotiatedSession) {
+        let _admission = self.lock_admission();
         self.sessions.lock().expect("tcp sessions").insert(
             peer.to_owned(),
             SessionState {
@@ -356,6 +366,7 @@ impl TcpCoordinator {
     /// Entry-side tunnels and owner leases on the closing generation are
     /// cancelled so their connections and permits can be released.
     pub fn on_session_closed(&self, peer: &str, generation: u64) {
+        let _admission = self.lock_admission();
         let mut sessions = self.sessions.lock().expect("tcp sessions");
         if sessions
             .get(peer)
@@ -463,7 +474,7 @@ impl TcpCoordinator {
     }
 
     /// Locks the single cross-peer admission/event lock.
-    pub(super) fn lock_admission(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn lock_admission(&self) -> MutexGuard<'_, ()> {
         self.admission_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -495,6 +506,16 @@ impl TcpCoordinator {
         t0: Instant,
     ) -> Vec<u64> {
         let _lock = self.lock_admission();
+        self.publish_inbound_revocation_locked(peer, grant_id, old_epoch, t0)
+    }
+
+    pub(crate) fn publish_inbound_revocation_locked(
+        &self,
+        peer: &str,
+        grant_id: &str,
+        old_epoch: u64,
+        t0: Instant,
+    ) -> Vec<u64> {
         {
             let mut revoked = self.revoked_inbound.lock().expect("revoked tcp grants");
             revoked
@@ -516,8 +537,172 @@ impl TcpCoordinator {
     /// deadline; forced cancellation and closing follow at the deadline.
     pub fn publish_entry_change(&self, entry_id: &str, t0: Instant) -> Vec<u64> {
         let _lock = self.lock_admission();
+        self.publish_entry_change_locked(entry_id, t0)
+    }
+
+    pub(crate) fn publish_entry_change_locked(&self, entry_id: &str, t0: Instant) -> Vec<u64> {
         let deadline = t0 + self.limits.revocation_grace;
         self.capture_leases(deadline, |record| record.entry_id == entry_id)
+    }
+
+    pub(crate) fn schedule_captured(
+        &self,
+        ids: &[u64],
+        _t0: Instant,
+    ) -> Option<std::time::Instant> {
+        let leases = self.leases.lock().expect("tcp leases");
+        let entries = self.entry_tunnels.lock().expect("tcp entry tunnels");
+        let deadline = ids
+            .iter()
+            .filter_map(|id| {
+                if let Some(record) = leases.get(id) {
+                    *record.grace.lock().unwrap_or_else(|p| p.into_inner())
+                } else {
+                    entries.get(id).and_then(|record| record.grace)
+                }
+            })
+            .min();
+        if deadline.is_some() {
+            self.grace_changes
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+        deadline.map(Instant::into_std)
+    }
+
+    pub(crate) fn invalidated_sources(&self) -> BTreeMap<String, u64> {
+        self.invalidated_sources
+            .lock()
+            .expect("tcp invalidations")
+            .clone()
+    }
+
+    pub(crate) fn mapping_revision(&self, peer: &str, entry: &str) -> (u64, u64) {
+        let source = self
+            .invalidated_sources
+            .lock()
+            .expect("tcp invalidations")
+            .get(peer)
+            .copied()
+            .unwrap_or(0);
+        let entry = self
+            .invalidated_entries
+            .lock()
+            .expect("tcp entry invalidations")
+            .get(&super::listener::MappingKey::new(peer, entry))
+            .copied()
+            .unwrap_or(0);
+        (source, entry)
+    }
+
+    pub(crate) fn invalidated_entries(&self) -> BTreeMap<super::listener::MappingKey, u64> {
+        self.invalidated_entries
+            .lock()
+            .expect("tcp entry invalidations")
+            .clone()
+    }
+
+    pub(crate) fn invalidate_remote_entries_locked(&self, peer: &str, entries: &[String]) {
+        let mut revisions = self
+            .invalidated_entries
+            .lock()
+            .expect("tcp entry invalidations");
+        for entry in entries {
+            let revision = revisions
+                .entry(super::listener::MappingKey::new(peer, entry))
+                .or_default();
+            *revision = revision.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn publish_outbound_revocation_locked(
+        &self,
+        peer: &str,
+        grant_id: &str,
+        t0: Instant,
+    ) -> Vec<u64> {
+        let mut revisions = self.invalidated_sources.lock().expect("tcp invalidations");
+        let revision = revisions.entry(peer.to_owned()).or_default();
+        *revision = revision.saturating_add(1);
+        drop(revisions);
+        self.directory_sync.notify_projection_change();
+        self.capture_entries(t0 + self.limits.revocation_grace, |record| {
+            record.peer == peer && record.grant_id == grant_id
+        })
+    }
+
+    pub(crate) fn publish_remote_entries_locked(&self, peer: &str, entries: &[String]) {
+        let t0 = Instant::now();
+        let ids = self.capture_entries(t0 + self.limits.revocation_grace, |record| {
+            record.peer == peer && !entries.contains(&record.entry_id)
+        });
+        self.schedule_captured(&ids, t0);
+    }
+
+    fn capture_entries(
+        &self,
+        deadline: Instant,
+        predicate: impl Fn(&EntryTunnelRecord) -> bool,
+    ) -> Vec<u64> {
+        let mut tunnels = self.entry_tunnels.lock().expect("tcp entry tunnels");
+        let mut captured = Vec::new();
+        for (id, record) in tunnels.iter_mut() {
+            if predicate(record) {
+                record.grace.get_or_insert(deadline);
+                captured.push(*id);
+            }
+        }
+        captured
+    }
+
+    pub(crate) fn subscribe_grace(&self) -> watch::Receiver<u64> {
+        self.grace_changes.subscribe()
+    }
+
+    pub(crate) fn next_grace_deadline(&self) -> Option<Instant> {
+        self.leases
+            .lock()
+            .expect("tcp leases")
+            .values()
+            .filter(|record| !*record.cancel.borrow())
+            .filter_map(|record| {
+                *record
+                    .grace
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+            .chain(
+                self.entry_tunnels
+                    .lock()
+                    .expect("tcp entry tunnels")
+                    .values()
+                    .filter(|record| !*record.cancel.borrow())
+                    .filter_map(|record| record.grace),
+            )
+            .min()
+    }
+
+    pub(crate) fn cancel_expired_grace(&self) {
+        let now = Instant::now();
+        for record in self
+            .entry_tunnels
+            .lock()
+            .expect("tcp entry tunnels")
+            .values()
+        {
+            if record.grace.is_some_and(|deadline| deadline <= now) {
+                record.cancel.send_replace(true);
+            }
+        }
+        for record in self.leases.lock().expect("tcp leases").values() {
+            if record
+                .grace
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some_and(|deadline| deadline <= now)
+            {
+                record.cancel.send_replace(true);
+            }
+        }
     }
 
     fn capture_leases(

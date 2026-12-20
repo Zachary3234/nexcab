@@ -30,6 +30,8 @@ struct ManagerState {
     stopped: bool,
     workers: BTreeMap<String, WorkerHandle>,
     joins: BTreeMap<String, JoinHandle<()>>,
+    deferred_refresh: BTreeMap<String, JoinHandle<()>>,
+    discovery: Option<JoinHandle<()>>,
 }
 
 struct ManagerInner {
@@ -175,9 +177,63 @@ impl PeerManager {
 
     /// Spawns workers for all peers currently known to the directory.
     pub fn start(&self) {
-        for peer in self.inner.directory.peers() {
-            self.ensure_worker(&peer);
+        match self.inner.directory.checked_peers() {
+            Ok(peers) => {
+                for peer in peers {
+                    self.ensure_worker(&peer);
+                }
+            }
+            Err(error) if error.is_sqlite_contention() => self.retry_discovery(),
+            Err(_) => self.log_discovery_failure(),
         }
+    }
+
+    fn log_discovery_failure(&self) {
+        if let Some(sink) = &self.inner.log_sink {
+            sink("peer discovery_storage_unavailable");
+        }
+    }
+
+    fn retry_discovery(&self) {
+        let mut state = self.inner.state.lock().expect("peer state");
+        if state.stopped
+            || state
+                .discovery
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let deadline = tokio::time::Instant::now() + super::config::DIRECTORY_SYNC_TIMEOUT;
+        state.discovery = Some(self.inner.handle.spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let manager = PeerManager { inner };
+                match manager.inner.directory.checked_peers() {
+                    Ok(peers) => {
+                        for peer in peers {
+                            manager.ensure_worker(&peer);
+                        }
+                        return;
+                    }
+                    Err(error)
+                        if error.is_sqlite_contention()
+                            && tokio::time::Instant::now() < deadline => {}
+                    Err(_) => {
+                        manager.log_discovery_failure();
+                        return;
+                    }
+                }
+                drop(manager);
+                tokio::time::sleep_until(
+                    (tokio::time::Instant::now() + Duration::from_millis(5)).min(deadline),
+                )
+                .await;
+            }
+        }));
     }
 
     fn ensure_worker(&self, peer: &str) -> Option<WorkerHandle> {
@@ -287,6 +343,16 @@ impl PeerManager {
         if let Ok(mut slot) = self.inner.revocation.lock() {
             *slot = Some(handler);
         }
+    }
+
+    pub(crate) fn local_revocation_signal(&self, peer: &str) -> Option<Arc<RefreshSignal>> {
+        self.inner
+            .state
+            .lock()
+            .expect("peer state")
+            .workers
+            .get(peer)
+            .map(|handle| Arc::clone(&handle.refresh))
     }
 
     /// Sends one best-effort protocol 1.1 `relation.revoke` notification to
@@ -429,6 +495,29 @@ impl PeerManager {
             .unwrap_or_default()
     }
 
+    pub(crate) fn defer_refresh(&self, peer: &str, deadline: std::time::Instant) {
+        let mut state = self.inner.state.lock().expect("peer state");
+        if state.stopped {
+            return;
+        }
+        if state
+            .deferred_refresh
+            .get(peer)
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        let inner = Arc::downgrade(&self.inner);
+        let target = peer.to_owned();
+        let task = self.inner.handle.spawn(async move {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+            if let Some(inner) = inner.upgrade() {
+                PeerManager { inner }.refresh_peer(&target);
+            }
+        });
+        state.deferred_refresh.insert(peer.to_owned(), task);
+    }
+
     /// Stops all workers, cancels dialing/backoff/handshakes and joins tasks.
     ///
     /// After this returns, no new dial or reconnection is started and any late
@@ -441,18 +530,32 @@ impl PeerManager {
             let mut stopped = self.inner.stop_gate.lock().expect("stop gate");
             *stopped = true;
         }
-        let (workers, joins) = {
+        let (workers, joins, deferred, discovery) = {
             let mut state = self.inner.state.lock().expect("peer state");
             state.stopped = true;
             let workers: Vec<(String, WorkerHandle)> =
                 std::mem::take(&mut state.workers).into_iter().collect();
             let joins: Vec<(String, JoinHandle<()>)> =
                 std::mem::take(&mut state.joins).into_iter().collect();
-            (workers, joins)
+            let deferred = std::mem::take(&mut state.deferred_refresh);
+            for task in deferred.values() {
+                task.abort();
+            }
+            let discovery = state.discovery.take();
+            if let Some(task) = &discovery {
+                task.abort();
+            }
+            (workers, joins, deferred, discovery)
         };
         // Dropping the command senders wakes every worker so it observes the
         // stop gate and exits.
         drop(workers);
+        if let Some(task) = discovery {
+            let _ = task.await;
+        }
+        for (_, task) in deferred {
+            let _ = task.await;
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         for (_, join) in joins {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -460,5 +563,119 @@ impl PeerManager {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::*;
+    struct EmptyDirectory;
+    impl PeerDirectory for EmptyDirectory {
+        fn peers(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn environment(&self, _: &str) -> super::super::directory::PeerEnvironment {
+            unreachable!("deferred refresh must be cancelled before evaluation")
+        }
+    }
+    #[tokio::test]
+    async fn production_deferred_refresh_is_coalesced_and_joined_at_shutdown() {
+        let key = NodeKeypair::generate().unwrap();
+        let node = key.node_id().to_owned();
+        let dispatcher = Arc::new(SessionDispatcher::new(
+            crate::session::HandshakeConfig::new(node.clone()),
+        ));
+        let manager = PeerManager::new(
+            node,
+            key,
+            dispatcher,
+            Arc::new(EmptyDirectory),
+            PeerRuntimeConfig::default(),
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for _ in 0..1000 {
+            manager.defer_refresh("peer", deadline);
+        }
+        let abort = {
+            let state = manager.inner.state.lock().unwrap();
+            assert_eq!(state.deferred_refresh.len(), 1);
+            state.deferred_refresh["peer"].abort_handle()
+        };
+        tokio::time::timeout(Duration::from_millis(100), manager.shutdown())
+            .await
+            .unwrap();
+        assert!(abort.is_finished());
+        assert!(
+            manager
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .deferred_refresh
+                .is_empty()
+        );
+    }
+    #[tokio::test]
+    async fn busy_peer_discovery_is_owned_recovers_and_stops() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("discovery.sqlite");
+        let store = crate::enrollment::EnrollmentStore::open(&path).unwrap();
+        store.use_nonblocking_busy_policy().unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let peer = "a".repeat(64);
+        connection.execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES (?1, 'inbound', 'active', 1, 'grant', 'op')", [&peer]).unwrap();
+        let key = NodeKeypair::generate().unwrap();
+        let node = key.node_id().to_owned();
+        let directory = Arc::new(crate::peer::StorePeerDirectory::new(
+            Arc::new(Mutex::new(store)),
+            node.clone(),
+            crate::config::NodeMode::Passive,
+            BTreeMap::new(),
+        ));
+        let dispatcher = Arc::new(SessionDispatcher::new(
+            crate::session::HandshakeConfig::new(node.clone()),
+        ));
+        let manager = PeerManager::new(
+            node,
+            key,
+            dispatcher,
+            directory,
+            PeerRuntimeConfig::default(),
+            None,
+        );
+        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        manager.start();
+        assert!(manager.inner.state.lock().unwrap().workers.is_empty());
+        assert!(manager.inner.state.lock().unwrap().discovery.is_some());
+        connection.execute_batch("ROLLBACK").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .workers
+            .contains_key(&peer)
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        manager.start();
+        let abort = manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .discovery
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+        tokio::time::timeout(Duration::from_millis(100), manager.shutdown())
+            .await
+            .unwrap();
+        assert!(abort.is_finished());
+        connection.execute_batch("ROLLBACK").unwrap();
     }
 }

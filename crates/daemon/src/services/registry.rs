@@ -277,6 +277,7 @@ pub struct ServiceRegistry {
     store: Box<dyn ServiceFileStore>,
     state: Mutex<RegistryState>,
     snapshot: RwLock<Arc<RouteSnapshot>>,
+    tcp: Mutex<Option<std::sync::Weak<crate::tcp::forward::TcpCoordinator>>>,
 }
 
 impl fmt::Debug for ServiceRegistry {
@@ -338,6 +339,7 @@ impl ServiceRegistry {
                     loaded_contents,
                 }),
                 snapshot: RwLock::new(Arc::new(snapshot)),
+                tcp: Mutex::new(None),
             },
             RouteChangeConsumer::new(receiver),
         ))
@@ -346,6 +348,10 @@ impl ServiceRegistry {
     /// Returns the service definition directory.
     pub fn services_dir(&self) -> &Path {
         &self.services_dir
+    }
+
+    pub(crate) fn attach_tcp(&self, tcp: &Arc<crate::tcp::forward::TcpCoordinator>) {
+        *self.tcp.lock().expect("registry tcp coordinator") = Some(Arc::downgrade(tcp));
     }
 
     /// Returns the current immutable route snapshot.
@@ -586,6 +592,13 @@ impl ServiceRegistry {
         // committed version, publish the immutable snapshot, then enqueue the
         // bounded notification; none of these post-persist steps may fail.
         state.version = published.version();
+        let tcp = self
+            .tcp
+            .lock()
+            .expect("registry tcp coordinator")
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let admission = tcp.as_ref().map(|tcp| tcp.lock_admission());
         {
             let mut slot = match self.snapshot.write() {
                 Ok(guard) => guard,
@@ -593,6 +606,27 @@ impl ServiceRegistry {
             };
             *slot = Arc::clone(&published);
         }
+        if let Some(tcp) = &tcp {
+            let t0 = tokio::time::Instant::now();
+            let mut captured = Vec::new();
+            for (_group, entry) in current.iter_entries() {
+                if entry.endpoint_type != nexcab_core::EndpointType::TcpPort {
+                    continue;
+                }
+                let unchanged = published.iter_entries().any(|(new_group, new_entry)| {
+                    new_entry.entry_id == entry.entry_id
+                        && new_entry.endpoint_type == nexcab_core::EndpointType::TcpPort
+                        && new_group.enabled
+                        && new_entry.effective_visibility(new_group)
+                            == nexcab_core::Visibility::Shared
+                });
+                if !unchanged {
+                    captured.extend(tcp.publish_entry_change_locked(&entry.entry_id, t0));
+                }
+            }
+            tcp.schedule_captured(&captured, t0);
+        }
+        drop(admission);
         let notification = match state.sender.try_send(RouteChangeNotification {
             kind: prepared.kind,
             group_id: prepared.group_id,

@@ -23,6 +23,33 @@ use super::copy::{
 };
 use super::{LeaseRecord, TcpAdmitError, TcpCoordinator, TcpLease};
 
+/// Gives an elapsed deadline precedence over a simultaneously ready operation.
+/// The owned operation is dropped before this function returns on expiration.
+pub(super) async fn wait_before_deadline<F>(
+    deadline: Instant,
+    operation: F,
+) -> Result<F::Output, ()>
+where
+    F: std::future::Future,
+{
+    use std::task::Poll;
+
+    let delay = tokio::time::sleep_until(deadline);
+    tokio::pin!(delay, operation);
+    std::future::poll_fn(|cx| {
+        // The timer driver may not have advanced since the previous poll.
+        if Instant::now() >= deadline || delay.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        match operation.as_mut().poll(cx) {
+            Poll::Ready(result) if Instant::now() < deadline => Poll::Ready(Ok(result)),
+            Poll::Ready(_) => Poll::Ready(Err(())),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
 enum DialOutcome {
     Connected(TcpStream),
     Failed,
@@ -206,11 +233,11 @@ impl TcpCoordinator {
         // 5.7: connect the loopback upstream outside the admission lock inside
         // the connect_timeout deadline while the lease and permits stay held.
         let dial_deadline = Instant::now() + self.limits.connect_timeout;
-        let dial_future = self.dialer.dial(upstream_addr);
-        tokio::pin!(dial_future);
         let mut cancel_wait = lease.cancel_receiver();
         let dial_outcome = {
-            let dial = tokio::time::timeout_at(dial_deadline, &mut dial_future);
+            let dial_future = self.dialer.dial(upstream_addr);
+            tokio::pin!(dial_future);
+            let dial = wait_before_deadline(dial_deadline, &mut dial_future);
             tokio::pin!(dial);
             tokio::select! {
                 biased;
@@ -387,7 +414,7 @@ where
     tokio::select! {
         biased;
         _ = super::copy::wait_cancel(&mut cancel) => Err(()),
-        result = tokio::time::timeout_at(deadline, &mut write) => match result {
+        result = wait_before_deadline(deadline, &mut write) => match result {
             Ok(Ok(())) => Ok(()),
             _ => Err(()),
         },
@@ -414,4 +441,91 @@ fn loopback_address(entry: &ServiceEntry) -> Option<SocketAddr> {
         return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
     None
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::wait_before_deadline;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::task::Poll;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn expired_deadline_does_not_poll_a_ready_operation() {
+        let polled = AtomicBool::new(false);
+        let result = wait_before_deadline(Instant::now() - Duration::from_secs(1), async {
+            polled.store(true, Ordering::SeqCst);
+            7
+        })
+        .await;
+        assert_eq!(result, Err(()));
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn resumed_pending_operation_cannot_win_an_expired_deadline() {
+        let ready = AtomicBool::new(false);
+        let polls = AtomicUsize::new(0);
+        let operation = std::future::poll_fn(|_| {
+            polls.fetch_add(1, Ordering::SeqCst);
+            if ready.load(Ordering::SeqCst) {
+                Poll::Ready(7)
+            } else {
+                Poll::Pending
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let wait = wait_before_deadline(deadline, operation);
+        tokio::pin!(wait);
+        std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let initial_polls = polls.load(Ordering::SeqCst);
+        // Stay in the same runtime poll so its timer driver cannot advance.
+        std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10),
+        );
+        ready.store(true, Ordering::SeqCst);
+        assert_eq!(wait.await, Err(()));
+        assert_eq!(polls.load(Ordering::SeqCst), initial_polls);
+    }
+
+    #[tokio::test]
+    async fn deadline_drops_owned_pending_operation_before_returning() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(Arc::clone(&dropped));
+        let operation = async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        };
+        assert!(
+            wait_before_deadline(Instant::now() + Duration::from_millis(10), operation)
+                .await
+                .is_err()
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn operation_before_deadline_returns_its_original_result() {
+        assert_eq!(
+            wait_before_deadline(Instant::now() + Duration::from_secs(1), async {
+                Ok::<_, ()>(7)
+            })
+            .await,
+            Ok(Ok(7))
+        );
+    }
 }

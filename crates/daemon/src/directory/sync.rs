@@ -30,3 +30,37 @@ pub use types::{
     ApplyOutcome, DirectorySyncError, PublicationListener, PublishOutcome, PublishedDirectory,
     RollbackDiagnostic, SyncState, SyncStatus, Watermark,
 };
+
+/// Retries only SQLite contention, releasing every synchronous lock before yielding.
+/// The final contention error is returned at the caller's original deadline.
+pub(crate) async fn retry_sqlite_until<T>(
+    deadline: tokio::time::Instant,
+    mut operation: impl FnMut() -> Result<T, DirectorySyncError>,
+) -> Result<T, DirectorySyncError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(DirectorySyncError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("directory synchronization deadline expired".to_owned()),
+        )));
+    }
+    loop {
+        let error = match operation() {
+            Ok(value) => return Ok(value),
+            Err(DirectorySyncError::Sqlite(error))
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                DirectorySyncError::Sqlite(error)
+            }
+            Err(error) => return Err(error),
+        };
+        let wake =
+            (tokio::time::Instant::now() + std::time::Duration::from_millis(5)).min(deadline);
+        tokio::time::sleep_until(wake).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+    }
+}

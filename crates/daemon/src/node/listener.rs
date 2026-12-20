@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,20 @@ pub struct EnrollmentService {
     addrs: Vec<SocketAddr>,
     node_id: String,
     peers: PeerManager,
+    failure: Arc<AtomicBool>,
+}
+
+struct NodeFailureGuard {
+    failure: Arc<AtomicBool>,
+    orderly: bool,
+}
+
+impl Drop for NodeFailureGuard {
+    fn drop(&mut self) {
+        if !self.orderly {
+            self.failure.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl EnrollmentService {
@@ -81,6 +96,7 @@ impl EnrollmentService {
             directory_sync,
             None,
             None,
+            None,
         )
     }
 
@@ -96,6 +112,7 @@ impl EnrollmentService {
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
         health: Option<Arc<crate::health::HealthCoordinator>>,
         invoke: Option<Arc<InvocationCoordinator>>,
+        tcp: Option<(Arc<crate::tcp::forward::TcpCoordinator>, PathBuf)>,
     ) -> Result<Self, String> {
         let store = manager.store();
         let peers_slot = manager.peer_manager_slot();
@@ -105,6 +122,7 @@ impl EnrollmentService {
         let host_key = manager.host_key().clone();
         let node_id = manager.node_id().to_owned();
         let thread_node_id = node_id.clone();
+        let tcp_pool = config.tcp_pool;
         let node_listener = config.node_listener.clone();
         let bind_plan = node_listener.bind_plan();
         let mode = config.node_mode;
@@ -113,16 +131,23 @@ impl EnrollmentService {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let failure = Arc::new(AtomicBool::new(false));
+        let thread_failure = Arc::clone(&failure);
         let join = std::thread::Builder::new()
             .name("nexcab-node-enroll".to_owned())
             .spawn(move || -> Result<(), String> {
+                let mut exit = NodeFailureGuard { failure: Arc::clone(&thread_failure), orderly: false };
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|error| format!("node listener runtime: {error}"))?;
-                let dispatcher = Arc::new(SessionDispatcher::new(HandshakeConfig::new(
-                    thread_node_id.clone(),
-                )));
+                let mut handshake = HandshakeConfig::new(thread_node_id.clone());
+                if tcp.is_some() {
+                    handshake = handshake
+                        .with_protocol(nexcab_protocol::version::ProtocolVersion::new(1, 2))
+                        .with_capabilities(nexcab_protocol::version::tcp_capability_map());
+                }
+                let dispatcher = Arc::new(SessionDispatcher::new(handshake));
                 let directory: Arc<dyn PeerDirectory> = Arc::new(StorePeerDirectory::new(
                     Arc::clone(&store),
                     thread_node_id.clone(),
@@ -151,21 +176,28 @@ impl EnrollmentService {
                         directory,
                         PeerRuntimeConfig::default(),
                         log_sink,
-                        directory_sync,
+                        directory_sync.clone(),
                         health,
                     )
                 };
+                if let Some((coordinator, _)) = &tcp {
+                    peer_manager.attach_tcp(Arc::clone(coordinator));
+                    coordinator.attach_peer_manager(&peer_manager);
+                }
                 if let Some(coordinator) = &invoke_coordinator {
                     peer_manager.attach_invocation(Arc::clone(coordinator));
                     coordinator.attach_peer_manager(&peer_manager);
                 }
-                peer_manager.attach_revocation_handler(Arc::new(RemoteRevocationApplier::new(
-                    thread_node_id.clone(),
-                    Arc::clone(&store),
-                    invoke_coordinator.clone(),
-                    peer_directory_sync,
-                    peer_health,
-                )));
+                peer_manager.attach_revocation_handler(Arc::new(
+                    RemoteRevocationApplier::new(
+                        thread_node_id.clone(),
+                        Arc::clone(&store),
+                        invoke_coordinator.clone(),
+                        peer_directory_sync,
+                        peer_health,
+                    )
+                    .with_tcp(tcp.as_ref().map(|(tcp, _)| tcp)),
+                ));
                 *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
                 let (session_tx, mut session_rx) = mpsc::channel(16);
                 let server = runtime.block_on(async move {
@@ -191,6 +223,7 @@ impl EnrollmentService {
                 let server = match server {
                     Ok(server) => server,
                     Err(error) => {
+                        runtime.block_on(peer_manager.shutdown());
                         let _ = ready_tx.send(Err(format!("node listener bind failed: {error}")));
                         return Err(format!("node listener bind failed: {error}"));
                     }
@@ -198,22 +231,62 @@ impl EnrollmentService {
                 let addrs = match server.local_addrs() {
                     Ok(addrs) => addrs,
                     Err(error) => {
+                        runtime.block_on(peer_manager.shutdown());
                         let message = format!("node listener address: {error}");
                         let _ = ready_tx.send(Err(message.clone()));
                         return Err(message);
                     }
                 };
                 if addrs.is_empty() {
+                    runtime.block_on(peer_manager.shutdown());
                     let message = "node listener bound no addresses".to_owned();
                     let _ = ready_tx.send(Err(message.clone()));
                     return Err(message);
                 }
-                peer_manager.start();
-                if ready_tx.send(Ok(addrs)).is_err() {
-                    return Ok(());
+                let mut projection_changes = directory_sync
+                    .as_ref()
+                    .map(|sync| sync.subscribe_projection());
+                let mut tcp_runtime = {
+                    let _entered = runtime.enter();
+                    match tcp {
+                        Some((coordinator, path)) => match crate::tcp::runtime::MappingWorker::spawn(path, tcp_pool, coordinator) {
+                            Ok(worker) => Some(worker),
+                            Err(error) => {
+                                runtime.block_on(peer_manager.shutdown());
+                                let _ = ready_tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                        },
+                        None => None,
+                    }
+                };
+                let startup = runtime.block_on(async {
+                    if let Some(worker) = tcp_runtime.as_mut() {
+                        let mut stop = shutdown_rx.clone();
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                if !*stop.borrow() { let _ = stop.changed().await; }
+                            } => Err("node listener startup cancelled".to_owned()),
+                            result = worker.ready() => result,
+                        }
+                    } else { Ok(()) }
+                });
+                if let Err(error) = startup {
+                    let _ = ready_tx.send(Err(error.clone()));
+                    runtime.block_on(async {
+                        peer_manager.shutdown().await;
+                        if let Some(worker) = tcp_runtime.as_mut() { let _ = worker.shutdown().await; }
+                    });
+                    return Err(error);
                 }
-                if peer_tx.send(peer_manager.clone()).is_err() {
-                    return Ok(());
+                peer_manager.start();
+                if ready_tx.send(Ok(addrs)).is_err() || peer_tx.send(peer_manager.clone()).is_err() {
+                    runtime.block_on(async {
+                        peer_manager.shutdown().await;
+                        if let Some(worker) = tcp_runtime.as_mut() { let _ = worker.shutdown().await; }
+                    });
+                    return Err("node listener startup receiver closed".into());
                 }
                 let forward_manager = peer_manager.clone();
                 let mut forward_shutdown = shutdown_rx.clone();
@@ -242,11 +315,49 @@ impl EnrollmentService {
                         }
                     }
                 });
-                runtime.block_on(server.serve_until(shutdown_rx));
-                // Stop all peer workers before the listener runtime is dropped
-                // and before the caller closes the enrollment store.
-                runtime.block_on(peer_manager.shutdown());
-                Ok(())
+                let serving_result = runtime.block_on(async {
+                    let stopped = shutdown_rx.clone();
+                    let serving = server.serve_until(shutdown_rx);
+                    tokio::pin!(serving);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut serving => break if *stopped.borrow() { Ok(()) } else { Err("node SSH listener stopped unexpectedly".to_owned()) },
+                            result = async {
+                                match tcp_runtime.as_mut() {
+                                    Some(worker) => worker.completion().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => break result.and(Err("TCP mapping worker stopped unexpectedly".to_owned())),
+                            changed = async {
+                                match projection_changes.as_mut() {
+                                    Some(changes) => changes.changed().await.is_ok(),
+                                    None => std::future::pending::<bool>().await,
+                                }
+                            } => {
+                                if changed {
+                                    if let Some(worker) = tcp_runtime.as_ref() { worker.refresh(); }
+                                } else { projection_changes = None; }
+                            }
+                        }
+                    }
+                });
+                // Every serving error follows the same cleanup path. Stop peers
+                // even if mapping SQL is blocked; then retain the worker owner
+                // until it really joins. The caller's shared deadline reports
+                // this node thread as unjoined if external SQL locks outlive it.
+                if serving_result.is_err() { thread_failure.store(true, Ordering::Release); }
+                let cleanup = runtime.block_on(async {
+                    if let Some(worker) = tcp_runtime.as_ref() { worker.request_stop(); }
+                    peer_manager.shutdown().await;
+                    match tcp_runtime.as_mut() {
+                        Some(worker) => worker.shutdown().await,
+                        None => Ok(()),
+                    }
+                });
+                let result = serving_result.and(cleanup);
+                exit.orderly = result.is_ok();
+                result
             })
             .map_err(|error| format!("node listener thread spawn failed: {error}"))?;
         match ready_rx.recv_timeout(startup_timeout) {
@@ -266,16 +377,29 @@ impl EnrollmentService {
                     addrs,
                     node_id,
                     peers,
+                    failure,
                 })
             }
             Ok(Err(error)) => {
-                let _ = join.join();
-                Err(error)
+                let _ = shutdown_tx.send(true);
+                if join.is_finished() {
+                    let _ = join.join();
+                    Err(error)
+                } else {
+                    Err(format!(
+                        "{error}; node cleanup still running (thread unjoined)"
+                    ))
+                }
             }
             Err(_) => {
                 let _ = shutdown_tx.send(true);
-                let _ = join.join();
-                Err("node listener did not become ready in time".to_owned())
+                if join.is_finished() {
+                    let _ = join.join();
+                }
+                Err(
+                    "node listener did not become ready in time; node thread may be unjoined"
+                        .to_owned(),
+                )
             }
         }
     }
@@ -293,6 +417,10 @@ impl EnrollmentService {
     /// Returns the local node id served by this listener.
     pub fn node_id(&self) -> &str {
         &self.node_id
+    }
+
+    pub(crate) fn failure_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.failure)
     }
 
     /// Returns the peer connection manager running on the listener runtime.
@@ -366,4 +494,65 @@ impl Drop for EnrollmentService {
 /// Exposes the local public key fingerprint for tests/diagnostics.
 pub fn local_fingerprint(identity: &Identity) -> String {
     public_key_fingerprint(identity.keypair().public_key())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enrollment::EnrollmentStore;
+    use crate::services::ServiceRegistry;
+    use crate::tcp::forward::TcpCoordinator;
+
+    #[test]
+    fn mapping_refresh_failure_stops_node_and_releases_ssh_listener() {
+        let temp = tempfile::tempdir().unwrap();
+        let identity = Identity::load_or_create(&temp.path().join("identity")).unwrap();
+        let path = temp.path().join("state.sqlite");
+        let store = Arc::new(Mutex::new(EnrollmentStore::open(&path).unwrap()));
+        let manager = NodeManager::new(store, &identity).unwrap();
+        let directory =
+            Arc::new(DirectorySyncCoordinator::open(&path, identity.node_id()).unwrap());
+        let services = temp.path().join("services");
+        std::fs::create_dir(&services).unwrap();
+        let (registry, _) = ServiceRegistry::open(services, 8).unwrap();
+        let tcp = Arc::new(TcpCoordinator::new(
+            identity.node_id(),
+            directory.clone(),
+            Arc::new(registry),
+        ));
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let config = DaemonConfig {
+            node_listener: NodeListener::Single(listen),
+            node_listen: listen,
+            ..DaemonConfig::default()
+        };
+        let service = EnrollmentService::spawn_with_coordinators(
+            &config,
+            &manager,
+            &identity,
+            Duration::from_secs(2),
+            None,
+            Some(directory.clone()),
+            None,
+            None,
+            Some((tcp, path.clone())),
+        )
+        .unwrap();
+        let addr = service.local_addr();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE remote_directory_projections", [])
+            .unwrap();
+        directory.notify_projection_change();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !service.join.as_ref().unwrap().is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            service.join.as_ref().unwrap().is_finished(),
+            "refresh error must end node after unified cleanup"
+        );
+        assert!(service.stop_and_join().is_err());
+        drop(std::net::TcpListener::bind(addr).unwrap());
+    }
 }

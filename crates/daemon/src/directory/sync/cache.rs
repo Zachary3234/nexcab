@@ -53,6 +53,36 @@ impl DirectorySyncCoordinator {
         self.apply_update(peer, generation, grant_id, update, Delivery::Push)
     }
 
+    /// Applies a full response with cancellable contention retries.
+    pub(crate) async fn apply_snapshot_until(
+        &self,
+        peer: &str,
+        generation: u64,
+        grant_id: &str,
+        update: &DirectoryUpdate,
+        deadline: tokio::time::Instant,
+    ) -> Result<ApplyOutcome, DirectorySyncError> {
+        super::retry_sqlite_until(deadline, || {
+            self.apply_snapshot(peer, generation, grant_id, update)
+        })
+        .await
+    }
+
+    /// Applies a push within its original message-processing deadline.
+    pub(crate) async fn apply_push_until(
+        &self,
+        peer: &str,
+        generation: u64,
+        grant_id: &str,
+        update: &DirectoryUpdate,
+        deadline: tokio::time::Instant,
+    ) -> Result<ApplyOutcome, DirectorySyncError> {
+        super::retry_sqlite_until(deadline, || {
+            self.apply_push(peer, generation, grant_id, update)
+        })
+        .await
+    }
+
     fn apply_update(
         &self,
         peer: &str,
@@ -61,6 +91,18 @@ impl DirectorySyncCoordinator {
         update: &DirectoryUpdate,
         delivery: Delivery,
     ) -> Result<ApplyOutcome, DirectorySyncError> {
+        let tcp = self
+            .tcp
+            .lock()
+            .expect("directory tcp")
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let _admission = tcp.as_ref().map(|tcp| tcp.lock_admission());
+        let previous = if tcp.is_some() {
+            self.projection(peer)?
+        } else {
+            None
+        };
         if update.grant_id.as_deref() != Some(grant_id) {
             return Err(DirectorySyncError::GrantMismatch {
                 expected: grant_id.to_owned(),
@@ -82,6 +124,23 @@ impl DirectorySyncCoordinator {
         ensure_generation(&state, peer, generation)?;
         let mut normalized = normalize_update(update);
         normalized.grant_id = None;
+        let valid_tcp_entries: Vec<_> = normalized
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.service.endpoint_type == nexcab_protocol::node_message::EndpointType::TcpPort
+            })
+            .map(|entry| entry.service.entry_id.clone())
+            .collect();
+        let removed_tcp_entries: Vec<_> = previous
+            .iter()
+            .flat_map(|update| update.entries.iter())
+            .filter(|entry| {
+                entry.service.endpoint_type == nexcab_protocol::node_message::EndpointType::TcpPort
+                    && !valid_tcp_entries.contains(&entry.service.entry_id)
+            })
+            .map(|entry| entry.service.entry_id.clone())
+            .collect();
         let digest = content_digest(&normalized);
         let encoded = encode_message(&NodeMessage::DirectoryUpdate(normalized.clone()))?;
 
@@ -101,6 +160,12 @@ impl DirectorySyncCoordinator {
                 peer: peer.to_owned(),
                 grant_id: Some(grant_id.to_owned()),
             });
+        }
+        for entry in &removed_tcp_entries {
+            tx.execute(
+                "DELETE FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
+                params![peer, entry],
+            )?;
         }
         let watermark: Option<(i64, String)> = tx
             .query_row(
@@ -217,6 +282,13 @@ impl DirectorySyncCoordinator {
         let state_sync = state.sync.entry(peer.to_owned()).or_default();
         state_sync.synced = true;
         state_sync.rollback = None;
+        if let Some(tcp) = &tcp {
+            tcp.invalidate_remote_entries_locked(peer, &removed_tcp_entries);
+            tcp.publish_remote_entries_locked(peer, &valid_tcp_entries);
+        }
+        drop(state);
+        self.projection_changes
+            .send_modify(|version| *version = version.wrapping_add(1));
         Ok(outcome)
     }
 
@@ -339,5 +411,184 @@ impl DirectorySyncCoordinator {
     /// and the owner version to be at or above the durable watermark.
     pub fn is_routable(&self, source: &str) -> Result<bool, DirectorySyncError> {
         Ok(self.sync_status(source)?.state == SyncState::Synced)
+    }
+}
+
+#[cfg(test)]
+mod sql_wait_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const PEER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const GRANT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn setup() -> (
+        tempfile::TempDir,
+        Arc<DirectorySyncCoordinator>,
+        rusqlite::Connection,
+        DirectoryUpdate,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sync.sqlite");
+        let coordinator = Arc::new(DirectorySyncCoordinator::open(&path, "local").unwrap());
+        coordinator
+            .state
+            .lock()
+            .unwrap()
+            .connection
+            .busy_timeout(Duration::ZERO)
+            .unwrap();
+        let blocker = rusqlite::Connection::open(path).unwrap();
+        blocker.execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES (?1, 'outbound', 'active', 1, ?2, 'op')", params![PEER, GRANT]).unwrap();
+        coordinator.on_session_ready(PEER, 1);
+        let update = DirectoryUpdate {
+            node_id: PEER.into(),
+            node_name: "Peer".into(),
+            version: 1,
+            entries: vec![],
+            grant_id: Some(GRANT.into()),
+        };
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        (temp, coordinator, blocker, update)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_busy_apply_yields_and_commits_after_unlock() {
+        let (_temp, coord, blocker, update) = setup();
+        let revision = *coord.subscribe_projection().borrow();
+        let task = {
+            let coord = Arc::clone(&coord);
+            tokio::spawn(async move {
+                coord
+                    .apply_snapshot_until(
+                        PEER,
+                        1,
+                        GRANT,
+                        &update,
+                        Instant::now() + Duration::from_secs(1),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished());
+        assert_eq!(*coord.subscribe_projection().borrow(), revision);
+        assert!(coord.watermark(PEER).unwrap().is_none());
+        blocker.execute_batch("ROLLBACK").unwrap();
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            ApplyOutcome::Applied { .. }
+        ));
+        assert_eq!(coord.watermark(PEER).unwrap().unwrap().version, 1);
+        assert_ne!(*coord.subscribe_projection().borrow(), revision);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_busy_apply_can_be_aborted_and_joined() {
+        let (_temp, coord, _blocker, update) = setup();
+        let task = {
+            let coord = Arc::clone(&coord);
+            tokio::spawn(async move {
+                coord
+                    .apply_push_until(
+                        PEER,
+                        1,
+                        GRANT,
+                        &update,
+                        Instant::now() + Duration::from_secs(10),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert!(coord.watermark(PEER).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_busy_apply_returns_error_at_original_deadline() {
+        let (_temp, coord, blocker, update) = setup();
+        let start = Instant::now();
+        let error = coord
+            .apply_snapshot_until(PEER, 1, GRANT, &update, start + Duration::from_millis(25))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DirectorySyncError::Sqlite(ref error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy))
+        );
+        assert!(start.elapsed() < Duration::from_millis(200));
+        blocker.execute_batch("ROLLBACK").unwrap();
+        assert!(coord.watermark(PEER).unwrap().is_none());
+        assert!(
+            coord
+                .apply_snapshot_until(PEER, 1, GRANT, &update, start)
+                .await
+                .is_err()
+        );
+        assert!(coord.watermark(PEER).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_retry_preserves_non_contention_errors() {
+        let mut attempts = 0;
+        let result: Result<(), _> =
+            super::super::retry_sqlite_until(Instant::now() + Duration::from_secs(1), || {
+                attempts += 1;
+                Err(DirectorySyncError::Sqlite(rusqlite::Error::InvalidQuery))
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(DirectorySyncError::Sqlite(rusqlite::Error::InvalidQuery))
+        ));
+        assert_eq!(attempts, 1);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_busy_initial_grant_lookup_recovers() {
+        let (_temp, coord, blocker, _update) = setup();
+        blocker.execute_batch("ROLLBACK; BEGIN EXCLUSIVE").unwrap();
+        let task = {
+            let coord = Arc::clone(&coord);
+            tokio::spawn(async move {
+                super::super::retry_sqlite_until(Instant::now() + Duration::from_secs(1), || {
+                    coord.active_outbound_grant(PEER)
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished());
+        blocker.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(task.await.unwrap().unwrap().as_deref(), Some(GRANT));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_locked_retries_but_does_not_extend_deadline() {
+        let mut attempts = 0;
+        let result =
+            super::super::retry_sqlite_until(Instant::now() + Duration::from_secs(1), || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(DirectorySyncError::Sqlite(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                        None,
+                    )))
+                } else {
+                    Ok(42)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, 42);
+        assert_eq!(attempts, 2);
     }
 }

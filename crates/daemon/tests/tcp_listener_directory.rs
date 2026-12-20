@@ -430,13 +430,13 @@ impl AllocationSource for FakeAllocator {
         Ok(self.records.remove(key).is_some())
     }
 
-    fn reserved_port(&self, key: &MappingKey) -> Option<u16> {
-        match self.records.get(key) {
+    fn reserved_port(&self, key: &MappingKey) -> Result<Option<u16>, AllocationError> {
+        Ok(match self.records.get(key) {
             Some(
                 FakeRecord::Active(port) | FakeRecord::Conflict(port) | FakeRecord::Manual(port),
             ) => Some(*port),
             Some(FakeRecord::Unallocated) | None => None,
-        }
+        })
     }
 }
 
