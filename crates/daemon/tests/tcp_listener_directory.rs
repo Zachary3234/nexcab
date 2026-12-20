@@ -209,6 +209,8 @@ struct FakeAllocator {
     fail_rebind_once: BTreeSet<MappingKey>,
     remove_failures_left: BTreeMap<MappingKey, usize>,
     retry_unallocated_calls: usize,
+    retry_keys_calls: usize,
+    last_retry_keys: Vec<MappingKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +234,8 @@ impl FakeAllocator {
             fail_rebind_once: BTreeSet::new(),
             remove_failures_left: BTreeMap::new(),
             retry_unallocated_calls: 0,
+            retry_keys_calls: 0,
+            last_retry_keys: Vec::new(),
         }
     }
 
@@ -415,6 +419,33 @@ impl AllocationSource for FakeAllocator {
                 None => AllocationOutcome::Unbound,
             };
             rows.push((key, outcome));
+        }
+        Ok(rows)
+    }
+
+    fn retry_keys(
+        &mut self,
+        keys: &[MappingKey],
+    ) -> Result<Vec<(MappingKey, AllocationOutcome)>, AllocationError> {
+        self.retry_keys_calls += 1;
+        self.last_retry_keys = keys.to_vec();
+        let mut rows = Vec::with_capacity(keys.len());
+        for key in keys {
+            let record = match self.records.get(key) {
+                Some(record) => *record,
+                None => continue,
+            };
+            if !matches!(record, FakeRecord::Unallocated) {
+                continue;
+            }
+            let outcome = match self.allocate_from_pool() {
+                Some((port, handle)) => {
+                    self.records.insert(key.clone(), FakeRecord::Active(port));
+                    AllocationOutcome::Bound { handle }
+                }
+                None => AllocationOutcome::Unbound,
+            };
+            rows.push((key.clone(), outcome));
         }
         Ok(rows)
     }
@@ -2608,5 +2639,149 @@ async fn conflict_reservation_delete_failure_recovery_retries_exactly_once() {
         1,
         "echo must not trigger another retry"
     );
+    assert_eq!(listeners.shutdown().await, 1);
+}
+
+#[tokio::test]
+async fn replace_listener_installs_new_and_releases_old_port() {
+    let (pool, base) = free_pool(1);
+    let p_pool = base;
+    let p_manual = base + 8;
+    let key_a = key("node-a", "manual-svc");
+    let mut alloc = FakeAllocator::new(pool);
+    let gate = ToggleGate::new(true);
+    let sink = EchoSink::new();
+    let mut listeners = DirectoryListeners::new(gate);
+    listeners.registry().attach_sink(sink.clone());
+
+    let first = listeners
+        .apply_snapshot(std::slice::from_ref(&key_a), &mut alloc)
+        .await;
+    assert_eq!(first.allocated, vec![(key_a.clone(), p_pool)]);
+    assert_eq!(echo_roundtrip(p_pool, b"before").await, b"before");
+
+    // An established connection on the old port stays alive across the
+    // manual port replacement: only the accept loops stop.
+    let mut live = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(("127.0.0.1", p_pool)))
+        .await
+        .expect("connect timed out")
+        .expect("connect must succeed");
+    live.write_all(b"live").await.expect("write on old port");
+    let mut echoed = [0u8; 4];
+    tokio::time::timeout(IO_TIMEOUT, live.read_exact(&mut echoed))
+        .await
+        .expect("echo timed out")
+        .expect("echo read must succeed");
+    assert_eq!(&echoed, b"live");
+
+    // The manual port is bound first (the old listener keeps the pool port),
+    // then the replacement installs the new listener and stops the old one.
+    let handle =
+        bind_loopback(p_manual).expect("the manual port must bind while the old listener runs");
+    listeners
+        .replace_listener(key_a.clone(), handle)
+        .await
+        .expect("listener replacement");
+    assert_eq!(listeners.known_port(&key_a), Some(Some(p_manual)));
+    assert_eq!(listeners.registry().active_port(&key_a), Some(p_manual));
+    // The established connection keeps forwarding after the replacement.
+    live.write_all(b"after")
+        .await
+        .expect("write after replacement");
+    let mut echoed = [0u8; 5];
+    tokio::time::timeout(IO_TIMEOUT, live.read_exact(&mut echoed))
+        .await
+        .expect("post-replacement echo timed out")
+        .expect("post-replacement echo read must succeed");
+    assert_eq!(&echoed, b"after");
+    drop(live);
+    assert_eq!(echo_roundtrip(p_manual, b"new-port").await, b"new-port");
+    // The old port was released before replace_listener returned.
+    let reclaimed =
+        bind_loopback(p_pool).expect("the old port must be released by the replacement");
+    reclaimed.release();
+    assert!(
+        TcpStream::connect(("127.0.0.1", p_pool)).await.is_err(),
+        "the replaced listener must not accept connections"
+    );
+    // The allocation double still holds the old record; the replacement is a
+    // listener-layer operation only.
+    assert_eq!(alloc.record(&key_a), Some(FakeRecord::Active(p_pool)));
+
+    assert_eq!(listeners.shutdown().await, 1);
+}
+
+#[tokio::test]
+async fn replace_listener_failure_leaves_the_known_state_untouched() {
+    let (pool, base) = free_pool(1);
+    let key_a = key("node-a", "svc");
+    let mut alloc = FakeAllocator::new(pool);
+    let gate = ToggleGate::new(true);
+    let mut listeners = DirectoryListeners::new(gate);
+    let first = listeners
+        .apply_snapshot(std::slice::from_ref(&key_a), &mut alloc)
+        .await;
+    assert_eq!(first.allocated, vec![(key_a.clone(), base)]);
+    // A shut-down registry rejects the replacement: the consumed handle is
+    // closed and the known state is untouched.
+    assert_eq!(listeners.shutdown().await, 1);
+    let handle = bind_loopback(base + 8).expect("bind for the failed replacement");
+    let failure = listeners
+        .replace_listener(key_a.clone(), handle)
+        .await
+        .expect_err("a shut-down registry must reject the replacement");
+    assert!(failure.message.contains("shut down"));
+    assert_eq!(listeners.known_port(&key_a), Some(Some(base)));
+    // The failed install closed the handle: its port is free again.
+    let reclaimed = bind_loopback(base + 8).expect("the failed handle must be closed");
+    reclaimed.release();
+}
+
+#[tokio::test]
+async fn management_retry_pass_touches_only_known_unallocated_rows() {
+    let (pool, base) = free_pool(1);
+    let key_a = key("node-a", "alpha");
+    let stray = key("node-z", "stray-row");
+    let mut alloc = FakeAllocator::new(pool);
+    // A persisted unallocated row that the coordinator does not know.
+    alloc.seed_unallocated(&stray);
+    let gate = ToggleGate::new(true);
+    let sink = EchoSink::new();
+    let mut listeners = DirectoryListeners::new(gate);
+    listeners.registry().attach_sink(sink.clone());
+
+    // The pool port is externally occupied: A ends unallocated but known.
+    let blocker = occupy_v4(base);
+    let first = listeners
+        .apply_snapshot(std::slice::from_ref(&key_a), &mut alloc)
+        .await;
+    assert_eq!(first.unbound, vec![key_a.clone()]);
+    assert_eq!(listeners.known_port(&key_a), Some(None));
+    assert_eq!(alloc.record(&stray), Some(FakeRecord::Unallocated));
+    drop(blocker);
+
+    // One bounded retry pass installs A on the freed pool port; the stray
+    // row is not known and is never touched.
+    let outcome = listeners.retry_listener_less(&mut alloc).await;
+    assert!(outcome.batch_error.is_none());
+    assert_eq!(outcome.installed, vec![(key_a.clone(), base)]);
+    assert!(outcome.failed.is_empty());
+    assert_eq!(listeners.known_port(&key_a), Some(Some(base)));
+    assert_eq!(echo_roundtrip(base, b"retried").await, b"retried");
+    assert_eq!(alloc.retry_keys_calls, 1);
+    assert_eq!(alloc.last_retry_keys, vec![key_a.clone()]);
+    assert_eq!(
+        alloc.record(&stray),
+        Some(FakeRecord::Unallocated),
+        "an unknown row must stay untouched"
+    );
+    assert_eq!(listeners.registry().active_port(&stray), None);
+
+    // A second pass finds no listener-less known key: no further call.
+    let outcome = listeners.retry_listener_less(&mut alloc).await;
+    assert!(outcome.installed.is_empty());
+    assert!(outcome.failed.is_empty());
+    assert_eq!(alloc.retry_keys_calls, 1, "the pass is bounded to one call");
+
     assert_eq!(listeners.shutdown().await, 1);
 }

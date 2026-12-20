@@ -1,8 +1,12 @@
 //! Integration tests for daemon startup, restart, and shutdown lifecycle.
 
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use nexcab_daemon::directory_store::StoreError;
+use nexcab_daemon::directory_sync::PublishOutcome;
 use nexcab_daemon::identity::NODE_KEY_FILE_NAME;
 use nexcab_daemon::logging::{Logger, REDACTED_PLACEHOLDER};
 use nexcab_daemon::runtime::{DaemonRuntime, INITIAL_CONFIG_CONTENT, RuntimeError};
@@ -624,4 +628,87 @@ fn startup_rejects_exhausted_directory_version_without_regressing_it() {
         i64::MAX,
         "failed startup must not regress version"
     );
+}
+
+#[test]
+fn publish_directory_at_startup_until_retries_contention_and_publishes_once() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home_path = temp.path().join("home");
+    write_isolated_daemon_config(&home_path);
+    let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
+
+    // An external writer holds the same BEGIN IMMEDIATE write lock the
+    // startup publication needs and releases it after a short hold, exactly
+    // like a transient concurrent writer.
+    let db_path = home_path.join("data").join("nexcab.sqlite");
+    let (held_tx, held_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let lock_path = db_path.clone();
+    let releaser = thread::spawn(move || {
+        let connection = Connection::open(&lock_path).expect("open lock connection");
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("acquire BEGIN IMMEDIATE write lock");
+        held_tx.send(()).expect("signal write lock held");
+        thread::sleep(Duration::from_millis(150));
+        connection
+            .execute_batch("ROLLBACK")
+            .expect("release write lock");
+        done_tx.send(()).expect("signal write lock released");
+    });
+    held_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("external write lock acquired within timeout");
+
+    let started = Instant::now();
+    let outcome = runtime
+        .publish_directory_at_startup_until(Instant::now() + Duration::from_secs(3), || false)
+        .expect("bounded startup publication must succeed once the lock releases")
+        .expect("the stop predicate never fires");
+    assert!(
+        matches!(outcome, PublishOutcome::Published { version: 1, .. }),
+        "exactly one higher version must be persisted: {outcome:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the bounded retry must return inside its deadline"
+    );
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("external write lock released within timeout");
+    releaser.join().expect("write lock thread");
+
+    // Retries never advance the version more than once: one row at version 1
+    // and exactly one success log line.
+    let connection = Connection::open(&db_path).expect("open db");
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM local_directory_publications",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count publication rows");
+    assert_eq!(
+        count, 1,
+        "retries must not advance the version more than once"
+    );
+    let version: i64 = connection
+        .query_row(
+            "SELECT version FROM local_directory_publications LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read version");
+    assert_eq!(version, 1);
+    let published_lines = read_log(&home_path)
+        .lines()
+        .filter(|line| line.contains("directory published:"))
+        .count();
+    assert_eq!(
+        published_lines, 1,
+        "the success log is written exactly once"
+    );
+
+    runtime.shutdown().expect("shutdown runtime");
 }

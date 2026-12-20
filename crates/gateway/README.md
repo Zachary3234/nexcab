@@ -8,8 +8,9 @@
 
 `nexcab-gateway` 实现 CAB-008 的本机 HTTP/1.1 网关数据面：
 
-- `mapping`：从原始请求目标解析路径/查询、剥离 `/api` 公开前缀、精确/前缀路由匹配、上游 URI 映射、保留路径分类与本地目录 JSON 生成；
-- `server`：`GatewayServer`/`GatewayListener`、HTTP/1.1 与 HTTP/1.0 解析、流式双向转发、全双工上传与响应、背压、取消释放、错误分类、资源预算与可控停止/收尾；
+- `mapping`：从原始请求目标解析路径/查询、剥离 `/api` 公开前缀、精确/前缀路由匹配、上游 URI 映射、保留路径分类、本地目录 JSON 生成与 `/tcp/` 保留路径族分类/本地跳转解析；
+- `tcp`：`/tcp/node:{node_ref}/{service_id}` 远程解析钩子 `TcpEntryResolver`（daemon 注入，返回分配端口）与错误分类 `TcpRedirectError`；
+- `server`：`GatewayServer`/`GatewayListener`、HTTP/1.1 与 HTTP/1.0 解析、流式双向转发、全双工上传与响应、背压、取消释放、错误分类、资源预算、`/tcp/` 302/错误响应渲染与可控停止/收尾；
 - `lifecycle`：进程级停止协调器 `StopCoordinator`、首因与共享绝对期限、失败位与完成时刻评估。
 
 边界之外：
@@ -17,7 +18,7 @@
 - 只读取 `SnapshotProvider` 返回的不可变 `RouteSnapshot`；**不访问 SQLite、服务 TOML 文件或 `ServiceRegistry`**，路由源适配器 `RegistryRouteSource` 在 `nexcab-daemon::gateway`；
 - 不包含节点的传输层（`nexcab-transport`）；`/api/node:` 路由由注入的 `RemoteNodeRouter` 提供（CAB-014，见 `nexcab-daemon::invoke`），未注入时保持 501；
 - 不包含远程目录（CAB-012）：`/api/directory/{node_ref}` 返回 404；
-- 不按健康状态拦截（CAB-013）；撤销宽限期的强制通道关闭由 `nexcab-daemon::invoke` 在 gateway 代理通道外发起（CAB-015）；不实现 TCP 监听/转发或端口分配（CAB-016）；
+- 不按健康状态拦截（CAB-013）；撤销宽限期的强制通道关闭由 `nexcab-daemon::invoke` 在 gateway 代理通道外发起（CAB-015）；不实现 TCP 监听/转发或端口分配（CAB-016，在 `nexcab-daemon`）；`/tcp/` 跳转族只做分类与重定向渲染，远程解析委托注入的 `TcpEntryResolver`，不创建监听器、不改变映射；
 - 仅明文 `http://` 上游；不支持 TLS、WebSocket/Upgrade（返回 502）、代理认证或压缩变换。
 
 ## 适用场景与调用方式
@@ -26,7 +27,8 @@
 
 - 由 `nexcabd` 在专用 tokio 线程中创建 `GatewayServer` 与 `GatewayListener`，绑定网关监听地址（新 `[daemon].gateway` 默认 `127.0.0.1:5080`，允许显式非回环并记录启动安全警告；legacy `[gateway] listen` 仅回环、默认 `127.0.0.1:8787`），通过 `RegistryRouteSource` 读取当前路由快照；
 - 测试或嵌入场景可实现 `SnapshotProvider` 提供固定 `RouteSnapshot`，使用 `GatewayServer::new`/`with_limits` 与 `serve_listener`/`serve_listener_with_policy`/`serve_connection`；
-- 需要纯映射判断时直接调用 `route_request`/`classify_public_path`。
+- 需要纯映射判断时直接调用 `route_request`/`classify_public_path`/`classify_tcp_path`；
+- 需要 `/tcp/node:` 远程跳转时由 daemon 注入 `TcpEntryResolver`（`GatewayServer::with_tcp_entry_resolver`）；未注入时该路径返回 501。
 
 ```rust
 use nexcab_core::RouteSnapshot;
@@ -59,10 +61,12 @@ match route_request(&snapshot, "GET", "/api/directory") {
 | 接口 | 说明 |
 |---|---|
 | `GATEWAY_PREFIX` / `RESERVED_DIRECTORY_PUBLIC` / `RESERVED_NODE_PUBLIC_PREFIX` | `/api`、`/api/directory`、`/api/node:` |
+| `RESERVED_TCP_PUBLIC_PREFIX` / `RESERVED_TCP_NODE_PREFIX` | `/tcp/`、`/tcp/node:` |
+| `classify_tcp_path(path)` | `Option<TcpPath>`：`Local { service_id }`、`Remote { node_ref, service_id }`、`InvalidNodeRef`（400）、`NotFound`（404）；裸 `/tcp` 与 `/tcpfoo` 等相似路径不属该族 |
 | `parse_request_target(target)` | 校验 origin-form 目标并拆分原始 path 与 query；拒绝片段、空白/控制字符与非法路径 |
 | `classify_public_path(path)` | `OutsideGateway`、`LocalDirectory`、`DirectoryNotFound`、`NodeReserved`、`Service(&str)`；保留路径优先于服务 endpoint |
 | `map_service_route(matched, parsed)` | 按精确/前缀规则生成 `ServiceRoute`（含上游 host/port/authority/target） |
-| `route_request(snapshot, method, target)` | 返回 `GatewayResolution`：`LocalDirectory { json }`、`DirectoryNotFound`、`NodeReserved`、`Service(ServiceRoute)`、`NotFound`、`MethodNotAllowed`、`BadRequest(TargetError)` |
+| `route_request(snapshot, method, target)` | 返回 `GatewayResolution`：`LocalDirectory { json }`、`DirectoryNotFound`、`NodeReserved`、`Service(ServiceRoute)`、`TcpRedirect { location }`、`TcpRemote { node_ref, service_id }`、`NotFound`、`MethodNotAllowed`、`BadRequest(TargetError)`；`/tcp/` 族在 `/api` 服务路由之前评估 |
 | `render_directory_json(snapshot)` | 仅含启用组、按组/条目 ID 排序、不含 upstream 的确定性 JSON |
 | `upstream_authority` / `parse_upstream` | 生成 `host:port`/`[IPv6]:port` 权威字符串；测试与适配器用 HTTP 上游解析辅助 |
 
@@ -71,11 +75,19 @@ match route_request(&snapshot, "GET", "/api/directory") {
 | 接口/常量 | 说明 |
 |---|---|
 | `SnapshotProvider` trait | `fn snapshot(&self) -> Arc<RouteSnapshot>`；每次请求读取并持有快照 |
-| `GatewayServer` | `new(source)` 默认限制；`with_limits(source, GatewayLimits)`；`source()`、`limits()`、`active_connections()`；`serve_listener(server_listener)`、`serve_listener_with_policy(...)`、`serve_connection(TcpStream)` |
+| `GatewayServer` | `new(source)` 默认限制；`with_limits(source, GatewayLimits)`；`with_tcp_entry_resolver(Arc<dyn TcpEntryResolver>)`；`source()`、`limits()`、`active_connections()`；`serve_listener(server_listener)`、`serve_listener_with_policy(...)`、`serve_connection(TcpStream)` |
 | `GatewayLimits` | `max_concurrent_connections`（默认 64，最小 1）、`max_connection_buffer_bytes`（默认 16 KiB，最小 1024） |
 | `GatewayListener` | 由 `GatewayServer` + `TcpListener` + `StopCoordinator` 构造；`new`、`local_addr`、`run`、`finish(panicked)`；将 listener、连接停止 watch 与 `JoinSet` 保存在展开边界外 |
 | `GatewayServeOutcome` | 监听错误、排空/中止数、排空/收齐超时、相对 T0 时刻、panic 标志、收齐后活跃任务数等 |
 | 资源预算常量 | `MAX_REQUEST_HEAD_BYTES = 32 KiB`、`MAX_HEADER_LINE_BYTES = 8 KiB`、`MAX_HEADER_COUNT = 128`、`MAX_RESPONSE_HEAD_BYTES = 64 KiB`、`MAX_CHUNK_LINE_BYTES = 1024`、`MAX_CHUNK_TRAILER_BYTES = 8 KiB`、`COPY_BUFFER_BYTES = 16 KiB`、`UPSTREAM_CONNECT_TIMEOUT = 10s`、`DEFAULT_GATEWAY_DRAIN_BUDGET = 100ms`、`DEFAULT_GATEWAY_HARD_CUTOFF = 120ms` |
+
+### `tcp`
+
+| 接口 | 说明 |
+|---|---|
+| `TcpEntryResolver` trait | `resolve_entry(node_ref, service_id) -> TcpRedirectFuture`：返回分配端口 u16（而非任意 Location 字符串）；实现方（daemon）执行映射查询与入口门禁，解析只读、不创建监听器/不改变映射 |
+| `TcpRedirectError` | `Unauthorized`（撤销/改私有/投影不再共享）、`NotFound`（node_ref/条目/映射不存在）、`Unavailable`（映射非 active/无端口、会话或协议未就绪、通道不可用） |
+| `TcpRedirectFuture` | `Pin<Box<dyn Future<Output = Result<u16, TcpRedirectError>> + Send + 'a>>` |
 
 ### `lifecycle`
 
@@ -89,7 +101,8 @@ match route_request(&snapshot, "GET", "/api/directory") {
 
 ## 行为契约摘要
 
-- **路径与路由**：公开前缀 `/api`；`/api` 映射服务路径 `/`；路径不合规、含 `#` 片段或非法 `%`/点段/反斜杠 → 400 且不连接上游；未命中、禁用组、`/api` 外路径 → 404；保留目录路径优先于任何服务 endpoint，非 GET → 405（带 `Allow: GET`）；`/api/directory/{node_ref}` → 404 JSON；`/api/node:{node_ref}/{path...}` 解析为 `GatewayResolution::NodeRoute`，注册了 `RemoteNodeRouter` 时经 `open_service` 取得业务流并按 403/404/503/502/504 映射失败，未注册时仍返回 501（CAB-014）。跨节点通道默认 60 秒无进展超时（`RemoteNodeRouter` 入口等待响应、owner `OwnerForwardPolicy` 上游转发与连接 5 秒超时）：发头前超时 504，发头后响应体仅断流；持续分块进展刷新计时。owner 建连超时默认 5 秒：超时映射 504、连接拒绝 502（本机 CAB-008 维持 10 秒与 502）。
+- **路径与路由**：公开前缀 `/api`；`/api` 映射服务路径 `/`；路径不合规、含 `#` 片段或非法 `%`/点段/反斜杠 → 400 且不连接上游；未命中、禁用组、`/api` 外路径 → 404；保留目录路径优先于任何服务 endpoint，非 GET → 405（带 `Allow: GET`）；`/api/directory/{node_ref}` → 404 JSON；`/api/node:{node_ref}/{path...}` 解析为 `GatewayResolution::NodeRoute`，注册了 `RemoteNodeRouter` 时经 `open_service` 取得业务流并按 403/404/503/502/504 映射失败，未注册时仍返回 501（CAB-014）。
+- **`/tcp/` 跳转族**：在 `/api` 服务路由之前按原始路径评估，查询串忽略、不解码/不归一；`/tcp/{service_id}` 仅启用组、原始精确 `entry_id`、`tcp_port` 条目返回 302 到 `http://<upstream-authority>/`（IPv6 括号形式、主机名保留声明值；空 body、`Connection: close`），禁用/非 `tcp_port`/不存在 404；`/tcp/node:{node_ref}/{service_id}` 未注入解析器 501 `tcp entry is not implemented`，注入后按 `TcpRedirectError` 映射 302（`http://127.0.0.1:<assigned_port>/`）/403/404/503；`node_ref` 形状非法 400、缺分隔符/空 `service_id` 404、非 GET 405（`Allow: GET`）；不转发字节、不创建监听器、不改变映射、不触发分配重试。跨节点通道默认 60 秒无进展超时（`RemoteNodeRouter` 入口等待响应、owner `OwnerForwardPolicy` 上游转发与连接 5 秒超时）：发头前超时 504，发头后响应体仅断流；持续分块进展刷新计时。owner 建连超时默认 5 秒：超时映射 504、连接拒绝 502（本机 CAB-008 维持 10 秒与 502）。
 - **HTTP 分帧与边界**：支持 HTTP/1.1 与 1.0；`Content-Length`、chunked、Until-EOF、HEAD/204/304 语义；拒绝重复/冲突 `Content-Length`（含相同重复、逗号列表、`+` 前缀）、CL 与 TE 并存、多条或非 `chunked` TE、obs-fold、非法头名/控制字符、非法 chunk 行/结束 CRLF、非法 trailers、请求体提前 EOF；请求头超限 431；版本非 1.0/1.1 返回 505；本地错误响应后关闭连接且不再解析剩余字节。
 - **流式与全双工**：请求体/响应体按块流式转发并逐块刷新，不整包缓冲；上传与响应并发推进，上游在请求体未传完时提前响应会立即回传、取消剩余上传并关闭客户端连接；实现双向背压；客户端断开或静默上游可取消并回收 upstream 连接。
 - **头与连接管理**：剥离逐跳头（`Connection` 及其列名、`Keep-Alive`、`Proxy-*`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`）；`Host` 重写为 upstream 权威地址；`Expect: 100-continue` 由网关应答并从上游请求移除；上游连接一次请求后关闭；满足分帧条件且客户端 keep-alive 时可顺序复用客户端连接。
@@ -101,10 +114,12 @@ match route_request(&snapshot, "GET", "/api/directory") {
 | 文件 | 职责 |
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出与公共常量/函数重导出 |
-| [`src/mapping.rs`](src/mapping.rs) | 原始目标解析、公开路径分类、精确/前缀路由映射、目录 JSON 渲染 |
+| [`src/mapping.rs`](src/mapping.rs) | 原始目标解析、公开路径分类、`/tcp/` 族分类与本地跳转解析、精确/前缀路由映射、目录 JSON 渲染 |
 | [`src/lifecycle.rs`](src/lifecycle.rs) | `StopCoordinator`、首因/T0、失败位、绝对期限与完成时刻评估 |
-| [`src/server.rs`](src/server.rs) | HTTP 解析/转发/全双工/背压/取消/预算、`GatewayServer`、`GatewayListener` 生命周期收尾（join 分类、最终收齐超限、退出守卫与模拟注入） |
+| [`src/server.rs`](src/server.rs) | HTTP 解析/转发/全双工/背压/取消/预算、`/tcp/` 302/错误响应渲染与 `TcpEntryResolver` 注入、`GatewayServer`、`GatewayListener` 生命周期收尾（join 分类、最终收齐超限、退出守卫与模拟注入） |
+| [`src/tcp.rs`](src/tcp.rs) | `TcpEntryResolver`/`TcpRedirectError`/`TcpRedirectFuture` 远程解析钩子 |
 | [`tests/http_gateway.rs`](tests/http_gateway.rs) | 真实 TCP 集成测试：映射与编码路径、流式双向、取消与恢复、方法/头/HEAD、keep-alive、保留目录、禁用组、Until-EOF、非法路径零上游 accept、请求/响应消息边界、chunked trailers、全双工提前响应、双向慢端背压（32 MiB）、静默上游取消、同实例恢复、并发/缓冲预算、错误后连接关闭、单响应头竞争、公开/监听共享预算 |
+| [`tests/tcp_entry.rs`](tests/tcp_entry.rs) | `/tcp/` 真实 TCP 集成测试：本地 302/404/405、禁用组与非 `tcp_port`、IPv6/主机名 Location、含斜杠 service_id 与查询串忽略、保留前缀优先与形状错误 400/404、远程无解析器 501、注入解析器的 302 与 403/404/503 映射、302 头与空 body、错误连接关闭、`/api` 与网关外表面不变 |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`tokio 1.54`（`io-util`/`macros`/`net`/`rt`/`sync`/`time`，测试另用 `rt-multi-thread`）；不依赖 SQLite/daemon |
 
 ## 上下游依赖关系
@@ -117,6 +132,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 
 - 精确/前缀路由匹配与四项 CAB-008 路径映射契约、原始编码路径与保留路径处理。
 - 本地目录 JSON（仅启用服务组、确定性排序、不含 upstream）。
+- `/tcp/` 保留路径族：原始路径分类、本地 `tcp_port` 条目 302 跳转（只读快照）、远程解析钩子与 302/403/404/503/501 映射、非 GET 405 与形状错误 400/404。
 - HTTP/1.1/1.0 请求解析、响应生成、分帧校验与错误分类（400/404/405/431/501/502/505）。
 - 双向流式转发、全双工上传与响应并发、客户端提前断开/静默上游取消回收、慢端背压、keep-alive 顺序复用。
 - 并发连接与缓冲预算、头部/chunk/trailer 预算、上游连接超时。
@@ -127,7 +143,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 ## 部分实现 / 原型 / 未实现项
 
 - **仅明文 HTTP/1.0/1.1**：不支持 TLS、HTTP/2、WebSocket/Upgrade（101 返回 502）、代理认证、请求/响应压缩变换。
-- **跨节点与后续能力边界**：`/api/node:` 的入口路由与 owner 侧 HTTP 管线由 `nexcab-daemon::invoke` 接入（CAB-014），拒绝码映射 403/404/503/502/504；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；撤销宽限期由 daemon 层实现（CAB-015）；不含 TCP 监听/转发/端口分配（CAB-016）。
+- **跨节点与后续能力边界**：`/api/node:` 的入口路由与 owner 侧 HTTP 管线由 `nexcab-daemon::invoke` 接入（CAB-014），拒绝码映射 403/404/503/502/504；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；撤销宽限期由 daemon 层实现（CAB-015）；TCP 监听/转发/端口分配在 `nexcab-daemon`（CAB-016），本 crate 仅提供 `/tcp/` 跳转分类与重定向，远程解析需注入 `TcpEntryResolver`（未注入 501）。
 - **消息边界仅定向补证**：已覆盖契约内的分帧/头/chunk/trailer/提前 EOF/竞争边界，但未进行完整漏洞挖掘或请求走私审计，不代表全面安全签署。
 - **性能未测量**：无吞吐、尾延迟、连接数或 24 小时稳定性基准；请求/响应体无总字节上限（流式有界缓冲设计，但不拒绝超大流）。
 

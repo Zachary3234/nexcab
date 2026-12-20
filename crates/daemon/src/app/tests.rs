@@ -1,11 +1,16 @@
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use nexcab_client::AdminClient;
+use nexcab_platform::AdminEndpoint;
+use nexcab_protocol::admin::DaemonStatus;
+use rusqlite::Connection;
 
 use crate::app::run_daemon;
 use crate::app::test_hooks;
@@ -274,4 +279,388 @@ fn r04_blocked_admin_residual_frame_with_gateway_panic_exits_cleanly() {
     assert_eq!(sent, 0);
     let exit = wait_exit(&mut restarted, Duration::from_secs(3));
     assert_eq!(exit.code(), Some(0), "restarted daemon clean SIGTERM exit");
+}
+
+// ---------------------------------------------------------------------------
+// Startup directory publication under an external SQLite write lock.
+//
+// The parent holds a `BEGIN IMMEDIATE` write lock on the daemon database
+// through an independent connection and drives the real `run_daemon` through
+// the child driver below. The single `ready_wait` barrier stage (after the
+// admin/gateway binds, before the gateway handshake) makes the lock
+// acquisition deterministic: the daemon cannot reach its startup publication
+// before the parent holds the lock. Readiness is always proven by a
+// successful status RPC plus the gateway startup log line, never by the
+// socket file alone.
+// ---------------------------------------------------------------------------
+
+/// Barrier stage parked by the publication contention child driver.
+const PUBLICATION_BARRIER_STAGE: &str = "ready_wait";
+
+/// Writes the new-schema test config with parent-probed loopback ports so a
+/// failed startup can be checked for released listeners without log parsing.
+fn write_publication_test_config(home: &Path, node_port: u16, gateway_port: u16, pool_port: u16) {
+    write_private_dir(home);
+    write_private_dir(&home.join("services"));
+    let config = format!(
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:{gateway_port}\"\ntcp_pool = [{pool_port}, {pool_port}]\n"
+    );
+    write_private_file(&home.join("config.toml"), &config);
+}
+
+/// Probes a free loopback port by binding and releasing port 0.
+fn probe_free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe loopback port");
+    listener.local_addr().expect("probe addr").port()
+}
+
+/// Child driver for the publication contention tests: runs the real
+/// `run_daemon` with an optional single barrier stage so the parent can hold
+/// an external SQLite write lock before the first publication attempt.
+#[test]
+fn startup_publication_child_driver() {
+    let Ok(home) = std::env::var("CAB_PUB_CHILD_HOME") else {
+        return;
+    };
+    test_hooks::set_hooks(test_hooks::Hooks {
+        trigger: None,
+        stage: None,
+        barrier_stage: std::env::var("CAB_PUB_BARRIER_STAGE").ok(),
+        barrier_dir: std::env::var_os("CAB_PUB_BARRIER_DIR").map(PathBuf::from),
+        fault: None,
+    });
+    let code = run_daemon(Some(PathBuf::from(home)));
+    std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+}
+
+fn spawn_publication_child(
+    home: &Path,
+    runtime_dir: &Path,
+    barrier_dir: Option<&Path>,
+) -> std::process::Child {
+    let mut command = Command::new(std::env::current_exe().expect("current exe"));
+    command
+        .arg("--exact")
+        .arg("app::tests::startup_publication_child_driver")
+        .arg("--nocapture")
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("CAB_PUB_CHILD_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(dir) = barrier_dir {
+        command.env("CAB_PUB_BARRIER_DIR", dir);
+        command.env("CAB_PUB_BARRIER_STAGE", PUBLICATION_BARRIER_STAGE);
+    }
+    command.spawn().expect("spawn publication child")
+}
+
+fn wait_barrier_ready(barrier_dir: &Path, child: &mut std::process::Child) {
+    let ready = barrier_dir.join(format!("{PUBLICATION_BARRIER_STAGE}.ready"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("child exited before reaching the publication barrier: {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "publication barrier timeout: {}",
+            ready.display()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn release_barrier(barrier_dir: &Path) {
+    std::fs::write(
+        barrier_dir.join(format!("{PUBLICATION_BARRIER_STAGE}.release")),
+        b"go",
+    )
+    .expect("release publication barrier");
+}
+
+fn publication_db_path(home: &Path) -> PathBuf {
+    home.join("data").join("nexcab.sqlite")
+}
+
+/// Returns `(row_count, version_or_none)` for the owner publication table.
+fn publication_state(db_path: &Path) -> (i64, Option<i64>) {
+    let connection = Connection::open(db_path).expect("open publication db");
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM local_directory_publications",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count publication rows");
+    let version = connection
+        .query_row(
+            "SELECT version FROM local_directory_publications LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    (count, version)
+}
+
+/// Readiness requires a successful status RPC and the gateway startup log
+/// line for this child; the socket file alone is never proof of readiness.
+fn wait_publication_ready(
+    endpoint: &AdminEndpoint,
+    log_path: &Path,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> DaemonStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(log) = std::fs::read_to_string(log_path)
+            && parse_gateway_addr(&log, child.id()).is_some()
+        {
+            let mut client =
+                AdminClient::connect(endpoint).expect("admin reachable after publication");
+            let status = client.status().expect("status RPC after publication");
+            return status;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("daemon exited before startup publication succeeded: {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon readiness timeout after lock release"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn send_sigterm(child: &mut std::process::Child) {
+    let sent = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(sent, 0, "SIGTERM delivery");
+}
+
+fn assert_port_released(port: u16) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .unwrap_or_else(|error| panic!("port {port} must be released after daemon exit: {error}"));
+    drop(listener);
+}
+
+/// A transient external writer holds the database write lock for ~150 ms:
+/// the daemon retries within its bounded budget, becomes ready, persists
+/// exactly one higher publication row and exits cleanly on SIGTERM.
+#[test]
+fn startup_publication_short_external_lock_retries_and_publishes_once() {
+    let temp = tempfile::tempdir().expect("temp");
+    let home = temp.path().join("home");
+    let runtime_dir = temp.path().join("run");
+    let barrier_dir = temp.path().join("barrier");
+    write_private_dir(&runtime_dir);
+    write_private_dir(&barrier_dir);
+    let node_port = probe_free_loopback_port();
+    let gateway_port = probe_free_loopback_port();
+    let pool_port = probe_free_loopback_port();
+    write_publication_test_config(&home, node_port, gateway_port, pool_port);
+
+    let log_path = home.join("logs").join("nexcabd.log");
+    let admin_socket = runtime_dir.join("nexcab").join("admin.sock");
+    let mut child = spawn_publication_child(&home, &runtime_dir, Some(&barrier_dir));
+
+    // Deterministic ordering: the daemon parks at the barrier, the parent
+    // acquires the write lock, then the daemon proceeds into publication.
+    wait_barrier_ready(&barrier_dir, &mut child);
+    let db_path = publication_db_path(&home);
+    let lock = Connection::open(&db_path).expect("open external lock connection");
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("acquire external write lock");
+    release_barrier(&barrier_dir);
+
+    // A transient writer holds the lock for ~150 ms and releases it.
+    thread::sleep(Duration::from_millis(150));
+    lock.execute_batch("ROLLBACK")
+        .expect("release external write lock");
+    drop(lock);
+
+    let endpoint = AdminEndpoint::from_path(admin_socket.clone());
+    let status = wait_publication_ready(&endpoint, &log_path, &mut child, Duration::from_secs(10));
+    assert_eq!(status.schema_version, 5);
+
+    // Retries never advance the version more than once: exactly one row at
+    // the fresh-home baseline + 1, and exactly one success log line.
+    let (count, version) = publication_state(&db_path);
+    assert_eq!(count, 1, "exactly one publication row after retries");
+    assert_eq!(version, Some(1), "fresh-home baseline + 1");
+    let log = std::fs::read_to_string(&log_path).expect("read log");
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("directory published:"))
+            .count(),
+        1,
+        "the publication success log is written exactly once"
+    );
+    assert!(
+        log.contains(&format!("node enrollment listening: 127.0.0.1:{node_port}")),
+        "node listener log must report the configured port: {log}"
+    );
+
+    send_sigterm(&mut child);
+    let exit = wait_exit(&mut child, Duration::from_secs(3));
+    assert_eq!(exit.code(), Some(0), "clean SIGTERM exit");
+    assert!(!admin_socket.exists(), "admin endpoint removed on shutdown");
+    assert_port_released(gateway_port);
+    assert_port_released(node_port);
+    assert_port_released(pool_port);
+}
+
+/// A sustained external writer blocks the bounded retry until its deadline:
+/// startup fails with the contention diagnostic, every listener is released
+/// and the persisted publication version is untouched; a restart on the same
+/// home then publishes the baseline + 1 version.
+#[test]
+fn startup_publication_sustained_external_lock_fails_startup_and_cleans_listeners() {
+    let temp = tempfile::tempdir().expect("temp");
+    let home = temp.path().join("home");
+    let runtime_dir = temp.path().join("run");
+    let barrier_dir = temp.path().join("barrier");
+    write_private_dir(&runtime_dir);
+    write_private_dir(&barrier_dir);
+    let node_port = probe_free_loopback_port();
+    let gateway_port = probe_free_loopback_port();
+    let pool_port = probe_free_loopback_port();
+    write_publication_test_config(&home, node_port, gateway_port, pool_port);
+
+    let log_path = home.join("logs").join("nexcabd.log");
+    let admin_socket = runtime_dir.join("nexcab").join("admin.sock");
+    let mut child = spawn_publication_child(&home, &runtime_dir, Some(&barrier_dir));
+    wait_barrier_ready(&barrier_dir, &mut child);
+    let db_path = publication_db_path(&home);
+    let lock = Connection::open(&db_path).expect("open external lock connection");
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("acquire external write lock");
+    let released_at = Instant::now();
+    release_barrier(&barrier_dir);
+
+    // The bounded retry waits out STARTUP_PUBLICATION_TIMEOUT (5 s) and the
+    // shared startup-failure cleanup then releases every listener; the cap
+    // below is the timeout plus a cleanup margin.
+    let exit = wait_exit(&mut child, Duration::from_secs(7));
+    let elapsed = released_at.elapsed();
+    assert_eq!(exit.code(), Some(1), "sustained lock must fail startup");
+    assert!(
+        elapsed >= Duration::from_secs(3),
+        "bounded retry must actually wait out the deadline: elapsed={elapsed:?}"
+    );
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    assert!(stderr.contains("startup failure"), "{stderr}");
+    assert!(stderr.contains("database is locked"), "{stderr}");
+
+    // Startup-failure cleanup: endpoint gone, every listener released, the
+    // persisted publication version untouched (no row on a fresh home).
+    assert!(
+        !admin_socket.exists(),
+        "admin endpoint removed on startup failure"
+    );
+    assert_port_released(gateway_port);
+    assert_port_released(node_port);
+    assert_port_released(pool_port);
+    let (count, version) = publication_state(&db_path);
+    assert_eq!(count, 0, "failed publication must not persist a row");
+    assert_eq!(version, None);
+
+    // After the lock releases, a restart on the same home publishes the
+    // baseline + 1 version and serves normally.
+    lock.execute_batch("ROLLBACK")
+        .expect("release external write lock");
+    drop(lock);
+    let mut restarted = spawn_publication_child(&home, &runtime_dir, None);
+    let endpoint = AdminEndpoint::from_path(admin_socket.clone());
+    let status = wait_publication_ready(
+        &endpoint,
+        &log_path,
+        &mut restarted,
+        Duration::from_secs(10),
+    );
+    assert_eq!(status.schema_version, 5);
+    let (count, version) = publication_state(&db_path);
+    assert_eq!(count, 1, "restart persists exactly one publication row");
+    assert_eq!(
+        version,
+        Some(1),
+        "restart reaches the fresh-home baseline + 1"
+    );
+    send_sigterm(&mut restarted);
+    let exit = wait_exit(&mut restarted, Duration::from_secs(3));
+    assert_eq!(exit.code(), Some(0), "restarted daemon clean SIGTERM exit");
+}
+
+/// A stop observed while the bounded retry waits under a sustained lock
+/// cancels startup through the shared cancellation path: the daemon exits 1
+/// well inside the publication deadline, removes the endpoint, releases every
+/// listener and persists nothing; a repeated stop neither hangs nor resets
+/// the shared stop budget.
+#[test]
+fn startup_publication_stop_during_contention_wait_cancels_startup() {
+    let temp = tempfile::tempdir().expect("temp");
+    let home = temp.path().join("home");
+    let runtime_dir = temp.path().join("run");
+    let barrier_dir = temp.path().join("barrier");
+    write_private_dir(&runtime_dir);
+    write_private_dir(&barrier_dir);
+    let node_port = probe_free_loopback_port();
+    let gateway_port = probe_free_loopback_port();
+    let pool_port = probe_free_loopback_port();
+    write_publication_test_config(&home, node_port, gateway_port, pool_port);
+
+    let admin_socket = runtime_dir.join("nexcab").join("admin.sock");
+    let mut child = spawn_publication_child(&home, &runtime_dir, Some(&barrier_dir));
+    wait_barrier_ready(&barrier_dir, &mut child);
+    let db_path = publication_db_path(&home);
+    let lock = Connection::open(&db_path).expect("open external lock connection");
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("acquire external write lock");
+    release_barrier(&barrier_dir);
+
+    // The lock was held before the barrier release, so the daemon's first
+    // publication attempt deterministically fails with lock contention and it
+    // enters the bounded retry wait; 300 ms is a generous margin over the
+    // gateway handshake plus the first attempt.
+    thread::sleep(Duration::from_millis(300));
+    let sent_at = Instant::now();
+    send_sigterm(&mut child);
+    // A repeated stop while the cancellation cleanup runs must not hang or
+    // reset the shared stop budget; it is delivered if still running and
+    // dropped if the child already exited.
+    thread::sleep(Duration::from_millis(50));
+    let _ = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+
+    let exit = wait_exit(&mut child, Duration::from_secs(2));
+    let elapsed = sent_at.elapsed();
+    assert_eq!(
+        exit.code(),
+        Some(1),
+        "startup cancellation must exit nonzero"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancellation must complete well inside the 5 s publication deadline: elapsed={elapsed:?}"
+    );
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    assert!(stderr.contains("startup cancelled"), "{stderr}");
+
+    assert!(
+        !admin_socket.exists(),
+        "admin endpoint removed on cancellation"
+    );
+    assert_port_released(gateway_port);
+    assert_port_released(node_port);
+    assert_port_released(pool_port);
+    let (count, _version) = publication_state(&db_path);
+    assert_eq!(count, 0, "cancelled publication must not persist a row");
+
+    lock.execute_batch("ROLLBACK")
+        .expect("release external write lock");
+    drop(lock);
 }

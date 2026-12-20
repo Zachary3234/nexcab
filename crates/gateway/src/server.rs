@@ -35,6 +35,7 @@ use crate::lifecycle::{
 };
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
 use crate::remote::{RemoteNodeRouter, RemoteRouteError, RemoteStream};
+use crate::tcp::{TcpEntryResolver, TcpRedirectError};
 
 /// Maximum bytes accepted for one request line plus request headers.
 pub const MAX_REQUEST_HEAD_BYTES: usize = 32 * 1024;
@@ -151,6 +152,7 @@ pub struct GatewayServer {
     active_connections: Arc<AtomicUsize>,
     remote_router: Option<Arc<dyn RemoteNodeRouter>>,
     remote_no_progress_timeout: Duration,
+    tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
 }
 
 impl GatewayServer {
@@ -173,12 +175,20 @@ impl GatewayServer {
             active_connections: Arc::new(AtomicUsize::new(0)),
             remote_router: None,
             remote_no_progress_timeout: REMOTE_NO_PROGRESS_TIMEOUT,
+            tcp_resolver: None,
         }
     }
 
     /// Attaches the cross-node router used for `/api/node:{node_ref}` routes.
     pub fn with_remote_router(mut self, router: Arc<dyn RemoteNodeRouter>) -> Self {
         self.remote_router = Some(router);
+        self
+    }
+
+    /// Attaches the resolver used for `/tcp/node:{node_ref}/{service_id}`
+    /// redirects. Without a resolver those requests return 501.
+    pub fn with_tcp_entry_resolver(mut self, resolver: Arc<dyn TcpEntryResolver>) -> Self {
+        self.tcp_resolver = Some(resolver);
         self
     }
 
@@ -413,18 +423,21 @@ impl GatewayServer {
         let limits = self.limits;
         let router = self.remote_router.clone();
         let remote_no_progress_timeout = self.remote_no_progress_timeout;
+        let tcp_resolver = self.tcp_resolver.clone();
         let options = preflight_options(limits);
         let _ = http::serve_connection(
             stream,
             move |request| {
                 let source = Arc::clone(&source);
                 let router = router.clone();
+                let tcp_resolver = tcp_resolver.clone();
                 async move {
                     handle_hyper_request(
                         source,
                         limits,
                         router,
                         remote_no_progress_timeout,
+                        tcp_resolver,
                         request,
                     )
                     .await
@@ -767,6 +780,7 @@ async fn handle_hyper_request(
     limits: GatewayLimits,
     router: Option<Arc<dyn RemoteNodeRouter>>,
     remote_no_progress_timeout: Duration,
+    tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
     request: Request<Incoming>,
 ) -> Result<Response<BoxBody>, Infallible> {
     let (method, target) = match request.extensions().get::<http::RequestMeta>() {
@@ -823,6 +837,45 @@ async fn handle_hyper_request(
                     )
                     .await)
                 }
+            }
+        }
+        GatewayResolution::TcpRedirect { location } => Ok(tcp_redirect_response(&location)),
+        GatewayResolution::TcpRemote {
+            node_ref,
+            service_id,
+        } => {
+            let Some(resolver) = tcp_resolver else {
+                return Ok(local_error_response(
+                    501,
+                    "Not Implemented",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"tcp entry is not implemented\n",
+                ));
+            };
+            match resolver.resolve_entry(&node_ref, &service_id).await {
+                Ok(port) => Ok(tcp_redirect_response(&format!("http://127.0.0.1:{port}/"))),
+                Err(TcpRedirectError::Unauthorized) => Ok(local_error_response(
+                    403,
+                    "Forbidden",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"forbidden\n",
+                )),
+                Err(TcpRedirectError::NotFound) => Ok(local_error_response(
+                    404,
+                    "Not Found",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"not found\n",
+                )),
+                Err(TcpRedirectError::Unavailable) => Ok(local_error_response(
+                    503,
+                    "Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"unavailable\n",
+                )),
             }
         }
         GatewayResolution::DirectoryNotFound => Ok(local_error_response(
@@ -884,6 +937,23 @@ fn local_error_response(
         }
     }
     let _ = reason;
+    response
+}
+
+/// Builds one `/tcp/` redirect response: 302 with the absolute `Location`,
+/// an empty body and `Connection: close`. No request bytes are forwarded and
+/// no listener or mapping state is touched.
+fn tcp_redirect_response(location: &str) -> Response<BoxBody> {
+    let mut response = Response::new(http::empty_body());
+    *response.status_mut() = StatusCode::FOUND;
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response
+            .headers_mut()
+            .insert(hyper::header::LOCATION, value);
+    }
+    response
+        .headers_mut()
+        .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
     response
 }
 

@@ -14,7 +14,11 @@ use super::listener::{
     AllocationError, AllocationOutcome, AllocationSource, BoundLoopback, ConnectionGate,
     ConnectionSink, DirectoryListeners, ListenerRegistry, LoopbackBinder, MappingKey,
 };
-use super::mapping::{self, AutoAllocation, RowOutcome};
+use super::management::{TcpMappingCommand, TcpMappingCommandFailure};
+use super::mapping::{
+    self, AutoAllocation, MappingCommandError, MappingCommandOutcome, RowOutcome, TcpMapping,
+    TcpMappingError,
+};
 use crate::config::TcpPool;
 
 impl mapping::PortBinder for LoopbackBinder {
@@ -202,6 +206,24 @@ impl AllocationSource for Allocator {
             .map_err(error)
             .map(rows)
     }
+    fn retry_keys(
+        &mut self,
+        keys: &[MappingKey],
+    ) -> Result<Vec<(MappingKey, AllocationOutcome)>, AllocationError> {
+        let targets: Vec<(String, String)> = keys
+            .iter()
+            .map(|key| (key.source_node_id.clone(), key.entry_id.clone()))
+            .collect();
+        mapping::retry_unallocated_keys(
+            &mut self.connection,
+            &mut self.binder,
+            self.pool,
+            &targets,
+            now(),
+        )
+        .map_err(error)
+        .map(rows)
+    }
     fn remove_mapping(&mut self, key: &MappingKey) -> Result<bool, AllocationError> {
         mapping::remove_mapping(&mut self.connection, &key.source_node_id, &key.entry_id)
             .map_err(error)
@@ -210,6 +232,58 @@ impl AllocationSource for Allocator {
         mapping::load_mapping(&self.connection, &key.source_node_id, &key.entry_id)
             .map(|row| row.and_then(|row| row.assigned_port))
             .map_err(error)
+    }
+}
+
+impl Allocator {
+    /// Read-only full listing; never binds, allocates or retries.
+    pub(crate) fn list_mappings(&self) -> Result<Vec<TcpMapping>, TcpMappingError> {
+        mapping::load_all_mappings(&self.connection)
+    }
+    /// Read-only single-row lookup; never binds, allocates or retries.
+    pub(crate) fn lookup_mapping(
+        &self,
+        source_node_id: &str,
+        entry_id: &str,
+    ) -> Result<Option<TcpMapping>, TcpMappingError> {
+        mapping::load_mapping(&self.connection, source_node_id, entry_id)
+    }
+    /// Manual port assignment: binds the port, commits the row, and hands
+    /// back the fresh handle for the caller to install.
+    pub(crate) fn set_manual_port(
+        &mut self,
+        source_node_id: &str,
+        entry_id: &str,
+        port: u16,
+        listener_bound: bool,
+    ) -> Result<MappingCommandOutcome<BoundLoopback>, MappingCommandError> {
+        mapping::set_manual_port(
+            &mut self.connection,
+            &mut self.binder,
+            source_node_id,
+            entry_id,
+            port,
+            now(),
+            listener_bound,
+        )
+    }
+    /// Restore automatic allocation: keeps an in-pool bound port or rebinds
+    /// from the pool, and hands back the fresh handle for the caller.
+    pub(crate) fn restore_auto(
+        &mut self,
+        source_node_id: &str,
+        entry_id: &str,
+        listener_bound: bool,
+    ) -> Result<MappingCommandOutcome<BoundLoopback>, MappingCommandError> {
+        mapping::restore_auto(
+            &mut self.connection,
+            &mut self.binder,
+            self.pool,
+            source_node_id,
+            entry_id,
+            now(),
+            listener_bound,
+        )
     }
 }
 
@@ -562,6 +636,197 @@ impl TcpRuntime {
         self.grace_task.as_ref().map(tokio::task::JoinHandle::id)
     }
 
+    /// Admits the given keys with the current directory revision stamps, the
+    /// same stamps a directory refresh would record for them.
+    ///
+    /// Management commands install listeners without waiting for the next
+    /// directory refresh, so the admission gate must learn about freshly
+    /// listened keys immediately; otherwise new local connections are
+    /// rejected until a later refresh re-populates the gate. Keys that are
+    /// no longer desired are not admitted; the next refresh releases them.
+    fn admit_listened_keys(&mut self, keys: &[MappingKey]) -> Result<(), AllocationError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let source_revisions = self.connections.coordinator.invalidated_sources();
+        let entry_revisions = self.connections.coordinator.invalidated_entries();
+        let desired = self.allocator.desired()?;
+        let mut active = self.connections.active.lock().expect("tcp active mappings");
+        for key in keys {
+            if !desired.contains(key) {
+                continue;
+            }
+            active.insert(
+                key.clone(),
+                (
+                    source_revisions
+                        .get(&key.source_node_id)
+                        .copied()
+                        .unwrap_or(0),
+                    entry_revisions.get(key).copied().unwrap_or(0),
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs the post-command bounded retry pass and immediately admits the
+    /// keys whose listeners it installed.
+    async fn retry_and_admit_listeners(&mut self) {
+        let outcome = self
+            .listeners
+            .retry_listener_less(&mut self.allocator)
+            .await;
+        let keys: Vec<MappingKey> = outcome.installed.into_iter().map(|(key, _)| key).collect();
+        // A failed admission read leaves the keys un-admitted until the next
+        // directory refresh re-populates the gate; the triggering command
+        // already succeeded.
+        let _ = self.admit_listened_keys(&keys);
+    }
+
+    /// Executes one management command sent over the bounded channel and
+    /// answers its reply exactly once.
+    ///
+    /// Query commands are read-only SQLite operations: they never trigger a
+    /// refresh, never create or modify listeners and never trigger an
+    /// allocation retry. Mutation commands run the bind-before-transaction
+    /// mapping operation; after a commit the new listener is installed
+    /// first and the old one stopped and awaited, then one bounded retry
+    /// pass runs over known `unallocated` rows. `Err` is returned only for
+    /// fatal mapping-worker failures (a post-commit listener replacement
+    /// failure); all other failures travel through the command reply.
+    pub(crate) async fn run_mapping_command(
+        &mut self,
+        command: TcpMappingCommand,
+    ) -> Result<(), String> {
+        match command {
+            TcpMappingCommand::List { reply } => {
+                let result = self
+                    .allocator
+                    .list_mappings()
+                    .map_err(|failure| TcpMappingCommandFailure::Operation(failure.into()));
+                let _ = reply.send(result);
+                Ok(())
+            }
+            TcpMappingCommand::Lookup {
+                source_node_id,
+                entry_id,
+                reply,
+            } => {
+                let result = self
+                    .allocator
+                    .lookup_mapping(&source_node_id, &entry_id)
+                    .map_err(|failure| TcpMappingCommandFailure::Operation(failure.into()));
+                let _ = reply.send(result);
+                Ok(())
+            }
+            TcpMappingCommand::SetPort {
+                source_node_id,
+                entry_id,
+                port,
+                reply,
+            } => {
+                self.run_set_port(source_node_id, entry_id, port, reply)
+                    .await
+            }
+            TcpMappingCommand::SetAuto {
+                source_node_id,
+                entry_id,
+                reply,
+            } => self.run_set_auto(source_node_id, entry_id, reply).await,
+        }
+    }
+
+    async fn run_set_port(
+        &mut self,
+        source_node_id: String,
+        entry_id: String,
+        port: u16,
+        reply: std::sync::mpsc::Sender<Result<TcpMapping, TcpMappingCommandFailure>>,
+    ) -> Result<(), String> {
+        let key = MappingKey::new(source_node_id.clone(), entry_id.clone());
+        let listener_bound = self.listeners.registry().active_port(&key).is_some();
+        let outcome =
+            self.allocator
+                .set_manual_port(&source_node_id, &entry_id, port, listener_bound);
+        let mut succeeded = false;
+        match outcome {
+            Ok(MappingCommandOutcome::Rebound { mapping, handle }) => {
+                // The row is committed: install the new listener first, then
+                // stop the old one and await its release.
+                if let Err(failure) = self.listeners.replace_listener(key.clone(), handle).await {
+                    // A post-commit listener failure is fatal for the
+                    // mapping worker; report the committed row best effort.
+                    let _ = reply.send(Ok(mapping));
+                    return Err(failure.message);
+                }
+                // The admission gate must know the freshly listened key
+                // before the reply, so a client that connects immediately
+                // after the command is not rejected.
+                let _ = self.admit_listened_keys(std::slice::from_ref(&key));
+                let _ = reply.send(Ok(mapping));
+                succeeded = true;
+            }
+            Ok(MappingCommandOutcome::KeptListener { mapping })
+            | Ok(MappingCommandOutcome::Unchanged { mapping }) => {
+                let _ = reply.send(Ok(mapping));
+                succeeded = true;
+            }
+            Err(failure) => {
+                let _ = reply.send(Err(TcpMappingCommandFailure::Operation(failure)));
+            }
+        }
+        if succeeded {
+            // One bounded retry pass over known `unallocated` rows after
+            // every successful manual command.
+            self.retry_and_admit_listeners().await;
+        }
+        Ok(())
+    }
+
+    async fn run_set_auto(
+        &mut self,
+        source_node_id: String,
+        entry_id: String,
+        reply: std::sync::mpsc::Sender<Result<TcpMapping, TcpMappingCommandFailure>>,
+    ) -> Result<(), String> {
+        let key = MappingKey::new(source_node_id.clone(), entry_id.clone());
+        let listener_bound = self.listeners.registry().active_port(&key).is_some();
+        let outcome = self
+            .allocator
+            .restore_auto(&source_node_id, &entry_id, listener_bound);
+        let mut succeeded = false;
+        match outcome {
+            Ok(MappingCommandOutcome::Rebound { mapping, handle }) => {
+                // The row is committed: install the new listener first, then
+                // stop the old one and await its release, releasing the old
+                // port.
+                if let Err(failure) = self.listeners.replace_listener(key.clone(), handle).await {
+                    let _ = reply.send(Ok(mapping));
+                    return Err(failure.message);
+                }
+                // The admission gate must know the freshly listened key
+                // before the reply, so a client that connects immediately
+                // after the command is not rejected.
+                let _ = self.admit_listened_keys(std::slice::from_ref(&key));
+                let _ = reply.send(Ok(mapping));
+                succeeded = true;
+            }
+            Ok(MappingCommandOutcome::KeptListener { mapping })
+            | Ok(MappingCommandOutcome::Unchanged { mapping }) => {
+                let _ = reply.send(Ok(mapping));
+                succeeded = true;
+            }
+            Err(failure) => {
+                let _ = reply.send(Err(TcpMappingCommandFailure::Operation(failure)));
+            }
+        }
+        if succeeded {
+            self.retry_and_admit_listeners().await;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn shutdown(&mut self) {
         self.grace_stop.send_replace(true);
         if let Some(task) = self.stop_task.take() {
@@ -604,10 +869,19 @@ pub(crate) struct MappingWorker {
 }
 
 impl MappingWorker {
-    pub(crate) fn spawn(
+    /// Spawns the worker with a bounded management command channel receiver.
+    ///
+    /// The main loop selects in the order stop > command > refresh: a stop
+    /// request always wins, management commands are answered before the next
+    /// directory refresh, and refresh keeps its existing coalescing and
+    /// error semantics. When the worker stops or is dropped, unanswered
+    /// commands fail with an error (their reply senders are dropped) without
+    /// blocking exit.
+    pub(crate) fn spawn_with_commands(
         path: std::path::PathBuf,
         pool: TcpPool,
         coordinator: Arc<TcpCoordinator>,
+        mut commands: tokio::sync::mpsc::Receiver<TcpMappingCommand>,
     ) -> Result<Self, String> {
         let grace_runtime = tokio::runtime::Handle::current();
         let (refresh, mut refresh_rx) = tokio::sync::watch::channel(0_u64);
@@ -634,17 +908,51 @@ impl MappingWorker {
                         .await
                         .map_err(|failure| failure.to_string())?;
                         ready_tx.send_replace(Some(Ok(())));
+                        // Once every sender is gone the command branch is
+                        // dropped; refreshing must keep working.
+                        let mut commands_open = true;
                         let result = loop {
                             if *stop_rx.borrow() {
                                 break Ok(());
                             }
-                            tokio::select! {
-                                biased;
-                                _ = stop_rx.changed() => break Ok(()),
-                                changed = refresh_rx.changed() => {
-                                    if changed.is_err() { break Ok(()); }
-                                    if let Err(failure) = service.refresh().await {
-                                        break Err(failure.to_string());
+                            if commands_open {
+                                tokio::select! {
+                                    biased;
+                                    _ = stop_rx.changed() => break Ok(()),
+                                    command = commands.recv() => match command {
+                                        Some(command) => {
+                                            if let Err(failure) =
+                                                service.run_mapping_command(command).await
+                                            {
+                                                break Err(failure);
+                                            }
+                                            // A continuously ready command queue must not
+                                            // starve coalesced directory updates.
+                                            if !*stop_rx.borrow() && refresh_rx.has_changed().unwrap_or(false) {
+                                                refresh_rx.borrow_and_update();
+                                                if let Err(failure) = service.refresh().await {
+                                                    break Err(failure.to_string());
+                                                }
+                                            }
+                                        }
+                                        None => commands_open = false,
+                                    },
+                                    changed = refresh_rx.changed() => {
+                                        if changed.is_err() { break Ok(()); }
+                                        if let Err(failure) = service.refresh().await {
+                                            break Err(failure.to_string());
+                                        }
+                                    }
+                                }
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    _ = stop_rx.changed() => break Ok(()),
+                                    changed = refresh_rx.changed() => {
+                                        if changed.is_err() { break Ok(()); }
+                                        if let Err(failure) = service.refresh().await {
+                                            break Err(failure.to_string());
+                                        }
                                     }
                                 }
                             }
@@ -1100,9 +1408,17 @@ mod tests {
             .unwrap();
         let mut pool = fixture.pool();
         pool.end = pool.start + 1;
-        let mut worker =
-            MappingWorker::spawn(fixture.path.clone(), pool, fixture.coordinator.clone()).unwrap();
+        let (worker_handle, worker_commands) = super::super::management::command_channel();
+        let mut worker = MappingWorker::spawn_with_commands(
+            fixture.path.clone(),
+            pool,
+            fixture.coordinator.clone(),
+            worker_commands,
+        )
+        .unwrap();
         worker.ready().await.unwrap();
+        // Keep the management handle alive for the worker's whole lifetime.
+        let _worker_handle = worker_handle;
         let connection = Connection::open(&fixture.path).unwrap();
         connection.execute_batch("BEGIN IMMEDIATE").unwrap();
         let other_port = mapping::load_mapping(&connection, source, "other")
@@ -1239,5 +1555,704 @@ mod tests {
             .unwrap();
         assert!(allocator.allocate(&desired[0]).is_err());
         assert!(mapping::load_all_mappings(&connection).unwrap().is_empty());
+    }
+
+    /// A free loopback port outside the fixture pool range. The pool ports
+    /// are congruent to 24 (mod 32) and these manual ports to 8 (mod 32), so
+    /// the two ranges can never overlap.
+    fn free_manual_port() -> u16 {
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(41_000);
+        for _ in 0..1000 {
+            let port = NEXT.fetch_add(32, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(bound) = super::super::listener::bind_loopback(port) {
+                bound.release();
+                return port;
+            }
+        }
+        panic!("no free loopback port for the manual-port test");
+    }
+
+    #[tokio::test]
+    async fn mapping_command_channel_serves_queries_and_stop_closes_it() {
+        let fixture = Fixture::new();
+        fixture.publish();
+        let pool = fixture.pool();
+        let source = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let (handle, receiver) = crate::tcp::management::command_channel();
+        let mut worker = MappingWorker::spawn_with_commands(
+            fixture.path.clone(),
+            pool,
+            fixture.coordinator.clone(),
+            receiver,
+        )
+        .expect("spawn mapping worker");
+        worker.ready().await.expect("worker ready");
+        // Read-only queries are answered while the worker runs; the async
+        // API (gateway redirect resolution) and the blocking API (management
+        // thread) share the same channel.
+        let rows = handle.list().await.expect("async list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source_node_id, source);
+        assert_eq!(rows[0].entry_id, "tcp");
+        let rows = handle.list_blocking().expect("list");
+        assert_eq!(rows.len(), 1);
+        let row = handle
+            .lookup(source, "tcp")
+            .await
+            .expect("async lookup")
+            .expect("row");
+        assert_eq!(row.state, mapping::MappingState::Active);
+        assert_eq!(row.assigned_port, Some(pool.start));
+        let row = handle
+            .lookup_blocking(source, "tcp")
+            .expect("lookup")
+            .expect("row");
+        assert_eq!(row.assigned_port, Some(pool.start));
+        // After the worker stops, the command channel is closed: every call
+        // fails fast with the unavailable failure.
+        worker.request_stop();
+        worker.shutdown().await.expect("worker shutdown");
+        assert!(matches!(
+            handle.list_blocking(),
+            Err(TcpMappingCommandFailure::Unavailable)
+        ));
+        assert!(matches!(
+            handle.lookup_blocking(source, "tcp"),
+            Err(TcpMappingCommandFailure::Unavailable)
+        ));
+        assert!(matches!(
+            handle.set_port_blocking(source, "tcp", 1234),
+            Err(TcpMappingCommandFailure::Unavailable)
+        ));
+        assert!(matches!(
+            handle.set_auto_blocking(source, "tcp"),
+            Err(TcpMappingCommandFailure::Unavailable)
+        ));
+        // The mapping listener was released with the worker.
+        let bound =
+            super::super::listener::bind_loopback(pool.start).expect("mapping port released");
+        bound.release();
+    }
+
+    /// A read-only view of the mapping database for independent row checks.
+    fn read_only_mapping_connection(path: &std::path::Path) -> Connection {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("read-only mapping database");
+        connection
+            .busy_timeout(std::time::Duration::from_secs(1))
+            .expect("busy timeout");
+        connection
+    }
+
+    fn count_mapping_rows(connection: &Connection, source: &str, entry: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT count(*) FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
+                params![source, entry],
+                |row| row.get(0),
+            )
+            .expect("count mapping rows")
+    }
+
+    /// Spawns a thread that keeps submitting one read-only lookup at a time
+    /// until `stop` is set, returning the answer/unavailable counters over a
+    /// channel. The sequential caller occupies at most one command queue slot.
+    fn spawn_continuous_lookup_producer(
+        handle: crate::tcp::management::TcpMappingHandle,
+        source: &'static str,
+        stop: Arc<AtomicBool>,
+    ) -> (
+        std::sync::mpsc::Receiver<(u64, u64)>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (counts_tx, counts_rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let mut answered = 0_u64;
+            let mut unavailable = 0_u64;
+            while !stop.load(Ordering::Acquire) {
+                match handle.lookup_blocking(source, "tcp") {
+                    Ok(_) => answered += 1,
+                    // A full or closed queue, or a dropped reply, all mean
+                    // the query was not answered; the load keeps going.
+                    Err(_) => unavailable += 1,
+                }
+            }
+            let _ = counts_tx.send((answered, unavailable));
+        });
+        (counts_rx, join)
+    }
+
+    /// Stops the lookup producer on scope exit, including test-failure
+    /// unwinding, so a failed assertion cannot leave the producer spinning.
+    struct LookupProducerGuard {
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for LookupProducerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    /// Number of concurrent lookup producers used by the starvation test.
+    /// Each producer holds at most one command in flight and re-submits
+    /// immediately after its reply, so this many producers keep the bounded
+    /// command queue (capacity 16) continuously non-empty: while the worker
+    /// processes one command the remaining producers' commands stay queued,
+    /// and a reply is re-submitted long before the worker could drain the
+    /// rest, so the worker never observes an empty queue between commands.
+    const SATURATING_LOOKUP_PRODUCERS: usize = 8;
+
+    /// Spawns `count` threads that keep submitting read-only lookups until
+    /// `stop` is set, returning one answer/unavailable counter pair per
+    /// producer over a channel. Unlike the sequential producer above, the
+    /// group keeps the command queue continuously ready instead of occupying
+    /// at most one queue slot with an empty-queue gap between submissions.
+    fn spawn_saturating_lookup_producers(
+        handle: crate::tcp::management::TcpMappingHandle,
+        source: &'static str,
+        stop: Arc<AtomicBool>,
+        count: usize,
+    ) -> (
+        std::sync::mpsc::Receiver<(u64, u64)>,
+        Vec<std::thread::JoinHandle<()>>,
+    ) {
+        let (counts_tx, counts_rx) = std::sync::mpsc::channel();
+        let joins = (0..count)
+            .map(|_| {
+                let handle = handle.clone();
+                let stop = Arc::clone(&stop);
+                let counts_tx = counts_tx.clone();
+                std::thread::spawn(move || {
+                    let mut answered = 0_u64;
+                    let mut unavailable = 0_u64;
+                    while !stop.load(Ordering::Acquire) {
+                        match handle.lookup_blocking(source, "tcp") {
+                            Ok(_) => answered += 1,
+                            // A full or closed queue, or a dropped reply, all
+                            // mean the query was not answered; the load keeps
+                            // going.
+                            Err(_) => unavailable += 1,
+                        }
+                    }
+                    let _ = counts_tx.send((answered, unavailable));
+                })
+            })
+            .collect();
+        drop(counts_tx);
+        (counts_rx, joins)
+    }
+
+    /// Stops the producer group on scope exit, including test-failure
+    /// unwinding, so a failed assertion cannot leave the producers spinning.
+    struct LookupProducerGroupGuard {
+        stop: Arc<AtomicBool>,
+        joins: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for LookupProducerGroupGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            for join in self.joins.drain(..) {
+                let _ = join.join();
+            }
+        }
+    }
+
+    /// Continuous read-only management queries must not starve the coalesced
+    /// directory refresh: entry removal and outbound revocation still delete
+    /// the mapping row and release the listener port within one second while
+    /// the command queue stays busy, and a stop while queries keep arriving
+    /// joins within the small budget and fails new queries with `Unavailable`.
+    #[tokio::test]
+    async fn mapping_worker_continuous_queries_do_not_starve_directory_updates() {
+        let fixture = Fixture::new();
+        fixture.publish();
+        let pool = fixture.pool();
+        let source = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let grant = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let (handle, receiver) = crate::tcp::management::command_channel();
+        let mut worker = MappingWorker::spawn_with_commands(
+            fixture.path.clone(),
+            pool,
+            fixture.coordinator.clone(),
+            receiver,
+        )
+        .expect("spawn mapping worker");
+        worker.ready().await.expect("worker ready");
+        // Keep the management handle alive for the worker's whole lifetime.
+        let _worker_handle = handle.clone();
+
+        // A producer group keeps submitting read-only lookups so the command
+        // queue stays continuously non-empty while directory updates arrive:
+        // a single sequential producer would leave empty-queue gaps the
+        // worker's refresh branch could consume, which would not exercise
+        // the starvation path deterministically.
+        let producer_stop = Arc::new(AtomicBool::new(false));
+        let (counts_rx, producers) = spawn_saturating_lookup_producers(
+            handle.clone(),
+            source,
+            Arc::clone(&producer_stop),
+            SATURATING_LOOKUP_PRODUCERS,
+        );
+        let _producer_guard = LookupProducerGroupGuard {
+            stop: Arc::clone(&producer_stop),
+            joins: producers,
+        };
+
+        // Entry removal: the coalesced refresh must run between commands.
+        let mut update = fixture.directory.projection(source).unwrap().unwrap();
+        update.grant_id = Some(grant.into());
+        update.version = 2;
+        update.entries.clear();
+        fixture
+            .directory
+            .apply_snapshot(source, 1, grant, &update)
+            .unwrap();
+        worker.refresh();
+        let reader = read_only_mapping_connection(&fixture.path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            // The async variant keeps the test runtime responsive: the
+            // worker's listener cleanup awaits accept tasks spawned on this
+            // runtime, so a blocking call here would deadlock the refresh.
+            let removed = handle
+                .lookup(source, "tcp")
+                .await
+                .expect("queries are still served during the removal")
+                .is_none();
+            if removed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "entry removal starved behind continuous queries"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            count_mapping_rows(&reader, source, "tcp"),
+            0,
+            "the removal must delete the persistent mapping row"
+        );
+        let bound = super::super::listener::bind_loopback(pool.start)
+            .expect("removed entry released its listener port");
+        bound.release();
+
+        // Re-add the entry under the same continuous load: the update path
+        // still reallocates the pool port. The empty removal snapshot
+        // deleted the projection row (watermark kept), so the update is
+        // rebuilt from scratch at the next version.
+        let update = DirectoryUpdate {
+            node_id: source.into(),
+            node_name: source.into(),
+            version: 3,
+            grant_id: Some(grant.into()),
+            entries: vec![DirectoryEntry {
+                service: ServiceSummary {
+                    entry_id: "tcp".into(),
+                    name: "TCP".into(),
+                    endpoint_type: EndpointType::TcpPort,
+                    endpoint: None,
+                    group_id: "group".into(),
+                    group_name: "Group".into(),
+                },
+                status: ServiceStatus::Unknown,
+                last_updated: 0,
+            }],
+        };
+        fixture
+            .directory
+            .apply_snapshot(source, 1, grant, &update)
+            .unwrap();
+        worker.refresh();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if let Some(row) = handle.lookup(source, "tcp").await.expect("query") {
+                assert_eq!(
+                    row.assigned_port,
+                    Some(pool.start),
+                    "the re-added entry must regain the pool port"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the re-added entry did not regain its mapping under continuous queries"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        // Outbound revocation: the row dies again and the projection clears.
+        let connection = Connection::open(&fixture.path).unwrap();
+        connection
+            .execute(
+                "UPDATE relations SET state = 'revoked' WHERE peer = ?1",
+                params![source],
+            )
+            .unwrap();
+        fixture.directory.revoke_outbound(source).unwrap();
+        worker.refresh();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let removed = handle
+                .lookup(source, "tcp")
+                .await
+                .expect("queries are still served during the revocation")
+                .is_none();
+            if removed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "revocation starved behind continuous queries"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            count_mapping_rows(&reader, source, "tcp"),
+            0,
+            "the revocation must delete the persistent mapping row"
+        );
+        assert!(
+            fixture.directory.projection(source).unwrap().is_none(),
+            "the revocation must clear the visible projection"
+        );
+        let bound = super::super::listener::bind_loopback(pool.start)
+            .expect("revoked entry released its listener port");
+        bound.release();
+
+        // Stop while the producer keeps submitting: the worker joins within
+        // the small budget and the closed channel fails every new query.
+        worker.request_stop();
+        tokio::time::timeout(std::time::Duration::from_secs(1), worker.shutdown())
+            .await
+            .expect("mapping worker stop budget exceeded")
+            .expect("mapping worker stopped cleanly");
+        assert!(matches!(
+            handle.lookup_blocking(source, "tcp"),
+            Err(TcpMappingCommandFailure::Unavailable)
+        ));
+        assert!(matches!(
+            handle.list_blocking(),
+            Err(TcpMappingCommandFailure::Unavailable)
+        ));
+        producer_stop.store(true, Ordering::Release);
+        let mut answered = 0_u64;
+        let mut unavailable = 0_u64;
+        for _ in 0..SATURATING_LOOKUP_PRODUCERS {
+            let (producer_answered, producer_unavailable) = counts_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("the query producers did not exit after the stop");
+            answered += producer_answered;
+            unavailable += producer_unavailable;
+        }
+        assert!(
+            answered > 0,
+            "continuous queries were never answered under load: \
+             answered={answered} unavailable={unavailable}"
+        );
+        // The revoked port stays released after the worker exit.
+        let bound = super::super::listener::bind_loopback(pool.start)
+            .expect("port released after the worker stop");
+        bound.release();
+    }
+
+    /// Queries queued while the mapping worker is blocked on a locked SQLite
+    /// write must surface as `Unavailable` at stop instead of hanging: the
+    /// loop-top stop check wins over the queued commands, the worker joins
+    /// within the small budget, and the continuous producer exits without a
+    /// deadlock.
+    #[tokio::test]
+    async fn mapping_worker_stop_with_queued_queries_reports_unavailable_without_deadlock() {
+        let fixture = Fixture::new();
+        fixture.publish();
+        let pool = fixture.pool();
+        let source = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let grant = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let (handle, receiver) = crate::tcp::management::command_channel();
+        let mut worker = MappingWorker::spawn_with_commands(
+            fixture.path.clone(),
+            pool,
+            fixture.coordinator.clone(),
+            receiver,
+        )
+        .expect("spawn mapping worker");
+        worker.ready().await.expect("worker ready");
+        // Keep the management handle alive for the worker's whole lifetime.
+        let _worker_handle = handle.clone();
+
+        // A producer thread keeps queries in flight for the whole scenario.
+        let producer_stop = Arc::new(AtomicBool::new(false));
+        let (counts_rx, producer) =
+            spawn_continuous_lookup_producer(handle.clone(), source, Arc::clone(&producer_stop));
+        let _producer_guard = LookupProducerGuard {
+            stop: Arc::clone(&producer_stop),
+            join: Some(producer),
+        };
+        // Let the producer answer a few queries before the lock stalls the
+        // worker so the answered counter below is meaningful.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Add a second entry the one-port pool cannot allocate before
+        // taking the lock: the projection now desires a row whose allocation
+        // write the worker will attempt under the lock.
+        let mut update = fixture.directory.projection(source).unwrap().unwrap();
+        update.grant_id = Some(grant.into());
+        update.version = 2;
+        let mut extra = update.entries[0].clone();
+        extra.service.entry_id = "extra".into();
+        update.entries.push(extra);
+        fixture
+            .directory
+            .apply_snapshot(source, 1, grant, &update)
+            .unwrap();
+
+        // An external writer holds the database write lock; the worker's next
+        // refresh stalls inside its allocation write busy wait instead of
+        // consuming commands.
+        let writer = Connection::open(&fixture.path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        worker.refresh();
+        // The worker enters the refresh and blocks on the locked write.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Queue management queries while the worker cannot answer them. The
+        // sequential producer occupies at most one queue slot, so all of
+        // these enqueue and block on their reply.
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            let handle = handle.clone();
+            let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+            pending.push(outcome_rx);
+            std::thread::spawn(move || {
+                let outcome = match handle.lookup_blocking(source, "tcp") {
+                    Ok(_) => "ok".to_owned(),
+                    Err(TcpMappingCommandFailure::Unavailable) => "unavailable".to_owned(),
+                    Err(TcpMappingCommandFailure::Operation(_)) => "operation".to_owned(),
+                };
+                let _ = outcome_tx.send(outcome);
+            });
+        }
+
+        // Stop first, then release the write lock: the loop-top stop check
+        // wins over the queued commands, so none of them is ever answered.
+        worker.request_stop();
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        // Every queued query reports Unavailable; none hangs. The blocking
+        // waits run on the blocking pool so the test runtime stays
+        // responsive for the worker's listener cleanup.
+        let outcomes = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut outcomes = Vec::with_capacity(pending.len());
+            for outcome_rx in pending {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let outcome = outcome_rx
+                    .recv_timeout(remaining)
+                    .unwrap_or_else(|error| panic!("a queued query hung at stop: {error}"));
+                outcomes.push(outcome);
+            }
+            outcomes
+        })
+        .await
+        .expect("outcome collector task");
+        for outcome in outcomes {
+            assert_eq!(
+                outcome, "unavailable",
+                "a queued query must report unavailable at stop"
+            );
+        }
+
+        // The worker itself stops within the small budget.
+        tokio::time::timeout(std::time::Duration::from_secs(1), worker.shutdown())
+            .await
+            .expect("mapping worker stop budget exceeded")
+            .expect("mapping worker stopped cleanly");
+        assert!(matches!(
+            handle.lookup_blocking(source, "tcp"),
+            Err(TcpMappingCommandFailure::Unavailable)
+        ));
+        producer_stop.store(true, Ordering::Release);
+        let (answered, _unavailable) = counts_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the query producer did not exit after the stop");
+        assert!(
+            answered > 0,
+            "continuous queries were never answered before the stall"
+        );
+        // The stalled write committed the extra row after the rollback, but
+        // the worker exited without keeping any listener; the pool port is
+        // free again.
+        let bound = super::super::listener::bind_loopback(pool.start)
+            .expect("port released after the worker stop");
+        bound.release();
+    }
+
+    #[tokio::test]
+    async fn mapping_query_commands_do_not_allocate_or_retry() {
+        let fixture = Fixture::new();
+        fixture.publish();
+        let source = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let grant = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        // Add a second entry so the one-port pool leaves it unallocated.
+        let mut update = fixture.directory.projection(source).unwrap().unwrap();
+        update.grant_id = Some(grant.into());
+        update.version = 2;
+        let mut waiting = update.entries[0].clone();
+        waiting.service.entry_id = "waiting".into();
+        update.entries.push(waiting);
+        fixture
+            .directory
+            .apply_snapshot(source, 1, grant, &update)
+            .unwrap();
+        let pool = fixture.pool();
+        let (handle, receiver) = crate::tcp::management::command_channel();
+        let mut worker = MappingWorker::spawn_with_commands(
+            fixture.path.clone(),
+            pool,
+            fixture.coordinator.clone(),
+            receiver,
+        )
+        .expect("spawn mapping worker");
+        worker.ready().await.expect("worker ready");
+        let waiting_row = handle
+            .lookup_blocking(source, "waiting")
+            .expect("lookup")
+            .expect("row");
+        assert_eq!(waiting_row.state, mapping::MappingState::Unallocated);
+        assert_eq!(waiting_row.assigned_port, None);
+        assert_eq!(
+            waiting_row.last_error.as_deref(),
+            Some(mapping::ERROR_POOL_EXHAUSTED)
+        );
+        // Queries never trigger allocation, refresh or listener changes: the
+        // blocked row keeps its unallocated state and diagnostic.
+        let rows = handle.list_blocking().expect("list");
+        assert_eq!(rows.len(), 2);
+        let waiting_again = handle
+            .lookup_blocking(source, "waiting")
+            .expect("lookup")
+            .expect("row");
+        assert_eq!(waiting_again.state, mapping::MappingState::Unallocated);
+        assert_eq!(
+            waiting_again.last_error.as_deref(),
+            Some(mapping::ERROR_POOL_EXHAUSTED)
+        );
+        worker.request_stop();
+        worker.shutdown().await.expect("worker shutdown");
+        let bound =
+            super::super::listener::bind_loopback(pool.start).expect("mapping port released");
+        bound.release();
+    }
+
+    #[tokio::test]
+    async fn mapping_set_port_serializes_and_replaces_the_listener() {
+        let fixture = Fixture::new();
+        fixture.publish();
+        let pool = fixture.pool();
+        let source = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let manual_port = free_manual_port();
+        let (handle, receiver) = crate::tcp::management::command_channel();
+        let mut worker = MappingWorker::spawn_with_commands(
+            fixture.path.clone(),
+            pool,
+            fixture.coordinator.clone(),
+            receiver,
+        )
+        .expect("spawn mapping worker");
+        worker.ready().await.expect("worker ready");
+        // The mutation command runs through the async API: the listener
+        // replacement aborts the old accept task on this runtime, so the
+        // caller must await inside the runtime instead of blocking the
+        // current-thread test executor.
+        let row = handle
+            .set_port(source, "tcp", manual_port)
+            .await
+            .expect("set manual port");
+        assert_eq!(row.mode, mapping::MappingMode::Manual);
+        assert_eq!(row.assigned_port, Some(manual_port));
+        assert_eq!(row.state, mapping::MappingState::Active);
+        assert_eq!(row.last_error, None);
+        // A later command observes the committed state: commands are
+        // serialised by the worker loop. The read-only lookup is safe to
+        // call through the blocking API as well.
+        let looked = handle
+            .lookup_blocking(source, "tcp")
+            .expect("lookup")
+            .expect("row");
+        assert_eq!(looked.assigned_port, Some(manual_port));
+        assert_eq!(looked.mode, mapping::MappingMode::Manual);
+        // The replacement released the old pool port before returning.
+        let old = super::super::listener::bind_loopback(pool.start).expect("old port released");
+        old.release();
+        worker.request_stop();
+        worker.shutdown().await.expect("worker shutdown");
+        // The manual listener was released with the worker.
+        let fresh =
+            super::super::listener::bind_loopback(manual_port).expect("manual port released");
+        fresh.release();
+    }
+
+    #[test]
+    fn mapping_command_queue_is_bounded_and_full_reports_unavailable() {
+        let (handle, receiver) = crate::tcp::management::command_channel();
+        // Without a worker, 16 blocking calls fill the bounded queue; the
+        // 17th call reports unavailable immediately instead of blocking or
+        // growing an unbounded backlog.
+        let fillers: Vec<_> = (0..crate::tcp::management::MAPPING_COMMAND_QUEUE_CAPACITY)
+            .map(|_| {
+                let handle = handle.clone();
+                std::thread::spawn(move || handle.list_blocking())
+            })
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while receiver.capacity() != 0 {
+            assert!(std::time::Instant::now() < deadline, "queue did not fill");
+            std::thread::yield_now();
+        }
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let probe_handle = handle.clone();
+        std::thread::spawn(move || {
+            let _ = result_tx.send(probe_handle.list_blocking().is_err());
+        });
+        assert!(
+            matches!(
+                result_rx.recv_timeout(std::time::Duration::from_secs(2)),
+                Ok(true)
+            ),
+            "a full command queue must report unavailable immediately"
+        );
+        // Dropping the receiver fails every pending caller with an error.
+        drop(receiver);
+        for filler in fillers {
+            assert!(filler.join().expect("filler thread").is_err());
+        }
+    }
+
+    #[test]
+    fn mapping_handle_pending_call_fails_when_receiver_dropped() {
+        let (handle, receiver) = crate::tcp::management::command_channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let caller_handle = handle.clone();
+        let thread = std::thread::spawn(move || {
+            let result = caller_handle.list_blocking();
+            let _ = result_tx.send(result.is_err());
+        });
+        // Dropping the receiver drops queued commands: their reply senders
+        // are dropped and the blocked caller observes an error.
+        drop(receiver);
+        thread.join().expect("caller thread");
+        assert!(result_rx.recv().expect("result"));
+        // A closed channel also rejects new calls immediately.
+        assert!(matches!(
+            handle.list_blocking(),
+            Err(TcpMappingCommandFailure::Unavailable)
+        ));
     }
 }

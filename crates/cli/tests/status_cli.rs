@@ -162,8 +162,9 @@ fn status_reports_incompatible_version_from_error_response() {
     assert_eq!(run.status.code(), Some(4));
     assert_eq!(run.stdout, "");
     assert!(
-        run.stderr
-            .contains("incompatible management protocol version (client 1.4, daemon 2.0)"),
+        run.stderr.contains(&format!(
+            "incompatible management protocol version (client {ADMIN_PROTOCOL_VERSION}, daemon 2.0)"
+        )),
         "unexpected stderr: {}",
         run.stderr
     );
@@ -187,8 +188,9 @@ fn status_reports_incompatible_version_from_response_envelope() {
     assert_eq!(run.status.code(), Some(4));
     assert_eq!(run.stdout, "");
     assert!(
-        run.stderr
-            .contains("incompatible management protocol version (client 1.4, daemon 2.1)"),
+        run.stderr.contains(&format!(
+            "incompatible management protocol version (client {ADMIN_PROTOCOL_VERSION}, daemon 2.1)"
+        )),
         "unexpected stderr: {}",
         run.stderr
     );

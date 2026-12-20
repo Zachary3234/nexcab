@@ -5,12 +5,14 @@
 //! daemon state snapshot and uses distinct exit codes for success, usage
 //! errors, a daemon that is not running, an incompatible management protocol
 //! version, and failed admin requests. The interface supports service registration
-//! commands (`service add|update|remove|enable|disable|show|list`) and
-//! `reload`, node diagnostics, per-peer dial address maintenance, local peer
-//! aliases, and node enrollment commands (`invite`, `join`, `remove`; `link`
-//! and `unlink` remain accepted as compatibility aliases of `join` and
-//! `remove`). Enrollment failures are reported with fixed text keyed by error
-//! code so invitation tokens and daemon diagnostics never reach the terminal.
+//! commands (`service add|update|remove|enable|disable|show|list`), remote TCP
+//! mapping management (`service show <NODE:SERVICE>`, `service list` mapping
+//! lines and `service port`), and `reload`, node diagnostics, per-peer dial
+//! address maintenance, local peer aliases, and node enrollment commands
+//! (`invite`, `join`, `remove`; `link` and `unlink` remain accepted as
+//! compatibility aliases of `join` and `remove`). Enrollment failures are
+//! reported with fixed text keyed by error code so invitation tokens and
+//! daemon diagnostics never reach the terminal.
 //!
 //! Commands that address a peer resolve the reference locally before contacting
 //! the daemon: a full 64-character lowercase hex node id is used unchanged,
@@ -30,7 +32,7 @@ use nexcab_platform::{AdminEndpoint, IpcError};
 use nexcab_protocol::admin::{
     AdminErrorCode, DaemonStatus, NodeAddressView, NodeDetailView, NodeInviteResult,
     NodeOperationView, NodeRelationView, NodeSummaryView, ServiceChange, ServiceGroupView,
-    ServiceHealthCheck, ServiceListResult,
+    ServiceHealthCheck, ServiceListResult, TcpMappingView,
 };
 
 use alias::{AliasError, AliasLock, AliasStore, validate_alias};
@@ -50,8 +52,9 @@ Usage: nexcab status
        nexcab service remove <GROUP>
        nexcab service enable <GROUP>
        nexcab service disable <GROUP>
-       nexcab service show <GROUP>
+       nexcab service show <GROUP|NODE:SERVICE>
        nexcab service list
+       nexcab service port <NODE:SERVICE> <PORT|auto>
        nexcab reload
        nexcab invite [--mode <mutual|outbound>] [--ttl <SECONDS>]
        nexcab join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
@@ -74,8 +77,12 @@ Commands:
   service remove <GROUP>       Remove a service group
   service enable <GROUP>       Enable a service group
   service disable <GROUP>      Disable a service group
-  service show <GROUP>         Show one service group from the current snapshot
-  service list                 List service groups from the current snapshot
+  service show <GROUP|NODE:SERVICE>
+                               Show a service group or one remote TCP mapping
+  service list                 List service groups and remote TCP mappings
+  service port <NODE:SERVICE> <PORT|auto>
+                               Bind a remote TCP mapping to a fixed port, or
+                               restore pool-driven automatic allocation
   reload                       Reload service files from disk
   invite [--mode <MODE>] [--ttl <SECONDS>]
                                Create a node invitation token
@@ -100,6 +107,12 @@ Peer references:
   prefix (4+ lowercase hex characters), a display name from `node list` or
   a local alias. Ambiguous references are refused.
 
+Service references:
+  `service show`/`service port` accept <NODE_REF>:<ENTRY_ID> (split at the
+  first ':'); <NODE_REF> uses the peer reference rules above and <ENTRY_ID>
+  is the raw remote entry id. A `service show` argument without ':' is a
+  service group id.
+
 Options:
   --version      Print the software version and exit
   --help         Print this help and exit
@@ -113,6 +126,15 @@ Exit codes:
   6  alias lock busy (another process holds it); retry the command
 ";
 
+/// Port argument of `service port`: a fixed loopback port or automatic
+/// allocation.
+enum ServicePortArg {
+    /// Bind the mapping to this port (1..=65535).
+    Port(u32),
+    /// Restore pool-driven automatic port allocation.
+    Auto,
+}
+
 enum Command {
     Status,
     ServiceAdd(PathBuf),
@@ -122,6 +144,11 @@ enum Command {
     ServiceDisable(String),
     ServiceShow(String),
     ServiceList,
+    ServicePort {
+        node_ref: String,
+        entry_id: String,
+        port: ServicePortArg,
+    },
     Reload,
     Invite {
         mode: String,
@@ -528,7 +555,17 @@ fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
             rest,
             "service disable",
         )?)),
-        "show" => Ok(Command::ServiceShow(parse_group_arg(rest, "service show")?)),
+        "show" => {
+            let reference = parse_group_arg(rest, "service show")?;
+            // An argument containing ':' is a <NODE_REF>:<ENTRY_ID> service
+            // reference; validate both parts before connecting so a malformed
+            // reference is a usage error. A service group id never contains ':'.
+            if let Some((node_ref, entry_id)) = reference.split_once(':') {
+                validate_peer_reference(node_ref)?;
+                validate_service_entry_id(entry_id)?;
+            }
+            Ok(Command::ServiceShow(reference))
+        }
         "list" => {
             if rest.is_empty() {
                 Ok(Command::ServiceList)
@@ -536,8 +573,67 @@ fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
                 Err("unexpected extra arguments".to_owned())
             }
         }
+        "port" => parse_service_port_args(rest),
         other => Err(format!("unknown service subcommand: {other}")),
     }
+}
+
+fn parse_service_port_args(args: &[OsString]) -> Result<Command, String> {
+    let Some(reference) = args.first() else {
+        return Err("service port requires <NODE:SERVICE> <PORT|auto>".to_owned());
+    };
+    if args.len() > 2 {
+        return Err("unexpected extra arguments".to_owned());
+    }
+    let Some(port_arg) = args.get(1) else {
+        return Err("service port requires a port or auto".to_owned());
+    };
+    let reference = reference.to_string_lossy();
+    let (node_ref, entry_id) = reference
+        .split_once(':')
+        .ok_or_else(|| "service port requires a <NODE_REF>:<ENTRY_ID> reference".to_owned())?;
+    validate_peer_reference(node_ref)?;
+    validate_service_entry_id(entry_id)?;
+    let port = parse_service_port_arg(port_arg.to_string_lossy().as_ref())?;
+    Ok(Command::ServicePort {
+        node_ref: node_ref.to_owned(),
+        entry_id: entry_id.to_owned(),
+        port,
+    })
+}
+
+/// Validates the raw entry id of a `<NODE_REF>:<ENTRY_ID>` service reference:
+/// non-empty, at most 256 bytes and free of control characters. Checked before
+/// connecting so a malformed reference is a usage error.
+fn validate_service_entry_id(entry_id: &str) -> Result<(), String> {
+    if entry_id.is_empty() {
+        return Err("service entry id must not be empty".to_owned());
+    }
+    if entry_id.len() > 256 {
+        return Err("service entry id must be at most 256 bytes".to_owned());
+    }
+    if entry_id.chars().any(char::is_control) {
+        return Err("service entry id must not contain control characters".to_owned());
+    }
+    Ok(())
+}
+
+/// Parses the port argument of `service port`: the lowercase literal `auto` or
+/// an ASCII decimal port in `1..=65535`. Anything else (0, > 65535, non-numeric,
+/// wrong-case `auto`) is a usage error; the value is never echoed.
+fn parse_service_port_arg(arg: &str) -> Result<ServicePortArg, String> {
+    if arg == "auto" {
+        return Ok(ServicePortArg::Auto);
+    }
+    let invalid = "service port requires a port between 1 and 65535 or auto";
+    if arg.is_empty() || !arg.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid.to_owned());
+    }
+    let port: u32 = arg.parse().map_err(|_| invalid.to_owned())?;
+    if port == 0 || port > 65_535 {
+        return Err(invalid.to_owned());
+    }
+    Ok(ServicePortArg::Port(port))
 }
 
 fn parse_file_arg(args: &[OsString], command: &str) -> Result<PathBuf, String> {
@@ -619,6 +715,12 @@ fn run_command(command: Command) -> ExitCode {
             return run_node_address_set(peer, addresses);
         }
         Command::NodeAddressClear { peer } => return run_node_address_clear(peer),
+        Command::ServiceShow(reference) => return run_service_show(reference),
+        Command::ServicePort {
+            node_ref,
+            entry_id,
+            port,
+        } => return run_service_port(node_ref, entry_id, port),
         _ => {}
     }
     let mut client = match connect() {
@@ -638,21 +740,27 @@ fn run_command(command: Command) -> ExitCode {
         Command::ServiceRemove(group_id) => print_change_result(client.service_remove(&group_id)),
         Command::ServiceEnable(group_id) => print_change_result(client.service_enable(&group_id)),
         Command::ServiceDisable(group_id) => print_change_result(client.service_disable(&group_id)),
-        Command::ServiceShow(group_id) => match client.service_show(&group_id) {
-            Ok(result) => {
-                println!("snapshot_version: {}", result.snapshot_version);
-                print_group(&result.group);
-                ExitCode::from(EXIT_OK)
+        Command::ServiceList => {
+            let result = match client.service_list() {
+                Ok(result) => result,
+                Err(error) => return report_error(error),
+            };
+            print_list(&result);
+            match client.tcp_mapping_list() {
+                Ok(mappings) => {
+                    print_tcp_mapping_lines(&mappings);
+                    ExitCode::from(EXIT_OK)
+                }
+                // A 1.4 daemon answers `unsupported_request` for the 1.5
+                // mapping query; treat it as an empty mapping list and keep
+                // the service list successful.
+                Err(AdminError::ServerError {
+                    code: AdminErrorCode::UnsupportedRequest,
+                    ..
+                }) => ExitCode::from(EXIT_OK),
+                Err(error) => report_tcp_mapping_error(error),
             }
-            Err(error) => report_error(error),
-        },
-        Command::ServiceList => match client.service_list() {
-            Ok(result) => {
-                print_list(&result);
-                ExitCode::from(EXIT_OK)
-            }
-            Err(error) => report_error(error),
-        },
+        }
         Command::Reload => print_change_result(client.reload()),
         Command::Invite { mode, ttl_secs } => match client.invite(&mode, ttl_secs) {
             Ok(invite) => {
@@ -688,7 +796,9 @@ fn run_command(command: Command) -> ExitCode {
         | Command::Unlink { .. }
         | Command::NodeAddressList { .. }
         | Command::NodeAddressSet { .. }
-        | Command::NodeAddressClear { .. } => unreachable!("handled before connecting"),
+        | Command::NodeAddressClear { .. }
+        | Command::ServiceShow(_)
+        | Command::ServicePort { .. } => unreachable!("handled before connecting"),
         Command::Version | Command::Help => unreachable!("handled before connecting"),
     }
 }
@@ -771,6 +881,57 @@ fn show_node(client: &mut AdminClient, node_id: &str) -> ExitCode {
 fn run_unlink(peer: &str, direction: Option<&str>) -> ExitCode {
     run_with_resolved_peer(peer, |client, node_id| {
         unlink_peer(client, node_id, direction)
+    })
+}
+
+/// Runs `service show`, which accepts either a service group id or a
+/// `<NODE_REF>:<ENTRY_ID>` remote TCP mapping reference (split at the first
+/// ':'). The group form is unchanged; the mapping form resolves the node
+/// reference with the existing peer rules and prints the six mapping fields.
+fn run_service_show(reference: &str) -> ExitCode {
+    match reference.split_once(':') {
+        Some((node_ref, entry_id)) => run_with_resolved_peer(node_ref, |client, node_id| {
+            match client.tcp_mapping_show(node_id, entry_id) {
+                Ok(mapping) => {
+                    print_tcp_mapping(&mapping);
+                    ExitCode::from(EXIT_OK)
+                }
+                Err(error) => report_tcp_mapping_error(error),
+            }
+        }),
+        None => {
+            let mut client = match connect() {
+                Ok(client) => client,
+                Err(code) => return code,
+            };
+            match client.service_show(reference) {
+                Ok(result) => {
+                    println!("snapshot_version: {}", result.snapshot_version);
+                    print_group(&result.group);
+                    ExitCode::from(EXIT_OK)
+                }
+                Err(error) => report_error(error),
+            }
+        }
+    }
+}
+
+/// Runs `service port <NODE_REF>:<ENTRY_ID> <PORT|auto>`: resolves the node
+/// reference and binds the mapping to a fixed port or restores automatic
+/// allocation, then prints the six mapping fields.
+fn run_service_port(node_ref: &str, entry_id: &str, port: &ServicePortArg) -> ExitCode {
+    run_with_resolved_peer(node_ref, |client, node_id| {
+        let result = match port {
+            ServicePortArg::Port(port) => client.tcp_mapping_set_port(node_id, entry_id, *port),
+            ServicePortArg::Auto => client.tcp_mapping_set_auto(node_id, entry_id),
+        };
+        match result {
+            Ok(mapping) => {
+                print_tcp_mapping(&mapping);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_tcp_mapping_error(error),
+        }
     })
 }
 
@@ -995,6 +1156,55 @@ fn format_health_check(health_check: &ServiceHealthCheck) -> String {
     }
 }
 
+/// Prints one TCP mapping as the six frozen `service show`/`service port`
+/// fields. An absent port and an absent error code render as `-`.
+fn print_tcp_mapping(mapping: &TcpMappingView) {
+    println!("source_node_id: {}", mapping.source_node_id);
+    println!("entry_id: {}", mapping.entry_id);
+    println!(
+        "assigned_port: {}",
+        mapping
+            .assigned_port
+            .map(|port| port.to_string())
+            .unwrap_or_else(|| "-".to_owned())
+    );
+    println!("mode: {}", mapping.mode);
+    println!("state: {}", mapping.state);
+    println!(
+        "last_error: {}",
+        mapping.last_error.as_deref().unwrap_or("-")
+    );
+}
+
+/// Prints one `service list` remote mapping line in the frozen form.
+fn print_tcp_mapping_line(mapping: &TcpMappingView) {
+    println!(
+        "mapping: source_node_id={} entry_id={} assigned_port={} mode={} state={} last_error={}",
+        mapping.source_node_id,
+        mapping.entry_id,
+        mapping
+            .assigned_port
+            .map(|port| port.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        mapping.mode,
+        mapping.state,
+        mapping.last_error.as_deref().unwrap_or("-"),
+    );
+}
+
+/// Prints the `service list` remote mapping lines sorted by
+/// `(source_node_id, entry_id)`. An empty list prints nothing, keeping the
+/// local group output byte-identical.
+fn print_tcp_mapping_lines(mappings: &[TcpMappingView]) {
+    let mut sorted: Vec<&TcpMappingView> = mappings.iter().collect();
+    sorted.sort_by(|left, right| {
+        (&left.source_node_id, &left.entry_id).cmp(&(&right.source_node_id, &right.entry_id))
+    });
+    for mapping in sorted {
+        print_tcp_mapping_line(mapping);
+    }
+}
+
 /// Reports a node diagnostics failure using fixed text keyed by error code.
 ///
 /// Server-provided error messages are never echoed for node diagnostics, so a
@@ -1037,6 +1247,35 @@ fn report_node_address_error(error: AdminError) -> ExitCode {
                     "node address response exceeds management frame limit"
                 }
                 _ => "node address maintenance is unavailable",
+            };
+            eprintln!("nexcab: {label} ({code})");
+            ExitCode::from(EXIT_REQUEST_FAILED)
+        }
+        other => report_error(other),
+    }
+}
+
+/// Reports a TCP mapping management failure using fixed text keyed by error
+/// code. Server-provided messages (which may carry raw storage diagnostics)
+/// are never echoed; exit codes stay 3 not running, 4 incompatible version,
+/// 5 failed.
+fn report_tcp_mapping_error(error: AdminError) -> ExitCode {
+    match error {
+        AdminError::ServerError { code, .. } => {
+            let label = match code {
+                AdminErrorCode::InvalidTcpRequest => "invalid tcp request",
+                AdminErrorCode::TcpTargetNotFound => "tcp mapping not found",
+                AdminErrorCode::TcpTargetNotTcpPort => "target is not a remote tcp_port mapping",
+                AdminErrorCode::TcpPortConflict => "tcp port is already assigned",
+                AdminErrorCode::TcpPortUnavailable => "tcp port is unavailable",
+                AdminErrorCode::TcpPoolExhausted => "tcp port pool is exhausted",
+                AdminErrorCode::UnsupportedRequest => {
+                    "tcp port management is not supported by the daemon"
+                }
+                AdminErrorCode::ResponseTooLarge => {
+                    "tcp mapping response exceeds management frame limit"
+                }
+                _ => "tcp port management is unavailable",
             };
             eprintln!("nexcab: {label} ({code})");
             ExitCode::from(EXIT_REQUEST_FAILED)

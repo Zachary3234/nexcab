@@ -2,7 +2,7 @@
 
 NexCab 让你用一个本机 HTTP 地址访问多个服务。它面向可信局域网，目标是在不同设备之间发现和调用服务。
 
-目前可以注册本机服务、按路径转发 HTTP 请求，并通过邀请建立节点授权与跨节点调用。TCP 后端已接入目录同步、回环端口自动映射与 SSH 转发；CLI 端口展示命令和 `/tcp/` 入口尚未接入。当前 TCP 双 daemon 验证范围为 Linux，Windows 与跨机验收待完成；完整目标见[核心系统设计书](docs/architecture/2026-12-11-nexcab-核心系统设计书.md)。
+目前可以注册本机服务、按路径转发 HTTP 请求，并通过邀请建立节点授权与跨节点调用。TCP 后端已接入目录同步、回环端口自动映射、SSH 转发与映射管理（管理协议 1.5）：CLI 提供 `service show`/`service port` 远端映射命令与 `service list` 映射行，网关提供 `/tcp/` 跳转入口。当前 TCP 双 daemon、CLI 与网关验证范围为 Linux，Windows 与跨机阶段验收待完成；完整目标见[核心系统设计书](docs/architecture/2026-12-11-nexcab-核心系统设计书.md)。
 
 ## 快速开始
 

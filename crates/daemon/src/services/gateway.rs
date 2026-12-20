@@ -148,8 +148,117 @@ use std::time::{Duration, Instant};
 
 use nexcab_gateway::{
     GatewayListener, GatewayServeOutcome, GatewayServer, RemoteNodeRouter, StopCause,
-    StopCoordinator,
+    StopCoordinator, TcpEntryResolver, TcpRedirectError, TcpRedirectFuture,
 };
+
+use crate::directory_sync::DirectorySyncCoordinator;
+use crate::tcp::forward::{EntryDenial, TcpCoordinator};
+use crate::tcp::management::TcpMappingHandle;
+use crate::tcp::mapping::MappingState;
+
+/// Daemon resolver for `/tcp/node:{node_ref}/{service_id}` redirects.
+///
+/// Resolution is a point-in-time read-only check: it never refreshes the
+/// directory, never triggers allocation, never creates or modifies listeners
+/// and never forwards request bytes. The node reference resolves directly as
+/// a 64-hex node id or uniquely through synchronized directory display names;
+/// the mapping lookup travels through the bounded management command channel
+/// and the entry-side gate reuses the listener admission layer.
+pub(crate) struct DaemonTcpEntryResolver {
+    directory_sync: Arc<DirectorySyncCoordinator>,
+    tcp: Arc<TcpCoordinator>,
+    mappings: TcpMappingHandle,
+    local_node_id: String,
+}
+
+impl DaemonTcpEntryResolver {
+    /// Creates the resolver from the runtime-owned coordinators and the
+    /// bounded mapping management handle.
+    pub(crate) fn new(
+        directory_sync: Arc<DirectorySyncCoordinator>,
+        tcp: Arc<TcpCoordinator>,
+        mappings: TcpMappingHandle,
+        local_node_id: String,
+    ) -> Self {
+        Self {
+            directory_sync,
+            tcp,
+            mappings,
+            local_node_id,
+        }
+    }
+}
+
+impl fmt::Debug for DaemonTcpEntryResolver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DaemonTcpEntryResolver")
+            .field("local_node_id", &self.local_node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Returns whether `value` is a 64-character lowercase hex node id.
+fn is_node_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+impl TcpEntryResolver for DaemonTcpEntryResolver {
+    fn resolve_entry<'a>(
+        &'a self,
+        node_ref: &'a str,
+        service_id: &'a str,
+    ) -> TcpRedirectFuture<'a> {
+        Box::pin(async move {
+            // Node reference resolution: full 64-hex ids pass through, other
+            // references resolve uniquely against synchronized display names.
+            let source_node_id = if is_node_id(node_ref) {
+                node_ref.to_owned()
+            } else {
+                match self.directory_sync.resolve_display_name(node_ref) {
+                    Ok(Some(node_id)) => node_id,
+                    Ok(None) | Err(_) => return Err(TcpRedirectError::NotFound),
+                }
+            };
+            // Local entries redirect through the local `/tcp/` route, never
+            // through a remote mapping.
+            if source_node_id == self.local_node_id {
+                return Err(TcpRedirectError::NotFound);
+            }
+            let mapping = match self.mappings.lookup(&source_node_id, service_id).await {
+                Ok(Some(mapping)) => mapping,
+                // No mapping record for the entry on this node.
+                Ok(None) => return Err(TcpRedirectError::NotFound),
+                // Overloaded or closed command channel.
+                Err(_) => return Err(TcpRedirectError::Unavailable),
+            };
+            let mapping_active =
+                mapping.state == MappingState::Active && mapping.assigned_port.is_some();
+            if !mapping_active {
+                return Err(TcpRedirectError::Unavailable);
+            }
+            let port = match mapping.assigned_port {
+                Some(port) => port,
+                None => return Err(TcpRedirectError::Unavailable),
+            };
+            // Entry-side gate: protocol capability, Ready session generation,
+            // outbound grant, synchronized owner projection and shared
+            // `tcp_port` entry, as a point-in-time check.
+            match self
+                .tcp
+                .redirect_gate(&source_node_id, service_id, mapping_active)
+            {
+                Ok(()) => Ok(port),
+                Err(EntryDenial::Unauthorized) => Err(TcpRedirectError::Unauthorized),
+                Err(EntryDenial::NotFound) => Err(TcpRedirectError::NotFound),
+                Err(_) => Err(TcpRedirectError::Unavailable),
+            }
+        })
+    }
+}
 
 /// Startup timeout for the dedicated gateway runtime thread handshake.
 pub const GATEWAY_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -208,13 +317,21 @@ fn run_gateway_thread(
     listen_addr: SocketAddr,
     routes: Arc<RegistryRouteSource>,
     router: Option<Arc<dyn RemoteNodeRouter>>,
+    tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
     ready_tx: SyncSender<Result<SocketAddr, String>>,
     coordinator: Arc<StopCoordinator>,
     fault: ServiceFault,
 ) -> GatewayThreadResult {
     let mut guard = ThreadExitGuard::new(Arc::clone(&coordinator));
-    let result =
-        run_gateway_thread_inner(listen_addr, routes, router, &ready_tx, &coordinator, fault);
+    let result = run_gateway_thread_inner(
+        listen_addr,
+        routes,
+        router,
+        tcp_resolver,
+        &ready_tx,
+        &coordinator,
+        fault,
+    );
     guard.mark_handled();
     result
 }
@@ -223,6 +340,7 @@ fn run_gateway_thread_inner(
     listen_addr: SocketAddr,
     routes: Arc<RegistryRouteSource>,
     router: Option<Arc<dyn RemoteNodeRouter>>,
+    tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
     ready_tx: &SyncSender<Result<SocketAddr, String>>,
     coordinator: &Arc<StopCoordinator>,
     fault: ServiceFault,
@@ -286,6 +404,9 @@ fn run_gateway_thread_inner(
     let mut server = GatewayServer::new(routes);
     if let Some(router) = router {
         server = server.with_remote_router(router);
+    }
+    if let Some(resolver) = tcp_resolver {
+        server = server.with_tcp_entry_resolver(resolver);
     }
     let server = Arc::new(server);
     let mut gateway_listener = GatewayListener::new(server, listener, Arc::clone(coordinator));
@@ -379,19 +500,31 @@ pub struct GatewayService {
 impl GatewayService {
     /// Spawns the dedicated gateway runtime thread using the shared process
     /// stop coordinator.
+    ///
+    /// `tcp_resolver` optionally serves the `/tcp/node:` redirect path; when
+    /// absent those requests answer 501 and every other route is unchanged.
     pub fn spawn(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
         router: Option<Arc<dyn RemoteNodeRouter>>,
+        tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
         coordinator: Arc<StopCoordinator>,
     ) -> Result<Self, String> {
-        Self::spawn_with_fault(listen_addr, routes, router, coordinator, ServiceFault::None)
+        Self::spawn_with_fault(
+            listen_addr,
+            routes,
+            router,
+            tcp_resolver,
+            coordinator,
+            ServiceFault::None,
+        )
     }
 
     fn spawn_with_fault(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
         router: Option<Arc<dyn RemoteNodeRouter>>,
+        tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
         coordinator: Arc<StopCoordinator>,
         fault: ServiceFault,
     ) -> Result<Self, String> {
@@ -404,6 +537,7 @@ impl GatewayService {
                     listen_addr,
                     routes,
                     router,
+                    tcp_resolver,
                     ready_tx,
                     coordinator_clone,
                     fault,
@@ -427,6 +561,7 @@ impl GatewayService {
             listen_addr,
             routes,
             None,
+            None,
             coordinator,
             ServiceFault::PanicAfterReady { trigger: None },
         )
@@ -444,6 +579,7 @@ impl GatewayService {
             listen_addr,
             routes,
             router,
+            None,
             coordinator,
             ServiceFault::PanicAfterReady {
                 trigger: Some(trigger),
@@ -602,6 +738,7 @@ mod tests {
             "127.0.0.1:0".parse().expect("addr"),
             routes,
             None,
+            None,
             Arc::clone(&coordinator),
         )
         .expect("spawn");
@@ -611,5 +748,351 @@ mod tests {
         assert!(coordinator.thread_exited());
         assert_eq!(coordinator.active_tasks(), 0);
         assert!(coordinator.failures() & nexcab_gateway::FAILURE_CONTROL_LOST != 0);
+    }
+}
+
+#[cfg(test)]
+mod tcp_resolver_tests {
+    use std::sync::Arc;
+
+    use nexcab_gateway::TcpEntryResolver;
+    use nexcab_protocol::node_message::{
+        DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
+    };
+    use nexcab_protocol::version::{NegotiatedCapabilities, ProtocolVersion};
+
+    use super::{DaemonTcpEntryResolver, TcpRedirectError};
+    use crate::config::TcpPool;
+    use crate::directory_sync::DirectorySyncCoordinator;
+    use crate::node::session::NegotiatedSession;
+    use crate::services::ServiceRegistry;
+    use crate::tcp::forward::TcpCoordinator;
+    use crate::tcp::management::{TcpMappingHandle, command_channel};
+    use crate::tcp::runtime::MappingWorker;
+
+    const LOCAL_NODE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REMOTE_NODE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const GRANT_ID: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const DISPLAY_NAME: &str = "owner-node";
+
+    fn negotiated(
+        protocol: ProtocolVersion,
+        tcp_version: Option<u32>,
+        complete: bool,
+    ) -> NegotiatedSession {
+        let mut capabilities = NegotiatedCapabilities::new();
+        if let Some(version) = tcp_version {
+            capabilities.insert("tcp".to_owned(), version);
+            if complete {
+                capabilities.insert("tcp.complete".to_owned(), 1);
+            }
+        }
+        NegotiatedSession {
+            protocol,
+            capabilities,
+        }
+    }
+
+    fn ready_tcp() -> NegotiatedSession {
+        negotiated(ProtocolVersion::new(1, 2), Some(3), true)
+    }
+
+    /// A free loopback port released again so the mapping worker can bind it.
+    fn free_pool_port() -> u16 {
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(43_000);
+        for _ in 0..1000 {
+            let port = NEXT.fetch_add(32, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(bound) = crate::tcp::listener::bind_loopback(port) {
+                bound.release();
+                return port;
+            }
+        }
+        panic!("no free loopback port for the resolver fixture");
+    }
+
+    /// Fixture with a running mapping worker: the remote owner projects two
+    /// shared `tcp_port` entries (`echo`, `echo2`) and one `http_path` entry
+    /// (`httpp`) under a single-port pool, so `echo` allocates the pool port
+    /// and `echo2` stays `unallocated`.
+    struct ResolverFixture {
+        _temp: tempfile::TempDir,
+        path: std::path::PathBuf,
+        directory: Arc<DirectorySyncCoordinator>,
+        coordinator: Arc<TcpCoordinator>,
+        worker: MappingWorker,
+        handle: TcpMappingHandle,
+        pool_port: u16,
+    }
+
+    impl ResolverFixture {
+        async fn new() -> Self {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let path = temp.path().join("tcp.sqlite");
+            let directory = Arc::new(
+                DirectorySyncCoordinator::open(&path, LOCAL_NODE).expect("directory sync open"),
+            );
+            let connection = rusqlite::Connection::open(&path).expect("mapping database");
+            connection
+                .execute(
+                    "INSERT INTO relations (peer,direction,state,epoch,grant_id,operation_id) \
+                     VALUES (?1,'outbound','active',1,?2,'operation')",
+                    rusqlite::params![REMOTE_NODE, GRANT_ID],
+                )
+                .expect("outbound relation");
+            drop(connection);
+            directory.on_session_ready(REMOTE_NODE, 1);
+            directory
+                .apply_snapshot(
+                    REMOTE_NODE,
+                    1,
+                    GRANT_ID,
+                    &DirectoryUpdate {
+                        node_id: REMOTE_NODE.to_owned(),
+                        node_name: DISPLAY_NAME.to_owned(),
+                        version: 1,
+                        grant_id: Some(GRANT_ID.to_owned()),
+                        entries: vec![tcp_entry("echo"), tcp_entry("echo2"), http_entry("httpp")],
+                    },
+                )
+                .expect("remote projection");
+            let services = temp.path().join("services");
+            std::fs::create_dir(&services).expect("services dir");
+            let (registry, _) = ServiceRegistry::open(services, 8).expect("registry open");
+            let coordinator = Arc::new(TcpCoordinator::new(
+                LOCAL_NODE,
+                directory.clone(),
+                Arc::new(registry),
+            ));
+            let pool_port = free_pool_port();
+            let pool = TcpPool {
+                start: pool_port,
+                end: pool_port,
+            };
+            let (handle, receiver) = command_channel();
+            let mut worker = MappingWorker::spawn_with_commands(
+                path.clone(),
+                pool,
+                Arc::clone(&coordinator),
+                receiver,
+            )
+            .expect("mapping worker spawn");
+            worker.ready().await.expect("mapping worker ready");
+            Self {
+                _temp: temp,
+                path,
+                directory,
+                coordinator,
+                worker,
+                handle,
+                pool_port,
+            }
+        }
+
+        fn resolver(&self) -> DaemonTcpEntryResolver {
+            DaemonTcpEntryResolver::new(
+                Arc::clone(&self.directory),
+                Arc::clone(&self.coordinator),
+                self.handle.clone(),
+                LOCAL_NODE.to_owned(),
+            )
+        }
+
+        fn register_session(&self, session: &NegotiatedSession) {
+            self.coordinator.on_session_ready(REMOTE_NODE, 1, session);
+        }
+
+        async fn shutdown(mut self) {
+            self.worker.request_stop();
+            let _ = self.worker.shutdown().await;
+        }
+    }
+
+    fn tcp_entry(entry_id: &str) -> DirectoryEntry {
+        DirectoryEntry {
+            service: ServiceSummary {
+                entry_id: entry_id.to_owned(),
+                name: entry_id.to_owned(),
+                endpoint_type: EndpointType::TcpPort,
+                endpoint: None,
+                group_id: "tcp".to_owned(),
+                group_name: "TCP".to_owned(),
+            },
+            status: ServiceStatus::Unknown,
+            last_updated: 0,
+        }
+    }
+
+    fn http_entry(entry_id: &str) -> DirectoryEntry {
+        DirectoryEntry {
+            service: ServiceSummary {
+                entry_id: entry_id.to_owned(),
+                name: entry_id.to_owned(),
+                endpoint_type: EndpointType::HttpPath,
+                endpoint: Some("/web/".to_owned()),
+                group_id: "web".to_owned(),
+                group_name: "Web".to_owned(),
+            },
+            status: ServiceStatus::Unknown,
+            last_updated: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_returns_assigned_port_for_hex_and_display_name() {
+        let fixture = ResolverFixture::new().await;
+        fixture.register_session(&ready_tcp());
+        let resolver = fixture.resolver();
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Ok(fixture.pool_port)
+        );
+        assert_eq!(
+            resolver.resolve_entry(DISPLAY_NAME, "echo").await,
+            Ok(fixture.pool_port)
+        );
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resolver_maps_unknown_refs_and_entries_to_not_found() {
+        let fixture = ResolverFixture::new().await;
+        let resolver = fixture.resolver();
+        // The local node id never resolves through a remote mapping.
+        assert_eq!(
+            resolver.resolve_entry(LOCAL_NODE, "echo").await,
+            Err(TcpRedirectError::NotFound)
+        );
+        // Unresolvable display names and unknown entries are not found.
+        assert_eq!(
+            resolver.resolve_entry("ghost-node", "echo").await,
+            Err(TcpRedirectError::NotFound)
+        );
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "missing").await,
+            Err(TcpRedirectError::NotFound)
+        );
+        // The `http_path` projection entry has no mapping row.
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "httpp").await,
+            Err(TcpRedirectError::NotFound)
+        );
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resolver_maps_inactive_mapping_and_dead_channel_to_unavailable() {
+        let fixture = ResolverFixture::new().await;
+        fixture.register_session(&ready_tcp());
+        let resolver = fixture.resolver();
+        // The second entry stays `unallocated` under the single-port pool.
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo2").await,
+            Err(TcpRedirectError::Unavailable)
+        );
+        // A resolver whose command channel receiver is gone reports the
+        // channel as unavailable.
+        let (_dead_handle, receiver) = command_channel();
+        drop(receiver);
+        let dead = DaemonTcpEntryResolver::new(
+            Arc::clone(&fixture.directory),
+            Arc::clone(&fixture.coordinator),
+            _dead_handle,
+            LOCAL_NODE.to_owned(),
+        );
+        assert_eq!(
+            dead.resolve_entry(REMOTE_NODE, "echo").await,
+            Err(TcpRedirectError::Unavailable)
+        );
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resolver_gate_maps_protocol_and_session_denials_to_unavailable() {
+        let fixture = ResolverFixture::new().await;
+        let resolver = fixture.resolver();
+        // No Ready session at all.
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Err(TcpRedirectError::Unavailable)
+        );
+        // Negotiated 1.2 with tcp:2 only.
+        fixture.register_session(&negotiated(ProtocolVersion::new(1, 2), Some(2), true));
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Err(TcpRedirectError::Unavailable)
+        );
+        // Negotiated 1.2 with tcp:4 only (never inferred as 3).
+        fixture.register_session(&negotiated(ProtocolVersion::new(1, 2), Some(4), true));
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Err(TcpRedirectError::Unavailable)
+        );
+        // Negotiated 1.1 session.
+        fixture.register_session(&negotiated(ProtocolVersion::new(1, 1), None, false));
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Err(TcpRedirectError::Unavailable)
+        );
+        // Negotiated 1.2 tcp:3 without the completion marker.
+        fixture.register_session(&negotiated(ProtocolVersion::new(1, 2), Some(3), false));
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Err(TcpRedirectError::Unavailable)
+        );
+        // The full gate passes.
+        fixture.register_session(&ready_tcp());
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Ok(fixture.pool_port)
+        );
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resolver_gate_maps_grant_and_projection_denials() {
+        let fixture = ResolverFixture::new().await;
+        fixture.register_session(&ready_tcp());
+        let resolver = fixture.resolver();
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Ok(fixture.pool_port)
+        );
+        // Without an active outbound grant the entry is unauthorized.
+        let connection = rusqlite::Connection::open(&fixture.path).expect("mapping database");
+        connection
+            .execute(
+                "DELETE FROM relations WHERE peer = ?1",
+                rusqlite::params![REMOTE_NODE],
+            )
+            .expect("delete relation");
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Err(TcpRedirectError::Unauthorized)
+        );
+        // Restoring the grant recovers the redirect.
+        connection
+            .execute(
+                "INSERT INTO relations (peer,direction,state,epoch,grant_id,operation_id) \
+                 VALUES (?1,'outbound','active',1,?2,'operation')",
+                rusqlite::params![REMOTE_NODE, GRANT_ID],
+            )
+            .expect("restore relation");
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Ok(fixture.pool_port)
+        );
+        // Without the synchronized owner projection the entry is not found.
+        connection
+            .execute(
+                "DELETE FROM remote_directory_projections WHERE source_node_id = ?1",
+                rusqlite::params![REMOTE_NODE],
+            )
+            .expect("delete projection");
+        assert_eq!(
+            resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Err(TcpRedirectError::NotFound)
+        );
+        drop(connection);
+        fixture.shutdown().await;
     }
 }

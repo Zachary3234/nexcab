@@ -195,6 +195,21 @@ impl TcpCoordinator {
         Ok((session.generation, grant_id))
     }
 
+    /// Crate-internal entry gate for the `/tcp/` redirect path: reuses the
+    /// entry-side `entry_ready` layer (protocol capability, Ready session
+    /// generation, outbound grant, synchronized owner projection and shared
+    /// `tcp_port` entry) as a point-in-time check. It never opens a channel,
+    /// never takes a budget permit and never changes the mapping.
+    pub(crate) fn redirect_gate(
+        &self,
+        peer: &str,
+        entry_id: &str,
+        mapping_active: bool,
+    ) -> Result<(), EntryDenial> {
+        let _admission = self.lock_admission();
+        self.entry_ready(peer, entry_id, mapping_active).map(|_| ())
+    }
+
     /// Handles one local TCP client connection on the entry node.
     ///
     /// `mapping_active` is supplied by the caller from the local mapping

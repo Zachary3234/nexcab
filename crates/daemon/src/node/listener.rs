@@ -102,8 +102,14 @@ impl EnrollmentService {
 
     /// Spawns the listener and peer manager with directory synchronisation and
     /// display-only health reporting attached when present.
+    ///
+    /// The optional `tcp` tuple carries the TCP coordinator, the mapping
+    /// database path and the receiver side of the bounded management command
+    /// channel. The channel receiver is owned by the mapping worker thread:
+    /// when the worker stops, the receiver drops and pending management and
+    /// gateway requests fail immediately instead of blocking.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_coordinators(
+    pub(crate) fn spawn_with_coordinators(
         config: &DaemonConfig,
         manager: &NodeManager,
         identity: &Identity,
@@ -112,7 +118,11 @@ impl EnrollmentService {
         directory_sync: Option<Arc<DirectorySyncCoordinator>>,
         health: Option<Arc<crate::health::HealthCoordinator>>,
         invoke: Option<Arc<InvocationCoordinator>>,
-        tcp: Option<(Arc<crate::tcp::forward::TcpCoordinator>, PathBuf)>,
+        tcp: Option<(
+            Arc<crate::tcp::forward::TcpCoordinator>,
+            PathBuf,
+            mpsc::Receiver<crate::tcp::management::TcpMappingCommand>,
+        )>,
     ) -> Result<Self, String> {
         let store = manager.store();
         let peers_slot = manager.peer_manager_slot();
@@ -180,7 +190,7 @@ impl EnrollmentService {
                         health,
                     )
                 };
-                if let Some((coordinator, _)) = &tcp {
+                if let Some((coordinator, ..)) = &tcp {
                     peer_manager.attach_tcp(Arc::clone(coordinator));
                     coordinator.attach_peer_manager(&peer_manager);
                 }
@@ -196,7 +206,7 @@ impl EnrollmentService {
                         peer_directory_sync,
                         peer_health,
                     )
-                    .with_tcp(tcp.as_ref().map(|(tcp, _)| tcp)),
+                    .with_tcp(tcp.as_ref().map(|(tcp, ..)| tcp)),
                 ));
                 *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
                 let (session_tx, mut session_rx) = mpsc::channel(16);
@@ -249,7 +259,12 @@ impl EnrollmentService {
                 let mut tcp_runtime = {
                     let _entered = runtime.enter();
                     match tcp {
-                        Some((coordinator, path)) => match crate::tcp::runtime::MappingWorker::spawn(path, tcp_pool, coordinator) {
+                        Some((coordinator, path, commands)) => match crate::tcp::runtime::MappingWorker::spawn_with_commands(
+                            path,
+                            tcp_pool,
+                            coordinator,
+                            commands,
+                        ) {
                             Ok(worker) => Some(worker),
                             Err(error) => {
                                 runtime.block_on(peer_manager.shutdown());
@@ -526,6 +541,7 @@ mod tests {
             node_listen: listen,
             ..DaemonConfig::default()
         };
+        let (tcp_handle, tcp_commands) = crate::tcp::management::command_channel();
         let service = EnrollmentService::spawn_with_coordinators(
             &config,
             &manager,
@@ -535,9 +551,11 @@ mod tests {
             Some(directory.clone()),
             None,
             None,
-            Some((tcp, path.clone())),
+            Some((tcp, path.clone(), tcp_commands)),
         )
         .unwrap();
+        // The management handle stays alive for the test duration; stopping
+        // the service drops the worker and closes the command channel.
         let addr = service.local_addr();
         rusqlite::Connection::open(&path)
             .unwrap()
@@ -553,6 +571,7 @@ mod tests {
             "refresh error must end node after unified cleanup"
         );
         assert!(service.stop_and_join().is_err());
+        drop(tcp_handle);
         drop(std::net::TcpListener::bind(addr).unwrap());
     }
 }

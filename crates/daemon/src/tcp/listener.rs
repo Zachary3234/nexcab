@@ -50,8 +50,8 @@ mod directory;
 mod tests;
 
 pub use directory::{
-    AllocationError, AllocationOutcome, AllocationSource, DirectoryListeners, KnownMapping,
-    RestoreOutcome, RevokeOutcome, SnapshotOutcome,
+    AllocationError, AllocationOutcome, AllocationSource, DirectoryListeners, KeyRetryOutcome,
+    KnownMapping, RestoreOutcome, RevokeOutcome, SnapshotOutcome,
 };
 
 /// Loopback IPv4 address used for every mapped listener.

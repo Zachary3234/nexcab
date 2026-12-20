@@ -19,22 +19,38 @@ use nexcab_platform::IpcStream;
 use nexcab_platform::{AdminEndpoint, IpcError, IpcListener};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminEncodeError, AdminErrorCode, AdminRequestBody, AdminResponse,
-    AdminResponseBody, DaemonStatus, NodeAddressView, NotificationStatus, decode_request,
-    encode_response,
+    AdminResponseBody, DaemonStatus, MappingMode, MappingState, NodeAddressView,
+    NotificationStatus, TcpMappingView, decode_request, encode_response,
 };
 use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, write_frame};
+use nexcab_protocol::node_message::EndpointType as WireEndpointType;
 
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::health::HealthCoordinator;
 use crate::node::{NodeError, NodeManager};
 use crate::services::view::{group_view, groups_views};
 use crate::services::{CommitOutcome, NotificationOutcome, ServiceError, ServiceRegistry};
+use crate::tcp::management::{TcpMappingCommandFailure, TcpMappingHandle};
+use crate::tcp::mapping::{MappingCommandError, TcpMapping};
 
 /// Fixed short ASCII message used when an error diagnostic would exceed the
 /// bounded management frame. The error code and protocol version are always
 /// preserved; the original message is dropped rather than truncated.
 pub const OVERSIZED_ERROR_FALLBACK_MESSAGE: &str =
     "message omitted: exceeds management frame limit";
+
+/// Fixed safe messages for the management protocol 1.5 TCP mapping paths.
+///
+/// Raw SQLite and internal diagnostics never reach the wire on these paths:
+/// every error keeps its stable code and carries exactly one fixed message.
+const TCP_MAPPING_REQUEST_INVALID: &str = "invalid tcp mapping request";
+const TCP_MAPPING_NOT_FOUND: &str = "tcp mapping not found";
+const TCP_MAPPING_NOT_TCP_PORT: &str = "target is not a remote tcp_port mapping";
+const TCP_PORT_CONFLICT_MESSAGE: &str = "tcp port is already assigned to another mapping";
+const TCP_PORT_UNAVAILABLE_MESSAGE: &str = "tcp port is unavailable";
+const TCP_POOL_EXHAUSTED_MESSAGE: &str = "tcp port pool is exhausted";
+const TCP_MAPPING_SERVICE_UNAVAILABLE: &str = "tcp mapping service is unavailable";
+const TCP_MAPPING_LIST_TOO_LARGE: &str = "tcp mapping list response exceeds management frame limit";
 
 /// Failures while accepting or serving one local administration connection.
 ///
@@ -107,6 +123,19 @@ impl ServeError {
     }
 }
 
+/// Debug view of the attached mapping handle: [`TcpMappingHandle`] only
+/// derives `Clone` (its channel sender has no `Debug` implementation), so the
+/// server stores this wrapper to keep [`AdminServer`]'s `Debug` derivation.
+struct DebugTcpMappingHandle(TcpMappingHandle);
+
+impl fmt::Debug for DebugTcpMappingHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TcpMappingHandle")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Local administration server bound to one endpoint.
 #[derive(Debug)]
 pub struct AdminServer {
@@ -116,6 +145,7 @@ pub struct AdminServer {
     nodes: Option<Arc<NodeManager>>,
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
+    tcp_mappings: Option<DebugTcpMappingHandle>,
 }
 
 impl AdminServer {
@@ -133,6 +163,7 @@ impl AdminServer {
             nodes: None,
             directory_sync: None,
             health: None,
+            tcp_mappings: None,
         })
     }
 
@@ -150,6 +181,7 @@ impl AdminServer {
             nodes: None,
             directory_sync: None,
             health: None,
+            tcp_mappings: None,
         })
     }
 
@@ -171,6 +203,17 @@ impl AdminServer {
     /// outbound health views together with the cached directory projection.
     pub fn with_health(mut self, health: Arc<HealthCoordinator>) -> Self {
         self.health = Some(health);
+        self
+    }
+
+    /// Attaches the bounded TCP mapping management handle so management
+    /// protocol 1.5 mapping requests are served by the mapping worker.
+    ///
+    /// Without a handle, `tcp_mapping_list` answers an empty list and the
+    /// show/set requests answer the fixed internal diagnostic; the handle
+    /// type is crate-private, so this builder is crate-internal as well.
+    pub(crate) fn with_tcp_mappings(mut self, tcp_mappings: TcpMappingHandle) -> Self {
+        self.tcp_mappings = Some(DebugTcpMappingHandle(tcp_mappings));
         self
     }
 
@@ -255,6 +298,7 @@ impl AdminServer {
                         self.nodes.as_deref(),
                         self.directory_sync.as_deref(),
                         self.health.as_deref(),
+                        self.tcp_mappings.as_ref().map(|wrapper| &wrapper.0),
                         &payload,
                     );
                     let encoded = encode_bounded_response(&response)?;
@@ -273,7 +317,7 @@ fn respond_to(
     services: Option<&ServiceRegistry>,
     payload: &[u8],
 ) -> AdminResponse {
-    respond_to_with_nodes(status, services, None, None, None, payload)
+    respond_to_with_nodes(status, services, None, None, None, None, payload)
 }
 
 fn respond_to_with_nodes(
@@ -282,6 +326,7 @@ fn respond_to_with_nodes(
     nodes: Option<&NodeManager>,
     directory_sync: Option<&DirectorySyncCoordinator>,
     health: Option<&HealthCoordinator>,
+    tcp_mappings: Option<&TcpMappingHandle>,
     payload: &[u8],
 ) -> AdminResponse {
     let server_version = ADMIN_PROTOCOL_VERSION;
@@ -494,6 +539,473 @@ fn respond_to_with_nodes(
                 Err(error) => node_address_error_response(negotiated, error),
             },
             None => missing_nodes(negotiated),
+        },
+        AdminRequestBody::TcpMappingList => tcp_mapping_list_response(negotiated, tcp_mappings),
+        AdminRequestBody::TcpMappingShow {
+            source_node_id,
+            entry_id,
+        } => tcp_mapping_show_response(
+            negotiated,
+            tcp_mappings,
+            services,
+            directory_sync,
+            &status.node_id,
+            source_node_id,
+            entry_id,
+        ),
+        AdminRequestBody::TcpMappingSetPort {
+            source_node_id,
+            entry_id,
+            port,
+        } => tcp_mapping_set_port_response(
+            negotiated,
+            tcp_mappings,
+            services,
+            directory_sync,
+            &status.node_id,
+            source_node_id,
+            entry_id,
+            port,
+        ),
+        AdminRequestBody::TcpMappingSetAuto {
+            source_node_id,
+            entry_id,
+        } => tcp_mapping_set_auto_response(
+            negotiated,
+            tcp_mappings,
+            services,
+            directory_sync,
+            &status.node_id,
+            source_node_id,
+            entry_id,
+        ),
+    }
+}
+
+/// Returns whether `value` is a 64-character lowercase hex node id.
+fn valid_tcp_source_node_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// Returns whether `value` is a valid remote entry id for mapping commands:
+/// non-empty, at most 256 bytes and free of control characters.
+fn valid_tcp_entry_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+/// Why a mapping target without a committed mapping row is rejected.
+enum AbsentTcpTarget {
+    /// The local node holds an entry with this id (any endpoint type).
+    LocalEntry,
+    /// The synchronized owner projection holds the entry as a non-`tcp_port`
+    /// entry.
+    ProjectionNonTcpPort,
+    /// No local entry and no matching projection entry.
+    NotFound,
+}
+
+/// Classifies a target whose mapping row is absent (or that points at the
+/// local node). Storage read failures report `Err(())` so the caller answers
+/// the fixed internal diagnostic instead of guessing a classification.
+fn classify_absent_tcp_target(
+    local_target: bool,
+    services: Option<&ServiceRegistry>,
+    directory_sync: Option<&DirectorySyncCoordinator>,
+    source_node_id: &str,
+    entry_id: &str,
+) -> Result<AbsentTcpTarget, ()> {
+    if local_target {
+        let Some(registry) = services else {
+            return Err(());
+        };
+        let snapshot = registry.current_snapshot();
+        let found = snapshot
+            .groups()
+            .iter()
+            .any(|group| group.entries.iter().any(|entry| entry.entry_id == entry_id));
+        return Ok(if found {
+            AbsentTcpTarget::LocalEntry
+        } else {
+            AbsentTcpTarget::NotFound
+        });
+    }
+    let Some(coordinator) = directory_sync else {
+        return Err(());
+    };
+    let projection = coordinator.projection(source_node_id).map_err(|_| ())?;
+    let Some(update) = projection else {
+        return Ok(AbsentTcpTarget::NotFound);
+    };
+    match update
+        .entries
+        .iter()
+        .find(|entry| entry.service.entry_id == entry_id)
+    {
+        // A `tcp_port` entry without a mapping row (for example a released
+        // mapping) is still a remote target shape, but the mapping itself is
+        // unknown here.
+        None => Ok(AbsentTcpTarget::NotFound),
+        Some(entry) if entry.service.endpoint_type == WireEndpointType::TcpPort => {
+            Ok(AbsentTcpTarget::NotFound)
+        }
+        Some(_) => Ok(AbsentTcpTarget::ProjectionNonTcpPort),
+    }
+}
+
+/// Builds the fixed error response for an absent target classification.
+fn absent_tcp_target_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    target: AbsentTcpTarget,
+) -> AdminResponse {
+    match target {
+        AbsentTcpTarget::LocalEntry | AbsentTcpTarget::ProjectionNonTcpPort => {
+            AdminResponse::error(
+                protocol,
+                AdminErrorCode::TcpTargetNotTcpPort,
+                TCP_MAPPING_NOT_TCP_PORT,
+            )
+        }
+        AbsentTcpTarget::NotFound => AdminResponse::error(
+            protocol,
+            AdminErrorCode::TcpTargetNotFound,
+            TCP_MAPPING_NOT_FOUND,
+        ),
+    }
+}
+
+/// Converts one worker mapping row into the read-only protocol view.
+fn tcp_mapping_view(mapping: TcpMapping) -> TcpMappingView {
+    TcpMappingView {
+        source_node_id: mapping.source_node_id,
+        entry_id: mapping.entry_id,
+        assigned_port: mapping.assigned_port,
+        mode: match mapping.mode {
+            crate::tcp::mapping::MappingMode::Auto => MappingMode::Auto,
+            crate::tcp::mapping::MappingMode::Manual => MappingMode::Manual,
+        },
+        state: match mapping.state {
+            crate::tcp::mapping::MappingState::Active => MappingState::Active,
+            crate::tcp::mapping::MappingState::Unallocated => MappingState::Unallocated,
+            crate::tcp::mapping::MappingState::Conflict => MappingState::Conflict,
+        },
+        last_error: mapping.last_error,
+    }
+}
+
+/// Maps one management command failure onto the frozen 1.5 error codes.
+///
+/// `Missing` and storage failures keep the fixed internal diagnostic; raw
+/// SQLite text never reaches the wire.
+fn tcp_mapping_command_failure_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    failure: TcpMappingCommandFailure,
+) -> AdminResponse {
+    match failure {
+        TcpMappingCommandFailure::Unavailable => AdminResponse::error(
+            protocol,
+            AdminErrorCode::Internal,
+            TCP_MAPPING_SERVICE_UNAVAILABLE,
+        ),
+        TcpMappingCommandFailure::Operation(error) => match error {
+            MappingCommandError::PortConflict => AdminResponse::error(
+                protocol,
+                AdminErrorCode::TcpPortConflict,
+                TCP_PORT_CONFLICT_MESSAGE,
+            ),
+            MappingCommandError::PortUnavailable => AdminResponse::error(
+                protocol,
+                AdminErrorCode::TcpPortUnavailable,
+                TCP_PORT_UNAVAILABLE_MESSAGE,
+            ),
+            MappingCommandError::PoolExhausted => AdminResponse::error(
+                protocol,
+                AdminErrorCode::TcpPoolExhausted,
+                TCP_POOL_EXHAUSTED_MESSAGE,
+            ),
+            MappingCommandError::Missing | MappingCommandError::Storage(_) => AdminResponse::error(
+                protocol,
+                AdminErrorCode::Internal,
+                TCP_MAPPING_SERVICE_UNAVAILABLE,
+            ),
+        },
+    }
+}
+
+/// Builds the bounded `tcp_mapping_list` response from the mapping worker.
+///
+/// Without a handle the list stays empty (test server behaviour); worker
+/// failures answer the fixed internal diagnostic. The complete envelope is
+/// encoded and measured before it is returned; an oversized list is rejected
+/// with `response_too_large` instead of being truncated, and the connection
+/// stays usable.
+fn tcp_mapping_list_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    tcp_mappings: Option<&TcpMappingHandle>,
+) -> AdminResponse {
+    let Some(handle) = tcp_mappings else {
+        return AdminResponse {
+            protocol,
+            body: AdminResponseBody::TcpMappingList {
+                mappings: Vec::new(),
+            },
+        };
+    };
+    let rows = match handle.list_blocking() {
+        Ok(rows) => rows,
+        Err(_) => {
+            return AdminResponse::error(
+                protocol,
+                AdminErrorCode::Internal,
+                TCP_MAPPING_SERVICE_UNAVAILABLE,
+            );
+        }
+    };
+    tcp_mapping_list_response_from_rows(protocol, rows)
+}
+
+/// Builds the list response from worker rows: sorted views within the
+/// management frame limit (testable core of `tcp_mapping_list_response`).
+fn tcp_mapping_list_response_from_rows(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    rows: Vec<TcpMapping>,
+) -> AdminResponse {
+    let mut mappings: Vec<TcpMappingView> = rows.into_iter().map(tcp_mapping_view).collect();
+    mappings.sort_by(|left, right| {
+        (&left.source_node_id, &left.entry_id).cmp(&(&right.source_node_id, &right.entry_id))
+    });
+    let response = AdminResponse {
+        protocol,
+        body: AdminResponseBody::TcpMappingList { mappings },
+    };
+    match encode_response(&response) {
+        Ok(encoded) if encoded.len() <= MAX_ADMIN_FRAME_BYTES => response,
+        Ok(_) => AdminResponse::error(
+            protocol,
+            AdminErrorCode::ResponseTooLarge,
+            TCP_MAPPING_LIST_TOO_LARGE,
+        ),
+        Err(_) => AdminResponse::error(
+            protocol,
+            AdminErrorCode::Internal,
+            TCP_MAPPING_SERVICE_UNAVAILABLE,
+        ),
+    }
+}
+
+/// Handles one `tcp_mapping_show` request with the frozen validation and
+/// classification order.
+#[allow(clippy::too_many_arguments)]
+fn tcp_mapping_show_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    tcp_mappings: Option<&TcpMappingHandle>,
+    services: Option<&ServiceRegistry>,
+    directory_sync: Option<&DirectorySyncCoordinator>,
+    local_node_id: &str,
+    source_node_id: String,
+    entry_id: String,
+) -> AdminResponse {
+    if !valid_tcp_source_node_id(&source_node_id) || !valid_tcp_entry_id(&entry_id) {
+        return AdminResponse::error(
+            protocol,
+            AdminErrorCode::InvalidTcpRequest,
+            TCP_MAPPING_REQUEST_INVALID,
+        );
+    }
+    if source_node_id == local_node_id {
+        return match classify_absent_tcp_target(
+            true,
+            services,
+            directory_sync,
+            &source_node_id,
+            &entry_id,
+        ) {
+            Ok(target) => absent_tcp_target_response(protocol, target),
+            Err(()) => AdminResponse::error(
+                protocol,
+                AdminErrorCode::Internal,
+                TCP_MAPPING_SERVICE_UNAVAILABLE,
+            ),
+        };
+    }
+    let Some(handle) = tcp_mappings else {
+        return AdminResponse::error(
+            protocol,
+            AdminErrorCode::Internal,
+            TCP_MAPPING_SERVICE_UNAVAILABLE,
+        );
+    };
+    match handle.lookup_blocking(&source_node_id, &entry_id) {
+        Ok(Some(mapping)) => AdminResponse {
+            protocol,
+            body: AdminResponseBody::TcpMappingShow {
+                mapping: tcp_mapping_view(mapping),
+            },
+        },
+        Ok(None) => match classify_absent_tcp_target(
+            false,
+            services,
+            directory_sync,
+            &source_node_id,
+            &entry_id,
+        ) {
+            Ok(target) => absent_tcp_target_response(protocol, target),
+            Err(()) => AdminResponse::error(
+                protocol,
+                AdminErrorCode::Internal,
+                TCP_MAPPING_SERVICE_UNAVAILABLE,
+            ),
+        },
+        Err(failure) => tcp_mapping_command_failure_response(protocol, failure),
+    }
+}
+
+/// Handles one `tcp_mapping_set_port` request: parameter validation, target
+/// classification, then the bounded worker mutation.
+#[allow(clippy::too_many_arguments)]
+fn tcp_mapping_set_port_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    tcp_mappings: Option<&TcpMappingHandle>,
+    services: Option<&ServiceRegistry>,
+    directory_sync: Option<&DirectorySyncCoordinator>,
+    local_node_id: &str,
+    source_node_id: String,
+    entry_id: String,
+    port: u32,
+) -> AdminResponse {
+    if !valid_tcp_source_node_id(&source_node_id)
+        || !valid_tcp_entry_id(&entry_id)
+        || port == 0
+        || port > 65_535
+    {
+        return AdminResponse::error(
+            protocol,
+            AdminErrorCode::InvalidTcpRequest,
+            TCP_MAPPING_REQUEST_INVALID,
+        );
+    }
+    if source_node_id == local_node_id {
+        return match classify_absent_tcp_target(
+            true,
+            services,
+            directory_sync,
+            &source_node_id,
+            &entry_id,
+        ) {
+            Ok(target) => absent_tcp_target_response(protocol, target),
+            Err(()) => AdminResponse::error(
+                protocol,
+                AdminErrorCode::Internal,
+                TCP_MAPPING_SERVICE_UNAVAILABLE,
+            ),
+        };
+    }
+    let Some(handle) = tcp_mappings else {
+        return AdminResponse::error(
+            protocol,
+            AdminErrorCode::Internal,
+            TCP_MAPPING_SERVICE_UNAVAILABLE,
+        );
+    };
+    // Frozen classification order: the remote mapping row must exist before
+    // the mutation runs; an absent row classifies against the local snapshot
+    // and the synchronized owner projection.
+    match handle.lookup_blocking(&source_node_id, &entry_id) {
+        Err(failure) => tcp_mapping_command_failure_response(protocol, failure),
+        Ok(None) => match classify_absent_tcp_target(
+            false,
+            services,
+            directory_sync,
+            &source_node_id,
+            &entry_id,
+        ) {
+            Ok(target) => absent_tcp_target_response(protocol, target),
+            Err(()) => AdminResponse::error(
+                protocol,
+                AdminErrorCode::Internal,
+                TCP_MAPPING_SERVICE_UNAVAILABLE,
+            ),
+        },
+        Ok(Some(_)) => match handle.set_port_blocking(&source_node_id, &entry_id, port as u16) {
+            Ok(mapping) => AdminResponse {
+                protocol,
+                body: AdminResponseBody::TcpMappingSetPort {
+                    mapping: tcp_mapping_view(mapping),
+                },
+            },
+            Err(failure) => tcp_mapping_command_failure_response(protocol, failure),
+        },
+    }
+}
+
+/// Handles one `tcp_mapping_set_auto` request with the frozen validation and
+/// classification order.
+#[allow(clippy::too_many_arguments)]
+fn tcp_mapping_set_auto_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    tcp_mappings: Option<&TcpMappingHandle>,
+    services: Option<&ServiceRegistry>,
+    directory_sync: Option<&DirectorySyncCoordinator>,
+    local_node_id: &str,
+    source_node_id: String,
+    entry_id: String,
+) -> AdminResponse {
+    if !valid_tcp_source_node_id(&source_node_id) || !valid_tcp_entry_id(&entry_id) {
+        return AdminResponse::error(
+            protocol,
+            AdminErrorCode::InvalidTcpRequest,
+            TCP_MAPPING_REQUEST_INVALID,
+        );
+    }
+    if source_node_id == local_node_id {
+        return match classify_absent_tcp_target(
+            true,
+            services,
+            directory_sync,
+            &source_node_id,
+            &entry_id,
+        ) {
+            Ok(target) => absent_tcp_target_response(protocol, target),
+            Err(()) => AdminResponse::error(
+                protocol,
+                AdminErrorCode::Internal,
+                TCP_MAPPING_SERVICE_UNAVAILABLE,
+            ),
+        };
+    }
+    let Some(handle) = tcp_mappings else {
+        return AdminResponse::error(
+            protocol,
+            AdminErrorCode::Internal,
+            TCP_MAPPING_SERVICE_UNAVAILABLE,
+        );
+    };
+    match handle.lookup_blocking(&source_node_id, &entry_id) {
+        Err(failure) => tcp_mapping_command_failure_response(protocol, failure),
+        Ok(None) => match classify_absent_tcp_target(
+            false,
+            services,
+            directory_sync,
+            &source_node_id,
+            &entry_id,
+        ) {
+            Ok(target) => absent_tcp_target_response(protocol, target),
+            Err(()) => AdminResponse::error(
+                protocol,
+                AdminErrorCode::Internal,
+                TCP_MAPPING_SERVICE_UNAVAILABLE,
+            ),
+        },
+        Ok(Some(_)) => match handle.set_auto_blocking(&source_node_id, &entry_id) {
+            Ok(mapping) => AdminResponse {
+                protocol,
+                body: AdminResponseBody::TcpMappingSetAuto {
+                    mapping: tcp_mapping_view(mapping),
+                },
+            },
+            Err(failure) => tcp_mapping_command_failure_response(protocol, failure),
         },
     }
 }
@@ -844,7 +1356,7 @@ mod tests {
         match response.body {
             AdminResponseBody::Error { code, message } => {
                 assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-                assert!(message.contains("daemon 1.4"));
+                assert!(message.contains(&format!("daemon {ADMIN_PROTOCOL_VERSION}")));
                 assert!(message.contains("client 2.0"));
             }
             other => panic!("unexpected response body: {other:?}"),
@@ -1100,5 +1612,583 @@ mod tests {
         let error = encode_bounded_response(&response)
             .expect_err("oversized success must not be truncated or emitted");
         assert!(matches!(error, ServeError::ResponseTooLarge { .. }));
+    }
+
+    // ---- Management protocol 1.5 TCP mapping dispatch ----
+
+    use nexcab_protocol::admin::{
+        MappingMode as WireMappingMode, MappingState as WireMappingState,
+    };
+    use nexcab_protocol::node_message::{
+        DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
+    };
+
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::{
+        TCP_MAPPING_LIST_TOO_LARGE, TCP_MAPPING_NOT_FOUND, TCP_MAPPING_NOT_TCP_PORT,
+        TCP_MAPPING_REQUEST_INVALID, TCP_MAPPING_SERVICE_UNAVAILABLE, TCP_POOL_EXHAUSTED_MESSAGE,
+        TCP_PORT_CONFLICT_MESSAGE, TCP_PORT_UNAVAILABLE_MESSAGE, respond_to_with_nodes,
+        tcp_mapping_list_response_from_rows,
+    };
+    use crate::directory_sync::DirectorySyncCoordinator;
+    use crate::tcp::forward::TcpCoordinator;
+    use crate::tcp::management::{TcpMappingHandle, command_channel};
+    use crate::tcp::mapping as tcp_mapping;
+    use crate::tcp::runtime::MappingWorker;
+
+    const LOCAL_NODE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REMOTE_NODE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const GRANT_ID: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const OTHER_NODE: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    /// Local registry with one `http_path` and one local `tcp_port` entry,
+    /// used to exercise local-target classification.
+    fn local_registry(services: &Path) -> crate::services::ServiceRegistry {
+        let (registry, _) = crate::services::ServiceRegistry::open(services.to_path_buf(), 8)
+            .expect("registry open");
+        registry
+            .add_group(
+                "loc",
+                "name = \"Local\"\nvisibility = \"local\"\n[[entries]]\nid = \"webapi\"\nendpoint_type = \"http_path\"\nendpoint = \"/web/\"\nupstream = \"http://127.0.0.1:9/\"\n[[entries]]\nid = \"localtcp\"\nendpoint_type = \"tcp_port\"\nupstream = \"127.0.0.1:9\"\n",
+            )
+            .expect("local group registration");
+        registry
+    }
+
+    /// Fixture with a running mapping worker: the remote owner projects two
+    /// shared `tcp_port` entries (`echo`, `echo2`) under a single-port pool,
+    /// so `echo` allocates the pool port and `echo2` stays `unallocated` with
+    /// `pool_exhausted`.
+    struct MappingFixture {
+        // Keeps the fixture database, services directory and worker files
+        // alive for the whole test.
+        _temp: tempfile::TempDir,
+        registry: Arc<crate::services::ServiceRegistry>,
+        directory: Arc<DirectorySyncCoordinator>,
+        worker: MappingWorker,
+        handle: TcpMappingHandle,
+        pool_port: u16,
+    }
+
+    impl MappingFixture {
+        async fn new() -> Self {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let path = temp.path().join("tcp.sqlite");
+            let directory = Arc::new(
+                DirectorySyncCoordinator::open(&path, LOCAL_NODE).expect("directory sync open"),
+            );
+            let connection = rusqlite::Connection::open(&path).expect("mapping database");
+            connection
+                .execute(
+                    "INSERT INTO relations (peer,direction,state,epoch,grant_id,operation_id) \
+                     VALUES (?1,'outbound','active',1,?2,'operation')",
+                    rusqlite::params![REMOTE_NODE, GRANT_ID],
+                )
+                .expect("outbound relation");
+            connection
+                .execute(
+                    "INSERT INTO relations (peer,direction,state,epoch,grant_id,operation_id) \
+                     VALUES (?1,'outbound','active',1,?2,'operation')",
+                    rusqlite::params![OTHER_NODE, GRANT_ID],
+                )
+                .expect("other outbound relation");
+            drop(connection);
+            directory.on_session_ready(REMOTE_NODE, 1);
+            directory.on_session_ready(OTHER_NODE, 1);
+            let tcp_entries = |ids: [&str; 2]| -> Vec<DirectoryEntry> {
+                ids.into_iter()
+                    .map(|entry_id| DirectoryEntry {
+                        service: ServiceSummary {
+                            entry_id: entry_id.to_owned(),
+                            name: entry_id.to_owned(),
+                            endpoint_type: EndpointType::TcpPort,
+                            endpoint: None,
+                            group_id: "tcp".to_owned(),
+                            group_name: "TCP".to_owned(),
+                        },
+                        status: ServiceStatus::Unknown,
+                        last_updated: 0,
+                    })
+                    .collect()
+            };
+            directory
+                .apply_snapshot(
+                    REMOTE_NODE,
+                    1,
+                    GRANT_ID,
+                    &DirectoryUpdate {
+                        node_id: REMOTE_NODE.to_owned(),
+                        node_name: "owner-node".to_owned(),
+                        version: 1,
+                        grant_id: Some(GRANT_ID.to_owned()),
+                        entries: tcp_entries(["echo", "echo2"]),
+                    },
+                )
+                .expect("remote tcp projection");
+            directory
+                .apply_snapshot(
+                    OTHER_NODE,
+                    1,
+                    GRANT_ID,
+                    &DirectoryUpdate {
+                        node_id: OTHER_NODE.to_owned(),
+                        node_name: "other-node".to_owned(),
+                        version: 1,
+                        grant_id: Some(GRANT_ID.to_owned()),
+                        entries: vec![DirectoryEntry {
+                            service: ServiceSummary {
+                                entry_id: "httpp".to_owned(),
+                                name: "HTTP".to_owned(),
+                                endpoint_type: EndpointType::HttpPath,
+                                endpoint: Some("/web/".to_owned()),
+                                group_id: "web".to_owned(),
+                                group_name: "Web".to_owned(),
+                            },
+                            status: ServiceStatus::Unknown,
+                            last_updated: 0,
+                        }],
+                    },
+                )
+                .expect("other projection");
+            let services = temp.path().join("services");
+            std::fs::create_dir(&services).expect("services dir");
+            let registry = Arc::new(local_registry(&services));
+            let coordinator = Arc::new(TcpCoordinator::new(
+                LOCAL_NODE,
+                directory.clone(),
+                Arc::clone(&registry),
+            ));
+            let pool_port = free_loopback_port();
+            let pool = crate::config::TcpPool {
+                start: pool_port,
+                end: pool_port,
+            };
+            let (handle, receiver) = command_channel();
+            let mut worker = MappingWorker::spawn_with_commands(path, pool, coordinator, receiver)
+                .expect("mapping worker spawn");
+            worker.ready().await.expect("mapping worker ready");
+            Self {
+                _temp: temp,
+                registry,
+                directory,
+                worker,
+                handle,
+                pool_port,
+            }
+        }
+
+        async fn shutdown(mut self) {
+            self.worker.request_stop();
+            let _ = self.worker.shutdown().await;
+        }
+    }
+
+    /// A free loopback port outside the fixture pool range, released again so
+    /// the worker can bind it.
+    fn free_loopback_port() -> u16 {
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(42_000);
+        for _ in 0..1000 {
+            let port = NEXT.fetch_add(32, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(bound) = crate::tcp::listener::bind_loopback(port) {
+                bound.release();
+                return port;
+            }
+        }
+        panic!("no free loopback port for the admin mapping fixture");
+    }
+
+    fn mapping_request(protocol: AdminProtocolVersion, body: AdminRequestBody) -> Vec<u8> {
+        encode_request(&AdminRequest { protocol, body }).expect("encode admin request")
+    }
+
+    fn admin_response(fixture: &MappingFixture, payload: &[u8]) -> AdminResponse {
+        let status = DaemonStatus {
+            software_version: "0.1.0".to_owned(),
+            node_id: LOCAL_NODE.to_owned(),
+            schema_version: 5,
+        };
+        respond_to_with_nodes(
+            &status,
+            Some(fixture.registry.as_ref()),
+            None,
+            Some(fixture.directory.as_ref()),
+            None,
+            Some(&fixture.handle),
+            payload,
+        )
+    }
+
+    fn error_code_and_message(response: &AdminResponse) -> (AdminErrorCode, &str) {
+        match &response.body {
+            AdminResponseBody::Error { code, message } => (*code, message.as_str()),
+            other => panic!("unexpected success body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tcp_mapping_requests_are_gated_at_minor_five() {
+        // A 1.4 client cannot use the new request bodies; the daemon keeps
+        // serving the same connection afterwards.
+        let payload = mapping_request(
+            AdminProtocolVersion::new(1, 4),
+            AdminRequestBody::TcpMappingList,
+        );
+        let response = respond_to(&sample_status(), None, &payload);
+        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 4));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::UnsupportedRequest);
+        assert!(message.contains("protocol minor 5"), "{message}");
+        let ping = mapping_request(AdminProtocolVersion::new(1, 4), AdminRequestBody::Ping);
+        let response = respond_to(&sample_status(), None, &ping);
+        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 4));
+        assert_eq!(response.body, AdminResponseBody::Pong);
+    }
+
+    #[test]
+    fn tcp_mapping_without_handle_keeps_test_server_behaviour() {
+        let status = sample_status();
+        let list = mapping_request(ADMIN_PROTOCOL_VERSION, AdminRequestBody::TcpMappingList);
+        let response = respond_to(&status, None, &list);
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        match response.body {
+            AdminResponseBody::TcpMappingList { mappings } => assert!(mappings.is_empty()),
+            other => panic!("unexpected body: {other:?}"),
+        }
+        for body in [
+            AdminRequestBody::TcpMappingShow {
+                source_node_id: REMOTE_NODE.to_owned(),
+                entry_id: "echo".to_owned(),
+            },
+            AdminRequestBody::TcpMappingSetPort {
+                source_node_id: REMOTE_NODE.to_owned(),
+                entry_id: "echo".to_owned(),
+                port: 50_000,
+            },
+            AdminRequestBody::TcpMappingSetAuto {
+                source_node_id: REMOTE_NODE.to_owned(),
+                entry_id: "echo".to_owned(),
+            },
+        ] {
+            let payload = mapping_request(ADMIN_PROTOCOL_VERSION, body);
+            let response = respond_to(&status, None, &payload);
+            let (code, message) = error_code_and_message(&response);
+            assert_eq!(code, AdminErrorCode::Internal);
+            assert_eq!(message, TCP_MAPPING_SERVICE_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_mapping_list_is_sorted_and_oversized_lists_are_rejected() {
+        let row = |source: &str, entry: &str, port: Option<u16>| tcp_mapping::TcpMapping {
+            source_node_id: source.to_owned(),
+            entry_id: entry.to_owned(),
+            assigned_port: port,
+            mode: tcp_mapping::MappingMode::Auto,
+            state: tcp_mapping::MappingState::Active,
+            last_error: None,
+            updated_at: 0,
+        };
+        let response = tcp_mapping_list_response_from_rows(
+            ADMIN_PROTOCOL_VERSION,
+            vec![
+                row(REMOTE_NODE, "zeta", Some(50_002)),
+                row(OTHER_NODE, "alpha", Some(50_001)),
+                row(REMOTE_NODE, "alpha", Some(50_000)),
+            ],
+        );
+        match response.body {
+            AdminResponseBody::TcpMappingList { mappings } => {
+                let ids: Vec<(&str, &str)> = mappings
+                    .iter()
+                    .map(|view| (view.source_node_id.as_str(), view.entry_id.as_str()))
+                    .collect();
+                assert_eq!(
+                    ids,
+                    vec![
+                        (REMOTE_NODE, "alpha"),
+                        (REMOTE_NODE, "zeta"),
+                        (OTHER_NODE, "alpha"),
+                    ]
+                );
+            }
+            other => panic!("unexpected body: {other:?}"),
+        }
+        // An oversized entry id pushes the full envelope past the frame
+        // limit; the list is rejected, not truncated or disconnected.
+        let huge = row(REMOTE_NODE, &"x".repeat(70_000), Some(50_000));
+        let response = tcp_mapping_list_response_from_rows(ADMIN_PROTOCOL_VERSION, vec![huge]);
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::ResponseTooLarge);
+        assert_eq!(message, TCP_MAPPING_LIST_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn tcp_mapping_show_returns_views_with_omitted_optional_fields() {
+        let fixture = MappingFixture::new().await;
+        let show = |entry_id: &str| {
+            mapping_request(
+                ADMIN_PROTOCOL_VERSION,
+                AdminRequestBody::TcpMappingShow {
+                    source_node_id: REMOTE_NODE.to_owned(),
+                    entry_id: entry_id.to_owned(),
+                },
+            )
+        };
+        let response = admin_response(&fixture, &show("echo"));
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        let view = match response.body {
+            AdminResponseBody::TcpMappingShow { mapping } => mapping,
+            other => panic!("unexpected body: {other:?}"),
+        };
+        assert_eq!(view.source_node_id, REMOTE_NODE);
+        assert_eq!(view.entry_id, "echo");
+        assert_eq!(view.assigned_port, Some(fixture.pool_port));
+        assert_eq!(view.mode, WireMappingMode::Auto);
+        assert_eq!(view.state, WireMappingState::Active);
+        assert_eq!(view.last_error, None);
+
+        // The unallocated row omits `assigned_port` and keeps the short
+        // diagnostic code.
+        let response = admin_response(&fixture, &show("echo2"));
+        let view = match &response.body {
+            AdminResponseBody::TcpMappingShow { mapping } => mapping.clone(),
+            other => panic!("unexpected body: {other:?}"),
+        };
+        assert_eq!(view.assigned_port, None);
+        assert_eq!(view.state, WireMappingState::Unallocated);
+        assert_eq!(view.last_error.as_deref(), Some("pool_exhausted"));
+        // Optional keys are omitted from the wire map, not sent as null.
+        let encoded = encode_response(&response).expect("encode show response");
+        let decoded =
+            nexcab_protocol::admin::decode_response(&encoded).expect("decode show response");
+        match decoded.body {
+            AdminResponseBody::TcpMappingShow { mapping } => {
+                assert_eq!(mapping.assigned_port, None);
+                assert_eq!(mapping.last_error.as_deref(), Some("pool_exhausted"));
+            }
+            other => panic!("unexpected decoded body: {other:?}"),
+        }
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_mapping_target_classification_covers_all_shapes() {
+        let fixture = MappingFixture::new().await;
+        let show = |source: &str, entry: &str| {
+            mapping_request(
+                ADMIN_PROTOCOL_VERSION,
+                AdminRequestBody::TcpMappingShow {
+                    source_node_id: source.to_owned(),
+                    entry_id: entry.to_owned(),
+                },
+            )
+        };
+        // Local node targets: any existing local entry (including a local
+        // `tcp_port` entry) is a type error; a missing one is not found.
+        let response = admin_response(&fixture, &show(LOCAL_NODE, "webapi"));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotTcpPort);
+        assert_eq!(message, TCP_MAPPING_NOT_TCP_PORT);
+        let response = admin_response(&fixture, &show(LOCAL_NODE, "localtcp"));
+        let (code, _) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotTcpPort);
+        let response = admin_response(&fixture, &show(LOCAL_NODE, "missing"));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotFound);
+        assert_eq!(message, TCP_MAPPING_NOT_FOUND);
+        // Remote targets: an existing mapping row is valid; a projection
+        // entry of non-`tcp_port` type is a type error; anything else is not
+        // found.
+        let response = admin_response(&fixture, &show(OTHER_NODE, "httpp"));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotTcpPort);
+        assert_eq!(message, TCP_MAPPING_NOT_TCP_PORT);
+        let response = admin_response(&fixture, &show(OTHER_NODE, "missing"));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotFound);
+        assert_eq!(message, TCP_MAPPING_NOT_FOUND);
+        let response = admin_response(&fixture, &show(REMOTE_NODE, "echo"));
+        assert!(matches!(
+            response.body,
+            AdminResponseBody::TcpMappingShow { .. }
+        ));
+        // Invalid parameters never reach classification.
+        for body in [
+            AdminRequestBody::TcpMappingShow {
+                source_node_id: "A".repeat(64),
+                entry_id: "echo".to_owned(),
+            },
+            AdminRequestBody::TcpMappingShow {
+                source_node_id: REMOTE_NODE[..63].to_owned(),
+                entry_id: "echo".to_owned(),
+            },
+            AdminRequestBody::TcpMappingShow {
+                source_node_id: REMOTE_NODE.to_owned(),
+                entry_id: String::new(),
+            },
+            AdminRequestBody::TcpMappingShow {
+                source_node_id: REMOTE_NODE.to_owned(),
+                entry_id: "x".repeat(257),
+            },
+            AdminRequestBody::TcpMappingShow {
+                source_node_id: REMOTE_NODE.to_owned(),
+                entry_id: "ec\nho".to_owned(),
+            },
+            AdminRequestBody::TcpMappingSetPort {
+                source_node_id: REMOTE_NODE.to_owned(),
+                entry_id: "echo".to_owned(),
+                port: 0,
+            },
+            AdminRequestBody::TcpMappingSetPort {
+                source_node_id: REMOTE_NODE.to_owned(),
+                entry_id: "echo".to_owned(),
+                port: 65_536,
+            },
+        ] {
+            let body_debug = format!("{body:?}");
+            let payload = mapping_request(ADMIN_PROTOCOL_VERSION, body);
+            let response = admin_response(&fixture, &payload);
+            let (code, message) = error_code_and_message(&response);
+            assert_eq!(code, AdminErrorCode::InvalidTcpRequest, "{body_debug}");
+            assert_eq!(message, TCP_MAPPING_REQUEST_INVALID);
+        }
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_mapping_set_port_and_auto_map_worker_errors_with_fixed_messages() {
+        let fixture = MappingFixture::new().await;
+        let set_port = |entry_id: &str, port: u32| {
+            mapping_request(
+                ADMIN_PROTOCOL_VERSION,
+                AdminRequestBody::TcpMappingSetPort {
+                    source_node_id: REMOTE_NODE.to_owned(),
+                    entry_id: entry_id.to_owned(),
+                    port,
+                },
+            )
+        };
+        let set_auto = |entry_id: &str| {
+            mapping_request(
+                ADMIN_PROTOCOL_VERSION,
+                AdminRequestBody::TcpMappingSetAuto {
+                    source_node_id: REMOTE_NODE.to_owned(),
+                    entry_id: entry_id.to_owned(),
+                },
+            )
+        };
+        let committed_port = |entry_id: &str| -> Option<u16> {
+            let row = fixture
+                .handle
+                .lookup_blocking(REMOTE_NODE, entry_id)
+                .expect("lookup")
+                .expect("row");
+            row.assigned_port
+        };
+        // Idempotent success on the current port: auto becomes manual and
+        // the port stays.
+        let response = admin_response(&fixture, &set_port("echo", fixture.pool_port as u32));
+        let view = match response.body {
+            AdminResponseBody::TcpMappingSetPort { mapping } => mapping,
+            other => panic!("unexpected body: {other:?}"),
+        };
+        assert_eq!(view.mode, WireMappingMode::Manual);
+        assert_eq!(view.state, WireMappingState::Active);
+        assert_eq!(view.assigned_port, Some(fixture.pool_port));
+        // A free port outside the pool succeeds for the unallocated row.
+        let manual_port = free_loopback_port();
+        let response = admin_response(&fixture, &set_port("echo2", manual_port as u32));
+        let view = match response.body {
+            AdminResponseBody::TcpMappingSetPort { mapping } => mapping,
+            other => panic!("unexpected body: {other:?}"),
+        };
+        assert_eq!(view.mode, WireMappingMode::Manual);
+        assert_eq!(view.state, WireMappingState::Active);
+        assert_eq!(view.assigned_port, Some(manual_port));
+        // A port owned by another row conflicts; the old row stays intact.
+        let response = admin_response(&fixture, &set_port("echo2", fixture.pool_port as u32));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpPortConflict);
+        assert_eq!(message, TCP_PORT_CONFLICT_MESSAGE);
+        assert_eq!(committed_port("echo2"), Some(manual_port));
+        // A port held by an external listener cannot be bound.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy port");
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let response = admin_response(&fixture, &set_port("echo2", occupied_port as u32));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpPortUnavailable);
+        assert_eq!(message, TCP_PORT_UNAVAILABLE_MESSAGE);
+        assert_eq!(committed_port("echo2"), Some(manual_port));
+        // Restore auto with the pool occupied by another row exhausts the
+        // pool and preserves the manual row.
+        let response = admin_response(&fixture, &set_auto("echo2"));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpPoolExhausted);
+        assert_eq!(message, TCP_POOL_EXHAUSTED_MESSAGE);
+        assert_eq!(committed_port("echo2"), Some(manual_port));
+        // Restore auto inside the pool keeps the port and switches mode.
+        let response = admin_response(&fixture, &set_auto("echo"));
+        let view = match response.body {
+            AdminResponseBody::TcpMappingSetAuto { mapping } => mapping,
+            other => panic!("unexpected body: {other:?}"),
+        };
+        assert_eq!(view.mode, WireMappingMode::Auto);
+        assert_eq!(view.state, WireMappingState::Active);
+        assert_eq!(view.assigned_port, Some(fixture.pool_port));
+        drop(occupied);
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_mapping_set_commands_classify_absent_targets_before_mutating() {
+        let fixture = MappingFixture::new().await;
+        let set_port = |source: &str, entry: &str, port: u32| {
+            mapping_request(
+                ADMIN_PROTOCOL_VERSION,
+                AdminRequestBody::TcpMappingSetPort {
+                    source_node_id: source.to_owned(),
+                    entry_id: entry.to_owned(),
+                    port,
+                },
+            )
+        };
+        let set_auto = |source: &str, entry: &str| {
+            mapping_request(
+                ADMIN_PROTOCOL_VERSION,
+                AdminRequestBody::TcpMappingSetAuto {
+                    source_node_id: source.to_owned(),
+                    entry_id: entry.to_owned(),
+                },
+            )
+        };
+        // Local targets never reach the worker.
+        let response = admin_response(&fixture, &set_port(LOCAL_NODE, "webapi", 50_000));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotTcpPort);
+        assert_eq!(message, TCP_MAPPING_NOT_TCP_PORT);
+        let response = admin_response(&fixture, &set_auto(LOCAL_NODE, "missing"));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotFound);
+        assert_eq!(message, TCP_MAPPING_NOT_FOUND);
+        // Remote absent rows classify without mutating.
+        let response = admin_response(&fixture, &set_port(REMOTE_NODE, "missing", 50_000));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotFound);
+        assert_eq!(message, TCP_MAPPING_NOT_FOUND);
+        let response = admin_response(&fixture, &set_auto(OTHER_NODE, "httpp"));
+        let (code, message) = error_code_and_message(&response);
+        assert_eq!(code, AdminErrorCode::TcpTargetNotTcpPort);
+        assert_eq!(message, TCP_MAPPING_NOT_TCP_PORT);
+        // The existing rows are untouched after the classified failures.
+        let row = fixture
+            .handle
+            .lookup_blocking(REMOTE_NODE, "echo")
+            .expect("lookup")
+            .expect("row");
+        assert_eq!(row.state, tcp_mapping::MappingState::Active);
+        assert_eq!(row.assigned_port, Some(fixture.pool_port));
+        fixture.shutdown().await;
     }
 }

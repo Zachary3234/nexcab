@@ -21,8 +21,8 @@
 //! (loopback only), single-socket node listener `127.0.0.1:0`, `mode = "passive"`
 //! and `[node.peers]` dial addresses. Legacy configs report a migration hint.
 //!
-//! `tcp_pool` is validated only; the daemon never allocates or listens on the
-//! reserved pool ports. `gateway` may explicitly name a non-loopback address;
+//! `tcp_pool` defines the automatic loopback port range for TCP mappings.
+//! `gateway` may explicitly name a non-loopback address;
 //! such configurations expose a startup security warning and never modify the
 //! firewall.
 
@@ -50,10 +50,10 @@ pub const DEFAULT_GATEWAY_ADDRESS: SocketAddr =
 /// Default SSH node listener port for `[daemon]` configurations.
 pub const DEFAULT_DAEMON_PORT: u16 = 5022;
 
-/// Default reserved TCP port pool start (inclusive) for `[daemon]` configs.
+/// Default automatic TCP port pool start (inclusive) for `[daemon]` configs.
 pub const DEFAULT_TCP_POOL_START: u16 = 50000;
 
-/// Default reserved TCP port pool end (inclusive) for `[daemon]` configs.
+/// Default automatic TCP port pool end (inclusive) for `[daemon]` configs.
 pub const DEFAULT_TCP_POOL_END: u16 = 50999;
 
 /// Maximum configured dial addresses per peer (legacy `[node.peers]`).
@@ -97,8 +97,8 @@ pub const DAEMON_CONFIG_TEMPLATE: &str = "\
 # services it routes to. Firewall rules are never changed by the daemon.
 # gateway = \"127.0.0.1:5080\"
 
-# Reserved TCP port pool as an inclusive [start, end] range.
-# Validated only: ports are never allocated or listened on by this setting.
+# Automatic TCP port pool as an inclusive [start, end] range.
+# The daemon binds loopback listeners as remote TCP services are mapped.
 # tcp_pool = [50000, 50999]
 ";
 
@@ -124,7 +124,7 @@ impl NodeMode {
     }
 }
 
-/// Reserved TCP port pool as an inclusive `[start, end]` range.
+/// Automatic TCP port pool as an inclusive `[start, end]` range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpPool {
     /// First port of the inclusive range.
@@ -289,7 +289,7 @@ pub struct DaemonConfig {
     pub node_peers: BTreeMap<String, Vec<SocketAddr>>,
     /// SSH node listener bind plan.
     pub node_listener: NodeListener,
-    /// Reserved TCP port pool (configuration and validation only).
+    /// Automatic TCP port pool.
     pub tcp_pool: TcpPool,
     /// True when the file used legacy tables or the legacy placeholder.
     pub legacy: bool,

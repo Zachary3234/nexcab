@@ -3,13 +3,15 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use nexcab_gateway::{FAILURE_LOG_FLUSH, SignalCheck, StopCause, StopCoordinator};
 use nexcab_platform::AdminEndpoint;
 
 use crate::admin::AdminServer;
 use crate::gateway::{GATEWAY_STARTUP_TIMEOUT, GatewayService};
-use crate::runtime::DaemonRuntime;
+use crate::runtime::{DaemonRuntime, STARTUP_PUBLICATION_TIMEOUT};
 
 #[cfg(windows)]
 use super::EXIT_FAILURE;
@@ -23,6 +25,7 @@ fn spawn_gateway(
     listen_addr: std::net::SocketAddr,
     routes: Arc<crate::gateway::RegistryRouteSource>,
     router: Option<Arc<dyn nexcab_gateway::RemoteNodeRouter>>,
+    tcp_resolver: Option<Arc<dyn nexcab_gateway::TcpEntryResolver>>,
     coordinator: Arc<StopCoordinator>,
 ) -> Result<GatewayService, String> {
     #[cfg(test)]
@@ -35,7 +38,23 @@ fn spawn_gateway(
             trigger,
         );
     }
-    GatewayService::spawn(listen_addr, routes, router, coordinator)
+    GatewayService::spawn(listen_addr, routes, router, tcp_resolver, coordinator)
+}
+
+/// Startup stop observation over a pre-fetched node failure flag. Callers
+/// that cannot hold a runtime borrow (for example the bounded publication
+/// wait, which takes `&mut runtime`) pass the flag they captured earlier.
+fn startup_stop_observed_with_flag(
+    coordinator: &Arc<StopCoordinator>,
+    node_failure: Option<&AtomicBool>,
+) -> bool {
+    if observe_node_failure(coordinator, node_failure) {
+        return true;
+    }
+    coordinator.observe_signal();
+    coordinator.observe_stop(StopCause::StartupFailure)
+        || coordinator.has_failure()
+        || coordinator.thread_exited()
 }
 
 fn startup_stop_observed(
@@ -43,13 +62,7 @@ fn startup_stop_observed(
     runtime: Option<&DaemonRuntime>,
 ) -> bool {
     let node_failure = runtime.and_then(DaemonRuntime::node_failure_flag);
-    if observe_node_failure(coordinator, node_failure.as_deref()) {
-        return true;
-    }
-    coordinator.observe_signal();
-    coordinator.observe_stop(StopCause::StartupFailure)
-        || coordinator.has_failure()
-        || coordinator.thread_exited()
+    startup_stop_observed_with_flag(coordinator, node_failure.as_deref())
 }
 
 /// Startup cancellation before the final readiness check: cleanup and exit
@@ -127,6 +140,19 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             return finalize_daemon(coordinator, None, None, None, Some(error.to_string()));
         }
     };
+    // Wire the administration unlink bounded retry to the shared stop
+    // observation before any request can arrive: the administration loop
+    // serves requests synchronously on this thread, so a persistent
+    // enrollment-store write lock would otherwise keep this thread inside
+    // the retry for its whole deadline after a stop request and delay the
+    // shutdown path. The predicate observes the signal flag and the shared
+    // stop record without blocking.
+    {
+        let coordinator = Arc::clone(&coordinator);
+        runtime.nodes().attach_unlink_stop_check(Arc::new(move || {
+            coordinator.observe_stop(StopCause::GatewayFailed)
+        }));
+    }
     if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(coordinator, Some(runtime), None, None, "initialize", None);
     }
@@ -152,6 +178,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
                     .with_nodes(runtime.nodes())
                     .with_directory_sync(runtime.directory_sync())
                     .with_health(runtime.health())
+                    .with_tcp_mappings(runtime.tcp_mappings())
             },
         );
     let server = match bind_result {
@@ -190,10 +217,21 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         );
     }
     let invoke_router: Arc<dyn nexcab_gateway::RemoteNodeRouter> = runtime.invoke();
+    // The `/tcp/node:` redirect resolver reads the synchronized directories,
+    // the mapping command channel and the entry-side gate; it is read-only and
+    // never changes routing, listeners or mappings.
+    let tcp_resolver: Arc<dyn nexcab_gateway::TcpEntryResolver> =
+        Arc::new(crate::gateway::DaemonTcpEntryResolver::new(
+            runtime.directory_sync(),
+            runtime.tcp(),
+            runtime.tcp_mappings(),
+            runtime.node_id().to_owned(),
+        ));
     let gateway = match spawn_gateway(
         listen_addr,
         runtime.gateway_routes(),
         Some(invoke_router),
+        Some(tcp_resolver),
         Arc::clone(&coordinator),
     ) {
         Ok(gateway) => gateway,
@@ -261,16 +299,41 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     // Startup directory publication runs only after all startup binds succeed:
     // failed startup paths leave existing database files untouched, and peers
     // cannot pull an old publication because the coordinator is unavailable
-    // until this publication persists a higher version.
-    if let Err(error) = runtime.publish_directory_at_startup() {
-        coordinator.request_stop(StopCause::StartupFailure);
-        return finalize_daemon(
-            coordinator,
-            Some(runtime),
-            Some(server),
-            Some(gateway),
-            Some(error.to_string()),
-        );
+    // until this publication persists a higher version. Transient SQLite lock
+    // contention is retried within STARTUP_PUBLICATION_TIMEOUT with the
+    // coordinator state lock released; a stop observed while waiting cancels
+    // startup through the shared cancellation path and an expired deadline
+    // fails startup through the shared failure cleanup, in both cases without
+    // regressing the persisted publication version. The node failure flag is
+    // captured up front so the stop predicate can run while `runtime` is
+    // mutably borrowed by the publication call.
+    let node_failure = runtime.node_failure_flag();
+    let publish_deadline = Instant::now() + STARTUP_PUBLICATION_TIMEOUT;
+    let published = runtime.publish_directory_at_startup_until(publish_deadline, || {
+        startup_stop_observed_with_flag(&coordinator, node_failure.as_deref())
+    });
+    match published {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return startup_abort(
+                coordinator,
+                Some(runtime),
+                Some(server),
+                Some(gateway),
+                "directory_publish",
+                Some("stop observed while waiting for directory publication".to_owned()),
+            );
+        }
+        Err(error) => {
+            coordinator.request_stop(StopCause::StartupFailure);
+            return finalize_daemon(
+                coordinator,
+                Some(runtime),
+                Some(server),
+                Some(gateway),
+                Some(error.to_string()),
+            );
+        }
     }
     if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(

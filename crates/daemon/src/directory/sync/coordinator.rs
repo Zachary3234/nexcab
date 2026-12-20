@@ -9,7 +9,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::storage::open_database;
 
-use super::types::{CoordinatorState, DirectorySyncError, PeerFence, PublicationListener};
+use super::types::{
+    CoordinatorState, DirectorySyncError, DirectorySyncLogSink, PeerFence, PublicationListener,
+};
 
 /// Owner publishing and consumer cache coordinator for remote directories.
 pub struct DirectorySyncCoordinator {
@@ -19,6 +21,7 @@ pub struct DirectorySyncCoordinator {
     pub(super) tcp: Mutex<Option<std::sync::Weak<crate::tcp::forward::TcpCoordinator>>>,
     pub(super) projection_changes: tokio::sync::watch::Sender<u64>,
     pub(super) listeners: Mutex<Vec<PublicationListener>>,
+    log_sink: Mutex<Option<DirectorySyncLogSink>>,
 }
 
 impl fmt::Debug for DirectorySyncCoordinator {
@@ -49,7 +52,28 @@ impl DirectorySyncCoordinator {
             tcp: Mutex::new(None),
             projection_cleanup_failures: Mutex::new(std::collections::BTreeSet::new()),
             projection_changes: tokio::sync::watch::channel(0).0,
+            log_sink: Mutex::new(None),
         })
+    }
+
+    /// Attaches a diagnostics sink for startup publication contention.
+    ///
+    /// The bounded startup retry reports the first observed SQLite lock
+    /// contention exactly once through this sink; records never carry
+    /// secrets.
+    pub fn set_log_sink(&self, sink: DirectorySyncLogSink) {
+        *self.log_sink.lock().expect("directory sync log sink") = Some(sink);
+    }
+
+    pub(super) fn log(&self, message: &str) {
+        if let Some(sink) = self
+            .log_sink
+            .lock()
+            .expect("directory sync log sink")
+            .as_ref()
+        {
+            sink(message);
+        }
     }
 
     /// Registers a listener called after every persisted publication change.

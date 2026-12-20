@@ -441,7 +441,14 @@ fn address_commands_send_minor_four_protocol_version() {
         |stream| {
             let request = read_request(stream);
             assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
-            assert_eq!(request.protocol.minor, 4);
+            // Node address maintenance was introduced in protocol minor 4; the
+            // client advertises the current version, which must stay at or
+            // above that minimum for the command to be accepted.
+            assert!(
+                request.protocol.minor >= 4,
+                "node address requires protocol minor >= 4, client sends {}",
+                request.protocol
+            );
             respond(
                 stream,
                 &AdminResponse {

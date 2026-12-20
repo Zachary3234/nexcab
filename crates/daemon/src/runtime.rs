@@ -16,7 +16,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nexcab_platform::paths::{HomeError, HomeLayout};
 use nexcab_protocol::admin::DaemonStatus;
@@ -44,6 +44,14 @@ use crate::services::{ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceRe
 /// is written only when `config.toml` does not exist and existing files are
 /// never overwritten.
 pub const INITIAL_CONFIG_CONTENT: &str = DAEMON_CONFIG_TEMPLATE;
+
+/// Bounded wall-clock budget for startup directory publication retries.
+///
+/// Startup publication retries transient SQLite lock contention (about every
+/// 5 ms) for at most this long before the daemon reports a startup failure.
+/// Every wait runs with the directory coordinator state lock released, so
+/// concurrent readers stay responsive.
+pub const STARTUP_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Failures while initializing or shutting down the daemon runtime.
 #[derive(Debug)]
@@ -267,6 +275,21 @@ impl RuntimeClosables {
     }
 }
 
+/// Debug view of the bounded mapping management handle.
+///
+/// [`crate::tcp::management::TcpMappingHandle`] only derives `Clone` (its
+/// channel sender has no `Debug` implementation), so the runtime stores this
+/// wrapper to keep [`DaemonRuntime`]'s `Debug` derivation intact.
+struct DebugTcpMappingHandle(crate::tcp::management::TcpMappingHandle);
+
+impl fmt::Debug for DebugTcpMappingHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TcpMappingHandle")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Initialized daemon runtime state: home layout, identity, and migrated storage.
 #[derive(Debug)]
 pub struct DaemonRuntime {
@@ -283,6 +306,7 @@ pub struct DaemonRuntime {
     health: Arc<HealthCoordinator>,
     invoke: Arc<InvocationCoordinator>,
     tcp: Arc<crate::tcp::forward::TcpCoordinator>,
+    tcp_mappings: DebugTcpMappingHandle,
     health_probe: Option<HealthProbeService>,
     node_service: Option<EnrollmentService>,
 }
@@ -354,6 +378,18 @@ impl DaemonRuntime {
             &home.database_path(),
             identity.node_id(),
         )?);
+        // The bounded startup publication retry reports its first SQLite lock
+        // contention through a dedicated log sink; the sink stays absent when
+        // the log file cannot be reopened, which never blocks startup.
+        if let Ok(sink_logger) = Logger::open(&home.log_path()) {
+            let sink_logger = Arc::new(std::sync::Mutex::new(sink_logger));
+            directory_sync.set_log_sink(Arc::new(move |line: &str| {
+                if let Ok(mut guard) = sink_logger.lock() {
+                    let _ = guard.info(line);
+                    let _ = guard.flush();
+                }
+            }));
+        }
         if let Ok(sink_logger) = Logger::open(&home.log_path()) {
             let sink_logger = Arc::new(std::sync::Mutex::new(sink_logger));
             health.set_log_sink(Arc::new(move |line: &str| {
@@ -378,6 +414,13 @@ impl DaemonRuntime {
         directory_sync.attach_tcp(&tcp)?;
         nodes.attach_tcp(&tcp)?;
         services.attach_tcp(&tcp);
+        // The bounded mapping command channel is created before the node
+        // service starts: the receiver side is owned by the mapping worker
+        // thread and the sender handle is kept by the runtime for the
+        // management server and the gateway redirect resolver. The node
+        // service startup handshake only completes after the mapping worker
+        // reports ready, so this function returns with the worker serving.
+        let (tcp_mappings, mapping_commands) = crate::tcp::management::command_channel();
         let node_service = EnrollmentService::spawn_with_coordinators(
             &config,
             &nodes,
@@ -387,7 +430,7 @@ impl DaemonRuntime {
             Some(Arc::clone(&directory_sync)),
             Some(Arc::clone(&health)),
             Some(Arc::clone(&invoke)),
-            Some((Arc::clone(&tcp), home.database_path())),
+            Some((Arc::clone(&tcp), home.database_path(), mapping_commands)),
         )
         .map_err(RuntimeError::NodeService)?;
         let health_probe = HealthProbeService::spawn(
@@ -427,6 +470,7 @@ impl DaemonRuntime {
             health,
             invoke,
             tcp,
+            tcp_mappings: DebugTcpMappingHandle(tcp_mappings),
             health_probe: Some(health_probe),
             node_service: Some(node_service),
         })
@@ -571,6 +615,16 @@ impl DaemonRuntime {
         Arc::clone(&self.tcp)
     }
 
+    /// Returns a clone of the bounded TCP mapping management handle.
+    ///
+    /// The handle is shared by the administration server and the gateway
+    /// `/tcp/` redirect resolver. When the node service (which owns the
+    /// mapping worker) stops, the command channel closes and every pending
+    /// or future command fails immediately.
+    pub(crate) fn tcp_mappings(&self) -> crate::tcp::management::TcpMappingHandle {
+        self.tcp_mappings.0.clone()
+    }
+
     /// Returns the display-only health coordinator.
     pub fn health(&self) -> Arc<HealthCoordinator> {
         Arc::clone(&self.health)
@@ -591,18 +645,54 @@ impl DaemonRuntime {
     /// Must run after startup bind steps succeed and before the daemon serves
     /// requests. It always allocates a strictly higher version than the
     /// previous persisted publication, fixing the committed-file/unpublished
-    /// window. A failure is reported and keeps remote directory service
-    /// unavailable without regressing the persisted version.
+    /// window. Transient SQLite lock contention is retried within
+    /// [`STARTUP_PUBLICATION_TIMEOUT`]; a failure is reported and keeps
+    /// remote directory service unavailable without regressing the persisted
+    /// version.
     pub fn publish_directory_at_startup(
         &mut self,
     ) -> Result<crate::directory_sync::PublishOutcome, RuntimeError> {
+        let deadline = Instant::now() + STARTUP_PUBLICATION_TIMEOUT;
+        match self.publish_directory_at_startup_until(deadline, || false)? {
+            Some(outcome) => Ok(outcome),
+            // The never-stopping predicate above can never cancel the wait.
+            None => Err(RuntimeError::Shutdown),
+        }
+    }
+
+    /// Persists the startup rebuild with a bounded contention retry.
+    ///
+    /// `deadline` bounds the total wait for SQLite lock contention (retried
+    /// about every 5 ms with the coordinator state lock released); `should_stop`
+    /// is checked before every attempt and while waiting. Returns:
+    ///
+    /// - `Ok(Some(outcome))` when exactly one higher version was persisted in
+    ///   this call; the `directory published` log is written exactly once.
+    /// - `Ok(None)` when the stop predicate was observed while waiting; the
+    ///   caller proceeds with its startup cancellation path.
+    /// - `Err` when publication fails without contention or the deadline
+    ///   expires under contention; the persisted version never regresses and
+    ///   remote directory service stays unavailable.
+    pub fn publish_directory_at_startup_until<F>(
+        &mut self,
+        deadline: Instant,
+        should_stop: F,
+    ) -> Result<Option<crate::directory_sync::PublishOutcome>, RuntimeError>
+    where
+        F: Fn() -> bool,
+    {
         let snapshot = self.services.current_snapshot();
-        let (outcome, _) = self.directory_sync.republish_at_startup(&snapshot)?;
+        let published =
+            self.directory_sync
+                .republish_at_startup_until(&snapshot, deadline, should_stop)?;
+        let Some((outcome, _)) = published else {
+            return Ok(None);
+        };
         let node_id = self.identity.node_id().to_owned();
         self.log_info(&format!(
             "directory published: node_id={node_id} {outcome:?}"
         ))?;
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
     /// Returns the configured restricted enrollment node listen address.

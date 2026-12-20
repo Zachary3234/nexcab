@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use nexcab_gateway::SignalCheck;
 use nexcab_protocol::admin::{NodeInviteResult, NodeRelationView};
 use nexcab_protocol::enrollment::GrantRef as ProtocolGrantRef;
 use nexcab_protocol::node_message::RelationRevoke;
@@ -17,6 +19,15 @@ use crate::invoke::InvocationCoordinator;
 use crate::peer::PeerManager;
 
 use super::types::{NodeError, now_secs, relation_view};
+
+/// Bounded retry budget for the management unlink while the shared
+/// enrollment store reports SQLite lock contention (`SQLITE_BUSY`/
+/// `SQLITE_LOCKED`). Matches the startup publication budget so a transient
+/// external writer cannot fail the admin request immediately and cannot
+/// block it forever either.
+const UNLINK_CONTENTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Interval between bounded unlink contention retries.
+const UNLINK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Daemon-side enrollment manager shared by admin requests and the viewer.
 pub struct NodeManager {
@@ -34,6 +45,10 @@ pub struct NodeManager {
     /// joins for one invitation must observe the first attempt's persisted
     /// operation instead of creating a second unbound operation.
     pub(super) link_gate: Mutex<()>,
+    /// Shutdown observation consulted by the bounded unlink contention retry.
+    /// Attached once during daemon startup; when unset the retry honors only
+    /// its deadline.
+    unlink_stop: Mutex<Option<SignalCheck>>,
 }
 
 impl std::fmt::Debug for NodeManager {
@@ -63,7 +78,30 @@ impl NodeManager {
             tcp: Mutex::new(None),
             configured_peers: BTreeMap::new(),
             link_gate: Mutex::new(()),
+            unlink_stop: Mutex::new(None),
         })
+    }
+
+    /// Attaches the shutdown observation used by the bounded unlink
+    /// contention retry. The administration loop serves requests
+    /// synchronously on the daemon thread, so a persistent enrollment-store
+    /// write lock would otherwise hold that thread inside the retry for its
+    /// whole deadline after a stop request. The retry consults the predicate
+    /// before every bounded wait and returns the last contention error when
+    /// stop is observed, without changing any authorization state.
+    pub fn attach_unlink_stop_check(&self, check: SignalCheck) {
+        *self.unlink_stop.lock().expect("unlink stop check") = Some(check);
+    }
+
+    /// Returns whether the attached shutdown observation reports stop. An
+    /// unattached manager never reports stop here and only honors the
+    /// deadline.
+    fn unlink_stop_observed(&self) -> bool {
+        self.unlink_stop
+            .lock()
+            .expect("unlink stop check")
+            .as_ref()
+            .is_some_and(|check| check())
     }
 
     /// Attaches the legacy configured dial addresses so address listing and
@@ -171,6 +209,26 @@ impl NodeManager {
     }
 
     /// Revokes one or both directions for a peer locally.
+    ///
+    /// The shared enrollment store runs with the non-blocking SQLite busy
+    /// policy installed by `NodeManager::attach_tcp`, so a concurrent writer
+    /// (for example a directory projection apply) fails the revocation
+    /// transaction immediately with `SQLITE_BUSY`/`SQLITE_LOCKED`. The
+    /// management request retries those contention failures within a bounded
+    /// budget (about every 5 ms until the deadline): every wait runs with the
+    /// store mutex, the local revocation lock, the TCP admission lock and the
+    /// invocation revocation gate all released, so the node runtime keeps
+    /// serving other work. Only contention errors are retried; any other
+    /// failure returns immediately. A successful attempt commits exactly once
+    /// and publishes exactly one revocation notification and refresh schedule;
+    /// timed-out, stopped or failed attempts never change persisted
+    /// relations, epochs, grants, projections or mappings. A stop request
+    /// observed while waiting (through the predicate attached with
+    /// [`Self::attach_unlink_stop_check`]) returns the last contention error
+    /// immediately, so the administration thread reaches the daemon shutdown
+    /// path without waiting out the deadline. An absent relation still
+    /// reports [`NodeError::NotFound`] (admin `node_not_found`), never
+    /// `Internal`.
     pub fn unlink(
         &self,
         peer: &str,
@@ -195,132 +253,177 @@ impl NodeManager {
                 ));
             }
         };
-        let manager = self.peer_manager();
-        let local_revocation_signal = manager
-            .as_ref()
-            .and_then(|manager| manager.local_revocation_signal(peer));
-        let mut local_revocation = local_revocation_signal
-            .as_ref()
-            .map(|signal| signal.lock_local_revocation());
-        let tcp = self
-            .tcp
-            .lock()
-            .expect("node tcp coordinator")
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade);
-        let tcp_guard = tcp.as_ref().map(|tcp| tcp.lock_admission());
-        let coordinator = self.invoke_coordinator();
-        let outbound_grace_period = coordinator
-            .as_ref()
-            .map(|coordinator| coordinator.grace_period());
-        let (stored, outcome) = match coordinator {
-            Some(coordinator) => coordinator.commit_revocation(peer, || {
-                let mut store = self.store.lock().expect("enrollment store");
-                let result = store.unlink(peer, direction, now_secs());
-                let pairs = match &result {
-                    Ok(removed) => removed
-                        .iter()
-                        .filter(|record| record.direction == Direction::Inbound)
-                        .map(|record| (record.grant_id.clone(), record.epoch))
-                        .collect(),
-                    Err(_) => Vec::new(),
-                };
-                (result, pairs)
-            }),
-            None => {
-                let mut store = self.store.lock().expect("enrollment store");
-                (store.unlink(peer, direction, now_secs()), None)
-            }
-        };
-        let removed = match stored {
-            Ok(removed) => removed,
-            Err(error) => {
-                // Failed commit: no rejection state, capture or timer was
-                // published and the admission gate is already released.
-                return Err(error.into());
-            }
-        };
-        if removed.is_empty() {
-            return Err(NodeError::NotFound(
-                "no active or pending relation for peer".to_owned(),
-            ));
-        }
-        // Outbound HTTP calls hold their lease at the remote owner.
-        let committed_at = std::time::Instant::now();
-        let outbound_deadline = removed
-            .iter()
-            .any(|record| record.direction == Direction::Outbound)
-            .then_some(outbound_grace_period)
-            .flatten()
-            .map(|grace| committed_at + grace);
-        let tcp_deadline = tcp.as_ref().and_then(|tcp| {
-            let t0 = outcome
+        let deadline = Instant::now() + UNLINK_CONTENTION_TIMEOUT;
+        loop {
+            let manager = self.peer_manager();
+            let local_revocation_signal = manager
                 .as_ref()
-                .map(|outcome| tokio::time::Instant::from_std(outcome.t0))
-                .unwrap_or_else(tokio::time::Instant::now);
-            let ids: Vec<_> = removed
-                .iter()
-                .flat_map(|record| {
-                    if record.direction == Direction::Outbound {
-                        return tcp.publish_outbound_revocation_locked(peer, &record.grant_id, t0);
+                .and_then(|manager| manager.local_revocation_signal(peer));
+            let mut local_revocation = local_revocation_signal
+                .as_ref()
+                .map(|signal| signal.lock_local_revocation());
+            let tcp = self
+                .tcp
+                .lock()
+                .expect("node tcp coordinator")
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            let tcp_guard = tcp.as_ref().map(|tcp| tcp.lock_admission());
+            let coordinator = self.invoke_coordinator();
+            let outbound_grace_period = coordinator
+                .as_ref()
+                .map(|coordinator| coordinator.grace_period());
+            let (stored, outcome) = match coordinator {
+                Some(coordinator) => coordinator.commit_revocation(peer, || {
+                    let mut store = self.store.lock().expect("enrollment store");
+                    let result = store.unlink(peer, direction, now_secs());
+                    let pairs = match &result {
+                        Ok(removed) => removed
+                            .iter()
+                            .filter(|record| record.direction == Direction::Inbound)
+                            .map(|record| (record.grant_id.clone(), record.epoch))
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    };
+                    (result, pairs)
+                }),
+                None => {
+                    let mut store = self.store.lock().expect("enrollment store");
+                    (store.unlink(peer, direction, now_secs()), None)
+                }
+            };
+            let removed = match stored {
+                Ok(removed) => removed,
+                Err(error) if error.is_sqlite_contention() => {
+                    // Bounded contention retry: release every guard and the
+                    // store lock before waiting so the node runtime is never
+                    // blocked by the retry loop. Each attempt above ran the
+                    // revocation transaction under the store mutex and the
+                    // invocation gate, both released again here.
+                    drop(tcp_guard);
+                    drop(local_revocation);
+                    let now = Instant::now();
+                    if now >= deadline {
+                        // The bounded budget expired under persistent
+                        // contention. The failing attempt is the last
+                        // contention error; nothing was committed and no
+                        // rejection state, capture or timer was published.
+                        return Err(error.into());
                     }
-                    tcp.publish_inbound_revocation_locked(peer, &record.grant_id, record.epoch, t0)
+                    if self.unlink_stop_observed() {
+                        // A stop request observed while waiting must not keep
+                        // the administration thread inside the bounded retry:
+                        // the administration loop runs on this thread, so
+                        // returning here lets the caller observe the stop and
+                        // run its shutdown path without waiting out the
+                        // deadline. Nothing was committed, so the failing
+                        // attempt is still the last contention error and no
+                        // rejection state, capture or timer was published.
+                        return Err(error.into());
+                    }
+                    let wake = (now + UNLINK_RETRY_INTERVAL).min(deadline);
+                    std::thread::sleep(wake - now);
+                    continue;
+                }
+                Err(error) => {
+                    // Failed commit: no rejection state, capture or timer was
+                    // published and the admission gate is already released.
+                    return Err(error.into());
+                }
+            };
+            // Committed exactly once: publish the revocation, notifications
+            // and refresh schedule, then leave the retry loop.
+            if removed.is_empty() {
+                return Err(NodeError::NotFound(
+                    "no active or pending relation for peer".to_owned(),
+                ));
+            }
+            // Outbound HTTP calls hold their lease at the remote owner.
+            let committed_at = std::time::Instant::now();
+            let outbound_deadline = removed
+                .iter()
+                .any(|record| record.direction == Direction::Outbound)
+                .then_some(outbound_grace_period)
+                .flatten()
+                .map(|grace| committed_at + grace);
+            let tcp_deadline = tcp.as_ref().and_then(|tcp| {
+                let t0 = outcome
+                    .as_ref()
+                    .map(|outcome| tokio::time::Instant::from_std(outcome.t0))
+                    .unwrap_or_else(tokio::time::Instant::now);
+                let ids: Vec<_> = removed
+                    .iter()
+                    .flat_map(|record| {
+                        if record.direction == Direction::Outbound {
+                            return tcp.publish_outbound_revocation_locked(
+                                peer,
+                                &record.grant_id,
+                                t0,
+                            );
+                        }
+                        tcp.publish_inbound_revocation_locked(
+                            peer,
+                            &record.grant_id,
+                            record.epoch,
+                            t0,
+                        )
+                    })
+                    .collect();
+                tcp.schedule_captured(&ids, t0)
+            });
+            drop(tcp_guard);
+            let defer_until = outcome
+                .filter(|outcome| outcome.captured_leases > 0)
+                .map(|outcome| outcome.t0 + outcome.grace)
+                .into_iter()
+                .chain(tcp_deadline)
+                .chain(outbound_deadline)
+                .max();
+            if let Some(deadline) = defer_until
+                && let Some(state) = local_revocation.as_mut()
+            {
+                state.publish(deadline);
+            }
+            drop(local_revocation);
+            let grant_refs: Vec<ProtocolGrantRef> = removed
+                .iter()
+                .map(|record| match record.direction {
+                    Direction::Outbound => ProtocolGrantRef {
+                        caller: self.node_id.clone(),
+                        owner: record.peer.clone(),
+                        grant_id: record.grant_id.clone(),
+                    },
+                    Direction::Inbound => ProtocolGrantRef {
+                        caller: record.peer.clone(),
+                        owner: self.node_id.clone(),
+                        grant_id: record.grant_id.clone(),
+                    },
                 })
                 .collect();
-            tcp.schedule_captured(&ids, t0)
-        });
-        drop(tcp_guard);
-        let defer_until = outcome
-            .filter(|outcome| outcome.captured_leases > 0)
-            .map(|outcome| outcome.t0 + outcome.grace)
-            .into_iter()
-            .chain(tcp_deadline)
-            .chain(outbound_deadline)
-            .max();
-        if let Some(deadline) = defer_until
-            && let Some(state) = local_revocation.as_mut()
-        {
-            state.publish(deadline);
-        }
-        drop(local_revocation);
-        let grant_refs: Vec<ProtocolGrantRef> = removed
-            .iter()
-            .map(|record| match record.direction {
-                Direction::Outbound => ProtocolGrantRef {
-                    caller: self.node_id.clone(),
-                    owner: record.peer.clone(),
-                    grant_id: record.grant_id.clone(),
-                },
-                Direction::Inbound => ProtocolGrantRef {
-                    caller: record.peer.clone(),
-                    owner: self.node_id.clone(),
-                    grant_id: record.grant_id.clone(),
-                },
-            })
-            .collect();
-        let notification = if grant_refs.is_empty() {
-            None
-        } else {
-            Some(RelationRevoke {
-                node_id: self.node_id.clone(),
-                grants: grant_refs,
-            })
-        };
-        match (defer_until, manager, notification) {
-            (Some(deadline), Some(manager), notification) => {
-                if let Some(notification) = notification {
-                    manager.notify_relation_revoke(peer, notification);
+            let notification = if grant_refs.is_empty() {
+                None
+            } else {
+                Some(RelationRevoke {
+                    node_id: self.node_id.clone(),
+                    grants: grant_refs,
+                })
+            };
+            match (defer_until, manager, notification) {
+                (Some(deadline), Some(manager), notification) => {
+                    if let Some(notification) = notification {
+                        manager.notify_relation_revoke(peer, notification);
+                    }
+                    manager.defer_refresh(peer, deadline);
                 }
-                manager.defer_refresh(peer, deadline);
-            }
-            (None, Some(manager), notification) => {
-                if let Some(notification) = notification {
-                    manager.notify_relation_revoke(peer, notification);
+                (None, Some(manager), notification) => {
+                    if let Some(notification) = notification {
+                        manager.notify_relation_revoke(peer, notification);
+                    }
+                    manager.refresh_peer(peer);
                 }
-                manager.refresh_peer(peer);
+                (_, None, _) => {}
             }
-            (_, None, _) => {}
+            return Ok(removed.iter().map(relation_view).collect());
         }
-        Ok(removed.iter().map(relation_view).collect())
     }
 }

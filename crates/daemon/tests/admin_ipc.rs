@@ -454,7 +454,7 @@ fn incompatible_request_returns_version_error_and_listener_stays_usable() {
         match response.body {
             AdminResponseBody::Error { code, message } => {
                 assert_eq!(code, AdminErrorCode::IncompatibleVersion);
-                assert!(message.contains("daemon 1.4"));
+                assert!(message.contains(&format!("daemon {ADMIN_PROTOCOL_VERSION}")));
                 assert!(message.contains("client 2.0"));
             }
             other => panic!("unexpected response body: {other:?}"),

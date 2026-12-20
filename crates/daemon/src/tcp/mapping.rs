@@ -1025,3 +1025,380 @@ fn is_port_unique_violation(error: &rusqlite::Error) -> bool {
                 && code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
     )
 }
+
+/// Failure classification of one manual mapping management operation.
+///
+/// The management layer maps these variants onto stable administration error
+/// codes; the raw SQLite diagnostic never reaches the wire.
+#[derive(Debug)]
+pub enum MappingCommandError {
+    /// The requested port is assigned to another row in the table, or the
+    /// port unique index rejected the commit because of a concurrent race.
+    PortConflict,
+    /// The requested or a candidate port could not be bound on the loopback
+    /// addresses; the old row and listener are untouched.
+    PortUnavailable,
+    /// Automatic restoration found no free bindable port in the pool. The
+    /// old row is preserved as-is and no `unallocated` half-written row is
+    /// left behind.
+    PoolExhausted,
+    /// The target mapping row no longer exists; nothing was changed.
+    Missing,
+    /// SQLite or row decoding failed; the enclosing transaction rolled back
+    /// and the old row and listener are untouched.
+    Storage(TcpMappingError),
+}
+
+impl fmt::Display for MappingCommandError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PortConflict => write!(formatter, "tcp mapping port conflict"),
+            Self::PortUnavailable => write!(formatter, "tcp mapping port unavailable"),
+            Self::PoolExhausted => write!(formatter, "tcp mapping port pool exhausted"),
+            Self::Missing => write!(formatter, "tcp mapping row missing"),
+            Self::Storage(error) => write!(formatter, "tcp mapping storage failure: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for MappingCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<TcpMappingError> for MappingCommandError {
+    fn from(error: TcpMappingError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// Committed result of one manual mapping management operation.
+#[derive(Debug)]
+pub enum MappingCommandOutcome<H> {
+    /// The row was committed on a freshly bound port; `handle` owns that
+    /// port. The caller (the mapping coordinator) must hand the handle to
+    /// the listener registry, replacing the old listener, or release it.
+    Rebound {
+        /// Persisted row after the commit.
+        mapping: TcpMapping,
+        /// Listener handle bound to `mapping.assigned_port`.
+        handle: H,
+    },
+    /// The row was updated in place (allocation mode normalized) while its
+    /// existing listener stayed installed on the same port; no new bind was
+    /// made and the old listener was not touched.
+    KeptListener {
+        /// Persisted row after the in-place update.
+        mapping: TcpMapping,
+    },
+    /// Nothing was written: the stored row already satisfies the request
+    /// exactly (for example a manual row set to the port it already owns).
+    Unchanged {
+        /// Existing row as stored.
+        mapping: TcpMapping,
+    },
+}
+
+/// Binds one remote mapping to a fixed loopback port.
+///
+/// `port` must already be range-validated by the caller (1..=65535; the
+/// binder rejects `0`). Order of operations: check table occupancy (the row's
+/// own port never counts as a conflict), bind `port` while the old listener
+/// stays on its old port, then commit `mode = manual`, `state = active`,
+/// `assigned_port = port`, `last_error = NULL` in one `BEGIN IMMEDIATE`
+/// transaction. A transaction or commit failure drops the fresh handle and
+/// leaves the old row and listener untouched. `listener_bound` reports
+/// whether the listener registry currently holds a listener for the row; it
+/// selects the idempotent path when the row already listens on exactly the
+/// requested port.
+pub fn set_manual_port<B: PortBinder>(
+    connection: &mut Connection,
+    binder: &mut B,
+    source_node_id: &str,
+    entry_id: &str,
+    port: u16,
+    now: i64,
+    listener_bound: bool,
+) -> Result<MappingCommandOutcome<B::Handle>, MappingCommandError> {
+    let existing = load_mapping(connection, source_node_id, entry_id)
+        .map_err(MappingCommandError::Storage)?
+        .ok_or(MappingCommandError::Missing)?;
+    // The row's own port is never a conflict; another row's port is.
+    let occupied = assigned_ports(connection).map_err(MappingCommandError::Storage)?;
+    if occupied.contains(&port) && existing.assigned_port != Some(port) {
+        return Err(MappingCommandError::PortConflict);
+    }
+    // Idempotent success: the row already listens on exactly this port.
+    if existing.assigned_port == Some(port)
+        && existing.state == MappingState::Active
+        && listener_bound
+    {
+        if existing.mode == MappingMode::Manual {
+            return Ok(MappingCommandOutcome::Unchanged { mapping: existing });
+        }
+        // auto -> manual: update only the mode, never rebind.
+        update_mode_in_place(
+            connection,
+            source_node_id,
+            entry_id,
+            MappingMode::Manual,
+            now,
+        )?;
+        let mut mapping = existing;
+        mapping.mode = MappingMode::Manual;
+        mapping.state = MappingState::Active;
+        mapping.last_error = None;
+        mapping.updated_at = now;
+        return Ok(MappingCommandOutcome::KeptListener { mapping });
+    }
+    // Bind the requested port before the transaction; the old listener keeps
+    // the old port until the new row is committed.
+    let handle = binder
+        .bind_loopback(port)
+        .map_err(|_| MappingCommandError::PortUnavailable)?;
+    let mapping = TcpMapping {
+        source_node_id: source_node_id.to_owned(),
+        entry_id: entry_id.to_owned(),
+        assigned_port: Some(port),
+        mode: MappingMode::Manual,
+        state: MappingState::Active,
+        last_error: None,
+        updated_at: now,
+    };
+    match commit_active_row(connection, &mapping) {
+        Ok(CommitActive::Written) => Ok(MappingCommandOutcome::Rebound { mapping, handle }),
+        Ok(CommitActive::PortTaken) => {
+            drop(handle);
+            Err(MappingCommandError::PortConflict)
+        }
+        Ok(CommitActive::Missing) => {
+            drop(handle);
+            Err(MappingCommandError::Missing)
+        }
+        Err(error) => {
+            drop(handle);
+            Err(MappingCommandError::Storage(error))
+        }
+    }
+}
+
+/// Restores pool-driven automatic port allocation for one mapping.
+///
+/// When the current port lies inside the current pool and its listener is
+/// installed (`listener_bound`), the port and listener are kept and only the
+/// mode, state and diagnostic columns are normalized in place. Otherwise the
+/// pool is scanned in ascending order for a port no other row owns (the row's
+/// own historical port is retryable); the candidate is bound before the row
+/// update and the caller swaps the listener after the commit. When no
+/// candidate can be bound the error is [`MappingCommandError::PoolExhausted`]
+/// and the old row is preserved as-is; no `unallocated` half-written row is
+/// ever written by this path.
+pub fn restore_auto<B: PortBinder>(
+    connection: &mut Connection,
+    binder: &mut B,
+    pool: TcpPool,
+    source_node_id: &str,
+    entry_id: &str,
+    now: i64,
+    listener_bound: bool,
+) -> Result<MappingCommandOutcome<B::Handle>, MappingCommandError> {
+    let existing = load_mapping(connection, source_node_id, entry_id)
+        .map_err(MappingCommandError::Storage)?
+        .ok_or(MappingCommandError::Missing)?;
+    let in_pool_and_bound = existing
+        .assigned_port
+        .is_some_and(|port| port >= pool.start && port <= pool.end)
+        && listener_bound;
+    if in_pool_and_bound {
+        update_mode_in_place(connection, source_node_id, entry_id, MappingMode::Auto, now)?;
+        let mut mapping = existing;
+        mapping.mode = MappingMode::Auto;
+        mapping.state = MappingState::Active;
+        mapping.last_error = None;
+        mapping.updated_at = now;
+        return Ok(MappingCommandOutcome::KeptListener { mapping });
+    }
+    // Scan the pool ascending for ports no other row owns; the row's own
+    // historical port is excluded from occupancy and therefore retryable.
+    let occupied: BTreeSet<u16> = assigned_ports(connection)
+        .map_err(MappingCommandError::Storage)?
+        .into_iter()
+        .filter(|port| Some(*port) != existing.assigned_port)
+        .collect();
+    for port in pool.start..=pool.end {
+        if occupied.contains(&port) {
+            continue;
+        }
+        let Ok(handle) = binder.bind_loopback(port) else {
+            continue;
+        };
+        let mapping = TcpMapping {
+            source_node_id: source_node_id.to_owned(),
+            entry_id: entry_id.to_owned(),
+            assigned_port: Some(port),
+            mode: MappingMode::Auto,
+            state: MappingState::Active,
+            last_error: None,
+            updated_at: now,
+        };
+        match commit_active_row(connection, &mapping) {
+            Ok(CommitActive::Written) => {
+                return Ok(MappingCommandOutcome::Rebound { mapping, handle });
+            }
+            Ok(CommitActive::PortTaken) => {
+                drop(handle);
+                return Err(MappingCommandError::PortConflict);
+            }
+            Ok(CommitActive::Missing) => {
+                drop(handle);
+                return Err(MappingCommandError::Missing);
+            }
+            Err(error) => {
+                drop(handle);
+                return Err(MappingCommandError::Storage(error));
+            }
+        }
+    }
+    Err(MappingCommandError::PoolExhausted)
+}
+
+/// Bounded retry pass restricted to the given keys.
+///
+/// Each listed row that is still `unallocated` gets exactly one candidate
+/// pass over the current pool; rows in another state (including `active`,
+/// `conflict` and manual rows) and rows that are not listed are never
+/// touched. This lets the mapping worker retry only the rows its listener
+/// coordinator currently knows without a listener after a successful manual
+/// management command, without sweeping the whole table.
+pub fn retry_unallocated_keys<B: PortBinder>(
+    connection: &mut Connection,
+    binder: &mut B,
+    pool: TcpPool,
+    keys: &[(String, String)],
+    now: i64,
+) -> Result<Vec<RowOutcome<B::Handle>>, TcpMappingError> {
+    let mut outcomes = Vec::new();
+    for (source_node_id, entry_id) in keys {
+        let row = match load_mapping(connection, source_node_id, entry_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(error) => {
+                outcomes.push(RowOutcome::Failed {
+                    source_node_id: source_node_id.clone(),
+                    entry_id: entry_id.clone(),
+                    error,
+                });
+                continue;
+            }
+        };
+        if row.state != MappingState::Unallocated {
+            continue;
+        }
+        match allocate_candidates(
+            connection,
+            binder,
+            pool,
+            source_node_id,
+            entry_id,
+            now,
+            CandidateMode::Retry,
+        ) {
+            Ok(AutoAllocation::Bound { mapping, handle }) => {
+                outcomes.push(RowOutcome::Bound { mapping, handle });
+            }
+            Ok(AutoAllocation::Unbound { mapping }) | Ok(AutoAllocation::Unchanged { mapping }) => {
+                outcomes.push(RowOutcome::Unbound { mapping });
+            }
+            Ok(AutoAllocation::Removed { .. }) => continue,
+            Err(error) => outcomes.push(RowOutcome::Failed {
+                source_node_id: source_node_id.clone(),
+                entry_id: entry_id.clone(),
+                error,
+            }),
+        }
+    }
+    Ok(outcomes)
+}
+
+/// Outcome of committing one active manual-management row.
+enum CommitActive {
+    /// The row was committed on the bound port.
+    Written,
+    /// The port unique index rejected the commit (another row owns the port).
+    PortTaken,
+    /// The target row no longer exists inside the transaction.
+    Missing,
+}
+
+/// Commits an already bound active row for an existing mapping inside one
+/// `BEGIN IMMEDIATE` transaction. A unique-index violation is reported as
+/// [`CommitActive::PortTaken`]; any other failure rolls the transaction back
+/// (the transaction is dropped without commit) and propagates the error.
+fn commit_active_row(
+    connection: &mut Connection,
+    mapping: &TcpMapping,
+) -> Result<CommitActive, TcpMappingError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
+    if existing.is_none() {
+        return Ok(CommitActive::Missing);
+    }
+    let changed = match transaction.execute(
+        "UPDATE tcp_mappings \
+         SET assigned_port = ?3, mode = ?4, state = ?5, last_error = NULL, updated_at = ?6 \
+         WHERE source_node_id = ?1 AND entry_id = ?2",
+        params![
+            mapping.source_node_id,
+            mapping.entry_id,
+            mapping.assigned_port.map(i64::from),
+            mapping.mode.as_str(),
+            mapping.state.as_str(),
+            mapping.updated_at,
+        ],
+    ) {
+        Ok(changed) => changed,
+        Err(error) if is_port_unique_violation(&error) => {
+            // The transaction rolls back by being dropped without commit.
+            return Ok(CommitActive::PortTaken);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if changed == 0 {
+        return Ok(CommitActive::Missing);
+    }
+    transaction.commit()?;
+    Ok(CommitActive::Written)
+}
+
+/// Normalizes the allocation mode, state and diagnostic columns of an
+/// existing row in place; the port is never rewritten by this path.
+fn update_mode_in_place(
+    connection: &mut Connection,
+    source_node_id: &str,
+    entry_id: &str,
+    mode: MappingMode,
+    now: i64,
+) -> Result<(), MappingCommandError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| MappingCommandError::Storage(error.into()))?;
+    let changed = transaction
+        .execute(
+            "UPDATE tcp_mappings \
+             SET mode = ?3, state = 'active', last_error = NULL, updated_at = ?4 \
+             WHERE source_node_id = ?1 AND entry_id = ?2",
+            params![source_node_id, entry_id, mode.as_str(), now],
+        )
+        .map_err(|error| MappingCommandError::Storage(error.into()))?;
+    if changed == 0 {
+        return Err(MappingCommandError::Missing);
+    }
+    transaction
+        .commit()
+        .map_err(|error| MappingCommandError::Storage(error.into()))?;
+    Ok(())
+}

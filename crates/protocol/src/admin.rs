@@ -17,7 +17,10 @@
 //! revocation requests; protocol 1.3 adds read-only node diagnostics
 //! (`node_list`, `node_show`) with safe typed node views; protocol 1.4 adds
 //! per-peer dial address maintenance (`node_address_list`,
-//! `node_address_set`, `node_address_clear`) with typed address views.
+//! `node_address_set`, `node_address_clear`) with typed address views;
+//! protocol 1.5 adds TCP mapping management (`tcp_mapping_list`,
+//! `tcp_mapping_show`, `tcp_mapping_set_port`, `tcp_mapping_set_auto`) with a
+//! read-only mapping view and dedicated TCP mapping error codes.
 //! Unknown request types and malformed payloads are rejected with an
 //! `unsupported_request` error response. Unknown fields inside a known message are ignored so that
 //! compatible minor versions can append optional fields.
@@ -33,9 +36,11 @@ use serde::{Deserialize, Serialize};
 /// enrollment and directed relation revocation requests within the same major;
 /// minor 3 adds read-only node diagnostics (`node_list`, `node_show`); minor 4
 /// adds per-peer dial address maintenance (`node_address_list`,
-/// `node_address_set`, `node_address_clear`).
+/// `node_address_set`, `node_address_clear`); minor 5 adds TCP mapping
+/// management (`tcp_mapping_list`, `tcp_mapping_show`,
+/// `tcp_mapping_set_port`, `tcp_mapping_set_auto`).
 pub const ADMIN_PROTOCOL_VERSION: AdminProtocolVersion =
-    AdminProtocolVersion { major: 1, minor: 4 };
+    AdminProtocolVersion { major: 1, minor: 5 };
 
 /// Management protocol version exchanged by local administration messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -218,6 +223,31 @@ pub enum AdminRequestBody {
         /// Peer node id (64 lowercase hex characters).
         peer: String,
     },
+    /// List the TCP mappings currently held for remote entries (minor >= 5).
+    TcpMappingList,
+    /// Show one TCP mapping of a remote entry (minor >= 5).
+    TcpMappingShow {
+        /// Source node id (64 lowercase hex characters).
+        source_node_id: String,
+        /// Remote entry id.
+        entry_id: String,
+    },
+    /// Bind one remote TCP mapping to a fixed loopback port (minor >= 5).
+    TcpMappingSetPort {
+        /// Source node id (64 lowercase hex characters).
+        source_node_id: String,
+        /// Remote entry id.
+        entry_id: String,
+        /// Requested port; the daemon validates the 1..=65535 range.
+        port: u32,
+    },
+    /// Restore pool-driven automatic port allocation for one mapping (minor >= 5).
+    TcpMappingSetAuto {
+        /// Source node id (64 lowercase hex characters).
+        source_node_id: String,
+        /// Remote entry id.
+        entry_id: String,
+    },
 }
 
 impl AdminRequestBody {
@@ -238,6 +268,10 @@ impl AdminRequestBody {
             Self::NodeAddressList { .. }
             | Self::NodeAddressSet { .. }
             | Self::NodeAddressClear { .. } => 4,
+            Self::TcpMappingList
+            | Self::TcpMappingShow { .. }
+            | Self::TcpMappingSetPort { .. }
+            | Self::TcpMappingSetAuto { .. } => 5,
         }
     }
 }
@@ -633,6 +667,85 @@ pub struct NodeAddressView {
     pub addresses: Vec<String>,
 }
 
+/// Port allocation mode of one TCP mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingMode {
+    /// The port comes from pool-driven automatic allocation.
+    Auto,
+    /// The port was fixed by an explicit management command.
+    Manual,
+}
+
+impl MappingMode {
+    /// Returns the canonical lowercase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+impl fmt::Display for MappingMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle state of one TCP mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingState {
+    /// A listener is bound and the mapping is usable.
+    Active,
+    /// No port is allocated yet; allocation is pending or blocked.
+    Unallocated,
+    /// The recorded port could not be bound; the port is preserved.
+    Conflict,
+}
+
+impl MappingState {
+    /// Returns the canonical lowercase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Unallocated => "unallocated",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+impl fmt::Display for MappingState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Read-only view of one remote TCP mapping in the management protocol.
+///
+/// The view carries only the mapping identity, the assigned port, the
+/// allocation mode, the lifecycle state and a short diagnostic code; upstream
+/// declarations, display names, groups, health and owner-port material are
+/// never included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpMappingView {
+    /// Source node id (64 lowercase hex characters).
+    pub source_node_id: String,
+    /// Remote entry id.
+    pub entry_id: String,
+    /// Assigned loopback port; the key is omitted while no port is allocated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_port: Option<u16>,
+    /// Port allocation mode.
+    pub mode: MappingMode,
+    /// Lifecycle state.
+    pub state: MappingState,
+    /// Short diagnostic code; the key is omitted when no error is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// Machine-readable error codes returned by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -675,6 +788,18 @@ pub enum AdminErrorCode {
     NodeNotFound,
     /// Dialing or exchanging with the issuer failed.
     NodeNetwork,
+    /// A TCP mapping request had invalid parameters or shape.
+    InvalidTcpRequest,
+    /// The requested TCP mapping target does not exist.
+    TcpTargetNotFound,
+    /// The requested target is not a remote `tcp_port` mapping.
+    TcpTargetNotTcpPort,
+    /// The requested port is already assigned to another mapping.
+    TcpPortConflict,
+    /// The requested port cannot be bound on the loopback addresses.
+    TcpPortUnavailable,
+    /// The configured TCP pool has no free port for automatic allocation.
+    TcpPoolExhausted,
 }
 
 impl fmt::Display for AdminErrorCode {
@@ -698,6 +823,12 @@ impl fmt::Display for AdminErrorCode {
             Self::NodeIdentityMismatch => "node_identity_mismatch",
             Self::NodeNotFound => "node_not_found",
             Self::NodeNetwork => "node_network",
+            Self::InvalidTcpRequest => "invalid_tcp_request",
+            Self::TcpTargetNotFound => "tcp_target_not_found",
+            Self::TcpTargetNotTcpPort => "tcp_target_not_tcp_port",
+            Self::TcpPortConflict => "tcp_port_conflict",
+            Self::TcpPortUnavailable => "tcp_port_unavailable",
+            Self::TcpPoolExhausted => "tcp_pool_exhausted",
         };
         formatter.write_str(text)
     }
@@ -774,6 +905,26 @@ pub enum AdminResponseBody {
     NodeAddressClear {
         /// Effective dial addresses after removing the override.
         node: NodeAddressView,
+    },
+    /// Response to a TCP mapping list request (minor >= 5).
+    TcpMappingList {
+        /// Mappings sorted by (source_node_id, entry_id).
+        mappings: Vec<TcpMappingView>,
+    },
+    /// Response to a TCP mapping show request (minor >= 5).
+    TcpMappingShow {
+        /// Requested mapping view.
+        mapping: TcpMappingView,
+    },
+    /// Response to a successful manual port assignment (minor >= 5).
+    TcpMappingSetPort {
+        /// Committed mapping view.
+        mapping: TcpMappingView,
+    },
+    /// Response to a successful restore-auto command (minor >= 5).
+    TcpMappingSetAuto {
+        /// Committed mapping view.
+        mapping: TcpMappingView,
     },
     /// Error response carrying a stable code and a human-readable message.
     Error {
@@ -879,11 +1030,11 @@ mod tests {
 
     use super::{
         ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest,
-        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, NodeAddressSource,
-        NodeAddressView, NodeConnectionState, NodeDetailView, NodeOfflineReason, NodeSummaryView,
-        NotificationStatus, ServiceEndpointType, ServiceEntryView, ServiceGroupView,
-        ServiceHealthCheck, ServiceVisibility, decode_request, decode_response, encode_request,
-        encode_response,
+        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, MappingMode,
+        MappingState, NodeAddressSource, NodeAddressView, NodeConnectionState, NodeDetailView,
+        NodeOfflineReason, NodeSummaryView, NotificationStatus, ServiceEndpointType,
+        ServiceEntryView, ServiceGroupView, ServiceHealthCheck, ServiceVisibility, TcpMappingView,
+        decode_request, decode_response, encode_request, encode_response,
     };
 
     fn sample_node_summary(
@@ -1057,15 +1208,18 @@ mod tests {
             v20.negotiate(v10),
             Err(super::AdminVersionError::IncompatibleMajor { .. })
         ));
-        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 4));
+        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 5));
         let v14 = AdminProtocolVersion::new(1, 4);
+        let v15 = AdminProtocolVersion::new(1, 5);
         assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v10), Ok(v10));
         assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v11), Ok(v11));
         assert_eq!(
             ADMIN_PROTOCOL_VERSION.negotiate(AdminProtocolVersion::new(1, 2)),
             Ok(AdminProtocolVersion::new(1, 2))
         );
+        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v14), Ok(v14));
         assert_eq!(v14.negotiate(v14), Ok(v14));
+        assert_eq!(v15.negotiate(v15), Ok(v15));
     }
 
     #[test]
@@ -1126,6 +1280,113 @@ mod tests {
             }
             .min_minor(),
             4
+        );
+    }
+
+    #[test]
+    fn tcp_mapping_requests_require_minor_five() {
+        assert_eq!(AdminRequestBody::TcpMappingList.min_minor(), 5);
+        assert_eq!(
+            AdminRequestBody::TcpMappingShow {
+                source_node_id: "a".repeat(64),
+                entry_id: "webui".to_owned(),
+            }
+            .min_minor(),
+            5
+        );
+        assert_eq!(
+            AdminRequestBody::TcpMappingSetPort {
+                source_node_id: "a".repeat(64),
+                entry_id: "webui".to_owned(),
+                port: 50001,
+            }
+            .min_minor(),
+            5
+        );
+        assert_eq!(
+            AdminRequestBody::TcpMappingSetAuto {
+                source_node_id: "a".repeat(64),
+                entry_id: "webui".to_owned(),
+            }
+            .min_minor(),
+            5
+        );
+    }
+
+    fn sample_tcp_mapping(assigned_port: Option<u16>, last_error: Option<&str>) -> TcpMappingView {
+        TcpMappingView {
+            source_node_id: "b".repeat(64),
+            entry_id: "webui".to_owned(),
+            assigned_port,
+            mode: MappingMode::Manual,
+            state: MappingState::Active,
+            last_error: last_error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn tcp_mapping_view_wire_field_set_is_exact() {
+        let full = encode_response(&AdminResponse {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminResponseBody::TcpMappingShow {
+                mapping: sample_tcp_mapping(Some(50001), Some("bind_failed")),
+            },
+        })
+        .expect("encode full tcp mapping show");
+        let raw = crate::raw_value::parse_exact(&full).expect("parse full tcp mapping show");
+        let envelope = raw_map(&raw);
+        assert_eq!(
+            raw_keys(envelope["body"]),
+            ["mapping".to_owned(), "type".to_owned()]
+                .into_iter()
+                .collect()
+        );
+        let body = raw_map(envelope["body"]);
+        assert_eq!(
+            raw_keys(body["mapping"]),
+            [
+                "assigned_port".to_owned(),
+                "entry_id".to_owned(),
+                "last_error".to_owned(),
+                "mode".to_owned(),
+                "source_node_id".to_owned(),
+                "state".to_owned()
+            ]
+            .into_iter()
+            .collect()
+        );
+
+        // Absent optional fields are omitted from the wire map entirely.
+        let minimal = encode_response(&AdminResponse {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminResponseBody::TcpMappingList {
+                mappings: vec![sample_tcp_mapping(None, None)],
+            },
+        })
+        .expect("encode minimal tcp mapping list");
+        let raw = crate::raw_value::parse_exact(&minimal).expect("parse minimal tcp mapping list");
+        let envelope = raw_map(&raw);
+        let body = raw_map(envelope["body"]);
+        assert_eq!(
+            raw_keys(envelope["body"]),
+            ["mappings".to_owned(), "type".to_owned()]
+                .into_iter()
+                .collect()
+        );
+        let crate::raw_value::RawValue::Array(mappings) = body["mappings"] else {
+            panic!("mappings must be an array");
+        };
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(
+            raw_keys(&mappings[0]),
+            [
+                "entry_id".to_owned(),
+                "mode".to_owned(),
+                "source_node_id".to_owned(),
+                "state".to_owned()
+            ]
+            .into_iter()
+            .collect()
         );
     }
 
@@ -1217,6 +1478,20 @@ mod tests {
             },
             AdminRequestBody::NodeAddressClear {
                 peer: "b".repeat(64),
+            },
+            AdminRequestBody::TcpMappingList,
+            AdminRequestBody::TcpMappingShow {
+                source_node_id: "b".repeat(64),
+                entry_id: "webui".to_owned(),
+            },
+            AdminRequestBody::TcpMappingSetPort {
+                source_node_id: "b".repeat(64),
+                entry_id: "webui".to_owned(),
+                port: 50001,
+            },
+            AdminRequestBody::TcpMappingSetAuto {
+                source_node_id: "b".repeat(64),
+                entry_id: "webui".to_owned(),
             },
         ] {
             let request = AdminRequest {
@@ -1343,6 +1618,64 @@ mod tests {
                     },
                 },
             },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::TcpMappingList {
+                    mappings: vec![sample_tcp_mapping(Some(50001), None)],
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::TcpMappingList { mappings: vec![] },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::TcpMappingShow {
+                    mapping: sample_tcp_mapping(None, None),
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::TcpMappingSetPort {
+                    mapping: sample_tcp_mapping(Some(50002), None),
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::TcpMappingSetAuto {
+                    mapping: sample_tcp_mapping(Some(50000), None),
+                },
+            },
+            AdminResponse::error(
+                ADMIN_PROTOCOL_VERSION,
+                AdminErrorCode::InvalidTcpRequest,
+                "invalid tcp mapping request",
+            ),
+            AdminResponse::error(
+                ADMIN_PROTOCOL_VERSION,
+                AdminErrorCode::TcpTargetNotFound,
+                "tcp mapping not found",
+            ),
+            AdminResponse::error(
+                ADMIN_PROTOCOL_VERSION,
+                AdminErrorCode::TcpTargetNotTcpPort,
+                "target is not a remote tcp_port mapping",
+            ),
+            AdminResponse::error(
+                ADMIN_PROTOCOL_VERSION,
+                AdminErrorCode::TcpPortConflict,
+                "tcp port is already assigned to another mapping",
+            ),
+            AdminResponse::error(
+                ADMIN_PROTOCOL_VERSION,
+                AdminErrorCode::TcpPortUnavailable,
+                "tcp port is unavailable",
+            ),
+            AdminResponse::error(
+                ADMIN_PROTOCOL_VERSION,
+                AdminErrorCode::TcpPoolExhausted,
+                "tcp port pool is exhausted",
+            ),
         ];
         for response in responses {
             let payload = encode_response(&response).expect("encode response");

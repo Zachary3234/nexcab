@@ -10,9 +10,9 @@
 - **协议 1.1 握手与心跳消息（CAB-010）**：`session.ready`（协商协议 ≥1.1 + 单版本能力映射）与 `session.heartbeat { seq }`（正整数递增序号）编解码、映射形状校验与正反例样本测试（`tests/session_protocol.rs`）；1.1 目录、健康、调用应答与撤销 codec 已由 CAB-012～015 实现。
 - **协议 1.2 TCP 转发消息（P4）**：`tcp.open { entry_id, grant_id }`、`tcp.accept {}`、`tcp.reject { code }` 编解码、字段/形状/重复键/未知拒绝码校验（`tests/tcp_protocol.rs`），以及 `tcp_channel_enabled` 三门禁（协商 Minor ≥1.2、`tcp` 能力结果恰为 3 且 `tcp.complete` 能力结果恰为 1；`tcp:2`/`tcp:4`/选中 4 或缺 `tcp.complete:1` 一律停用，缺完成能力时开通道前禁用 TCP）与 `tcp_capability_map()` 本地能力声明（声明 `tcp:[3]` 与 `tcp.complete:[1]`）；R7 相关样本已逐帧核对（含 `hello_v1_2_tcp4`、`reject_tcp_endpoint_nil`、`reject_tcp_open_long_entry_id`，并新增仓库样本 `hello_v1_2_tcp_complete.frame.hex`）。
 - **入网控制消息（CAB-009，协议 1.1 入网专用）**：独立 `enrollment` 模块的 `enroll.request/response/confirm/committed/recover/status/error` 命名映射编解码、字段/版本/grant 形状校验与正反例样本测试，与 Ready `NodeMessage` 隔离。
-- **本机管理协议（1.0 / 1.1 / 1.2 / 1.3 / 1.4）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status`、`service_*`/`reload`、CAB-009 `invite`/`link`/`unlink`、只读节点诊断 `node_list`/`node_show` 与对端拨号地址维护 `node_address_list`/`node_address_set`/`node_address_clear` 请求、服务/节点/地址视图、错误码和版本协商。
+- **本机管理协议（1.0 / 1.1 / 1.2 / 1.3 / 1.4 / 1.5）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status`、`service_*`/`reload`、CAB-009 `invite`/`link`/`unlink`、只读节点诊断 `node_list`/`node_show`、对端拨号地址维护 `node_address_list`/`node_address_set`/`node_address_clear` 与 TCP 映射管理 `tcp_mapping_list`/`tcp_mapping_show`/`tcp_mapping_set_port`/`tcp_mapping_set_auto` 请求（1.5）、服务/节点/地址/映射视图、错误码和版本协商。
 
-边界之外：本 crate 只做消息模型与编解码，不实现会话握手流程、连接管理、服务注册表、网关转发或 CLI 呈现；这些分别由 `nexcab-transport`、`nexcab-daemon`、`nexcab-gateway`、`nexcab-cli` 承担。通用 `HandshakeConfig::new` 默认声明 1.1 且能力为空；生产 daemon 已装配 TCP 后端，显式声明 1.2 与 `tcp:[3]`、`tcp.complete:[1]`。节点协议消息样本与规范位于 `docs/protocols/`；节点协议版本（1.0 基线、1.1 会话与调用、1.2 TCP 转发消息；入网消息要求 1.1）与管理协议版本（1.4）独立于软件版本 0.1.0。
+边界之外：本 crate 只做消息模型与编解码，不实现会话握手流程、连接管理、服务注册表、网关转发或 CLI 呈现；这些分别由 `nexcab-transport`、`nexcab-daemon`、`nexcab-gateway`、`nexcab-cli` 承担。通用 `HandshakeConfig::new` 默认声明 1.1 且能力为空；生产 daemon 已装配 TCP 后端，显式声明 1.2 与 `tcp:[3]`、`tcp.complete:[1]`。节点协议消息样本与规范位于 `docs/protocols/`；节点协议版本（1.0 基线、1.1 会话与调用、1.2 TCP 转发消息；入网消息要求 1.1）与管理协议版本（1.5）独立于软件版本 0.1.0。
 
 ## 适用场景与调用方式
 
@@ -81,13 +81,14 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 
 | 接口 | 说明 |
 |---|---|
-| `ADMIN_PROTOCOL_VERSION` | `1.4`（1.0 基线仅 `ping`/`status`；1.1 服务注册；1.2 节点入网/撤销；1.3 只读节点诊断；1.4 对端拨号地址维护） |
+| `ADMIN_PROTOCOL_VERSION` | `1.5`（1.0 基线仅 `ping`/`status`；1.1 服务注册；1.2 节点入网/撤销；1.3 只读节点诊断；1.4 对端拨号地址维护；1.5 TCP 映射管理） |
 | `AdminProtocolVersion` | 同 major 协商较小 minor；major 不同或 major 0 拒绝 |
-| `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`、`Invite`、`Link`、`Unlink`、`NodeList`、`NodeShow`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`；`min_minor()` 标明请求所需 minor（节点诊断要求 minor >= 3，拨号地址维护要求 minor >= 4） |
-| `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Invite`、`Linked`、`Unlinked`、`NodeList`、`NodeShow`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
-| `AdminErrorCode` | `incompatible_version`、`unsupported_request`、`internal`、`invalid_service`、`service_exists`、`service_not_found`、`service_conflict`、`commit_failed`、`reload_required`、`publication_failed`、`response_too_large`、节点相关 `invalid_node_request`/`node_conflict`/`node_expired`/`node_token_invalid`/`node_identity_mismatch`/`node_not_found`/`node_network` |
+| `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`、`Invite`、`Link`、`Unlink`、`NodeList`、`NodeShow`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`、`TcpMappingList`、`TcpMappingShow`、`TcpMappingSetPort`、`TcpMappingSetAuto`；`min_minor()` 标明请求所需 minor（节点诊断要求 minor >= 3，拨号地址维护要求 minor >= 4，TCP 映射管理要求 minor >= 5） |
+| `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Invite`、`Linked`、`Unlinked`、`NodeList`、`NodeShow`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`、`TcpMappingList`、`TcpMappingShow`、`TcpMappingSetPort`、`TcpMappingSetAuto`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
+| `AdminErrorCode` | `incompatible_version`、`unsupported_request`、`internal`、`invalid_service`、`service_exists`、`service_not_found`、`service_conflict`、`commit_failed`、`reload_required`、`publication_failed`、`response_too_large`、节点相关 `invalid_node_request`/`node_conflict`/`node_expired`/`node_token_invalid`/`node_identity_mismatch`/`node_not_found`/`node_network`、TCP 映射相关 `invalid_tcp_request`/`tcp_target_not_found`/`tcp_target_not_tcp_port`/`tcp_port_conflict`/`tcp_port_unavailable`/`tcp_pool_exhausted` |
 | 服务视图 | `ServiceGroupView`、`ServiceEntryView`、`ServiceHealthCheck`、`ServiceEndpointType`、`ServiceVisibility`、`NotificationStatus`、`ServiceChange`、`ServiceListResult`、`ServiceShowResult` |
 | 节点视图 | `NodeSummaryView`、`NodeDetailView`（字段白名单一致：`node_id`/可选 `name`/`state`/可选 `offline_reason`，不含关系方向）、`NodeConnectionState`（`online`/`connecting`/`offline`/`unavailable`）、`NodeOfflineReason`（封闭归类原因，不含地址/pin/密钥/令牌/原始错误）、`NodeAddressView`（`node_id`/`source`/`addresses`）、`NodeAddressSource`（`override`/`default`）、`NodeInviteResult`、`NodeOperationView`、`NodeRelationView`、`NodeGrantView` |
+| 映射视图 | `TcpMappingView`（`source_node_id`/`entry_id`/可选 `assigned_port`/`mode`/`state`/可选 `last_error`；`assigned_port` 与 `last_error` 缺省时省略字段而非 `null`，不含 upstream/显示名/组/健康）、`MappingMode`（`auto`/`manual`）、`MappingState`（`active`/`unallocated`/`conflict`） |
 | `encode_request` / `decode_request` / `encode_response` / `decode_response` | 命名 MessagePack 映射编解码；`AdminDecodeError`、`AdminEncodeError` 报告失败 |
 
 管理协议的字段级线格式、错误码语义与 64 KiB 响应出口保证见[本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)；节点协议帧格式与样本见[节点协议帧规范](../../docs/protocols/2026-12-14-NexCab节点协议帧规范.md)和[协议版本兼容表](../../docs/protocols/2026-12-14-协议版本兼容表.md)。
@@ -104,6 +105,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | [`src/version.rs`](src/version.rs) | 节点协议版本、能力校验与协商 |
 | [`src/admin.rs`](src/admin.rs) | 管理协议版本、请求/响应/视图/错误码 |
 | [`tests/node_protocol.rs`](tests/node_protocol.rs) | 协议集成测试：样本解码/重编码、分片与连续帧、超限/空帧/截断、畸形消息、版本表、能力矩阵、字段校验、`upstream` 不发布、未知可选字段、位置数组拒绝、显式 `nil` 拒绝、地址边界、重复键拒绝 |
+| [`tests/admin_protocol_v1_5.rs`](tests/admin_protocol_v1_5.rs) | 管理协议 1.5 集成测试：新请求/响应 MessagePack 往返、`TcpMappingView` 字段集与省略规则、1.4 协议信封与新请求体可编码、1.4 响应解码不受影响、minor 门禁与非法枚举/未知错误码拒绝 |
 | [`tests/raw_allocation.rs`](tests/raw_allocation.rs) | 分配回归测试：声明超限长度时在分配负载前拒绝 |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `rmp 0.8`、`rmp-serde 1.3.1`、`serde 1.0`（`derive`） |
 
@@ -127,12 +129,13 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 - 六类节点消息的结构、命名映射编解码、原始形状校验、重复键拒绝、未知可选字段兼容、地址与字段校验。
 - 节点协议版本与能力协商规则（major 兼容、取较小 minor、最高共同能力版本）。
 - 管理协议 1.1 的请求/响应信封、全部请求类型、服务视图、错误码及真实编码测量所需的编解码接口。
+- 管理协议 1.5 的 TCP 映射管理请求/响应、`TcpMappingView`/`MappingMode`/`MappingState` 与六个专属错误码；1.4 协议信封兼容（既有 1.0～1.4 编码不变、未知字段忽略规则不变）。
 - 协议样本的完整帧十六进制 fixture 读取与往返验证（测试加载 `docs/protocols/samples/*.hex`）。
 
 ## 部分实现 / 原型 / 未实现项
 
 - 节点协议包含 1.0 基线、CAB-009 入网控制消息与 CAB-010 的 `session.ready`/`session.heartbeat` 消息；不包含 `hello` 会话流程、连接建立后的消息分发与不兼容关闭动作（在 daemon `session` 模块），已包含 1.1 目录/健康/调用应答/撤销消息（CAB-012～015）的编解码；关系持久化在 daemon `enrollment` 模块。
-- `service.invoke` 的 1.1 `grant_id` 校验与 `service.accept`/`service.reject` 编解码已实现；转发语义与准入在 `nexcab-daemon::invoke`（CAB-014）；协议 1.2 `tcp.open`/`tcp.accept`/`tcp.reject` 编解码与 `tcp` 能力门禁已实现，准入、有界复制与许可释放见 `nexcab-daemon::tcp::forward`（已接入回环 TCP 监听器，`/tcp/` 网关入口尚未实现）；`health.report` 的 1.1 `report_seq`/`grant_id` 编解码校验已在 CAB-013 实现，探测与仅展示视图在 `nexcab-daemon::health`；`unlink.notify` 仍为 1.0 尽力通知且 P2 不用于撤销；CAB-015 已实现 1.1 `relation.revoke`（非空 `grants`、逐边 `(caller,owner,grant_id)`、缺/空拒绝），其控制流分发与撤销/宽限期执行见 `nexcab-daemon` 的 `session`/`peer`/`node`/`enrollment`/`invoke`；`directory.sync` 的远程目录同步实现见 CAB-012 `nexcab-daemon::directory_sync`。
+- `service.invoke` 的 1.1 `grant_id` 校验与 `service.accept`/`service.reject` 编解码已实现；转发语义与准入在 `nexcab-daemon::invoke`（CAB-014）；协议 1.2 `tcp.open`/`tcp.accept`/`tcp.reject` 编解码与 `tcp` 能力门禁已实现，准入、有界复制与许可释放见 `nexcab-daemon::tcp::forward`（已接入回环 TCP 监听器；`/tcp/` 跳转入口由 `nexcab-gateway` 保留路径族与 daemon 注入解析器实现）；`health.report` 的 1.1 `report_seq`/`grant_id` 编解码校验已在 CAB-013 实现，探测与仅展示视图在 `nexcab-daemon::health`；`unlink.notify` 仍为 1.0 尽力通知且 P2 不用于撤销；CAB-015 已实现 1.1 `relation.revoke`（非空 `grants`、逐边 `(caller,owner,grant_id)`、缺/空拒绝），其控制流分发与撤销/宽限期执行见 `nexcab-daemon` 的 `session`/`peer`/`node`/`enrollment`/`invoke`；`directory.sync` 的远程目录同步实现见 CAB-012 `nexcab-daemon::directory_sync`。
 - `DirectoryUpdate` 的 SQLite 持久化由 `nexcab-daemon::directory_store` 使用本 crate 的编解码实现；版本化迁移与关闭流程属于 CAB-005/`nexcab-daemon::storage`，不在本 crate。
 - 管理服务分派、单连接多请求循环与 64 KiB 响应出口回退策略由 `nexcab-daemon::admin` 实现，本 crate 只提供消息类型和错误码。
 

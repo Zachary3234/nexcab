@@ -36,6 +36,7 @@ use nexcab_transport::{NodeKeypair, ServerConfig, TransportListener};
 use rusqlite::{Connection, params};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -335,6 +336,7 @@ impl Drop for GreetingUpstream {
 struct HoldingUpstream {
     addr: SocketAddr,
     accepts: Arc<AtomicUsize>,
+    accept_signal: watch::Sender<usize>,
     held: Arc<Mutex<Vec<tokio::net::TcpStream>>>,
     task: JoinHandle<()>,
 }
@@ -346,8 +348,10 @@ impl HoldingUpstream {
             .expect("bind upstream");
         let addr = listener.local_addr().expect("upstream addr");
         let accepts = Arc::new(AtomicUsize::new(0));
+        let (accept_signal, _accept_watch) = watch::channel(0usize);
         let held = Arc::new(Mutex::new(Vec::new()));
         let counter = Arc::clone(&accepts);
+        let signal = accept_signal.clone();
         let sink = Arc::clone(&held);
         let task = tokio::spawn(async move {
             loop {
@@ -355,12 +359,17 @@ impl HoldingUpstream {
                     break;
                 };
                 counter.fetch_add(1, Ordering::SeqCst);
+                // Publish the new count right after the atomic counter
+                // increments so tests can wait event-driven for a given
+                // accept count instead of polling.
+                let _ = signal.send(counter.load(Ordering::SeqCst));
                 sink.lock().expect("held").push(stream);
             }
         });
         Self {
             addr,
             accepts,
+            accept_signal,
             held,
             task,
         }
@@ -368,6 +377,14 @@ impl HoldingUpstream {
 
     fn accepts(&self) -> usize {
         self.accepts.load(Ordering::SeqCst)
+    }
+
+    /// Subscribes a receiver tracking the accepted-connection count. The
+    /// watch channel keeps the latest count, so a subscriber created after
+    /// earlier accepts still observes those counts and is woken by every
+    /// subsequent one.
+    fn accept_watch(&self) -> watch::Receiver<usize> {
+        self.accept_signal.subscribe()
     }
 }
 
@@ -1304,6 +1321,9 @@ async fn tcp_forward_forced_cancel_under_backpressure_releases_and_reuses() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_forward_owner_side_backpressure_force_cancel_releases_and_reuses() {
     let upstream = HoldingUpstream::start().await;
+    // Subscribe before the upstream moves into the node set so no accept can
+    // be missed; the watch channel keeps the latest count.
+    let mut accept_watch = upstream.accept_watch();
     let nodes = Nodes::start(
         TcpLimits::default(),
         TcpLimits::default(),
@@ -1359,16 +1379,36 @@ async fn tcp_forward_owner_side_backpressure_force_cancel_releases_and_reuses() 
     }
     assert_eq!(nodes.upstream.accepts(), 1);
 
-    // Same SSH session re-admits a new connection after the cancel.
+    // Same SSH session re-admits a new connection after the cancel. The
+    // owner registers the lease (5.6) before dialing the upstream outside
+    // the admission lock (5.7), so the second upstream accept can lag the
+    // lease. Wait for both within the original BOUND, event-driven on the
+    // upstream accept-completion signal instead of polling sleeps.
     let (mut reused, reused_task) = nodes.spawn_entry_connection(true);
     reused.write_all(b"q").await.expect("write reused");
     let reuse_deadline = Instant::now() + BOUND;
-    while nodes.owner_tcp.in_flight() == 0 {
+    loop {
+        let lease_registered = nodes.owner_tcp.in_flight() != 0;
+        let second_accept = *accept_watch.borrow_and_update() >= 2;
+        if lease_registered && second_accept {
+            break;
+        }
+        let remaining = reuse_deadline.saturating_duration_since(Instant::now());
         assert!(
-            Instant::now() < reuse_deadline,
-            "reused lease not registered"
+            !remaining.is_zero(),
+            "reused lease or second upstream accept not reached within BOUND: \
+             lease_registered={lease_registered} second_accept={second_accept} \
+             accepts={}",
+            nodes.upstream.accepts(),
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            changed = accept_watch.changed() => {
+                assert!(changed.is_ok(), "upstream accept signal closed early");
+            }
+            // Deadline backstop: the lease registration has no event source,
+            // so re-check it on every bounded wake even without a new accept.
+            _ = tokio::time::sleep(remaining.min(Duration::from_millis(10))) => {}
+        }
     }
     assert_eq!(nodes.upstream.accepts(), 2);
     // The reused connection is admitted and held by the silent upstream; force
@@ -1378,7 +1418,18 @@ async fn tcp_forward_owner_side_backpressure_force_cancel_releases_and_reuses() 
         .publish_entry_change("webui-tcp", Instant::now());
     assert_eq!(captured.len(), 1);
     assert_eq!(nodes.owner_tcp.force_cancel_captured(&captured), 1);
-    let _ = tokio::time::timeout(Duration::from_secs(3), reused_task).await;
+    // The reused tunnel must finish within the same drain window as the
+    // first one. The exact outcome depends on where the capture lands
+    // relative to the owner re-check: after `tcp.accept` the forced cancel
+    // aborts the copy (Interrupted); during establishment the owner may
+    // close the channel without a frame or write one reject, which the
+    // contract treats equivalently, so only completion is asserted here.
+    // Outcome variants are deliberately not asserted: the capture races the
+    // owner re-check by design.
+    tokio::time::timeout(Duration::from_secs(3), reused_task)
+        .await
+        .expect("reused tunnel must finish after force cancel within the drain window")
+        .expect("reused task join");
     drop(reused);
     let final_deadline = Instant::now() + Duration::from_secs(3);
     while nodes.owner_tcp.in_flight() != 0
@@ -1394,6 +1445,9 @@ async fn tcp_forward_owner_side_backpressure_force_cancel_releases_and_reuses() 
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The cancelled tunnel must not trigger any further upstream dial while
+    // it is reclaimed: the whole test accepts exactly two connections.
+    assert_eq!(nodes.upstream.accepts(), 2);
     write_task.abort();
     let _ = write_task.await;
     nodes.shutdown().await;
@@ -1638,11 +1692,15 @@ async fn tcp_forward_entry_abort_after_eof_releases_owner_without_intervention()
     // is aborted. The owner never sent its own channel EOF, so the entry could
     // not have completed gracefully: the owner must release promptly on the
     // entry abort alone, without any extra force-cancel or session shutdown.
+    let upstream = HoldingUpstream::start().await;
+    // Subscribe before the upstream moves into the node set so no accept can
+    // be missed; the watch channel keeps the latest count.
+    let mut accept_watch = upstream.accept_watch();
     let nodes = Nodes::start(
         TcpLimits::default(),
         TcpLimits::default(),
         true,
-        Upstream::Holding(HoldingUpstream::start().await),
+        Upstream::Holding(upstream),
     )
     .await;
     let (mut client, task) = nodes.spawn_entry_connection(true);
@@ -1674,16 +1732,36 @@ async fn tcp_forward_entry_abort_after_eof_releases_owner_without_intervention()
     }
     assert_eq!(nodes.upstream.accepts(), 1);
 
-    // Same SSH session re-admits a new connection after the release.
+    // Same SSH session re-admits a new connection after the release. The
+    // owner registers the lease (5.6) before dialing the upstream outside
+    // the admission lock (5.7), so the second upstream accept can lag the
+    // lease. Wait for both within the original BOUND, event-driven on the
+    // upstream accept-completion signal instead of polling sleeps.
     let (mut reused, reused_task) = nodes.spawn_entry_connection(true);
     reused.write_all(b"q").await.expect("write reused");
     let reuse_deadline = Instant::now() + BOUND;
-    while nodes.owner_tcp.in_flight() == 0 {
+    loop {
+        let lease_registered = nodes.owner_tcp.in_flight() != 0;
+        let second_accept = *accept_watch.borrow_and_update() >= 2;
+        if lease_registered && second_accept {
+            break;
+        }
+        let remaining = reuse_deadline.saturating_duration_since(Instant::now());
         assert!(
-            Instant::now() < reuse_deadline,
-            "reused connection was not admitted"
+            !remaining.is_zero(),
+            "reused lease or second upstream accept not reached within BOUND: \
+             lease_registered={lease_registered} second_accept={second_accept} \
+             accepts={}",
+            nodes.upstream.accepts(),
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            changed = accept_watch.changed() => {
+                assert!(changed.is_ok(), "upstream accept signal closed early");
+            }
+            // Deadline backstop: the lease registration has no event source,
+            // so re-check it on every bounded wake even without a new accept.
+            _ = tokio::time::sleep(remaining.min(Duration::from_millis(10))) => {}
+        }
     }
     assert_eq!(nodes.upstream.accepts(), 2);
     let captured = nodes
@@ -1770,11 +1848,15 @@ async fn tcp_forward_entry_abort_mid_drain_after_both_eof_releases_owner_without
     // aborted before it can send the completion marker. Owner sees EOF + its
     // own EOF + CLOSE but no marker, so it must abort and release within 3 s
     // without force-cancel, session close or active drain.
+    let upstream = HoldingUpstream::start().await;
+    // Subscribe before the upstream moves into the node set so no accept can
+    // be missed; the watch channel keeps the latest count.
+    let mut accept_watch = upstream.accept_watch();
     let nodes = Nodes::start(
         TcpLimits::default(),
         TcpLimits::default(),
         true,
-        Upstream::Holding(HoldingUpstream::start().await),
+        Upstream::Holding(upstream),
     )
     .await;
     let (mut client, task) = nodes.spawn_entry_connection(true);
@@ -1824,16 +1906,36 @@ async fn tcp_forward_entry_abort_mid_drain_after_both_eof_releases_owner_without
     }
     assert_eq!(nodes.upstream.accepts(), 1);
 
-    // The same SSH session re-admits a new tunnel after the release.
+    // The same SSH session re-admits a new tunnel after the release. The
+    // owner registers the lease (5.6) before dialing the upstream outside
+    // the admission lock (5.7), so the second upstream accept can lag the
+    // lease. Wait for both within the original BOUND, event-driven on the
+    // upstream accept-completion signal instead of polling sleeps.
     let (mut reused, reused_task) = nodes.spawn_entry_connection(true);
     reused.write_all(b"q").await.expect("write reused");
     let reuse_deadline = Instant::now() + BOUND;
-    while nodes.owner_tcp.in_flight() == 0 {
+    loop {
+        let lease_registered = nodes.owner_tcp.in_flight() != 0;
+        let second_accept = *accept_watch.borrow_and_update() >= 2;
+        if lease_registered && second_accept {
+            break;
+        }
+        let remaining = reuse_deadline.saturating_duration_since(Instant::now());
         assert!(
-            Instant::now() < reuse_deadline,
-            "reused connection was not admitted"
+            !remaining.is_zero(),
+            "reused lease or second upstream accept not reached within BOUND: \
+             lease_registered={lease_registered} second_accept={second_accept} \
+             accepts={}",
+            nodes.upstream.accepts(),
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            changed = accept_watch.changed() => {
+                assert!(changed.is_ok(), "upstream accept signal closed early");
+            }
+            // Deadline backstop: the lease registration has no event source,
+            // so re-check it on every bounded wake even without a new accept.
+            _ = tokio::time::sleep(remaining.min(Duration::from_millis(10))) => {}
+        }
     }
     assert_eq!(nodes.upstream.accepts(), 2);
     let captured = nodes

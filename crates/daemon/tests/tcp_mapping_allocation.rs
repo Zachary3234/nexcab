@@ -2,8 +2,9 @@
 //! automatic port-pool allocation: migration/contract/rollback, old-binary
 //! rejection, same-named entry isolation, concurrent uniqueness, pool
 //! exhaustion, restart stability, conflict renumbering ban, handle handoff and
-//! release on failure, and the batch failure paths of `restore_all` and
-//! `retry_unallocated`.
+//! release on failure, the batch failure paths of `restore_all` and
+//! `retry_unallocated`, and the manual management operations
+//! (`set_manual_port`, `restore_auto`, `retry_unallocated_keys`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -16,10 +17,11 @@ use nexcab_daemon::storage::{
     MIGRATIONS, SCHEMA_VERSION, StorageError, migrate, open_database, schema_version,
 };
 use nexcab_daemon::tcp::mapping::{
-    AutoAllocation, ERROR_BIND_FAILED, ERROR_POOL_EXHAUSTED, ERROR_PORT_IN_USE, MappingMode,
-    MappingState, PortBindFailure, PortBinder, RowOutcome, TcpMapping, TcpMappingError,
-    allocate_auto, load_all_mappings, load_mapping, rebind_mapping, remove_mapping, restore_all,
-    retry_unallocated, upsert_mapping,
+    AutoAllocation, ERROR_BIND_FAILED, ERROR_POOL_EXHAUSTED, ERROR_PORT_IN_USE,
+    MappingCommandError, MappingCommandOutcome, MappingMode, MappingState, PortBindFailure,
+    PortBinder, RowOutcome, TcpMapping, TcpMappingError, allocate_auto, load_all_mappings,
+    load_mapping, rebind_mapping, remove_mapping, restore_all, restore_auto, retry_unallocated,
+    retry_unallocated_keys, set_manual_port, upsert_mapping,
 };
 use rusqlite::{Connection, params};
 
@@ -3393,4 +3395,787 @@ fn single_rebind_of_a_missing_key_still_creates_a_fresh_mapping() {
             .expect("load")
             .is_none()
     );
+}
+
+/// Binder wrapper that records every successful bind on a marker table so a
+/// SQLite trigger can prove the bind-before-transaction ordering.
+struct MarkerBinder {
+    inner: FakeBinder,
+    connection: Connection,
+}
+
+impl PortBinder for MarkerBinder {
+    type Handle = FakeHandle;
+
+    fn bind_loopback(&mut self, port: u16) -> Result<Self::Handle, PortBindFailure> {
+        let handle = self.inner.bind_loopback(port)?;
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO bind_markers (port) VALUES (?1)",
+                params![i64::from(port)],
+            )
+            .expect("record bind marker");
+        Ok(handle)
+    }
+}
+
+#[test]
+fn set_manual_port_binds_before_the_row_transaction_and_commits_manual_row() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("set-manual-order.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (binder, state) = FakeBinder::new();
+    // The old listener keeps the pool port until the new row is committed.
+    state.occupy(45_000);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(45_000),
+            MappingMode::Auto,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed row");
+    // The row transaction may only run after the binder marked the new port:
+    // a commit before the bind aborts the transaction.
+    connection
+        .execute_batch(
+            "CREATE TABLE bind_markers (port INTEGER PRIMARY KEY);
+             CREATE TRIGGER require_bind_marker BEFORE UPDATE ON tcp_mappings
+             WHEN NEW.entry_id = 'target'
+             BEGIN
+               SELECT RAISE(ABORT, 'row committed before bind')
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM main.bind_markers WHERE port = NEW.assigned_port
+               );
+             END;",
+        )
+        .expect("install ordering trigger");
+    let marker_connection = Connection::open(&path).expect("marker connection");
+    let mut marker_binder = MarkerBinder {
+        inner: binder,
+        connection: marker_connection,
+    };
+    let outcome = set_manual_port(
+        &mut connection,
+        &mut marker_binder,
+        &node_a,
+        "target",
+        45_001,
+        7,
+        false,
+    )
+    .expect("manual port assignment");
+    match outcome {
+        MappingCommandOutcome::Rebound { mapping, handle } => {
+            assert_eq!(mapping.assigned_port, Some(45_001));
+            assert_eq!(mapping.mode, MappingMode::Manual);
+            assert_eq!(mapping.state, MappingState::Active);
+            assert_eq!(mapping.last_error, None);
+            assert_eq!(mapping.updated_at, 7);
+            assert_eq!(handle.port, 45_001);
+            drop(handle);
+        }
+        other => panic!("manual assignment must rebind: {other:?}"),
+    }
+    assert_eq!(state.attempts(), vec![45_001]);
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.assigned_port, Some(45_001));
+    assert_eq!(stored.mode, MappingMode::Manual);
+    assert_eq!(stored.state, MappingState::Active);
+    assert_eq!(stored.last_error, None);
+    let marked: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM bind_markers WHERE port = 45001",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count markers");
+    assert_eq!(marked, 1, "the bind marker must predate the row update");
+}
+
+#[test]
+fn set_manual_port_idempotent_on_the_listened_port_updates_mode_only() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("set-manual-idempotent.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    // The listener of the row is installed on exactly this port.
+    state.occupy(45_000);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(45_000),
+            MappingMode::Auto,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed row");
+    // First call: auto -> manual, the mode update never rebinds.
+    let outcome = set_manual_port(
+        &mut connection,
+        &mut binder,
+        &node_a,
+        "target",
+        45_000,
+        7,
+        true,
+    )
+    .expect("idempotent manual assignment");
+    match outcome {
+        MappingCommandOutcome::KeptListener { mapping } => {
+            assert_eq!(mapping.mode, MappingMode::Manual);
+            assert_eq!(mapping.assigned_port, Some(45_000));
+            assert_eq!(mapping.state, MappingState::Active);
+            assert_eq!(mapping.last_error, None);
+            assert_eq!(mapping.updated_at, 7);
+        }
+        other => panic!("auto -> manual must keep the listener: {other:?}"),
+    }
+    assert!(
+        state.attempts().is_empty(),
+        "the mode update must not rebind"
+    );
+    // Second call: already manual, nothing is written at all.
+    let outcome = set_manual_port(
+        &mut connection,
+        &mut binder,
+        &node_a,
+        "target",
+        45_000,
+        99,
+        true,
+    )
+    .expect("already manual");
+    match outcome {
+        MappingCommandOutcome::Unchanged { mapping } => {
+            assert_eq!(mapping.mode, MappingMode::Manual);
+            assert_eq!(
+                mapping.updated_at, 7,
+                "an already-manual row must not be rewritten"
+            );
+        }
+        other => panic!("an already-manual row must stay unchanged: {other:?}"),
+    }
+    assert!(state.attempts().is_empty());
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.updated_at, 7);
+}
+
+#[test]
+fn set_manual_port_conflicts_with_another_row_without_binding() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("set-manual-conflict.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let node_b = node_id('b');
+    let (mut binder, state) = FakeBinder::new();
+    state.occupy(45_000);
+    state.occupy(45_001);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(45_000),
+            MappingMode::Auto,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed target");
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_b,
+            "other",
+            Some(45_001),
+            MappingMode::Auto,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed owner");
+    let outcome = set_manual_port(
+        &mut connection,
+        &mut binder,
+        &node_a,
+        "target",
+        45_001,
+        7,
+        true,
+    );
+    assert!(
+        matches!(outcome, Err(MappingCommandError::PortConflict)),
+        "a port owned by another row must conflict: {outcome:?}"
+    );
+    assert!(
+        state.attempts().is_empty(),
+        "a table conflict must not reach the binder"
+    );
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.assigned_port, Some(45_000));
+    assert_eq!(stored.mode, MappingMode::Auto);
+    assert_eq!(stored.state, MappingState::Active);
+}
+
+#[test]
+fn set_manual_port_bind_failure_preserves_the_old_row() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("set-manual-bind-failure.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    // The old listener keeps the old port; the requested port is occupied.
+    state.occupy(45_000);
+    state.fail(45_001, PortBindFailure::InUse);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(45_000),
+            MappingMode::Auto,
+            MappingState::Active,
+            Some("bind_failed"),
+        ),
+    )
+    .expect("seed row");
+    let outcome = set_manual_port(
+        &mut connection,
+        &mut binder,
+        &node_a,
+        "target",
+        45_001,
+        7,
+        false,
+    );
+    assert!(
+        matches!(outcome, Err(MappingCommandError::PortUnavailable)),
+        "a failed bind must report unavailable: {outcome:?}"
+    );
+    assert_eq!(state.attempts(), vec![45_001]);
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.assigned_port, Some(45_000));
+    assert_eq!(stored.mode, MappingMode::Auto);
+    assert_eq!(stored.state, MappingState::Active);
+    assert_eq!(stored.last_error.as_deref(), Some("bind_failed"));
+    let occupied = state.occupied.lock().expect("occupied").clone();
+    assert!(occupied.contains(&45_000), "the old listener port is kept");
+    assert!(!occupied.contains(&45_001), "the failed bind leaks no port");
+}
+
+#[test]
+fn set_manual_port_transaction_failure_releases_the_fresh_handle() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("set-manual-rollback.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    state.occupy(45_000);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(45_000),
+            MappingMode::Auto,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed row");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_target_update BEFORE UPDATE ON tcp_mappings
+             WHEN NEW.entry_id = 'target'
+             BEGIN SELECT RAISE(ABORT, 'injected row failure'); END;",
+        )
+        .expect("install failure trigger");
+    let outcome = set_manual_port(
+        &mut connection,
+        &mut binder,
+        &node_a,
+        "target",
+        45_001,
+        7,
+        false,
+    );
+    assert!(
+        matches!(outcome, Err(MappingCommandError::Storage(_))),
+        "a transaction failure must surface as a storage error: {outcome:?}"
+    );
+    assert_eq!(
+        state.release_count(45_001),
+        1,
+        "the fresh handle must be released after the rollback"
+    );
+    let occupied = state.occupied.lock().expect("occupied").clone();
+    assert!(!occupied.contains(&45_001));
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.assigned_port, Some(45_000));
+    assert_eq!(stored.mode, MappingMode::Auto);
+    assert_eq!(stored.state, MappingState::Active);
+}
+
+#[test]
+fn set_manual_port_unique_index_race_maps_to_port_conflict() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("set-manual-race.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    state.occupy(45_000);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(45_000),
+            MappingMode::Auto,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed row");
+    // A concurrent row grabs the target port inside the transaction: the
+    // partial unique index must reject the commit as a conflict.
+    connection
+        .execute_batch(
+            "CREATE TRIGGER race_target_port BEFORE UPDATE ON tcp_mappings
+             WHEN NEW.entry_id = 'target' AND NEW.assigned_port = 45001
+             BEGIN
+               INSERT INTO tcp_mappings
+                 (source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at)
+               VALUES ('racer', 'race', 45001, 'auto', 'active', NULL, 0);
+             END;",
+        )
+        .expect("install race trigger");
+    let outcome = set_manual_port(
+        &mut connection,
+        &mut binder,
+        &node_a,
+        "target",
+        45_001,
+        7,
+        false,
+    );
+    assert!(
+        matches!(outcome, Err(MappingCommandError::PortConflict)),
+        "a unique-index race must map to port conflict: {outcome:?}"
+    );
+    assert_eq!(
+        state.release_count(45_001),
+        1,
+        "the fresh handle must be released after the conflict"
+    );
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.assigned_port, Some(45_000));
+    assert_eq!(stored.mode, MappingMode::Auto);
+    assert!(
+        load_mapping(&connection, "racer", "race")
+            .expect("load racer")
+            .is_none(),
+        "the racing row must roll back with the transaction"
+    );
+}
+
+#[test]
+fn manual_commands_on_a_missing_row_report_missing_without_binding() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("manual-missing.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    let outcome = set_manual_port(
+        &mut connection,
+        &mut binder,
+        &node_a,
+        "gone",
+        45_000,
+        7,
+        false,
+    );
+    assert!(matches!(outcome, Err(MappingCommandError::Missing)));
+    let outcome = restore_auto(
+        &mut connection,
+        &mut binder,
+        FULL_POOL,
+        &node_a,
+        "gone",
+        7,
+        false,
+    );
+    assert!(matches!(outcome, Err(MappingCommandError::Missing)));
+    assert!(state.attempts().is_empty());
+}
+
+#[test]
+fn restore_auto_keeps_an_in_pool_bound_port_and_updates_mode_only() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("restore-keep.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    // A manual row inside the pool whose listener is installed and bound.
+    state.occupy(45_000);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(45_000),
+            MappingMode::Manual,
+            MappingState::Active,
+            Some("port_in_use"),
+        ),
+    )
+    .expect("seed row");
+    let outcome = restore_auto(
+        &mut connection,
+        &mut binder,
+        FULL_POOL,
+        &node_a,
+        "target",
+        7,
+        true,
+    )
+    .expect("restore auto keeps the in-pool port");
+    match outcome {
+        MappingCommandOutcome::KeptListener { mapping } => {
+            assert_eq!(mapping.mode, MappingMode::Auto);
+            assert_eq!(mapping.assigned_port, Some(45_000));
+            assert_eq!(mapping.state, MappingState::Active);
+            assert_eq!(mapping.last_error, None);
+            assert_eq!(mapping.updated_at, 7);
+        }
+        other => panic!("an in-pool bound port must be kept: {other:?}"),
+    }
+    assert!(state.attempts().is_empty(), "the keep path must not bind");
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.mode, MappingMode::Auto);
+    assert_eq!(stored.assigned_port, Some(45_000));
+    assert_eq!(stored.last_error, None);
+}
+
+#[test]
+fn restore_auto_out_of_pool_reallocates_from_the_pool() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("restore-out-of-pool.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    // A manual row outside the pool; the old listener still holds its port.
+    state.occupy(49_000);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(49_000),
+            MappingMode::Manual,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed row");
+    let outcome = restore_auto(
+        &mut connection,
+        &mut binder,
+        FULL_POOL,
+        &node_a,
+        "target",
+        7,
+        false,
+    )
+    .expect("out-of-pool restore rebinds from the pool");
+    match outcome {
+        MappingCommandOutcome::Rebound { mapping, handle } => {
+            assert_eq!(mapping.mode, MappingMode::Auto);
+            assert_eq!(mapping.assigned_port, Some(45_000));
+            assert_eq!(mapping.state, MappingState::Active);
+            assert_eq!(mapping.last_error, None);
+            assert_eq!(handle.port, 45_000);
+            drop(handle);
+        }
+        other => panic!("the pool port must be freshly rebound: {other:?}"),
+    }
+    assert_eq!(state.attempts(), vec![45_000]);
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.mode, MappingMode::Auto);
+    assert_eq!(stored.assigned_port, Some(45_000));
+}
+
+#[test]
+fn restore_auto_of_an_unallocated_row_allocates_from_the_pool() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("restore-unallocated.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            None,
+            MappingMode::Auto,
+            MappingState::Unallocated,
+            Some(ERROR_POOL_EXHAUSTED),
+        ),
+    )
+    .expect("seed row");
+    let outcome = restore_auto(
+        &mut connection,
+        &mut binder,
+        FULL_POOL,
+        &node_a,
+        "target",
+        7,
+        false,
+    )
+    .expect("unallocated restore allocates");
+    match outcome {
+        MappingCommandOutcome::Rebound { mapping, handle } => {
+            assert_eq!(mapping.mode, MappingMode::Auto);
+            assert_eq!(mapping.assigned_port, Some(45_000));
+            assert_eq!(mapping.state, MappingState::Active);
+            assert_eq!(mapping.last_error, None);
+            assert_eq!(handle.port, 45_000);
+            drop(handle);
+        }
+        other => panic!("the unallocated row must be allocated: {other:?}"),
+    }
+    assert_eq!(state.attempts(), vec![45_000]);
+}
+
+#[test]
+fn restore_auto_pool_exhaustion_preserves_the_old_row() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("restore-exhausted.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let node_b = node_id('b');
+    let node_c = node_id('c');
+    let (mut binder, state) = FakeBinder::new();
+    // Every pool port is owned by another row; the target keeps its manual
+    // port outside the pool.
+    state.occupy(45_000);
+    state.occupy(45_001);
+    state.occupy(45_002);
+    state.occupy(49_000);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(49_000),
+            MappingMode::Manual,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed target");
+    for (node, port) in [(&node_b, 45_000_u16), (&node_c, 45_001), (&node_a, 45_002)] {
+        upsert_mapping(
+            &mut connection,
+            &mapping(
+                node,
+                "occupied",
+                Some(port),
+                MappingMode::Auto,
+                MappingState::Active,
+                None,
+            ),
+        )
+        .expect("seed owner");
+    }
+    let outcome = restore_auto(
+        &mut connection,
+        &mut binder,
+        FULL_POOL,
+        &node_a,
+        "target",
+        7,
+        false,
+    );
+    assert!(
+        matches!(outcome, Err(MappingCommandError::PoolExhausted)),
+        "an exhausted pool must report pool exhausted: {outcome:?}"
+    );
+    assert!(
+        state.attempts().is_empty(),
+        "occupied candidates are skipped without bind attempts"
+    );
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(
+        stored.assigned_port,
+        Some(49_000),
+        "the old row must be preserved as-is"
+    );
+    assert_eq!(stored.mode, MappingMode::Manual);
+    assert_eq!(stored.state, MappingState::Active);
+    assert_eq!(stored.last_error, None);
+}
+
+#[test]
+fn restore_auto_bind_failures_exhaust_the_pool_and_preserve_the_old_row() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("restore-bind-failures.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let (mut binder, state) = FakeBinder::new();
+    state.fail(45_000, PortBindFailure::InUse);
+    state.fail(45_001, PortBindFailure::Failed);
+    state.fail(45_002, PortBindFailure::InUse);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "target",
+            Some(49_000),
+            MappingMode::Manual,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed row");
+    let outcome = restore_auto(
+        &mut connection,
+        &mut binder,
+        FULL_POOL,
+        &node_a,
+        "target",
+        7,
+        false,
+    );
+    assert!(
+        matches!(outcome, Err(MappingCommandError::PoolExhausted)),
+        "all candidates unbindable must report pool exhausted: {outcome:?}"
+    );
+    assert_eq!(state.attempts(), vec![45_000, 45_001, 45_002]);
+    let stored = load_mapping(&connection, &node_a, "target")
+        .expect("load")
+        .expect("row");
+    assert_eq!(stored.assigned_port, Some(49_000));
+    assert_eq!(stored.mode, MappingMode::Manual);
+    assert_eq!(stored.state, MappingState::Active);
+}
+
+#[test]
+fn retry_unallocated_keys_touches_only_listed_unallocated_rows() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("retry-keys.sqlite");
+    let mut connection = open(&path);
+    let node_a = node_id('a');
+    let node_b = node_id('b');
+    let (mut binder, state) = FakeBinder::new();
+    state.occupy(45_002);
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "a",
+            None,
+            MappingMode::Auto,
+            MappingState::Unallocated,
+            Some(ERROR_POOL_EXHAUSTED),
+        ),
+    )
+    .expect("seed a");
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_b,
+            "b",
+            None,
+            MappingMode::Auto,
+            MappingState::Unallocated,
+            Some(ERROR_POOL_EXHAUSTED),
+        ),
+    )
+    .expect("seed b");
+    upsert_mapping(
+        &mut connection,
+        &mapping(
+            &node_a,
+            "c",
+            Some(45_002),
+            MappingMode::Auto,
+            MappingState::Active,
+            None,
+        ),
+    )
+    .expect("seed c");
+    // Only the listed unallocated row gets one candidate pass.
+    let outcomes = retry_unallocated_keys(
+        &mut connection,
+        &mut binder,
+        FULL_POOL,
+        &[(node_a.clone(), "a".to_owned())],
+        7,
+    )
+    .expect("key-filtered retry");
+    assert_eq!(outcomes.len(), 1);
+    match outcomes.into_iter().next().expect("one outcome") {
+        RowOutcome::Bound { mapping, handle } => {
+            assert_eq!(mapping.entry_id, "a");
+            assert_eq!(mapping.assigned_port, Some(45_000));
+            assert_eq!(mapping.state, MappingState::Active);
+            assert_eq!(handle.port, 45_000);
+            drop(handle);
+        }
+        other => panic!("the listed unallocated row must be retried: {other:?}"),
+    }
+    assert_eq!(state.attempts(), vec![45_000]);
+    let row_b = load_mapping(&connection, &node_b, "b")
+        .expect("load b")
+        .expect("row b");
+    assert_eq!(
+        row_b.state,
+        MappingState::Unallocated,
+        "an unlisted unallocated row must stay untouched"
+    );
+    let row_c = load_mapping(&connection, &node_a, "c")
+        .expect("load c")
+        .expect("row c");
+    assert_eq!(row_c.assigned_port, Some(45_002));
+    // Retrying a listed row that is not unallocated is a no-op.
+    state.clear_attempts();
+    let outcomes = retry_unallocated_keys(
+        &mut connection,
+        &mut binder,
+        FULL_POOL,
+        &[(node_a.clone(), "c".to_owned())],
+        9,
+    )
+    .expect("retry of an active row");
+    assert!(outcomes.is_empty());
+    assert!(state.attempts().is_empty());
 }

@@ -128,6 +128,7 @@ pub enum AllocationOutcome {
 /// | `rebind` | rebind / blocked-record retry | reuses the historical port when one exists (never renumbers silently), or runs one bounded candidate pass for `unallocated` rows |
 /// | `restore_all` | startup restore | returns one outcome per persisted row, including rows without a listener |
 /// | `retry_unallocated` | bounded retry after a release | returns outcomes for `unallocated` rows only; never touches bound rows |
+/// | `retry_keys` | bounded retry restricted to given keys | only the listed `unallocated` rows get one candidate attempt each |
 /// | `remove_mapping` | record deletion | deletes the mapping row for the key (including manual mode) |
 /// | `reserved_port` | persisted `assigned_port` of the row | **required** query; tells releasing a port reservation (`active`/`conflict`/`manual`) apart from deleting a port-less `unallocated` row |
 ///
@@ -146,6 +147,18 @@ pub trait AllocationSource {
     /// Bounded pass over `unallocated` rows after a port release.
     fn retry_unallocated(
         &mut self,
+    ) -> Result<Vec<(MappingKey, AllocationOutcome)>, AllocationError>;
+
+    /// Bounded pass restricted to the given keys only.
+    ///
+    /// Each listed row that is still `unallocated` gets exactly one
+    /// candidate attempt; rows in another state and rows that are not
+    /// listed are never touched. Used after a successful manual management
+    /// command so blocked sibling mappings get one retry each without
+    /// sweeping the whole table.
+    fn retry_keys(
+        &mut self,
+        keys: &[MappingKey],
     ) -> Result<Vec<(MappingKey, AllocationOutcome)>, AllocationError>;
 
     /// Deletes the mapping record for `key`; returns whether a row existed.
@@ -214,6 +227,20 @@ pub struct SnapshotOutcome {
     pub pending_cleanup: Vec<MappingKey>,
     /// Batch-level allocation errors (for example a failed retry pass read).
     pub errors: Vec<AllocationError>,
+}
+
+/// Outcome of one management-command retry pass over the keys currently
+/// known without a listener ([`DirectoryListeners::retry_listener_less`]).
+#[derive(Debug, Default)]
+pub struct KeyRetryOutcome {
+    /// Keys whose blocked mapping got a listener installed, with the new
+    /// port.
+    pub installed: Vec<(MappingKey, u16)>,
+    /// Keys whose retry row failed or whose listener could not be
+    /// installed; they stay retryable.
+    pub failed: Vec<MappingKey>,
+    /// Batch-level retry failure; the whole pass read nothing.
+    pub batch_error: Option<AllocationError>,
 }
 
 /// Outcome of [`DirectoryListeners::revoke_source`].
@@ -718,6 +745,88 @@ impl DirectoryListeners {
             }
         }
         released
+    }
+
+    /// Replaces the listener for `key` with a freshly bound handle: the new
+    /// listener starts first, then the previous listener is stopped and its
+    /// release awaited (the registry's install replacement order), so the
+    /// old port is free when this returns. The known port is updated on
+    /// success; on failure the consumed handle is closed by the registry and
+    /// the known state is left untouched.
+    ///
+    /// Already accepted connections of the replaced key are not aborted or
+    /// re-bound by this call: only the accept loops of the old listener are
+    /// stopped.
+    pub async fn replace_listener(
+        &mut self,
+        key: MappingKey,
+        handle: BoundLoopback,
+    ) -> Result<(), AllocationError> {
+        let port = handle.port();
+        match self.registry.install(key.clone(), handle).await {
+            Ok(_) => {
+                self.known.insert(key, Some(port));
+                Ok(())
+            }
+            Err(error) => Err(AllocationError::new(error.to_string())),
+        }
+    }
+
+    /// Runs one bounded retry pass for the keys currently known without a
+    /// listener: each listed key gets exactly one candidate attempt through
+    /// [`AllocationSource::retry_keys`]; bound handles are installed for
+    /// keys still known without a listener, stray handles are released and
+    /// the known port is updated. Keys that already have a listener and
+    /// rows outside `known` are never touched. This is the post-command
+    /// retry driven by a successful manual management command; it never
+    /// runs a second pass and never triggers a directory refresh.
+    pub async fn retry_listener_less(
+        &mut self,
+        alloc: &mut dyn AllocationSource,
+    ) -> KeyRetryOutcome {
+        let mut outcome = KeyRetryOutcome::default();
+        let keys: Vec<MappingKey> = self
+            .known
+            .iter()
+            .filter(|(_, port)| port.is_none())
+            .map(|(key, _)| key.clone())
+            .collect();
+        if keys.is_empty() {
+            return outcome;
+        }
+        let rows = match alloc.retry_keys(&keys) {
+            Ok(rows) => rows,
+            Err(error) => {
+                // The triggering management command already succeeded; a
+                // batch failure only leaves the rows unbound for a later
+                // trigger.
+                outcome.batch_error = Some(error);
+                return outcome;
+            }
+        };
+        for (key, allocation) in rows {
+            match allocation {
+                AllocationOutcome::Bound { handle } => {
+                    if !matches!(self.known.get(&key), Some(None)) {
+                        // Never install a listener for a key that is not
+                        // listener-less: release the stray handle at once.
+                        handle.release();
+                        continue;
+                    }
+                    let port = handle.port();
+                    match self.registry.install(key.clone(), handle).await {
+                        Ok(_) => {
+                            self.known.insert(key.clone(), Some(port));
+                            outcome.installed.push((key, port));
+                        }
+                        Err(_) => outcome.failed.push(key),
+                    }
+                }
+                AllocationOutcome::Failed { .. } => outcome.failed.push(key),
+                AllocationOutcome::Unbound | AllocationOutcome::Unchanged => {}
+            }
+        }
+        outcome
     }
 
     /// Stops every listener and awaits all accept tasks (daemon stop). The

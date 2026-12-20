@@ -71,11 +71,24 @@ fn run_cli(runtime_dir: &Path, args: &[&str]) -> CliRun {
 }
 
 fn run_cli_with_server(server: &AdminServer, runtime: &Path, args: &[&str]) -> CliRun {
+    // `service list` queries the local snapshot (service_list) and then the
+    // remote TCP mapping list (tcp_mapping_list), i.e. two management requests;
+    // every other command sends exactly one. With no mapping handle the real
+    // admin server answers the mapping query with an empty list, so the local
+    // group output stays byte-identical.
+    let expected_requests = if args == &["service", "list"][..] {
+        2
+    } else {
+        1
+    };
     thread::scope(|scope| {
         let handle = scope.spawn(|| server.serve_one().expect("serve cli connection"));
         let run = run_cli(runtime, args);
         let served = handle.join().expect("server thread panicked");
-        assert_eq!(served, 1, "CLI command should send one request: {args:?}");
+        assert_eq!(
+            served, expected_requests,
+            "CLI command should send {expected_requests} request(s): {args:?}"
+        );
         run
     })
 }

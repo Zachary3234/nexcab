@@ -2,19 +2,23 @@
 //!
 //! Implements the local HTTP gateway: exact/prefix route matching and
 //! raw URI mapping from immutable route snapshots, streaming HTTP/1.1
-//! forwarding in both directions, cancellation and error recovery, and the
-//! reserved `/api/directory` control route. Path and mapping contracts are
-//! recorded in `.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md`.
+//! forwarding in both directions, cancellation and error recovery, the
+//! reserved `/api/directory` control route, and the reserved `/tcp/` raw
+//! path family that renders browser redirects for local and remote TCP
+//! service entries. Path and mapping contracts are recorded in
+//! `.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md`.
 //!
 //! The gateway reads snapshots through [`SnapshotProvider`] and never touches
-//! SQLite or service files. TCP listen-and-forward is
-//! not part of this crate yet.
+//! SQLite or service files. TCP listen-and-forward and port allocation live
+//! in `nexcab-daemon`; this crate only classifies `/tcp/` redirects and
+//! delegates remote resolution through [`TcpEntryResolver`].
 
 mod http;
 pub mod lifecycle;
 pub mod mapping;
 pub mod remote;
 pub mod server;
+pub mod tcp;
 
 pub use http::BoxBody;
 pub use lifecycle::{
@@ -44,3 +48,4 @@ pub use server::{
     MAX_RESPONSE_HEAD_BYTES, REMOTE_NO_PROGRESS_TIMEOUT, REMOTE_UPSTREAM_CONNECT_TIMEOUT,
     SnapshotProvider, UPSTREAM_CONNECT_TIMEOUT, proxy_service_direct,
 };
+pub use tcp::{TcpEntryResolver, TcpRedirectError, TcpRedirectFuture};

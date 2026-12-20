@@ -16,6 +16,10 @@ pub const GATEWAY_PREFIX: &str = "/api";
 pub const RESERVED_DIRECTORY_PUBLIC: &str = "/api/directory";
 /// Reserved public prefix for cross-node routing.
 pub const RESERVED_NODE_PUBLIC_PREFIX: &str = "/api/node:";
+/// Reserved raw path prefix for the TCP service redirect family.
+pub const RESERVED_TCP_PUBLIC_PREFIX: &str = "/tcp/";
+/// Reserved raw path prefix for remote TCP entry redirects.
+pub const RESERVED_TCP_NODE_PREFIX: &str = "/tcp/node:";
 
 /// A raw request target split into path and optional query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +143,93 @@ fn is_valid_node_ref(node_ref: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Classification of a raw path inside the reserved `/tcp/` family.
+///
+/// The family is evaluated on the raw request path before `/api` service
+/// routing and is independent of the gateway prefix: no percent decoding and
+/// no dot-segment normalization happens here, and the query string (already
+/// split off by [`parse_request_target`]) is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpPath<'a> {
+    /// `/tcp/{service_id}` local entry redirect.
+    Local {
+        /// Raw remainder after `/tcp/`, possibly containing `/`.
+        service_id: &'a str,
+    },
+    /// `/tcp/node:{node_ref}/{service_id}` remote entry redirect.
+    Remote {
+        /// Raw node reference between `node:` and the first following `/`.
+        node_ref: &'a str,
+        /// Raw remainder after that `/`, never empty.
+        service_id: &'a str,
+    },
+    /// The node reference violates the shared shape; reject with 400.
+    InvalidNodeRef,
+    /// The service id is empty or the separator is missing; reject with 404.
+    NotFound,
+}
+
+/// Classifies a raw path inside the reserved `/tcp/` family.
+///
+/// Returns `None` when the path does not belong to the family (bare `/tcp`
+/// and paths such as `/tcpfoo` stay ordinary unmatched paths). The node form
+/// is recognized by the `/tcp/node:` prefix and takes precedence over the
+/// local form; the split happens at the first `/` after `node:`.
+pub fn classify_tcp_path(path: &str) -> Option<TcpPath<'_>> {
+    // The node form is recognized first and takes precedence over the local
+    // form; the split happens at the first `/` after `node:`.
+    if let Some(node_rest) = path.strip_prefix(RESERVED_TCP_NODE_PREFIX) {
+        let (node_ref, service_id) = match node_rest.find('/') {
+            Some(index) => (&node_rest[..index], &node_rest[index + 1..]),
+            None => (node_rest, ""),
+        };
+        if !is_valid_node_ref(node_ref) {
+            return Some(TcpPath::InvalidNodeRef);
+        }
+        if service_id.is_empty() {
+            return Some(TcpPath::NotFound);
+        }
+        return Some(TcpPath::Remote {
+            node_ref,
+            service_id,
+        });
+    }
+    let rest = path.strip_prefix(RESERVED_TCP_PUBLIC_PREFIX)?;
+    if rest.is_empty() {
+        return Some(TcpPath::NotFound);
+    }
+    Some(TcpPath::Local { service_id: rest })
+}
+
+/// Resolves a local `/tcp/{service_id}` redirect against the snapshot.
+///
+/// Only enabled groups contribute; the entry id must match the raw service id
+/// exactly and the entry must be a `tcp_port` entry. Success yields the
+/// upstream root address as an absolute `http://<authority>/` location
+/// (IPv6 hosts bracketed, declared host text preserved). Disabled groups,
+/// non-`tcp_port` entries and unknown ids all yield `NotFound`. This lookup
+/// is read-only: it never touches listeners, mappings or allocation state.
+fn resolve_local_tcp_redirect(snapshot: &RouteSnapshot, service_id: &str) -> GatewayResolution {
+    for group in snapshot.groups() {
+        if !group.enabled {
+            continue;
+        }
+        for entry in &group.entries {
+            if entry.entry_id != service_id {
+                continue;
+            }
+            if entry.endpoint_type != EndpointType::TcpPort {
+                return GatewayResolution::NotFound;
+            }
+            let authority = upstream_authority(entry.upstream.host(), entry.upstream.port());
+            return GatewayResolution::TcpRedirect {
+                location: format!("http://{authority}/"),
+            };
+        }
+    }
+    GatewayResolution::NotFound
+}
+
 /// Returns the URI authority string (`host:port`, bracketed for IPv6).
 pub fn upstream_authority(host: &str, port: u16) -> String {
     if host.contains(':') {
@@ -188,6 +279,19 @@ pub enum GatewayResolution {
     },
     /// A local service match ready to forward.
     Service(ServiceRoute),
+    /// Reserved `/tcp/{service_id}` local redirect to the upstream root.
+    TcpRedirect {
+        /// Absolute `http://<authority>/` redirect location.
+        location: String,
+    },
+    /// Reserved `/tcp/node:{node_ref}/{service_id}` remote redirect awaiting
+    /// the injected [`crate::tcp::TcpEntryResolver`].
+    TcpRemote {
+        /// Raw node reference (node id or display name).
+        node_ref: String,
+        /// Raw service id (remote entry id) without a leading slash.
+        service_id: String,
+    },
     /// Path outside `/api` or no registered route matched.
     NotFound,
     /// Method not allowed on the reserved local directory route.
@@ -240,6 +344,27 @@ pub fn route_request(snapshot: &RouteSnapshot, method: &str, target: &str) -> Ga
         Ok(parsed) => parsed,
         Err(error) => return GatewayResolution::BadRequest(error),
     };
+    // The reserved `/tcp/` family is evaluated before `/api` service routing
+    // and independent of the gateway prefix. Non-GET methods on the family
+    // reuse the reserved control-path 405 response; bare `/tcp` (no trailing
+    // slash) is not part of the family and stays a plain 404.
+    if let Some(tcp_path) = classify_tcp_path(parsed.path) {
+        if method != "GET" {
+            return GatewayResolution::MethodNotAllowed;
+        }
+        return match tcp_path {
+            TcpPath::Local { service_id } => resolve_local_tcp_redirect(snapshot, service_id),
+            TcpPath::Remote {
+                node_ref,
+                service_id,
+            } => GatewayResolution::TcpRemote {
+                node_ref: node_ref.to_owned(),
+                service_id: service_id.to_owned(),
+            },
+            TcpPath::InvalidNodeRef => GatewayResolution::BadRequest(TargetError::InvalidPath),
+            TcpPath::NotFound => GatewayResolution::NotFound,
+        };
+    }
     match classify_public_path(parsed.path) {
         PublicPath::OutsideGateway => GatewayResolution::NotFound,
         PublicPath::LocalDirectory => {
@@ -362,8 +487,8 @@ pub fn parse_upstream(raw: &str, entry_id: &str) -> Result<Upstream, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GatewayResolution, PublicPath, TargetError, classify_public_path, parse_request_target,
-        render_directory_json, route_request,
+        GatewayResolution, PublicPath, TargetError, TcpPath, classify_public_path,
+        classify_tcp_path, parse_request_target, render_directory_json, route_request,
     };
     use nexcab_core::{
         EndpointType, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream, Visibility,
@@ -756,5 +881,241 @@ mod tests {
             "/base//a?k=%zz"
         );
         assert_eq!(service_target(&snapshot, "GET", "/api/v1/x?"), "/base/x?");
+    }
+
+    fn tcp_entry(entry_id: &str, upstream: &str) -> ServiceEntry {
+        ServiceEntry {
+            entry_id: entry_id.to_owned(),
+            name: format!("Entry {entry_id}"),
+            endpoint_type: EndpointType::TcpPort,
+            endpoint: None,
+            upstream: Upstream::parse(upstream, EndpointType::TcpPort, entry_id)
+                .expect("valid tcp upstream"),
+            visibility: None,
+            auth: false,
+            health_check: None,
+        }
+    }
+
+    fn tcp_snapshot(groups: Vec<(&str, bool, Vec<ServiceEntry>)>) -> RouteSnapshot {
+        let built = groups
+            .into_iter()
+            .map(|(group_id, enabled, entries)| ServiceGroup {
+                group_id: group_id.to_owned(),
+                name: format!("Group {group_id}"),
+                visibility: Visibility::Local,
+                enabled,
+                health_check: None,
+                entries,
+            })
+            .collect();
+        RouteSnapshot::build(7, built).expect("valid snapshot")
+    }
+
+    #[test]
+    fn tcp_path_classification_grammar() {
+        assert_eq!(
+            classify_tcp_path("/tcp/web"),
+            Some(TcpPath::Local { service_id: "web" })
+        );
+        assert_eq!(
+            classify_tcp_path("/tcp/a/b/c"),
+            Some(TcpPath::Local {
+                service_id: "a/b/c"
+            })
+        );
+        assert_eq!(classify_tcp_path("/tcp/"), Some(TcpPath::NotFound));
+        // Bare `/tcp` and lookalike paths are outside the family.
+        assert_eq!(classify_tcp_path("/tcp"), None);
+        assert_eq!(classify_tcp_path("/tcpfoo"), None);
+        assert_eq!(
+            classify_tcp_path("/tcp/node:gpu/v1"),
+            Some(TcpPath::Remote {
+                node_ref: "gpu",
+                service_id: "v1"
+            })
+        );
+        assert_eq!(
+            classify_tcp_path("/tcp/node:gpu/a/b"),
+            Some(TcpPath::Remote {
+                node_ref: "gpu",
+                service_id: "a/b"
+            })
+        );
+        // Missing separator or empty service id is a 404 shape.
+        assert_eq!(classify_tcp_path("/tcp/node:gpu"), Some(TcpPath::NotFound));
+        assert_eq!(classify_tcp_path("/tcp/node:gpu/"), Some(TcpPath::NotFound));
+        // Malformed node references mirror the `/api/node:` shape rule.
+        assert_eq!(
+            classify_tcp_path("/tcp/node:"),
+            Some(TcpPath::InvalidNodeRef)
+        );
+        assert_eq!(
+            classify_tcp_path("/tcp/node:/v1"),
+            Some(TcpPath::InvalidNodeRef)
+        );
+        assert_eq!(
+            classify_tcp_path("/tcp/node:a:b/v1"),
+            Some(TcpPath::InvalidNodeRef)
+        );
+        // The node form takes precedence over the local form.
+        assert_eq!(classify_tcp_path("/tcp/node:gpu"), Some(TcpPath::NotFound));
+    }
+
+    #[test]
+    fn local_tcp_redirect_resolves_enabled_tcp_entries_only() {
+        let snapshot = tcp_snapshot(vec![
+            ("web", true, vec![tcp_entry("web", "127.0.0.1:18080")]),
+            ("off", false, vec![tcp_entry("off-tcp", "127.0.0.1:18081")]),
+            (
+                "mix",
+                true,
+                vec![
+                    http_entry("http-entry", "/h/", "127.0.0.1:8080"),
+                    tcp_entry("tcp-mix", "[::1]:18082"),
+                ],
+            ),
+        ]);
+        // The query string is ignored for the redirect.
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/web?x=1%zz&y=2"),
+            GatewayResolution::TcpRedirect {
+                location: "http://127.0.0.1:18080/".to_owned(),
+            }
+        );
+        // IPv6 upstreams keep the bracketed authority form.
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/tcp-mix"),
+            GatewayResolution::TcpRedirect {
+                location: "http://[::1]:18082/".to_owned(),
+            }
+        );
+        // Declared hostnames are preserved verbatim.
+        let named = tcp_snapshot(vec![(
+            "web",
+            true,
+            vec![tcp_entry("web", "localhost:18080")],
+        )]);
+        assert_eq!(
+            route_request(&named, "GET", "/tcp/web"),
+            GatewayResolution::TcpRedirect {
+                location: "http://localhost:18080/".to_owned(),
+            }
+        );
+        // http_path entries, disabled groups and unknown ids never redirect.
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/http-entry"),
+            GatewayResolution::NotFound
+        );
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/off-tcp"),
+            GatewayResolution::NotFound
+        );
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/missing"),
+            GatewayResolution::NotFound
+        );
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/"),
+            GatewayResolution::NotFound
+        );
+        // Bare `/tcp` is outside the family for every method.
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp"),
+            GatewayResolution::NotFound
+        );
+        assert_eq!(
+            route_request(&snapshot, "POST", "/tcp"),
+            GatewayResolution::NotFound
+        );
+        // Non-GET methods on the family reuse the reserved 405 response.
+        assert_eq!(
+            route_request(&snapshot, "POST", "/tcp/web"),
+            GatewayResolution::MethodNotAllowed
+        );
+        assert_eq!(
+            route_request(&snapshot, "HEAD", "/tcp/web"),
+            GatewayResolution::MethodNotAllowed
+        );
+    }
+
+    #[test]
+    fn local_tcp_redirect_matches_raw_entry_ids_exactly() {
+        let snapshot = tcp_snapshot(vec![(
+            "slash",
+            true,
+            vec![
+                tcp_entry("web/ui", "127.0.0.1:18080"),
+                tcp_entry("node:gpu", "127.0.0.1:18083"),
+            ],
+        )]);
+        // The raw remainder may contain slashes and is matched exactly.
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/web/ui"),
+            GatewayResolution::TcpRedirect {
+                location: "http://127.0.0.1:18080/".to_owned(),
+            }
+        );
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/web"),
+            GatewayResolution::NotFound
+        );
+        // The node: prefix takes precedence over a local entry with that id.
+        assert!(matches!(
+            route_request(&snapshot, "GET", "/tcp/node:gpu/x"),
+            GatewayResolution::TcpRemote { .. }
+        ));
+    }
+
+    #[test]
+    fn remote_tcp_redirect_shape_and_method_rules() {
+        let snapshot = tcp_snapshot(vec![(
+            "web",
+            true,
+            vec![tcp_entry("web", "127.0.0.1:18080")],
+        )]);
+        // The query string is split off and ignored.
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/node:gpu/v1?x=1"),
+            GatewayResolution::TcpRemote {
+                node_ref: "gpu".to_owned(),
+                service_id: "v1".to_owned(),
+            }
+        );
+        // Raw service ids keep percent escapes verbatim.
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/node:gpu/a%2Fb"),
+            GatewayResolution::TcpRemote {
+                node_ref: "gpu".to_owned(),
+                service_id: "a%2Fb".to_owned(),
+            }
+        );
+        assert_eq!(
+            route_request(&snapshot, "POST", "/tcp/node:gpu/v1"),
+            GatewayResolution::MethodNotAllowed
+        );
+        // Malformed node references mirror the `/api/node:` 400 rule.
+        assert!(matches!(
+            route_request(&snapshot, "GET", "/tcp/node:/v1"),
+            GatewayResolution::BadRequest(TargetError::InvalidPath)
+        ));
+        assert!(matches!(
+            route_request(&snapshot, "GET", "/tcp/node:a:b/v1"),
+            GatewayResolution::BadRequest(TargetError::InvalidPath)
+        ));
+        // Missing separator or empty service id is a plain 404.
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/node:gpu"),
+            GatewayResolution::NotFound
+        );
+        assert_eq!(
+            route_request(&snapshot, "GET", "/tcp/node:gpu/"),
+            GatewayResolution::NotFound
+        );
+        // Fragments stay rejected by the shared target parser.
+        assert!(matches!(
+            route_request(&snapshot, "GET", "/tcp/web#frag"),
+            GatewayResolution::BadRequest(TargetError::FragmentNotAllowed)
+        ));
     }
 }

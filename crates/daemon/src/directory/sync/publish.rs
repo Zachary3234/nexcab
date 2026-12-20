@@ -1,5 +1,7 @@
 //! Owner directory publication, listener notification and sync responses.
 
+use std::time::{Duration, Instant};
+
 use nexcab_core::RouteSnapshot;
 use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, encode_message};
 use rusqlite::{OptionalExtension, params};
@@ -8,6 +10,11 @@ use super::content::{content_digest, normalize_update, shared_entries};
 use super::coordinator::DirectorySyncCoordinator;
 use super::store::{decode_publication, ensure_generation};
 use super::types::{CoordinatorState, DirectorySyncError, PublishOutcome, PublishedDirectory};
+
+/// Retry interval for bounded startup publication retries while the
+/// coordinator's SQLite connection reports lock contention. Every wait runs
+/// with the coordinator state lock released, so readers stay responsive.
+const STARTUP_PUBLISH_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 impl DirectorySyncCoordinator {
     /// Republishes the local shared directory from a route snapshot using the
@@ -47,6 +54,86 @@ impl DirectorySyncCoordinator {
     ) -> Result<(PublishOutcome, PublishedDirectory), DirectorySyncError> {
         let node_name = self.node_display_name();
         self.publish_at_startup(&node_name, snapshot)
+    }
+
+    /// Startup publication with a bounded retry under SQLite lock contention.
+    ///
+    /// Each attempt acquires the coordinator state lock, runs the startup
+    /// publish and releases the lock before any wait: only `SQLITE_BUSY` and
+    /// `SQLITE_LOCKED` failures are retried (about every 5 ms until the
+    /// deadline), and every other error — version exhaustion, trigger aborts,
+    /// codec failures — returns immediately without further attempts. The
+    /// wait never holds the coordinator state lock, so concurrent readers and
+    /// publish-available queries stay responsive. The first contention error
+    /// is reported once through the attached log sink, which makes the retry
+    /// phase observable without logging every wake-up.
+    ///
+    /// Returns `Ok(Some(_))` when exactly one higher version was persisted in
+    /// this call (retries never advance the version more than once), `Ok(None)`
+    /// when the stop predicate was observed while waiting (the caller proceeds
+    /// with its startup cancellation path), or the last contention error when
+    /// the deadline expires. Failed attempts never change the persisted
+    /// version; the coordinator stays marked unavailable with a sanitized
+    /// failure diagnostic until a publish succeeds.
+    pub fn publish_at_startup_until<F>(
+        &self,
+        node_name: &str,
+        snapshot: &RouteSnapshot,
+        deadline: Instant,
+        should_stop: F,
+    ) -> Result<Option<(PublishOutcome, PublishedDirectory)>, DirectorySyncError>
+    where
+        F: Fn() -> bool,
+    {
+        let mut contention_reported = false;
+        loop {
+            if should_stop() {
+                return Ok(None);
+            }
+            match self.publish_at_startup(node_name, snapshot) {
+                Ok(published) => return Ok(Some(published)),
+                Err(error) if error.is_sqlite_contention() => {
+                    // publish_at_startup already dropped the coordinator state
+                    // lock, so the bounded wait below never blocks readers.
+                    if !contention_reported {
+                        // One diagnostic per bounded retry: the first
+                        // contention makes the retry phase observable without
+                        // logging every 5 ms wake-up.
+                        contention_reported = true;
+                        self.log(&format!(
+                            "startup directory publication contended, bounded retry engaged: {error}"
+                        ));
+                    }
+                    if should_stop() {
+                        return Ok(None);
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        // The deadline expired while the lock was contended;
+                        // the failing attempt is the last contention error.
+                        return Err(error);
+                    }
+                    let wake = (now + STARTUP_PUBLISH_RETRY_INTERVAL).min(deadline);
+                    std::thread::sleep(wake - now);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Startup rebuild with bounded contention retry using the local display
+    /// name. See [`DirectorySyncCoordinator::publish_at_startup_until`].
+    pub fn republish_at_startup_until<F>(
+        &self,
+        snapshot: &RouteSnapshot,
+        deadline: Instant,
+        should_stop: F,
+    ) -> Result<Option<(PublishOutcome, PublishedDirectory)>, DirectorySyncError>
+    where
+        F: Fn() -> bool,
+    {
+        let node_name = self.node_display_name();
+        self.publish_at_startup_until(&node_name, snapshot, deadline, should_stop)
     }
 
     /// Returns whether remote directory serving/pushing is currently possible.
@@ -279,5 +366,550 @@ impl DirectorySyncCoordinator {
         let mut publication = decode_publication(&self.local_node_id, version, digest, snapshot)?;
         publication.snapshot.grant_id = Some(grant_id.to_owned());
         Ok(publication.snapshot)
+    }
+}
+
+#[cfg(test)]
+mod startup_contention_tests {
+    //! Deterministic startup-publication contention tests.
+    //!
+    //! rusqlite opens every connection with a 5000 ms default busy timeout,
+    //! so a coordinator opened without `attach_tcp` absorbs short write locks
+    //! (the first attempt waits the lock out) instead of surfacing them.
+    //! Production startup publication always runs after `attach_tcp` installed
+    //! the zero-wait policy on the coordinator connection, so these tests
+    //! install the same `busy_timeout = 0` to reproduce the production
+    //! contention behaviour deterministically with an independent external
+    //! `BEGIN IMMEDIATE` writer.
+
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use nexcab_core::{
+        EndpointType as CoreEndpointType, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream,
+        Visibility,
+    };
+    use rusqlite::{Connection, ErrorCode, params};
+
+    use super::*;
+
+    const NODE_ID: &str = "a3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+    /// Opens a coordinator and installs the production zero-wait busy policy
+    /// (`attach_tcp` sets `busy_timeout = 0` during runtime assembly).
+    fn coordinator_zero_wait(path: &Path) -> DirectorySyncCoordinator {
+        let coord = DirectorySyncCoordinator::open(path, NODE_ID).expect("open coordinator");
+        coord
+            .state
+            .lock()
+            .expect("directory sync state")
+            .connection
+            .busy_timeout(Duration::ZERO)
+            .expect("zero busy timeout");
+        coord
+    }
+
+    fn shared_snapshot() -> RouteSnapshot {
+        RouteSnapshot::build(
+            1,
+            vec![ServiceGroup {
+                group_id: "g".to_owned(),
+                name: "Group".to_owned(),
+                visibility: Visibility::Shared,
+                enabled: true,
+                health_check: None,
+                entries: vec![ServiceEntry {
+                    entry_id: "api".to_owned(),
+                    name: "API".to_owned(),
+                    endpoint_type: CoreEndpointType::TcpPort,
+                    endpoint: None,
+                    upstream: Upstream::parse("127.0.0.1:1001", CoreEndpointType::TcpPort, "api")
+                        .expect("valid upstream"),
+                    visibility: None,
+                    auth: false,
+                    health_check: None,
+                }],
+            }],
+        )
+        .expect("valid snapshot")
+    }
+
+    fn persisted_version(path: &Path) -> i64 {
+        let connection = Connection::open(path).expect("open db for version read");
+        connection
+            .query_row(
+                "SELECT version FROM local_directory_publications WHERE node_id = ?1",
+                params![NODE_ID],
+                |row| row.get(0),
+            )
+            .expect("read persisted version")
+    }
+
+    fn publication_rows(path: &Path) -> i64 {
+        let connection = Connection::open(path).expect("open db for row count");
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM local_directory_publications WHERE node_id = ?1",
+                params![NODE_ID],
+                |row| row.get(0),
+            )
+            .expect("read row count")
+    }
+
+    /// Spawns an external writer holding a `BEGIN IMMEDIATE` write lock on the
+    /// same database for `hold`. The first receiver resolves once the lock is
+    /// held; the second resolves once the transaction is released.
+    fn spawn_write_lock(
+        path: &Path,
+        hold: Duration,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Receiver<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let path = path.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let connection = Connection::open(&path).expect("open lock connection");
+            connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("acquire BEGIN IMMEDIATE write lock");
+            held_tx.send(()).expect("signal write lock held");
+            std::thread::sleep(hold);
+            connection
+                .execute_batch("ROLLBACK")
+                .expect("release write lock");
+            done_tx.send(()).expect("signal write lock released");
+        });
+        (held_rx, done_rx, handle)
+    }
+
+    fn await_write_lock(held_rx: std::sync::mpsc::Receiver<()>) {
+        held_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("external write lock acquired within timeout");
+    }
+
+    fn await_write_lock_release(
+        done_rx: std::sync::mpsc::Receiver<()>,
+        handle: std::thread::JoinHandle<()>,
+    ) {
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("external write lock released within timeout");
+        handle.join().expect("write lock thread");
+    }
+
+    /// Reproduction of the startup publication contention gap: with the
+    /// production zero-wait policy installed, the single-attempt startup entry
+    /// fails immediately with lock contention while an external writer holds
+    /// the database, without waiting for the lock to release and without
+    /// changing the persisted version.
+    #[test]
+    fn single_attempt_startup_publish_fails_fast_under_write_lock() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let snapshot = shared_snapshot();
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("startup v1");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 1, .. }
+        ));
+
+        let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_millis(150));
+        await_write_lock(held_rx);
+        let started = Instant::now();
+        let error = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect_err("zero-wait single attempt must fail under the write lock");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                &error,
+                DirectorySyncError::Sqlite(sqlite)
+                    if matches!(
+                        sqlite.sqlite_error_code(),
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                    )
+            ),
+            "expected lock contention, got: {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "single attempt must fail fast instead of waiting for the lock: {elapsed:?}"
+        );
+        await_write_lock_release(done_rx, handle);
+
+        // The failed attempt never wrote and left the remote directory
+        // unavailable until a later publish succeeds.
+        assert_eq!(persisted_version(&path), 1);
+        assert_eq!(publication_rows(&path), 1);
+        assert!(!coord.publication_available());
+        assert!(coord.publication_failure().is_some());
+    }
+
+    /// A brief external write lock releases within the deadline: the bounded
+    /// entry succeeds exactly once and the persisted version advances by
+    /// exactly one despite the retry attempts.
+    #[test]
+    fn bounded_startup_publish_succeeds_after_brief_lock_with_single_version_bump() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let snapshot = shared_snapshot();
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("startup v1");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 1, .. }
+        ));
+
+        let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_millis(150));
+        await_write_lock(held_rx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (outcome, published) = coord
+            .publish_at_startup_until("node-a", &snapshot, deadline, || false)
+            .expect("bounded retry must succeed once the brief lock releases")
+            .expect("the stop predicate never fires");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 2, .. }
+        ));
+        assert_eq!(published.version, 2);
+        // Retries never advanced the version more than once.
+        assert_eq!(persisted_version(&path), 2);
+        assert_eq!(publication_rows(&path), 1);
+        assert!(coord.publication_available());
+        assert!(coord.publication_failure().is_none());
+        await_write_lock_release(done_rx, handle);
+    }
+
+    /// A persistent external write lock exhausts an explicit short deadline:
+    /// the bounded entry returns the last contention error within the deadline
+    /// plus a small margin, never writes, keeps the remote directory
+    /// unavailable, and a later publish after release advances the version by
+    /// exactly one.
+    #[test]
+    fn bounded_startup_publish_expires_bounded_under_persistent_lock_and_recovers() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let snapshot = shared_snapshot();
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("startup v1");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 1, .. }
+        ));
+
+        // Hold well past the deadline so the bounded wait must expire on its
+        // own instead of waiting for the lock.
+        let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_secs(1));
+        await_write_lock(held_rx);
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let started = Instant::now();
+        let error = coord
+            .publish_at_startup_until("node-a", &snapshot, deadline, || false)
+            .expect_err("persistent lock must expire the bounded wait");
+        let elapsed = started.elapsed();
+        assert!(
+            error.is_sqlite_contention(),
+            "expected bounded contention error, got: {error:?}"
+        );
+        assert!(
+            matches!(
+                &error,
+                DirectorySyncError::Sqlite(sqlite)
+                    if matches!(
+                        sqlite.sqlite_error_code(),
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                    )
+            ),
+            "unexpected error code: {error:?}"
+        );
+        // Zero-wait attempts fail immediately, so the wait stays bounded near
+        // the deadline; a wait-for-lock implementation would take ~1s.
+        assert!(
+            elapsed <= Duration::from_millis(150 + 500),
+            "bounded wait exceeded deadline plus margin: {elapsed:?}"
+        );
+        assert!(!coord.publication_available());
+        assert!(coord.publication_failure().is_some());
+        // The expired attempts never wrote; the persisted version is unchanged.
+        assert_eq!(persisted_version(&path), 1);
+        assert_eq!(publication_rows(&path), 1);
+
+        // Recovery after the lock releases.
+        await_write_lock_release(done_rx, handle);
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("publish after lock release");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 2, .. }
+        ));
+        assert!(coord.publication_available());
+        assert!(coord.publication_failure().is_none());
+    }
+
+    /// The retry wait does not hold the coordinator state lock: a concurrent
+    /// read-only coordinator query returns promptly while the external lock is
+    /// still held.
+    #[test]
+    fn bounded_startup_publish_releases_state_lock_while_waiting() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("sync.sqlite");
+        let coord = Arc::new(coordinator_zero_wait(&path));
+        let snapshot = shared_snapshot();
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("startup v1");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 1, .. }
+        ));
+
+        let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_millis(400));
+        await_write_lock(held_rx);
+        let reader = {
+            let coord = Arc::clone(&coord);
+            std::thread::spawn(move || {
+                // By now the bounded publish is inside its retry wait: the
+                // first attempt already failed and each wake is <= ~5 ms away.
+                std::thread::sleep(Duration::from_millis(100));
+                let started = Instant::now();
+                let available = coord.publication_available();
+                (available, started.elapsed())
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (outcome, _) = coord
+            .publish_at_startup_until("node-a", &snapshot, deadline, || false)
+            .expect("retry succeeds once the lock releases")
+            .expect("the stop predicate never fires");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 2, .. }
+        ));
+        let (available, elapsed) = reader.join().expect("reader thread");
+        assert!(
+            !available,
+            "publication stays unavailable while the lock is held"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "coordinator state lock held across the retry wait: {elapsed:?}"
+        );
+        await_write_lock_release(done_rx, handle);
+    }
+
+    /// The stop predicate cancels the wait: the bounded entry returns `Ok(None)`
+    /// without writing, well before the deadline.
+    #[test]
+    fn bounded_startup_publish_returns_none_when_stop_observed() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let snapshot = shared_snapshot();
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("startup v1");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 1, .. }
+        ));
+
+        let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_secs(1));
+        await_write_lock(held_rx);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let started = Instant::now();
+        let result = coord.publish_at_startup_until("node-a", &snapshot, deadline, || {
+            stop.load(Ordering::SeqCst)
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Ok(None)),
+            "stop must cancel the wait: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stop must cut the wait short of the deadline: {elapsed:?}"
+        );
+        stopper.join().expect("stopper thread");
+        await_write_lock_release(done_rx, handle);
+
+        // Cancellation never wrote: version and row count unchanged.
+        assert_eq!(persisted_version(&path), 1);
+        assert_eq!(publication_rows(&path), 1);
+    }
+
+    /// Non-contention errors are never retried: a trigger abort fails the
+    /// bounded startup publish after a single attempt, and removing the
+    /// trigger lets a later publish recover.
+    #[test]
+    fn bounded_startup_publish_does_not_retry_non_contention_errors() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let snapshot = shared_snapshot();
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("startup v1");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 1, .. }
+        ));
+
+        {
+            let connection = Connection::open(&path).expect("open db");
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER fail_publication BEFORE INSERT ON local_directory_publications \
+                     BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;",
+                )
+                .expect("create failure trigger");
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let started = Instant::now();
+        let error = coord
+            .publish_at_startup_until("node-a", &snapshot, deadline, || false)
+            .expect_err("trigger abort must fail the bounded startup publish");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error, DirectorySyncError::Sqlite(_)),
+            "trigger abort is a SQLite failure: {error:?}"
+        );
+        assert!(
+            !error.is_sqlite_contention(),
+            "non-contention SQLite error must not be retried: {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "must fail after a single attempt without retrying: {elapsed:?}"
+        );
+        assert!(!coord.publication_available());
+        assert!(coord.publication_failure().is_some());
+        assert_eq!(persisted_version(&path), 1);
+
+        // Recovery after removing the trigger.
+        {
+            let connection = Connection::open(&path).expect("open db");
+            connection
+                .execute_batch("DROP TRIGGER fail_publication;")
+                .expect("drop failure trigger");
+        }
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("recovery publish");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 2, .. }
+        ));
+        assert!(coord.publication_available());
+        assert!(coord.publication_failure().is_none());
+    }
+
+    /// The display-name wrapper delegates to the bounded startup entry and
+    /// persists exactly one higher version using the deterministic display
+    /// name.
+    #[test]
+    fn bounded_republish_at_startup_until_uses_display_name_and_bumps_once() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let snapshot = shared_snapshot();
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("startup v1");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 1, .. }
+        ));
+
+        let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_millis(150));
+        await_write_lock(held_rx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (outcome, published) = coord
+            .republish_at_startup_until(&snapshot, deadline, || false)
+            .expect("bounded retry must succeed once the brief lock releases")
+            .expect("the stop predicate never fires");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 2, .. }
+        ));
+        assert_eq!(published.version, 2);
+        assert_eq!(published.snapshot.node_name, coord.node_display_name());
+        assert_eq!(persisted_version(&path), 2);
+        assert_eq!(publication_rows(&path), 1);
+        await_write_lock_release(done_rx, handle);
+    }
+
+    /// The bounded startup entry reports the first lock-contention error once
+    /// through the attached diagnostics sink: the retry loop keeps waiting
+    /// without reporting again, and a successful retry leaves exactly one
+    /// diagnostic line.
+    #[test]
+    fn bounded_startup_publish_reports_first_contention_once_through_sink() {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let snapshot = shared_snapshot();
+        let (outcome, _) = coord
+            .publish_at_startup("node-a", &snapshot)
+            .expect("startup v1");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 1, .. }
+        ));
+
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorder = {
+            let lines = Arc::clone(&lines);
+            move |line: &str| lines.lock().expect("lines").push(line.to_owned())
+        };
+        coord.set_log_sink(Arc::new(recorder));
+
+        let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_millis(300));
+        await_write_lock(held_rx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (outcome, _) = coord
+            .publish_at_startup_until("node-a", &snapshot, deadline, || false)
+            .expect("bounded retry succeeds once the brief lock releases")
+            .expect("the stop predicate never fires");
+        assert!(matches!(
+            outcome,
+            PublishOutcome::Published { version: 2, .. }
+        ));
+        await_write_lock_release(done_rx, handle);
+
+        let observed = lines.lock().expect("lines").clone();
+        assert_eq!(
+            observed.len(),
+            1,
+            "exactly one contention diagnostic for the bounded retry: {observed:?}"
+        );
+        assert!(
+            observed[0].starts_with(
+                "startup directory publication contended, bounded retry engaged: directory sync SQLite error:"
+            ),
+            "unexpected diagnostic shape: {}",
+            observed[0]
+        );
     }
 }

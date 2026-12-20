@@ -13,7 +13,7 @@ use nexcab_protocol::admin::{
     AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponse, AdminResponseBody,
     DaemonStatus, NodeAddressView, NodeDetailView, NodeInviteResult, NodeOperationView,
     NodeRelationView, NodeSummaryView, ServiceChange, ServiceListResult, ServiceShowResult,
-    decode_response, encode_request,
+    TcpMappingView, decode_response, encode_request,
 };
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
@@ -237,6 +237,71 @@ impl AdminClient {
                 snapshot_version,
                 group,
             }),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Lists the TCP mappings held for remote entries (protocol 1.5).
+    ///
+    /// The daemon returns the mappings sorted by `(source_node_id, entry_id)`.
+    /// A daemon that negotiated a minor below 5 answers
+    /// [`AdminErrorCode::UnsupportedRequest`], surfaced as
+    /// [`AdminError::ServerError`].
+    pub fn tcp_mapping_list(&mut self) -> Result<Vec<TcpMappingView>, AdminError> {
+        match self.request(AdminRequestBody::TcpMappingList)? {
+            AdminResponseBody::TcpMappingList { mappings } => Ok(mappings),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Shows one remote TCP mapping (protocol 1.5).
+    pub fn tcp_mapping_show(
+        &mut self,
+        source_node_id: &str,
+        entry_id: &str,
+    ) -> Result<TcpMappingView, AdminError> {
+        match self.request(AdminRequestBody::TcpMappingShow {
+            source_node_id: source_node_id.to_owned(),
+            entry_id: entry_id.to_owned(),
+        })? {
+            AdminResponseBody::TcpMappingShow { mapping } => Ok(mapping),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Binds one remote TCP mapping to a fixed loopback port (protocol 1.5).
+    ///
+    /// `port` is carried as a wire `u32`; the daemon validates the `1..=65535`
+    /// range and answers a conflict, an unavailable port or a pool problem with
+    /// the dedicated TCP mapping error codes.
+    pub fn tcp_mapping_set_port(
+        &mut self,
+        source_node_id: &str,
+        entry_id: &str,
+        port: u32,
+    ) -> Result<TcpMappingView, AdminError> {
+        match self.request(AdminRequestBody::TcpMappingSetPort {
+            source_node_id: source_node_id.to_owned(),
+            entry_id: entry_id.to_owned(),
+            port,
+        })? {
+            AdminResponseBody::TcpMappingSetPort { mapping } => Ok(mapping),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Restores pool-driven automatic port allocation for one mapping
+    /// (protocol 1.5).
+    pub fn tcp_mapping_set_auto(
+        &mut self,
+        source_node_id: &str,
+        entry_id: &str,
+    ) -> Result<TcpMappingView, AdminError> {
+        match self.request(AdminRequestBody::TcpMappingSetAuto {
+            source_node_id: source_node_id.to_owned(),
+            entry_id: entry_id.to_owned(),
+        })? {
+            AdminResponseBody::TcpMappingSetAuto { mapping } => Ok(mapping),
             _ => Err(AdminError::UnexpectedResponse),
         }
     }

@@ -9,6 +9,13 @@ use rusqlite::Connection;
 
 use crate::storage::StorageError;
 
+/// Diagnostics sink for directory synchronization events.
+///
+/// Receives single-line, secret-free records. The bounded startup
+/// publication retry reports its first SQLite lock contention exactly once
+/// through this sink; without a sink the retry stays silent.
+pub type DirectorySyncLogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Error returned when a directory operation violates the sync contract.
 #[derive(Debug)]
 pub enum DirectorySyncError {
@@ -152,6 +159,23 @@ impl std::error::Error for DirectorySyncError {
             Self::Storage(error) => Some(error),
             Self::Codec(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+impl DirectorySyncError {
+    /// Returns true when this error is a SQLite lock-contention failure
+    /// (`SQLITE_BUSY` or `SQLITE_LOCKED`) that a bounded retry may resolve by
+    /// waiting. Every other error — codec failures, version exhaustion,
+    /// trigger aborts and unrelated SQLite failures — must fail the caller
+    /// immediately. Extended result codes are classified by their base code.
+    pub fn is_sqlite_contention(&self) -> bool {
+        match self {
+            Self::Sqlite(error) => matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ),
+            _ => false,
         }
     }
 }
