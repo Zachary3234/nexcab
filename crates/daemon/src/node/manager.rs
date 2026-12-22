@@ -372,8 +372,10 @@ impl NodeManager {
                 tcp.schedule_captured(&ids, t0)
             });
             drop(tcp_guard);
+            // Even an idle Ready session needs time to send relation.revoke.
+            // Publish the grace deadline before the worker can retire this
+            // generation on loss of the last grant. Admission is already closed.
             let defer_until = outcome
-                .filter(|outcome| outcome.captured_leases > 0)
                 .map(|outcome| outcome.t0 + outcome.grace)
                 .into_iter()
                 .chain(tcp_deadline)

@@ -592,6 +592,38 @@ fn owner_visibility_change_and_outbound_revoke_reclaim_existing_connections() {
 }
 
 #[test]
+fn idle_owner_unlink_reclaims_the_remote_mapping_without_a_tunnel() {
+    let _serial = serial();
+    let mut nodes = Nodes::start();
+    // Wait for the synced mapping without opening a stream. A live tunnel
+    // would itself defer session retirement and mask a lost notification.
+    let port = nodes.port();
+    let revoked = nodes
+        .owner
+        .client()
+        .unlink(&nodes.consumer_id, None)
+        .unwrap();
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0].direction, "inbound");
+    nodes.wait_removed();
+    let state: String = database(&nodes.consumer_home)
+        .query_row(
+            "SELECT state FROM relations WHERE peer = ?1 AND direction = 'outbound' AND grant_id = ?2",
+            [&nodes.owner_id, &revoked[0].grant_id],
+            |row| row.get(0),
+        )
+        .expect("matching outbound grant");
+    assert_eq!(state, "revoked");
+    assert_port_released(port);
+    nodes.restart_consumer();
+    assert!(mapping(&nodes.consumer_home, &nodes.owner_id).is_none());
+    assert_port_released(port);
+    assert_eq!(nodes._upstream.accepted.load(Ordering::SeqCst), 0);
+    nodes.consumer.stop();
+    nodes.owner.stop();
+}
+
+#[test]
 fn owner_inbound_unlink_preserves_original_tunnel_grace_then_reclaims() {
     let _serial = serial();
     let mut nodes = Nodes::start();
@@ -1547,10 +1579,17 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
         nodes.owner.client().service_disable("tcp")
     });
     assert_eq!(get(owner_gateway, "/tcp/echo").status, 404);
+    // Observe both transitions on the consumer so the first removal cannot
+    // satisfy the wait for the second disable while the enable is in flight.
+    nodes.wait_removed();
+    let remote_path = format!("/tcp/node:{}/echo", nodes.owner_id);
+    assert_eq!(get(consumer_gateway, &remote_path).status, 404);
     service_change("enable tcp", || nodes.owner.client().service_enable("tcp"));
     wait_until("owner local redirect did not recover", || {
         get(owner_gateway, "/tcp/echo").status == 302
     });
+    nodes.ready(nodes.port());
+    assert_eq!(get(consumer_gateway, &remote_path).status, 302);
 
     // Projection cleared: the owner disables the group again, the consumer
     // releases the mapping, and the remote redirect becomes 404; re-enabling
