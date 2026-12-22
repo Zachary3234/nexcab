@@ -9,6 +9,7 @@
 //! never touches SQLite.
 
 pub mod gateway;
+pub mod gateway_auth;
 pub mod health;
 pub mod invoke;
 

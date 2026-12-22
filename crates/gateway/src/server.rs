@@ -28,6 +28,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout_at;
 
+use crate::auth::{CredentialValidator, EntryContext, GATEWAY_COOKIE_NAME, decide_entry};
 use crate::http::{self, BoxBody, PreflightOptions};
 use crate::lifecycle::{
     FAILURE_DRAIN_TIMEOUT, FAILURE_TASK_COLLECT_TIMEOUT, FAILURE_TASK_PANIC,
@@ -156,6 +157,7 @@ pub struct GatewayServer {
     remote_router: Option<Arc<dyn RemoteNodeRouter>>,
     remote_no_progress_timeout: Duration,
     tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
+    gateway_auth: Option<Arc<dyn CredentialValidator>>,
     trust: Arc<TrustLoader>,
 }
 
@@ -180,6 +182,7 @@ impl GatewayServer {
             remote_router: None,
             remote_no_progress_timeout: REMOTE_NO_PROGRESS_TIMEOUT,
             tcp_resolver: None,
+            gateway_auth: None,
             // Each server owns a bounded blocking trust pool; the daemon may
             // share one pool across its business components through
             // `with_trust_loader`.
@@ -205,6 +208,19 @@ impl GatewayServer {
         if !timeout.is_zero() {
             self.remote_no_progress_timeout = timeout;
         }
+        self
+    }
+
+    /// Attaches the injected inbound credential validator shared with the
+    /// access-control entry decision.
+    ///
+    /// Without a validator the gateway performs no inbound validation (the
+    /// trusted-network default). With one, every request — including requests
+    /// reusing a keep-alive connection — runs the entry decision, and
+    /// credential material is kept away from upstreams, the cross-node
+    /// channel, logs and error bodies.
+    pub fn with_gateway_auth(mut self, validator: Arc<dyn CredentialValidator>) -> Self {
+        self.gateway_auth = Some(validator);
         self
     }
 
@@ -439,32 +455,22 @@ impl GatewayServer {
         stop: watch::Receiver<bool>,
     ) {
         let _ = stream.set_nodelay(true);
-        let source = Arc::clone(&self.source);
-        let limits = self.limits;
-        let router = self.remote_router.clone();
-        let remote_no_progress_timeout = self.remote_no_progress_timeout;
-        let tcp_resolver = self.tcp_resolver.clone();
-        let trust = Arc::clone(&self.trust);
-        let options = preflight_options(limits);
+        let context = ConnectionContext {
+            source: Arc::clone(&self.source),
+            limits: self.limits,
+            router: self.remote_router.clone(),
+            remote_no_progress_timeout: self.remote_no_progress_timeout,
+            tcp_resolver: self.tcp_resolver.clone(),
+            trust: Arc::clone(&self.trust),
+            gateway_auth: self.gateway_auth.clone(),
+            peer: stream.peer_addr().ok(),
+        };
+        let options = preflight_options(context.limits);
         let _ = http::serve_connection(
             stream,
             move |request| {
-                let source = Arc::clone(&source);
-                let router = router.clone();
-                let tcp_resolver = tcp_resolver.clone();
-                let trust = Arc::clone(&trust);
-                async move {
-                    handle_hyper_request(
-                        source,
-                        limits,
-                        router,
-                        remote_no_progress_timeout,
-                        tcp_resolver,
-                        &trust,
-                        request,
-                    )
-                    .await
-                }
+                let context = context.clone();
+                async move { handle_hyper_request(&context, request).await }
             },
             options,
             stop,
@@ -798,14 +804,24 @@ impl GatewayListener {
     }
 }
 
-async fn handle_hyper_request(
+/// Server-level inputs shared by every request handled on one connection.
+///
+/// Cloned per request; every field is a cheap clone or a copy.
+#[derive(Clone)]
+struct ConnectionContext {
     source: Arc<dyn SnapshotProvider>,
     limits: GatewayLimits,
     router: Option<Arc<dyn RemoteNodeRouter>>,
     remote_no_progress_timeout: Duration,
     tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
-    trust: &TrustLoader,
-    request: Request<Incoming>,
+    trust: Arc<TrustLoader>,
+    gateway_auth: Option<Arc<dyn CredentialValidator>>,
+    peer: Option<SocketAddr>,
+}
+
+async fn handle_hyper_request(
+    context: &ConnectionContext,
+    mut request: Request<Incoming>,
 ) -> Result<Response<BoxBody>, Infallible> {
     let (method, target) = match request.extensions().get::<http::RequestMeta>() {
         Some(meta) => (meta.method.clone(), meta.target.clone()),
@@ -815,111 +831,194 @@ async fn handle_hyper_request(
         ),
     };
     let keep_alive = request_keep_alive(&request);
-    let snapshot = source.snapshot();
-    match route_request(&snapshot, &method, &target) {
-        GatewayResolution::BadRequest(_) => Ok(local_error_response(
+
+    // Shared entry decision (access control and authentication). Bounded
+    // target validation precedes the gate so a malformed target keeps its
+    // existing 400 treatment instead of being shadowed by an auth rejection.
+    // The gate runs on every request, including requests reusing a
+    // keep-alive connection, so credential revocation affects the next
+    // request on the same connection.
+    let mut route_target = target.clone();
+    let mut set_cookie: Option<String> = None;
+    let mut gate_ran = false;
+    if let Some(validator) = context.gateway_auth.as_ref()
+        && crate::mapping::parse_request_target(&target).is_ok()
+    {
+        let decision = decide_entry(
+            &EntryContext {
+                peer: context.peer,
+                method: &method,
+                target: &target,
+                headers: request.headers(),
+            },
+            validator.as_ref(),
+        );
+        if !decision.allow {
+            return Ok(unauthorized_response());
+        }
+        if let Some(headers) = decision.headers {
+            *request.headers_mut() = headers;
+        }
+        route_target = decision.target;
+        set_cookie = decision.set_cookie;
+        gate_ran = true;
+    }
+
+    let snapshot = context.source.snapshot();
+    let mut response = match route_request(&snapshot, &method, &route_target) {
+        GatewayResolution::BadRequest(_) => local_error_response(
             400,
             "Bad Request",
             "text/plain; charset=utf-8",
             &[],
             b"invalid request target\n",
-        )),
-        GatewayResolution::NotFound => Ok(local_error_response(
+        ),
+        GatewayResolution::NotFound => local_error_response(
             404,
             "Not Found",
             "text/plain; charset=utf-8",
             &[],
             b"not found\n",
-        )),
+        ),
         GatewayResolution::NodeRoute {
             node_ref,
             service_path,
             query,
-        } => {
-            let Some(router) = router else {
-                return Ok(local_error_response(
-                    501,
-                    "Not Implemented",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"cross-node routing is not implemented\n",
-                ));
-            };
-            match router.open_service(&node_ref, &service_path).await {
-                Err(error) => Ok(remote_error_response(error)),
+        } => match context.router.as_ref() {
+            None => local_error_response(
+                501,
+                "Not Implemented",
+                "text/plain; charset=utf-8",
+                &[],
+                b"cross-node routing is not implemented\n",
+            ),
+            Some(router) => match router.open_service(&node_ref, &service_path).await {
+                Err(error) => remote_error_response(error),
                 Ok(stream) => {
-                    let mut target = service_path;
+                    let mut forwarded_target = service_path;
                     if let Some(query) = query {
-                        target.push('?');
-                        target.push_str(&query);
+                        forwarded_target.push('?');
+                        forwarded_target.push_str(&query);
                     }
-                    Ok(proxy_remote_hyper(
+                    proxy_remote_hyper(
                         request,
                         stream,
-                        target,
-                        Some(remote_no_progress_timeout),
+                        forwarded_target,
+                        Some(context.remote_no_progress_timeout),
                     )
-                    .await)
+                    .await
                 }
-            }
-        }
-        GatewayResolution::TcpRedirect { location } => Ok(tcp_redirect_response(&location)),
+            },
+        },
+        GatewayResolution::TcpRedirect { location } => tcp_redirect_response(&location),
         GatewayResolution::TcpRemote {
             node_ref,
             service_id,
-        } => {
-            let Some(resolver) = tcp_resolver else {
-                return Ok(local_error_response(
-                    501,
-                    "Not Implemented",
-                    "text/plain; charset=utf-8",
-                    &[],
-                    b"tcp entry is not implemented\n",
-                ));
-            };
-            match resolver.resolve_entry(&node_ref, &service_id).await {
-                Ok(port) => Ok(tcp_redirect_response(&format!("http://127.0.0.1:{port}/"))),
-                Err(TcpRedirectError::Unauthorized) => Ok(local_error_response(
+        } => match context.tcp_resolver.as_ref() {
+            None => local_error_response(
+                501,
+                "Not Implemented",
+                "text/plain; charset=utf-8",
+                &[],
+                b"tcp entry is not implemented\n",
+            ),
+            Some(resolver) => match resolver.resolve_entry(&node_ref, &service_id).await {
+                Ok(port) => tcp_redirect_response(&format!("http://127.0.0.1:{port}/")),
+                Err(TcpRedirectError::Unauthorized) => local_error_response(
                     403,
                     "Forbidden",
                     "text/plain; charset=utf-8",
                     &[],
                     b"forbidden\n",
-                )),
-                Err(TcpRedirectError::NotFound) => Ok(local_error_response(
+                ),
+                Err(TcpRedirectError::NotFound) => local_error_response(
                     404,
                     "Not Found",
                     "text/plain; charset=utf-8",
                     &[],
                     b"not found\n",
-                )),
-                Err(TcpRedirectError::Unavailable) => Ok(local_error_response(
+                ),
+                Err(TcpRedirectError::Unavailable) => local_error_response(
                     503,
                     "Service Unavailable",
                     "text/plain; charset=utf-8",
                     &[],
                     b"unavailable\n",
-                )),
-            }
-        }
-        GatewayResolution::DirectoryNotFound => Ok(local_error_response(
+                ),
+            },
+        },
+        GatewayResolution::DirectoryNotFound => local_error_response(
             404,
             "Not Found",
             "application/json",
             &[],
             b"{\"error\":\"not_found\"}\n",
-        )),
-        GatewayResolution::MethodNotAllowed => Ok(local_error_response(
+        ),
+        GatewayResolution::MethodNotAllowed => local_error_response(
             405,
             "Method Not Allowed",
             "application/json",
             &[("allow", "GET")],
             b"{\"error\":\"method_not_allowed\"}\n",
-        )),
-        GatewayResolution::LocalDirectory { json } => Ok(directory_response(&json, keep_alive)),
+        ),
+        GatewayResolution::LocalDirectory { json } => directory_response(&json, keep_alive),
         GatewayResolution::Service(route) => {
-            Ok(proxy_service_hyper(request, route, limits, trust).await)
+            proxy_service_hyper(request, route, context.limits, &context.trust).await
         }
+    };
+    // A validated first-connection credential seeds the gateway cookie
+    // regardless of the routing outcome; rejections never seed it. The
+    // cookie-name reservation only applies when the entry gate ran, so the
+    // default (auth disabled) behavior is untouched.
+    if gate_ran {
+        adjust_response_cookies(&mut response, set_cookie.as_deref());
+    }
+    Ok(response)
+}
+
+/// Unified entry rejection for missing, invalid and revoked credentials: one
+/// fixed shape, no credential state, `Cache-Control: no-store` and
+/// `Connection: close` (from [`local_error_response`]).
+fn unauthorized_response() -> Response<BoxBody> {
+    local_error_response(
+        401,
+        "Unauthorized",
+        "text/plain; charset=utf-8",
+        &[("cache-control", "no-store")],
+        b"unauthorized\n",
+    )
+}
+
+/// Reserves the gateway session cookie name on routed responses: an upstream
+/// `Set-Cookie` carrying the gateway cookie name can neither overwrite nor
+/// shadow the gateway session cookie, and a validated first-connection
+/// credential seeds it.
+fn adjust_response_cookies(response: &mut Response<BoxBody>, set_cookie: Option<&str>) {
+    let prefix = format!("{GATEWAY_COOKIE_NAME}=");
+    let mut kept: Vec<HeaderValue> = Vec::new();
+    {
+        let headers = response.headers_mut();
+        for (name, value) in headers.iter() {
+            if *name != hyper::header::SET_COOKIE {
+                continue;
+            }
+            // Drop upstream cookies carrying the reserved gateway name;
+            // business Set-Cookie headers pass through untouched.
+            if value.to_str().is_ok_and(|text| text.starts_with(&prefix)) {
+                continue;
+            }
+            kept.push(value.clone());
+        }
+        headers.remove(hyper::header::SET_COOKIE);
+    }
+    let headers = response.headers_mut();
+    for value in kept {
+        headers.append(hyper::header::SET_COOKIE, value);
+    }
+    if let Some(value) = set_cookie
+        && let Ok(value) = HeaderValue::from_str(value)
+    {
+        headers.append(hyper::header::SET_COOKIE, value);
     }
 }
 

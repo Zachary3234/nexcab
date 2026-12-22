@@ -11,7 +11,10 @@
 //! The gateway reads snapshots through [`SnapshotProvider`] and never touches
 //! SQLite or service files. TCP listen-and-forward and port allocation live
 //! in `nexcab-daemon`; this crate only classifies `/tcp/` redirects and
-//! delegates remote resolution through [`TcpEntryResolver`].
+//! delegates remote resolution through [`TcpEntryResolver`]. Inbound
+//! credential validation is optional and daemon-injected through
+//! [`auth::CredentialValidator`]; the shared entry decision in [`auth`] is
+//! the single point where access control and authentication meet.
 //!
 //! Upstream forwarding supports plain `http://` and `https://` upstreams;
 //! HTTPS dials use the operating system trust store only (no in-software CA
@@ -20,6 +23,7 @@
 //! plaintext. Trust-root loading runs on the bounded [`TrustLoader`] pool so
 //! synchronous OS trust I/O never blocks the current-thread runtimes.
 
+pub mod auth;
 mod http;
 pub mod lifecycle;
 pub mod mapping;
@@ -30,6 +34,10 @@ pub mod tcp;
 mod tls;
 pub mod trust;
 
+pub use auth::{
+    CredentialOutcome, CredentialValidator, EntryContext, EntryDecision, GATEWAY_COOKIE_NAME,
+    MAX_CREDENTIAL_LEN, TOKEN_QUERY_PARAM, decide_entry,
+};
 pub use http::BoxBody;
 pub use lifecycle::{
     DRAIN_HARD_DEADLINE, FAILURE_ADMIN, FAILURE_CLEANUP, FAILURE_CONTROL_LOST,

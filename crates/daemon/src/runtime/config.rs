@@ -25,6 +25,11 @@
 //! `gateway` may explicitly name a non-loopback address;
 //! such configurations expose a startup security warning and never modify the
 //! firewall.
+//!
+//! The optional root-level `[gateway_auth]` table (also accepted inline) with
+//! `enabled` (default `false`) and `tokens` configures the gateway inbound
+//! credential validation; it is orthogonal to the `[daemon]` and legacy
+//! schemas and may accompany either.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -64,6 +69,12 @@ pub const MAX_CONFIGURED_PEERS: usize = 64;
 
 /// Maximum accepted length of the display-only `[daemon].name`.
 pub const MAX_DAEMON_NAME_LEN: usize = 255;
+
+/// Maximum accepted length of one `[gateway_auth].tokens` entry.
+///
+/// Kept in sync with the gateway entry decision
+/// (`nexcab_gateway::MAX_CREDENTIAL_LEN`).
+pub const MAX_GATEWAY_AUTH_TOKEN_LEN: usize = nexcab_gateway::MAX_CREDENTIAL_LEN;
 
 /// English-commented template written when `config.toml` does not exist yet.
 ///
@@ -122,6 +133,23 @@ impl NodeMode {
             Self::Active => "active",
         }
     }
+}
+
+/// Validated `[gateway_auth]` configuration for gateway inbound credential
+/// validation.
+///
+/// The trusted-network default is no inbound validation (`enabled = false`).
+/// When enabled, the first connection presents `?token=<credential>`, the
+/// gateway validates it against the configured tokens and seeds the
+/// `nexcab_gateway_token` cookie; later requests present the cookie. Tokens
+/// live in this file (home-directory permissions, same trust class as the
+/// node identity key) and are never logged or exposed in error bodies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatewayAuthConfig {
+    /// Whether inbound credential validation is enforced.
+    pub enabled: bool,
+    /// Configured valid credentials; required (non-empty) when enabled.
+    pub tokens: Vec<String>,
 }
 
 /// Automatic TCP port pool as an inclusive `[start, end]` range.
@@ -237,6 +265,8 @@ pub enum ConfigError {
     InvalidDaemon(String),
     /// `[daemon]` was combined with legacy `[gateway]`/`[node]`/`[node.peers]` tables.
     Mixed(String),
+    /// The `[gateway_auth]` table or one of its fields is invalid.
+    InvalidGatewayAuth(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -255,6 +285,9 @@ impl fmt::Display for ConfigError {
                 write!(formatter, "invalid [daemon] config: {message}")
             }
             Self::Mixed(message) => write!(formatter, "invalid config: {message}"),
+            Self::InvalidGatewayAuth(message) => {
+                write!(formatter, "invalid [gateway_auth] config: {message}")
+            }
         }
     }
 }
@@ -291,6 +324,8 @@ pub struct DaemonConfig {
     pub node_listener: NodeListener,
     /// Automatic TCP port pool.
     pub tcp_pool: TcpPool,
+    /// Optional gateway inbound credential validation (`[gateway_auth]`).
+    pub gateway_auth: GatewayAuthConfig,
     /// True when the file used legacy tables or the legacy placeholder.
     pub legacy: bool,
     /// Legacy single-socket address view retained for callers that have not
@@ -314,6 +349,7 @@ impl DaemonConfig {
             node_peers: BTreeMap::new(),
             node_listener: NodeListener::Single(DEFAULT_NODE_LISTEN),
             tcp_pool: TcpPool::default(),
+            gateway_auth: GatewayAuthConfig::default(),
             legacy: true,
             node_listen: DEFAULT_NODE_LISTEN,
         }
@@ -333,6 +369,7 @@ impl DaemonConfig {
             node_peers: BTreeMap::new(),
             node_listener: listener,
             tcp_pool: TcpPool::default(),
+            gateway_auth: GatewayAuthConfig::default(),
             legacy: false,
             node_listen,
         }
@@ -389,7 +426,7 @@ pub fn parse_config(content: &str) -> Result<DaemonConfig, ConfigError> {
                 .to_owned(),
         ));
     }
-    match daemon {
+    let mut config = match daemon {
         Some(Item::Table(table)) => {
             parse_daemon_entries(table.iter().map(|(k, v)| (k, v.as_value())))
         }
@@ -401,7 +438,118 @@ pub fn parse_config(content: &str) -> Result<DaemonConfig, ConfigError> {
                 .to_owned(),
         )),
         None => parse_legacy_config(root),
+    }?;
+    // `[gateway_auth]` is orthogonal to the `[daemon]` and legacy schemas and
+    // is parsed for either layout.
+    if let Some(item) = root.get("gateway_auth") {
+        config.gateway_auth = parse_gateway_auth_item(item)?;
     }
+    Ok(config)
+}
+
+fn parse_gateway_auth_item(item: &Item) -> Result<GatewayAuthConfig, ConfigError> {
+    match item {
+        Item::Table(table) => {
+            parse_gateway_auth_entries(table.iter().map(|(key, value)| (key, value.as_value())))
+        }
+        Item::Value(Value::InlineTable(table)) => {
+            parse_gateway_auth_entries(table.iter().map(|(key, value)| (key, Some(value))))
+        }
+        _ => Err(ConfigError::InvalidGatewayAuth(
+            "gateway_auth must be a table with fields enabled and tokens".to_owned(),
+        )),
+    }
+}
+
+fn parse_gateway_auth_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, Option<&'a Value>)>,
+) -> Result<GatewayAuthConfig, ConfigError> {
+    let mut config = GatewayAuthConfig::default();
+    for (key, value) in entries {
+        match key {
+            "enabled" => {
+                let value = value.ok_or_else(|| {
+                    ConfigError::InvalidGatewayAuth(
+                        "gateway_auth.enabled must be a plain value, not a nested table".to_owned(),
+                    )
+                })?;
+                config.enabled = value.as_bool().ok_or_else(|| {
+                    ConfigError::InvalidGatewayAuth(
+                        "gateway_auth.enabled must be a boolean".to_owned(),
+                    )
+                })?;
+            }
+            "tokens" => {
+                let value = value.ok_or_else(|| {
+                    ConfigError::InvalidGatewayAuth(
+                        "gateway_auth.tokens must be a plain value, not a nested table".to_owned(),
+                    )
+                })?;
+                config.tokens = parse_gateway_auth_tokens(value)?;
+            }
+            other => {
+                return Err(ConfigError::InvalidGatewayAuth(format!(
+                    "unknown field {other:?} in [gateway_auth]"
+                )));
+            }
+        }
+    }
+    if config.enabled && config.tokens.is_empty() {
+        return Err(ConfigError::InvalidGatewayAuth(
+            "gateway_auth.enabled requires a non-empty gateway_auth.tokens list".to_owned(),
+        ));
+    }
+    Ok(config)
+}
+
+fn parse_gateway_auth_tokens(value: &Value) -> Result<Vec<String>, ConfigError> {
+    let array = value.as_array().ok_or_else(|| {
+        ConfigError::InvalidGatewayAuth(
+            "gateway_auth.tokens must be an array of credential strings".to_owned(),
+        )
+    })?;
+    let mut tokens: Vec<String> = Vec::with_capacity(array.len());
+    for item in array.iter() {
+        let text = item.as_str().ok_or_else(|| {
+            ConfigError::InvalidGatewayAuth(
+                "gateway_auth.tokens entries must be strings".to_owned(),
+            )
+        })?;
+        validate_gateway_auth_token(text)?;
+        if tokens.iter().any(|existing| existing == text) {
+            return Err(ConfigError::InvalidGatewayAuth(
+                "gateway_auth.tokens lists a duplicate credential".to_owned(),
+            ));
+        }
+        tokens.push(text.to_owned());
+    }
+    Ok(tokens)
+}
+
+fn validate_gateway_auth_token(text: &str) -> Result<(), ConfigError> {
+    if text.is_empty() {
+        return Err(ConfigError::InvalidGatewayAuth(
+            "gateway_auth.tokens entries must not be empty".to_owned(),
+        ));
+    }
+    if text.len() > MAX_GATEWAY_AUTH_TOKEN_LEN {
+        return Err(ConfigError::InvalidGatewayAuth(format!(
+            "gateway_auth.tokens entries must be at most {MAX_GATEWAY_AUTH_TOKEN_LEN} bytes"
+        )));
+    }
+    // Credentials travel in a URL query parameter and a cookie value, so they
+    // must exclude whitespace, control characters and the cookie/query
+    // separator and quoting characters.
+    if text.bytes().any(|byte| {
+        byte.is_ascii_control()
+            || byte.is_ascii_whitespace()
+            || matches!(byte, b'"' | b',' | b';' | b'\\')
+    }) {
+        return Err(ConfigError::InvalidGatewayAuth(
+            "gateway_auth.tokens entries must not contain whitespace, control characters, quotes, commas or semicolons".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_daemon_entries<'a>(
@@ -870,8 +1018,8 @@ fn unix_hostname() -> Option<String> {
 mod tests {
     use super::{
         ConfigError, DAEMON_CONFIG_TEMPLATE, DEFAULT_DAEMON_PORT, DEFAULT_GATEWAY_ADDRESS,
-        DEFAULT_GATEWAY_LISTEN, DEFAULT_NODE_LISTEN, LEGACY_MIGRATION_HINT, NodeListener, NodeMode,
-        TcpPool, parse_config,
+        DEFAULT_GATEWAY_LISTEN, DEFAULT_NODE_LISTEN, LEGACY_MIGRATION_HINT,
+        MAX_GATEWAY_AUTH_TOKEN_LEN, NodeListener, NodeMode, TcpPool, parse_config,
     };
 
     fn peer_id() -> String {
@@ -1262,5 +1410,126 @@ tcp_pool = [50001, 50001]
             let config = parse_config(content).expect("legacy loopback gateway parses");
             assert!(config.gateway_listen.ip().is_loopback());
         }
+    }
+
+    #[test]
+    fn gateway_auth_defaults_to_disabled_for_both_schemas() {
+        let daemon = parse_config("[daemon]\ngateway = \"127.0.0.1:0\"\n").expect("daemon config");
+        assert!(!daemon.gateway_auth.enabled);
+        assert!(daemon.gateway_auth.tokens.is_empty());
+
+        let legacy = parse_config("[gateway]\nlisten = \"127.0.0.1:0\"\n").expect("legacy config");
+        assert!(!legacy.gateway_auth.enabled);
+        assert!(legacy.gateway_auth.tokens.is_empty());
+
+        // The fresh template stays auth-disabled and parses unchanged.
+        let template = parse_config(DAEMON_CONFIG_TEMPLATE).expect("template");
+        assert!(!template.gateway_auth.enabled);
+        assert!(template.gateway_auth.tokens.is_empty());
+    }
+
+    #[test]
+    fn parses_gateway_auth_table_and_inline_forms() {
+        let table = parse_config(
+            "[daemon]\ngateway = \"127.0.0.1:0\"\n[gateway_auth]\nenabled = true\ntokens = [\"tok-a\", \"tok-b\"]\n",
+        )
+        .expect("gateway auth table");
+        assert!(table.gateway_auth.enabled);
+        assert_eq!(table.gateway_auth.tokens, vec!["tok-a", "tok-b"]);
+
+        let inline = "daemon = { gateway = \"127.0.0.1:0\" }\ngateway_auth = { enabled = true, tokens = [\"tok-a\"] }\n";
+        let inline = parse_config(inline).expect("gateway auth inline");
+        assert!(inline.gateway_auth.enabled);
+        assert_eq!(inline.gateway_auth.tokens, vec!["tok-a"]);
+
+        // Disabled with tokens present keeps them but stays disabled.
+        let disabled = parse_config("[gateway_auth]\nenabled = false\ntokens = [\"tok-a\"]\n")
+            .expect("disabled gateway auth");
+        assert!(!disabled.gateway_auth.enabled);
+        assert_eq!(disabled.gateway_auth.tokens, vec!["tok-a"]);
+
+        // An empty [gateway_auth] table keeps the defaults.
+        let empty = parse_config("[gateway_auth]\n").expect("empty gateway auth");
+        assert!(!empty.gateway_auth.enabled);
+        assert!(empty.gateway_auth.tokens.is_empty());
+    }
+
+    #[test]
+    fn gateway_auth_accompanies_daemon_and_legacy_schemas() {
+        // Orthogonal to [daemon]: allowed, no mixing error.
+        let mixed = parse_config(
+            "[daemon]\ngateway = \"127.0.0.1:0\"\n[gateway_auth]\nenabled = true\ntokens = [\"tok-a\"]\n",
+        )
+        .expect("daemon plus gateway auth");
+        assert!(!mixed.legacy);
+        assert!(mixed.gateway_auth.enabled);
+
+        // Orthogonal to legacy [gateway]/[node]: allowed.
+        let legacy = parse_config(
+            "[gateway]\nlisten = \"127.0.0.1:0\"\n[gateway_auth]\nenabled = true\ntokens = [\"tok-a\"]\n",
+        )
+        .expect("legacy plus gateway auth");
+        assert!(legacy.legacy);
+        assert!(legacy.gateway_auth.enabled);
+    }
+
+    #[test]
+    fn gateway_auth_rejects_invalid_configurations() {
+        // Enabled without a non-empty token list fails closed.
+        for content in [
+            "[gateway_auth]\nenabled = true\n",
+            "[gateway_auth]\nenabled = true\ntokens = []\n",
+        ] {
+            let error = parse_config(content).expect_err("enabled requires tokens");
+            assert!(
+                matches!(error, ConfigError::InvalidGatewayAuth(_)),
+                "unexpected error for {content:?}: {error:?}"
+            );
+        }
+
+        for content in [
+            // Unknown field.
+            "[gateway_auth]\nenabled = true\ntokens = [\"a\"]\nexpire = 1\n",
+            // enabled is not a boolean.
+            "[gateway_auth]\nenabled = \"yes\"\ntokens = [\"a\"]\n",
+            // tokens is not an array.
+            "[gateway_auth]\nenabled = true\ntokens = \"a\"\n",
+            // Non-string token entry.
+            "[gateway_auth]\nenabled = true\ntokens = [1]\n",
+            // Empty token.
+            "[gateway_auth]\nenabled = true\ntokens = [\"\"]\n",
+            // Whitespace inside a token.
+            "[gateway_auth]\nenabled = true\ntokens = [\"a b\"]\n",
+            // Control character inside a token.
+            "[gateway_auth]\nenabled = true\ntokens = [\"a\\u0001\"]\n",
+            // Cookie/query separator characters.
+            "[gateway_auth]\nenabled = true\ntokens = [\"a;b\"]\n",
+            "[gateway_auth]\nenabled = true\ntokens = [\"a,b\"]\n",
+            "[gateway_auth]\nenabled = true\ntokens = [\"a\\\"b\"]\n",
+            "[gateway_auth]\nenabled = true\ntokens = [\"a\\\\b\"]\n",
+            // Duplicate token.
+            "[gateway_auth]\nenabled = true\ntokens = [\"a\", \"a\"]\n",
+            // Over-long token (limit + 1 bytes).
+            &format!(
+                "[gateway_auth]\nenabled = true\ntokens = [\"{}\"]\n",
+                "x".repeat(MAX_GATEWAY_AUTH_TOKEN_LEN + 1)
+            ),
+            // Wrong shape for the table itself.
+            "gateway_auth = 1\n",
+        ] {
+            let error = parse_config(content).expect_err("invalid gateway auth config");
+            assert!(
+                matches!(error, ConfigError::InvalidGatewayAuth(_)),
+                "unexpected error for {content:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_auth_token_limit_matches_gateway_entry_decision() {
+        assert_eq!(
+            MAX_GATEWAY_AUTH_TOKEN_LEN,
+            nexcab_gateway::MAX_CREDENTIAL_LEN
+        );
     }
 }

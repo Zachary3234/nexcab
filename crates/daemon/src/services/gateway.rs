@@ -147,8 +147,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nexcab_gateway::{
-    GatewayListener, GatewayServeOutcome, GatewayServer, RemoteNodeRouter, StopCause,
-    StopCoordinator, TcpEntryResolver, TcpRedirectError, TcpRedirectFuture,
+    CredentialValidator, GatewayListener, GatewayServeOutcome, GatewayServer, RemoteNodeRouter,
+    StopCause, StopCoordinator, TcpEntryResolver, TcpRedirectError, TcpRedirectFuture,
 };
 
 use crate::directory_sync::DirectorySyncCoordinator;
@@ -313,11 +313,13 @@ impl Drop for ThreadExitGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gateway_thread(
     listen_addr: SocketAddr,
     routes: Arc<RegistryRouteSource>,
     router: Option<Arc<dyn RemoteNodeRouter>>,
     tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
+    gateway_auth: Option<Arc<dyn CredentialValidator>>,
     ready_tx: SyncSender<Result<SocketAddr, String>>,
     coordinator: Arc<StopCoordinator>,
     fault: ServiceFault,
@@ -328,6 +330,7 @@ fn run_gateway_thread(
         routes,
         router,
         tcp_resolver,
+        gateway_auth,
         &ready_tx,
         &coordinator,
         fault,
@@ -336,11 +339,13 @@ fn run_gateway_thread(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gateway_thread_inner(
     listen_addr: SocketAddr,
     routes: Arc<RegistryRouteSource>,
     router: Option<Arc<dyn RemoteNodeRouter>>,
     tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
+    gateway_auth: Option<Arc<dyn CredentialValidator>>,
     ready_tx: &SyncSender<Result<SocketAddr, String>>,
     coordinator: &Arc<StopCoordinator>,
     fault: ServiceFault,
@@ -407,6 +412,9 @@ fn run_gateway_thread_inner(
     }
     if let Some(resolver) = tcp_resolver {
         server = server.with_tcp_entry_resolver(resolver);
+    }
+    if let Some(validator) = gateway_auth {
+        server = server.with_gateway_auth(validator);
     }
     let server = Arc::new(server);
     let mut gateway_listener = GatewayListener::new(server, listener, Arc::clone(coordinator));
@@ -503,11 +511,15 @@ impl GatewayService {
     ///
     /// `tcp_resolver` optionally serves the `/tcp/node:` redirect path; when
     /// absent those requests answer 501 and every other route is unchanged.
+    /// `gateway_auth` optionally attaches the inbound credential validator
+    /// shared with the access-control entry decision; when absent the gateway
+    /// performs no inbound validation (the trusted-network default).
     pub fn spawn(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
         router: Option<Arc<dyn RemoteNodeRouter>>,
         tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
+        gateway_auth: Option<Arc<dyn CredentialValidator>>,
         coordinator: Arc<StopCoordinator>,
     ) -> Result<Self, String> {
         Self::spawn_with_fault(
@@ -515,6 +527,7 @@ impl GatewayService {
             routes,
             router,
             tcp_resolver,
+            gateway_auth,
             coordinator,
             ServiceFault::None,
         )
@@ -525,6 +538,7 @@ impl GatewayService {
         routes: Arc<RegistryRouteSource>,
         router: Option<Arc<dyn RemoteNodeRouter>>,
         tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
+        gateway_auth: Option<Arc<dyn CredentialValidator>>,
         coordinator: Arc<StopCoordinator>,
         fault: ServiceFault,
     ) -> Result<Self, String> {
@@ -538,6 +552,7 @@ impl GatewayService {
                     routes,
                     router,
                     tcp_resolver,
+                    gateway_auth,
                     ready_tx,
                     coordinator_clone,
                     fault,
@@ -562,6 +577,7 @@ impl GatewayService {
             routes,
             None,
             None,
+            None,
             coordinator,
             ServiceFault::PanicAfterReady { trigger: None },
         )
@@ -579,6 +595,7 @@ impl GatewayService {
             listen_addr,
             routes,
             router,
+            None,
             None,
             coordinator,
             ServiceFault::PanicAfterReady {
@@ -737,6 +754,7 @@ mod tests {
         let service = GatewayService::spawn(
             "127.0.0.1:0".parse().expect("addr"),
             routes,
+            None,
             None,
             None,
             Arc::clone(&coordinator),

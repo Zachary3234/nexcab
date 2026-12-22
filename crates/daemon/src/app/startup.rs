@@ -26,6 +26,7 @@ fn spawn_gateway(
     routes: Arc<crate::gateway::RegistryRouteSource>,
     router: Option<Arc<dyn nexcab_gateway::RemoteNodeRouter>>,
     tcp_resolver: Option<Arc<dyn nexcab_gateway::TcpEntryResolver>>,
+    gateway_auth: Option<Arc<dyn nexcab_gateway::CredentialValidator>>,
     coordinator: Arc<StopCoordinator>,
 ) -> Result<GatewayService, String> {
     #[cfg(test)]
@@ -38,7 +39,14 @@ fn spawn_gateway(
             trigger,
         );
     }
-    GatewayService::spawn(listen_addr, routes, router, tcp_resolver, coordinator)
+    GatewayService::spawn(
+        listen_addr,
+        routes,
+        router,
+        tcp_resolver,
+        gateway_auth,
+        coordinator,
+    )
 }
 
 /// Startup stop observation over a pre-fetched node failure flag. Callers
@@ -227,11 +235,22 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             runtime.tcp_mappings(),
             runtime.node_id().to_owned(),
         ));
+    // Inbound credential validation shares the gateway entry decision with
+    // access control. The trusted-network default (`[gateway_auth]` absent or
+    // disabled) attaches no validator and leaves every route unchanged.
+    let gateway_auth_config = runtime.config().gateway_auth;
+    let gateway_auth: Option<Arc<dyn nexcab_gateway::CredentialValidator>> =
+        gateway_auth_config.enabled.then(|| {
+            Arc::new(
+                crate::services::gateway_auth::GatewayTokenStore::from_config(&gateway_auth_config),
+            ) as Arc<dyn nexcab_gateway::CredentialValidator>
+        });
     let gateway = match spawn_gateway(
         listen_addr,
         runtime.gateway_routes(),
         Some(invoke_router),
         Some(tcp_resolver),
+        gateway_auth,
         Arc::clone(&coordinator),
     ) {
         Ok(gateway) => gateway,

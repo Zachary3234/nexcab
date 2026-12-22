@@ -9,6 +9,7 @@
 `nexcab-gateway` 实现 CAB-008 的本机 HTTP/1.1 网关数据面：
 
 - `mapping`：从原始请求目标解析路径/查询、剥离 `/api` 公开前缀、精确/前缀路由匹配、上游 URI 映射、保留路径分类、本地目录 JSON 生成与 `/tcp/` 保留路径族分类/本地跳转解析；
+- `auth`：共享入口判定 `decide_entry`（来源上下文 + 入站凭据校验）、`?token=` 首连凭据提取与查询剥离、`nexcab_gateway_token` cookie 读取/剥离/种植与注入式 `CredentialValidator` 校验；
 - `tcp`：`/tcp/node:{node_ref}/{service_id}` 远程解析钩子 `TcpEntryResolver`（daemon 注入，返回分配端口）与错误分类 `TcpRedirectError`；
 - `server`：`GatewayServer`/`GatewayListener`、HTTP/1.1 与 HTTP/1.0 解析、流式双向转发、全双工上传与响应、背压、取消释放、错误分类、资源预算、`/tcp/` 302/错误响应渲染与可控停止/收尾；
 - `lifecycle`：进程级停止协调器 `StopCoordinator`、首因与共享绝对期限、失败位与完成时刻评估；
@@ -18,7 +19,7 @@
 
 边界之外：
 
-- 只读取 `SnapshotProvider` 返回的不可变 `RouteSnapshot`；**不访问 SQLite、服务 TOML 文件或 `ServiceRegistry`**，路由源适配器 `RegistryRouteSource` 在 `nexcab-daemon::gateway`；
+- 只读取 `SnapshotProvider` 返回的不可变 `RouteSnapshot`；**不访问 SQLite、服务 TOML 文件或 `ServiceRegistry`**，路由源适配器 `RegistryRouteSource` 在 `nexcab-daemon::gateway`；入站凭据存储由 daemon 注入（`CredentialValidator`），本 crate 不持有令牌配置；
 - 连接池核心不执行任何 I/O（拨号由注入的 `UpstreamDialer` 完成并自带建连截止），不感知 Hyper 适配；业务流（跨节点 SSH 通道）绝不入池；
 - 不包含节点的传输层（`nexcab-transport`）；`/api/node:` 路由由注入的 `RemoteNodeRouter` 提供（CAB-014，见 `nexcab-daemon::invoke`），未注入时保持 501；
 - 不包含远程目录（CAB-012）：`/api/directory/{node_ref}` 返回 404；
@@ -60,6 +61,17 @@ match route_request(&snapshot, "GET", "/api/directory") {
 
 ## 主要公开接口
 
+### `auth`
+
+| 接口/常量 | 说明 |
+|---|---|
+| `GATEWAY_COOKIE_NAME` / `TOKEN_QUERY_PARAM` / `MAX_CREDENTIAL_LEN` | 入口会话 cookie 名 `nexcab_gateway_token`、首连凭据查询参数 `token`、凭据长度上限 256 字节 |
+| `CredentialOutcome` | `Valid` / `Invalid` / `Revoked` |
+| `CredentialValidator` trait | daemon 注入的凭据校验（`fn validate(&self, credential) -> CredentialOutcome`）；每请求调用一次，实现须廉价、非阻塞且不记录凭据值 |
+| `EntryContext` | 单请求入口上下文：`peer`（来源地址，访问控制消费）、`method`、`target`（已过 `parse_request_target` 的原始目标）、`headers` |
+| `EntryDecision` | 入口判定结果：`allow`、剥离凭据参数后的 `target`、剥离网关 cookie 后的 `headers`（`None` 不变）、响应 `set_cookie` |
+| `decide_entry(context, validator)` | 共享入口判定：查询 `token` 参数全部有效才放行并种植 cookie；cookie 单独校验；缺失/无效/已撤销统一拒绝 |
+
 ### `mapping`
 
 | 接口 | 说明 |
@@ -79,7 +91,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 | 接口/常量 | 说明 |
 |---|---|
 | `SnapshotProvider` trait | `fn snapshot(&self) -> Arc<RouteSnapshot>`；每次请求读取并持有快照 |
-| `GatewayServer` | `new(source)` 默认限制；`with_limits(source, GatewayLimits)`；`with_tcp_entry_resolver(Arc<dyn TcpEntryResolver>)`；`source()`、`limits()`、`active_connections()`；`serve_listener(server_listener)`、`serve_listener_with_policy(...)`、`serve_connection(TcpStream)` |
+| `GatewayServer` | `new(source)` 默认限制；`with_limits(source, GatewayLimits)`；`with_tcp_entry_resolver(Arc<dyn TcpEntryResolver>)`；`with_gateway_auth(Arc<dyn CredentialValidator>)`（缺省不做入站校验）；`source()`、`limits()`、`active_connections()`；`serve_listener(server_listener)`、`serve_listener_with_policy(...)`、`serve_connection(TcpStream)` |
 | `GatewayLimits` | `max_concurrent_connections`（默认 64，最小 1）、`max_connection_buffer_bytes`（默认 16 KiB，最小 1024） |
 | `GatewayListener` | 由 `GatewayServer` + `TcpListener` + `StopCoordinator` 构造；`new`、`local_addr`、`run`、`finish(panicked)`；将 listener、连接停止 watch 与 `JoinSet` 保存在展开边界外 |
 | `GatewayServeOutcome` | 监听错误、排空/中止数、排空/收齐超时、相对 T0 时刻、panic 标志、收齐后活跃任务数等 |
@@ -118,6 +130,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 ## 行为契约摘要
 
 - **路径与路由**：公开前缀 `/api`；`/api` 映射服务路径 `/`；路径不合规、含 `#` 片段或非法 `%`/点段/反斜杠 → 400 且不连接上游；未命中、禁用组、`/api` 外路径 → 404；保留目录路径优先于任何服务 endpoint，非 GET → 405（带 `Allow: GET`）；`/api/directory/{node_ref}` → 404 JSON；`/api/node:{node_ref}/{path...}` 解析为 `GatewayResolution::NodeRoute`，注册了 `RemoteNodeRouter` 时经 `open_service` 取得业务流并按 403/404/503/502/504 映射失败，未注册时仍返回 501（CAB-014）。
+- **入口判定与入站认证**（P5，默认关闭）：未注入 `CredentialValidator` 时不做任何入站校验（可信网络前提，既有行为不变）。注入后每个请求（含 keep-alive 复用连接上的后续请求）先过共享入口判定：有界目标校验先于判定（畸形目标仍按原 400/431/505）；首连 `?token=<凭据>` 全部有效才放行并回 `Set-Cookie: nexcab_gateway_token=<凭据>; Path=/; HttpOnly`，后续请求读同名 cookie；缺失/无效/已撤销凭据统一 401（固定 body `unauthorized\n`、`Cache-Control: no-store`、`Connection: close`，不曝凭据状态、无质询头），拒绝发生在路由/上游拨号/节点通道/映射查询之前。凭据不越边界：`token` 参数从路由目标剥离（本机上游与跨节点通道均不见），网关 cookie 从转发头剥离（业务 cookie 与 `Authorization` 原样保留），上游响应中同名 `Set-Cookie` 被移除以防覆盖会话 cookie，判定与拒绝均不记录凭据值。
 - **`/tcp/` 跳转族**：在 `/api` 服务路由之前按原始路径评估，查询串忽略、不解码/不归一；`/tcp/{service_id}` 仅启用组、原始精确 `entry_id`、`tcp_port` 条目返回 302 到 `http://<upstream-authority>/`（IPv6 括号形式、主机名保留声明值；空 body、`Connection: close`），禁用/非 `tcp_port`/不存在 404；`/tcp/node:{node_ref}/{service_id}` 未注入解析器 501 `tcp entry is not implemented`，注入后按 `TcpRedirectError` 映射 302（`http://127.0.0.1:<assigned_port>/`）/403/404/503；`node_ref` 形状非法 400、缺分隔符/空 `service_id` 404、非 GET 405（`Allow: GET`）；不转发字节、不创建监听器、不改变映射、不触发分配重试。跨节点通道默认 60 秒无进展超时（`RemoteNodeRouter` 入口等待响应、owner `OwnerForwardPolicy` 上游转发与连接 5 秒超时）：发头前超时 504，发头后响应体仅断流；持续分块进展刷新计时。owner 建连超时默认 5 秒：超时映射 504、连接拒绝 502（本机 CAB-008 维持 10 秒与 502）。
 - **HTTP 分帧与边界**：支持 HTTP/1.1 与 1.0；`Content-Length`、chunked、Until-EOF、HEAD/204/304 语义；拒绝重复/冲突 `Content-Length`（含相同重复、逗号列表、`+` 前缀）、CL 与 TE 并存、多条或非 `chunked` TE、obs-fold、非法头名/控制字符、非法 chunk 行/结束 CRLF、非法 trailers、请求体提前 EOF；请求头超限 431；版本非 1.0/1.1 返回 505；本地错误响应后关闭连接且不再解析剩余字节。
 - **流式与全双工**：请求体/响应体按块流式转发并逐块刷新，不整包缓冲；上传与响应并发推进，上游在请求体未传完时提前响应会立即回传、取消剩余上传并关闭客户端连接；实现双向背压；客户端断开或静默上游可取消并回收 upstream 连接。
@@ -131,6 +144,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 | 文件 | 职责 |
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出与公共常量/函数重导出 |
+| [`src/auth.rs`](src/auth.rs) | 共享入口判定、`?token=` 提取与查询剥离、网关 cookie 读取/剥离/种植、`CredentialValidator` 注入点 |
 | [`src/mapping.rs`](src/mapping.rs) | 原始目标解析、公开路径分类、`/tcp/` 族分类与本地跳转解析、精确/前缀路由映射、目录 JSON 渲染 |
 | [`src/lifecycle.rs`](src/lifecycle.rs) | `StopCoordinator`、首因/T0、失败位、绝对期限与完成时刻评估 |
 | [`src/pool.rs`](src/pool.rs) | 上游连接池核心：身份 key、限额与排队票据（RAII，镜像调用预算）、还池/关闭判定、失效、单次重选预算、T0 停止、reaper 与统计 |
@@ -159,12 +173,14 @@ match route_request(&snapshot, "GET", "/api/directory") {
 - 上游中断后同实例恢复；错误后连接关闭且不解析剩余正文；trailers 原样转发且 `Trailer` 声明头剥离；上传失败与提前响应竞争只写一个响应头。
 - `GatewayListener` 受控监听生命周期、共享 `StopCoordinator` 绝对期限排空/中止/安全收齐与 join 结果分类，兼容旧 `serve_listener`/`serve_listener_with_policy` 包装。
 - 自动化测试覆盖 H1 四个映射用例与 H2 精确/前缀重叠双序（后者在 `nexcab-daemon` 的 `gateway_service` 测试中）。
+- 入口判定与入站凭据认证（P5 CAB-008/014）：缺失/错误/有效/已撤销凭据、keep-alive 后续请求重验、token→cookie 流程、凭据不进入业务上游/节点通道/错误体、业务 `Authorization` 与业务 cookie 保留、`/tcp/` 族先判定后分类、畸形目标保持原 400；`tests/gateway_auth.rs` 真实 TCP 集成验证，默认关闭路径由既有套件回归。
 
 ## 部分实现 / 原型 / 未实现项
 
 - **入站仅明文 HTTP/1.0/1.1**：不支持入站 TLS 终止、HTTP/2、WebSocket/Upgrade（101 返回 502）、代理认证、请求/响应压缩变换；上游侧 `https://` TLS 拨号已实现（见 `tls` 模块）。
 - **连接池尚未接入生产代理路径**：`pool` 为隔离验证完成的核心模块；按 P5 裁决 C「先隔离验证再独立启用」，接入 `proxy_service_*` 与 Hyper HTTP/1 适配的多请求复用改造（含逐请求 trailer 捕获重绑定）是独立启用步骤，须先经独立评审与负责人核验；未接入前生产路径仍为每请求独立拨号并发送 `Connection: close`。业务流（跨节点 SSH 通道）按契约绝不入池。
 - **跨节点与后续能力边界**：`/api/node:` 的入口路由与 owner 侧 HTTP 管线由 `nexcab-daemon::invoke` 接入（CAB-014），拒绝码映射 403/404/503/502/504；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；撤销宽限期由 daemon 层实现（CAB-015）；TCP 监听/转发/端口分配在 `nexcab-daemon`（CAB-016），本 crate 仅提供 `/tcp/` 跳转分类与重定向，远程解析需注入 `TcpEntryResolver`（未注入 501）。
+- **入站认证边界**：默认不做入站校验（可信网络前提）；开启后凭据校验实现由 daemon 注入（本 crate 不持有令牌存储），运行期撤销依赖注入存储的每请求重验，管理面撤销命令尚未提供；LAN 来源 ACL 与认证共用同一入口判定上下文（`EntryContext.peer`），来源规则由访问控制工作项贡献；401 质询方案（`WWW-Authenticate`）未定义，当前不发送质询头。
 - **消息边界仅定向补证**：已覆盖契约内的分帧/头/chunk/trailer/提前 EOF/竞争边界，但未进行完整漏洞挖掘或请求走私审计，不代表全面安全签署。
 - **性能未测量**：无吞吐、尾延迟、连接数或 24 小时稳定性基准；请求/响应体无总字节上限（流式有界缓冲设计，但不拒绝超大流）。
 
