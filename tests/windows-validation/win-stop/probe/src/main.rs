@@ -473,9 +473,13 @@ impl Probe {
         private_dir(&home)?;
         private_dir(&home.join("services"))?;
         if let Some(port) = port {
+            // The gateway listens on the case port; the node listener uses an
+            // ephemeral loopback socket and the node stays passive.
             write_file(
                 &home.join("config.toml"),
-                &format!("[gateway]\nlisten = \"127.0.0.1:{port}\"\n"),
+                &format!(
+                    "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{port}\"\n"
+                ),
             )?;
         }
         for (id, content) in services {

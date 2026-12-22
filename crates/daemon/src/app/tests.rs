@@ -152,7 +152,7 @@ fn r04_blocked_admin_residual_frame_with_gateway_panic_exits_cleanly() {
     });
     write_private_file(
         &home.join("config.toml"),
-        "[gateway]\nlisten = \"127.0.0.1:0\"\n",
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
     );
     write_private_file(
         &home.join("services").join("svc.toml"),

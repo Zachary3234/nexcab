@@ -118,7 +118,7 @@ fn probe_stop_delay_shutdown_stays_within_shared_deadline() {
     write_private_dir(&runtime);
     write_private_file(
         &home.join("config.toml"),
-        "[gateway]\nlisten = \"127.0.0.1:0\"\n",
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
     );
     let log_path = home.join("logs").join("nexcabd.log");
     let admin_socket = runtime.join("nexcab").join("admin.sock");
@@ -200,7 +200,7 @@ fn probe_stop_delay_with_hanging_drain_stays_within_shared_deadline() {
     });
     write_private_file(
         &home.join("config.toml"),
-        "[gateway]\nlisten = \"127.0.0.1:0\"\n",
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
     );
     write_private_file(
         &home.join("services").join("svc.toml"),
@@ -278,7 +278,7 @@ fn setup_home_fixture(temp: &tempfile::TempDir) -> (std::path::PathBuf, std::pat
     write_private_dir(&runtime);
     write_private_file(
         &home.join("config.toml"),
-        "[gateway]\nlisten = \"127.0.0.1:0\"\n",
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
     );
     (home, runtime)
 }

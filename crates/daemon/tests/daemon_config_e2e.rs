@@ -278,7 +278,7 @@ fn fresh_install_writes_active_daemon_template_and_binds_default_dual_stack() {
         "default node listener must bind the IPv4 wildcard on 5022: {log}"
     );
     assert!(
-        !log.contains("legacy [gateway]/[node] configuration detected"),
+        !log.contains("legacy configuration detected"),
         "fresh template must not report the legacy migration hint: {log}"
     );
     assert!(!log.contains("security warning"), "{log}");
@@ -442,6 +442,9 @@ fn legacy_tables_keep_original_listener_and_report_migration_hint() {
     let home = temp.path().join("home-legacy");
     let port = free_port();
     let peer = "0123456789abcdef".repeat(4);
+    // The `[gateway]` table is no longer a recognized schema; it is preserved
+    // and ignored, so the gateway falls back to the current loopback default
+    // while the legacy `[node]` listener and `[node.peers]` addresses survive.
     let config = format!(
         "[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port}\"\nmode = \"passive\"\n\n[node.peers]\n\"{peer}\" = [\"192.168.1.10:5022\"]\n"
     );
@@ -453,7 +456,7 @@ fn legacy_tables_keep_original_listener_and_report_migration_hint() {
         &format!("node enrollment listening: 127.0.0.1:{port}"),
     );
     assert!(
-        log.contains("WARN legacy [gateway]/[node] configuration detected"),
+        log.contains("WARN legacy configuration detected"),
         "legacy config must log the migration hint: {log}"
     );
     assert!(
@@ -479,7 +482,7 @@ fn legacy_tables_keep_original_listener_and_report_migration_hint() {
     let _ = wait_ready(&old_home);
     let upgraded_log = wait_for_log(&old_home, "node enrollment listening: 127.0.0.1:");
     assert!(
-        upgraded_log.contains("WARN legacy [gateway]/[node] configuration detected"),
+        upgraded_log.contains("WARN legacy configuration detected"),
         "old placeholder must report the legacy migration hint: {upgraded_log}"
     );
     assert!(
@@ -523,7 +526,7 @@ fn legacy_ipv6_wildcard_node_listener_keeps_native_default_bind_semantics() {
         .and_then(|text| text.parse::<u16>().ok())
         .expect("legacy IPv6 listener port in log");
     assert!(
-        log.contains("WARN legacy [gateway]/[node] configuration detected"),
+        log.contains("WARN legacy configuration detected"),
         "legacy config must still report the migration hint: {log}"
     );
     let _ = wait_ready(&home);
@@ -850,7 +853,7 @@ fn tcp_pool_accepts_closed_interval_bounds_and_rejects_invalid_daemon_configs() 
             "unknown field",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\n\n[gateway]\nlisten = \"127.0.0.1:0\"\n",
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\n\n[node]\nlisten = \"127.0.0.1:0\"\n",
             "cannot mix [daemon]",
         ),
     ];

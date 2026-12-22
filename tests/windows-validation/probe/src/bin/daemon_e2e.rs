@@ -1091,9 +1091,11 @@ fn main() {
             // ---- Invalid config and fixed-port conflict ----
             let invalid_home = root.join("home-invalid");
             private_dir(&invalid_home);
+            // The gateway must be a numeric IP:port address; the hostname form
+            // is invalid and the daemon rejects the config before any bind.
             write_file(
                 &invalid_home.join("config.toml"),
-                "[gateway]\nlisten = \"0.0.0.0:8787\"\n",
+                "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"localhost:8787\"\n",
             );
             let invalid = Command::new(bin_dir.join("nexcabd.exe"))
                 .args(["--home", &invalid_home.to_string_lossy()])
@@ -1114,9 +1116,13 @@ fn main() {
             let occupied_addr = occupied.local_addr().unwrap();
             let conflict_home = root.join("home-port-conflict");
             private_dir(&conflict_home);
+            // The node listener stays on an ephemeral loopback socket so only
+            // the gateway bind can fail on the occupied port.
             write_file(
                 &conflict_home.join("config.toml"),
-                &format!("[gateway]\nlisten = \"{occupied_addr}\"\n"),
+                &format!(
+                    "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"{occupied_addr}\"\n"
+                ),
             );
             let conflict = Command::new(bin_dir.join("nexcabd.exe"))
                 .args(["--home", &conflict_home.to_string_lossy()])

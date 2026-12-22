@@ -1,35 +1,36 @@
 //! Static daemon configuration (`config.toml`).
 //!
-//! The daemon accepts two configuration schemas:
+//! The gateway listener is configured exclusively by the `[daemon]` table (or
+//! inline `daemon = { ... }`) with six fields: `name`, `port`, `listen`,
+//! `mode`, `gateway` and `tcp_pool`. The former legacy `[gateway]` table has
+//! been removed: it is no longer a recognized schema and is preserved and
+//! ignored like any other unknown root table.
 //!
-//! * The current `[daemon]` table (or inline `daemon = { ... }`) with six
-//!   fields: `name`, `port`, `listen`, `mode`, `gateway` and `tcp_pool`.
-//! * The legacy `[gateway]` and `[node]` tables (including `[node.peers]`),
-//!   kept with their original defaults and semantics so existing installations
-//!   do not silently change listeners or lose dial addresses.
-//!
-//! Mixing `[daemon]` with the legacy tables is rejected with a clear error.
-//! Unknown root keys and unrelated tables are preserved and ignored for
-//! compatibility with existing custom config files; unknown fields inside the
-//! known tables are rejected.
+//! The legacy `[node]` table (including `[node.peers]`) is still recognized
+//! with its original defaults and semantics so existing installations do not
+//! silently change listeners or lose dial addresses. Mixing `[daemon]` with
+//! the legacy `[node]` tables is rejected with a clear error. Unknown root keys
+//! and unrelated tables are preserved and ignored for compatibility with
+//! existing custom config files; unknown fields inside the known tables are
+//! rejected.
 //!
 //! New-style defaults: display name is the system host name, `port = 5022`,
 //! `listen = []` (all IPv4 and IPv6 interfaces), `mode = "active"`,
 //! `gateway = "127.0.0.1:5080"` and `tcp_pool = [50000, 50999]`.
 //!
-//! Legacy defaults (no `[daemon]` table in the file): `gateway == 127.0.0.1:8787`
-//! (loopback only), single-socket node listener `127.0.0.1:0`, `mode = "passive"`
-//! and `[node.peers]` dial addresses. Legacy configs report a migration hint.
+//! Legacy defaults (no `[daemon]` table in the file): single-socket node
+//! listener `127.0.0.1:0`, `mode = "passive"` and `[node.peers]` dial
+//! addresses; the gateway falls back to the current `127.0.0.1:5080` default.
+//! Legacy configs report a migration hint.
 //!
 //! `tcp_pool` defines the automatic loopback port range for TCP mappings.
-//! `gateway` may explicitly name a non-loopback address;
-//! such configurations expose a startup security warning and never modify the
-//! firewall.
+//! `gateway` may explicitly name a non-loopback address; such configurations
+//! expose a startup security warning and never modify the firewall.
 //!
 //! The optional root-level `[gateway_auth]` table (also accepted inline) with
 //! `enabled` (default `false`) and `tokens` configures the gateway inbound
-//! credential validation; it is orthogonal to the `[daemon]` and legacy
-//! schemas and may accompany either.
+//! credential validation; it is orthogonal to the `[daemon]` schema and may
+//! accompany it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,10 +40,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 
 use toml_edit::{DocumentMut, Item, Value};
-
-/// Default loopback gateway listener address for legacy configurations.
-pub const DEFAULT_GATEWAY_LISTEN: SocketAddr =
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 8787));
 
 /// Default legacy single-socket node listener: loopback with an ephemeral port.
 pub const DEFAULT_NODE_LISTEN: SocketAddr =
@@ -114,7 +111,7 @@ pub const DAEMON_CONFIG_TEMPLATE: &str = "\
 ";
 
 /// Migration hint reported when a legacy configuration layout is in effect.
-pub const LEGACY_MIGRATION_HINT: &str = "legacy [gateway]/[node] configuration detected; keeping legacy defaults and [node.peers] dial addresses; migrate to the [daemon] table (name, port, listen, mode, gateway, tcp_pool) to adopt the current defaults";
+pub const LEGACY_MIGRATION_HINT: &str = "legacy configuration detected; keeping legacy [node] defaults and [node.peers] dial addresses; the [gateway] table is no longer used, migrate to the [daemon] table (name, port, listen, mode, gateway, tcp_pool) to adopt the current defaults";
 
 /// Peer connection mode selected by the node configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,15 +252,11 @@ pub enum ConfigError {
     Io(io::Error),
     /// TOML syntax error.
     Parse(String),
-    /// The legacy `gateway` entry has the wrong shape.
-    InvalidGateway(String),
-    /// The legacy `gateway.listen` value is invalid or not a numeric loopback address.
-    InvalidListen(String),
     /// The legacy `node` entry or `node.listen` value is invalid.
     InvalidNode(String),
     /// The `[daemon]` table or one of its fields is invalid.
     InvalidDaemon(String),
-    /// `[daemon]` was combined with legacy `[gateway]`/`[node]`/`[node.peers]` tables.
+    /// `[daemon]` was combined with legacy `[node]`/`[node.peers]` tables.
     Mixed(String),
     /// The `[gateway_auth]` table or one of its fields is invalid.
     InvalidGatewayAuth(String),
@@ -274,12 +267,6 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Io(error) => write!(formatter, "config I/O error: {error}"),
             Self::Parse(message) => write!(formatter, "config TOML parse error: {message}"),
-            Self::InvalidGateway(message) => {
-                write!(formatter, "invalid [gateway] config: {message}")
-            }
-            Self::InvalidListen(message) => {
-                write!(formatter, "invalid gateway.listen config: {message}")
-            }
             Self::InvalidNode(message) => write!(formatter, "invalid [node] config: {message}"),
             Self::InvalidDaemon(message) => {
                 write!(formatter, "invalid [daemon] config: {message}")
@@ -340,11 +327,13 @@ impl Default for DaemonConfig {
 }
 
 impl DaemonConfig {
-    /// Builds the legacy-schema defaults (original behavior and addresses).
+    /// Builds the legacy-schema defaults: legacy `[node]` behavior and
+    /// addresses, with the gateway falling back to the current default since
+    /// the `[gateway]` table no longer exists.
     fn legacy_defaults() -> Self {
         Self {
             name: system_hostname(),
-            gateway_listen: DEFAULT_GATEWAY_LISTEN,
+            gateway_listen: DEFAULT_GATEWAY_ADDRESS,
             node_mode: NodeMode::Passive,
             node_peers: BTreeMap::new(),
             node_listener: NodeListener::Single(DEFAULT_NODE_LISTEN),
@@ -419,10 +408,10 @@ pub fn parse_config(content: &str) -> Result<DaemonConfig, ConfigError> {
         .map_err(|error| ConfigError::Parse(error.to_string()))?;
     let root = document.as_table();
     let daemon = root.get("daemon");
-    let has_legacy = root.contains_key("gateway") || root.contains_key("node");
+    let has_legacy = root.contains_key("node");
     if daemon.is_some() && has_legacy {
         return Err(ConfigError::Mixed(
-            "cannot mix [daemon] with legacy [gateway]/[node]/[node.peers] tables; move all settings into [daemon]"
+            "cannot mix [daemon] with legacy [node]/[node.peers] tables; move all settings into [daemon]"
                 .to_owned(),
         ));
     }
@@ -683,11 +672,22 @@ fn parse_daemon_gateway(value: &Value) -> Result<SocketAddr, ConfigError> {
                 .to_owned(),
         )
     })?;
-    text.parse::<SocketAddr>().map_err(|_| {
+    let address = text.parse::<SocketAddr>().map_err(|_| {
         ConfigError::InvalidDaemon(format!(
             "daemon.gateway {text:?} must be a numeric IP:port address (for example \"127.0.0.1:5080\")"
         ))
-    })
+    })?;
+    // An IPv4-mapped IPv6 listen address is ambiguous: its loopback
+    // classification and bind behavior depend on the OS dual-stack semantics.
+    // Require the plain IPv4 or IPv6 form so the trust model stays explicit.
+    if let std::net::IpAddr::V6(v6) = address.ip()
+        && v6.to_ipv4_mapped().is_some()
+    {
+        return Err(ConfigError::InvalidDaemon(format!(
+            "daemon.gateway {text:?} must not be an IPv4-mapped IPv6 address; use the plain IPv4 (\"127.0.0.1:5080\") or IPv6 (\"[::1]:5080\") form"
+        )));
+    }
+    Ok(address)
 }
 
 fn parse_daemon_tcp_pool(value: &Value) -> Result<TcpPool, ConfigError> {
@@ -729,21 +729,11 @@ fn parse_daemon_tcp_pool(value: &Value) -> Result<TcpPool, ConfigError> {
 }
 
 fn parse_legacy_config(root: &toml_edit::Table) -> Result<DaemonConfig, ConfigError> {
+    // The `[gateway]` table is no longer a recognized schema; it falls through
+    // as an unknown root table (preserved and ignored) like any other custom
+    // table. Only the gateway address from `[daemon].gateway` (or the current
+    // default) configures the listener.
     let mut config = DaemonConfig::legacy_defaults();
-    if let Some(item) = root.get("gateway") {
-        let listen = match item {
-            Item::Table(table) => parse_gateway_table(table)?,
-            Item::Value(Value::InlineTable(table)) => parse_gateway_inline(table)?,
-            _ => {
-                return Err(ConfigError::InvalidGateway(
-                    "gateway must be a table with a string 'listen' field".to_owned(),
-                ));
-            }
-        };
-        if let Some(listen) = listen {
-            config.gateway_listen = parse_loopback_listen(&listen)?;
-        }
-    }
     if let Some(item) = root.get("node") {
         let table = match item {
             Item::Table(table) => parse_node_table(table)?,
@@ -932,56 +922,6 @@ fn parse_node_listen(value: &str) -> Result<SocketAddr, ConfigError> {
     })
 }
 
-fn parse_gateway_table(table: &toml_edit::Table) -> Result<Option<String>, ConfigError> {
-    reject_unknown_gateway_keys(table.iter().map(|(key, _)| key))?;
-    let Some(item) = table.get("listen") else {
-        return Ok(None);
-    };
-    let value = item
-        .as_value()
-        .ok_or_else(|| ConfigError::InvalidListen("gateway.listen must be a string".to_owned()))?;
-    let text = value
-        .as_str()
-        .ok_or_else(|| ConfigError::InvalidListen("gateway.listen must be a string".to_owned()))?;
-    Ok(Some(text.to_owned()))
-}
-
-fn parse_gateway_inline(table: &toml_edit::InlineTable) -> Result<Option<String>, ConfigError> {
-    reject_unknown_gateway_keys(table.iter().map(|(key, _)| key))?;
-    let Some(value) = table.get("listen") else {
-        return Ok(None);
-    };
-    let text = value
-        .as_str()
-        .ok_or_else(|| ConfigError::InvalidListen("gateway.listen must be a string".to_owned()))?;
-    Ok(Some(text.to_owned()))
-}
-
-fn reject_unknown_gateway_keys<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(), ConfigError> {
-    for key in keys {
-        if key != "listen" {
-            return Err(ConfigError::InvalidGateway(format!(
-                "unknown field {key:?} in [gateway]"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn parse_loopback_listen(value: &str) -> Result<SocketAddr, ConfigError> {
-    let address = value.parse::<SocketAddr>().map_err(|_| {
-        ConfigError::InvalidListen(format!(
-            "{value:?} must be a numeric loopback IP:port address (for example 127.0.0.1:8787 or [::1]:0)"
-        ))
-    })?;
-    if !address.ip().is_loopback() {
-        return Err(ConfigError::InvalidListen(format!(
-            "{value:?} must use a loopback address (127.0.0.0/8 or [::1])"
-        )));
-    }
-    Ok(address)
-}
-
 /// Returns the system host name used as the default display-only node name.
 fn system_hostname() -> String {
     #[cfg(unix)]
@@ -1018,8 +958,8 @@ fn unix_hostname() -> Option<String> {
 mod tests {
     use super::{
         ConfigError, DAEMON_CONFIG_TEMPLATE, DEFAULT_DAEMON_PORT, DEFAULT_GATEWAY_ADDRESS,
-        DEFAULT_GATEWAY_LISTEN, DEFAULT_NODE_LISTEN, LEGACY_MIGRATION_HINT,
-        MAX_GATEWAY_AUTH_TOKEN_LEN, NodeListener, NodeMode, TcpPool, parse_config,
+        DEFAULT_NODE_LISTEN, LEGACY_MIGRATION_HINT, MAX_GATEWAY_AUTH_TOKEN_LEN, NodeListener,
+        NodeMode, TcpPool, parse_config,
     };
 
     fn peer_id() -> String {
@@ -1152,8 +1092,10 @@ tcp_pool = [50001, 50001]
         ] {
             let config = parse_config(content).expect("legacy config parses");
             assert!(config.legacy);
-            assert_eq!(config.gateway_listen, DEFAULT_GATEWAY_LISTEN);
-            assert_eq!(config.gateway_listen.to_string(), "127.0.0.1:8787");
+            // The `[gateway]` table is gone; a legacy file falls back to the
+            // current loopback gateway default.
+            assert_eq!(config.gateway_listen, DEFAULT_GATEWAY_ADDRESS);
+            assert_eq!(config.gateway_listen.to_string(), "127.0.0.1:5080");
             assert_eq!(config.node_listen, DEFAULT_NODE_LISTEN);
             assert_eq!(
                 config.node_listener,
@@ -1167,14 +1109,16 @@ tcp_pool = [50001, 50001]
     }
 
     #[test]
-    fn legacy_gateway_and_node_tables_keep_original_addresses_and_peers() {
+    fn legacy_node_tables_keep_original_addresses_and_peers_and_gateway_ignored() {
         let peer = peer_id();
         let content = format!(
             "[gateway]\nlisten = \"127.0.0.1:0\"\n\n[node]\nlisten = \"192.168.1.20:5022\"\nmode = \"active\"\n\n[node.peers]\n\"{peer}\" = [\"192.168.1.10:5022\", \"192.168.1.10:5023\"]\n"
         );
         let config = parse_config(&content).expect("legacy active config");
         assert!(config.legacy);
-        assert_eq!(config.gateway_listen.to_string(), "127.0.0.1:0");
+        // `[gateway]` is no longer recognized; the listen address is ignored
+        // and the gateway falls back to the current default.
+        assert_eq!(config.gateway_listen, DEFAULT_GATEWAY_ADDRESS);
         assert_eq!(config.node_listen.to_string(), "192.168.1.20:5022");
         assert_eq!(
             config.node_listener,
@@ -1191,7 +1135,7 @@ tcp_pool = [50001, 50001]
 
         let legacy_gateway =
             parse_config("[gateway]\nlisten = \"127.0.0.1:9000\"\n").expect("legacy");
-        assert_eq!(legacy_gateway.gateway_listen.to_string(), "127.0.0.1:9000");
+        assert_eq!(legacy_gateway.gateway_listen, DEFAULT_GATEWAY_ADDRESS);
         assert_eq!(legacy_gateway.node_listen, DEFAULT_NODE_LISTEN);
         assert_eq!(legacy_gateway.node_mode, NodeMode::Passive);
 
@@ -1211,10 +1155,9 @@ tcp_pool = [50001, 50001]
     #[test]
     fn rejects_mixed_daemon_and_legacy_tables() {
         for content in [
-            "[daemon]\nport = 5022\n\n[gateway]\nlisten = \"127.0.0.1:8787\"\n",
             "[daemon]\nport = 5022\n\n[node]\nlisten = \"127.0.0.1:0\"\n",
             "[daemon]\nport = 5022\n\n[node.peers]\n",
-            "daemon = { port = 5022 }\ngateway = { listen = \"127.0.0.1:8787\" }\n",
+            "daemon = { port = 5022 }\nnode = { listen = \"127.0.0.1:0\" }\n",
         ] {
             let error = parse_config(content).expect_err("mixed schema must be rejected");
             assert!(
@@ -1251,6 +1194,7 @@ tcp_pool = [50001, 50001]
             "[daemon]\ngateway = \"localhost:5080\"\n",
             "[daemon]\ngateway = \"127.0.0.1\"\n",
             "[daemon]\ngateway = \"127.0.0.1:70000\"\n",
+            "[daemon]\ngateway = \"[::ffff:127.0.0.1]:5080\"\n",
             "[daemon\nport = 5022\n",
         ] {
             let error = parse_config(content).expect_err("invalid daemon config must be rejected");
@@ -1375,7 +1319,12 @@ tcp_pool = [50001, 50001]
     }
 
     #[test]
-    fn rejects_legacy_gateway_unknown_fields_and_non_loopback_values() {
+    fn legacy_gateway_table_is_ignored() {
+        // The `[gateway]` schema has been removed. Any `[gateway]` table (or
+        // root-level `gateway` key) is preserved and ignored like any other
+        // unknown table; the gateway address comes only from `[daemon].gateway`
+        // or the current default. Values that the old schema rejected (unknown
+        // fields, non-loopback, hostnames, bad ports) are now simply ignored.
         for content in [
             "[gateway]\nenabled = false\n",
             "[gateway]\nlisten = \"127.0.0.1:8787\"\nextra = 1\n",
@@ -1387,28 +1336,75 @@ tcp_pool = [50001, 50001]
             "[gateway]\nlisten = \"127.0.0.1:70000\"\n",
             "[gateway]\nlisten = \"[::1]\"\n",
             "gateway = 1\n",
-            "[gateway\nlisten = \"127.0.0.1:8787\"\n",
-        ] {
-            let error = parse_config(content).expect_err("legacy config must be rejected");
-            assert!(
-                matches!(
-                    error,
-                    ConfigError::InvalidGateway(_)
-                        | ConfigError::InvalidListen(_)
-                        | ConfigError::Parse(_)
-                ),
-                "unexpected error for {content:?}: {error:?}"
-            );
-        }
-
-        for content in [
-            "[gateway]\nlisten = \"127.0.0.1:0\"\n",
-            "[gateway]\nlisten = \"127.12.0.1:9000\"\n",
-            "[gateway]\nlisten = \"[::1]:0\"\n",
             "gateway = { listen = \"127.0.0.1:8788\" }\n",
         ] {
-            let config = parse_config(content).expect("legacy loopback gateway parses");
+            let config = parse_config(content).expect("ignored [gateway] table parses");
+            assert_eq!(
+                config.gateway_listen, DEFAULT_GATEWAY_ADDRESS,
+                "content {content:?}: [gateway] must not configure the listener"
+            );
             assert!(config.gateway_listen.ip().is_loopback());
+            assert!(config.gateway_exposure_warning().is_none());
+        }
+
+        // A `[daemon]` table alongside a now-ignored `[gateway]` table is not a
+        // mixed-schema error; the gateway address comes from `[daemon].gateway`.
+        let config = parse_config(
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n\n[gateway]\nlisten = \"127.0.0.1:9999\"\n",
+        )
+        .expect("daemon plus ignored [gateway] parses");
+        assert_eq!(config.gateway_listen.to_string(), "127.0.0.1:0");
+        assert!(!config.legacy);
+    }
+
+    #[test]
+    fn daemon_gateway_accepts_dual_stack_forms_and_rejects_mapped_addresses() {
+        // Numeric IPv4, IPv6, wildcard and specific non-loopback forms are all
+        // accepted; the listen address is the trust boundary.
+        for (content, expected) in [
+            ("[daemon]\ngateway = \"127.0.0.1:5080\"\n", "127.0.0.1:5080"),
+            ("[daemon]\ngateway = \"127.0.0.1:0\"\n", "127.0.0.1:0"),
+            ("[daemon]\ngateway = \"[::1]:5080\"\n", "[::1]:5080"),
+            ("[daemon]\ngateway = \"0.0.0.0:5080\"\n", "0.0.0.0:5080"),
+            ("[daemon]\ngateway = \"[::]:5080\"\n", "[::]:5080"),
+            (
+                "[daemon]\ngateway = \"192.168.1.20:5080\"\n",
+                "192.168.1.20:5080",
+            ),
+        ] {
+            let config = parse_config(content).expect("dual-stack gateway form parses");
+            assert_eq!(config.gateway_listen.to_string(), expected);
+        }
+
+        // Loopback forms stay inside the local trust domain (no warning);
+        // non-loopback and wildcard forms warn.
+        for loopback in ["127.0.0.1:5080", "127.12.34.56:5080", "[::1]:5080"] {
+            let config =
+                parse_config(&format!("[daemon]\ngateway = \"{loopback}\"\n")).expect("loopback");
+            assert!(config.gateway_exposure_warning().is_none(), "{loopback}");
+        }
+        for exposed in ["0.0.0.0:5080", "[::]:5080", "192.168.1.20:5080"] {
+            let config =
+                parse_config(&format!("[daemon]\ngateway = \"{exposed}\"\n")).expect("exposed");
+            assert!(config.gateway_exposure_warning().is_some(), "{exposed}");
+        }
+
+        // An IPv4-mapped IPv6 listen address is ambiguous (loopback
+        // classification and bind behavior depend on OS dual-stack semantics)
+        // and is rejected before binding.
+        for mapped in [
+            "[::ffff:127.0.0.1]:5080",
+            "[::ffff:192.168.1.20]:5080",
+            "[::ffff:0.0.0.0]:5080",
+        ] {
+            let error =
+                parse_config(&format!("[daemon]\ngateway = \"{mapped}\"\n")).expect_err("mapped");
+            assert!(
+                matches!(error, ConfigError::InvalidDaemon(_)),
+                "content {mapped:?}: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("IPv4-mapped"), "{message}");
         }
     }
 

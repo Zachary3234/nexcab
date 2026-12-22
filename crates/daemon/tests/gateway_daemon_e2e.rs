@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_BUDGET: Duration = Duration::from_millis(200);
-const GATEWAY_CONFIG_PORT_ZERO: &str = "[gateway]\nlisten = \"127.0.0.1:0\"\n";
+/// Isolated `[daemon]` config: ephemeral loopback node listener (passive, like
+/// the former legacy default) plus an ephemeral loopback gateway listener.
+const GATEWAY_CONFIG_PORT_ZERO: &str =
+    "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n";
 
 fn nex_cab_binary() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_nexcabd"))
@@ -446,10 +449,12 @@ fn default_config_gateway_cli_restart_and_default_port_conflict() {
 }
 
 #[test]
-fn legacy_custom_config_port_zero_cli_flows_h1_h2_and_status_compatibility() {
+fn custom_config_port_zero_cli_flows_h1_h2_and_status_compatibility() {
     let upstream = FixedUpstream::start(Duration::ZERO, "ok");
+    // Unknown root keys (`setting`, `[other]`) are preserved and ignored; the
+    // gateway listener comes from the `[daemon]` table.
     let custom_config =
-        "# custom configuration\nsetting = 1\n\n[other]\nname = \"keep\"\n\n[gateway]\nlisten = \"127.0.0.1:0\"\n"
+        "# custom configuration\nsetting = 1\n\n[other]\nname = \"keep\"\n\n[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
             .to_owned();
     let temp = setup_home(Some(&custom_config), &[]);
     let home = temp.path().join("home");
@@ -577,13 +582,16 @@ fn invalid_config_and_log_failure_exit_nonzero_without_touching_existing_data() 
     let service_before = std::fs::read(home.join("services").join("web.toml")).expect("service");
     let db_before = std::fs::read(home.join("data").join("nexcab.sqlite")).expect("db");
 
+    // The gateway address is rejected before any listener binds: hostnames,
+    // missing ports, out-of-range ports, non-strings, IPv4-mapped IPv6 and
+    // malformed TOML all fail startup with exit 1 and leave existing data.
     let invalid_configs = [
-        "[gateway]\nenabled = false\n",
-        "[gateway]\nlisten = \"0.0.0.0:8787\"\n",
-        "[gateway]\nlisten = \"[::]:8787\"\n",
-        "[gateway]\nlisten = \"localhost:8787\"\n",
-        "[gateway]\nlisten = 8787\n",
-        "[gateway\nlisten = \"127.0.0.1:0\"\n",
+        "[daemon]\ngateway = \"localhost:5080\"\n",
+        "[daemon]\ngateway = \"127.0.0.1\"\n",
+        "[daemon]\ngateway = \"127.0.0.1:70000\"\n",
+        "[daemon]\ngateway = 5080\n",
+        "[daemon]\ngateway = \"[::ffff:127.0.0.1]:5080\"\n",
+        "[daemon\nport = 0\n",
     ];
     for invalid in invalid_configs {
         write_private_file(&home.join("config.toml"), invalid);
@@ -684,7 +692,9 @@ fn gateway_port_bind_failure_cleans_own_handles_and_preserves_occupant_and_data(
             let _ = stream.shutdown(Shutdown::Both);
         }
     });
-    let fixed_config = format!("[gateway]\nlisten = \"{occupied_addr}\"\n");
+    let fixed_config = format!(
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"{occupied_addr}\"\n"
+    );
     write_private_file(&home.join("config.toml"), &fixed_config);
     let mut failing = TestDaemon::spawn(runtime.path(), &home);
     let status = failing
@@ -1289,7 +1299,12 @@ fn ipv6_loopback_port_zero_starts_when_available() {
         return;
     }
     let runtime = runtime_dir();
-    let temp = setup_home(Some("[gateway]\nlisten = \"[::1]:0\"\n"), &[]);
+    let temp = setup_home(
+        Some(
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"[::1]:0\"\n",
+        ),
+        &[],
+    );
     let home = temp.path().join("home");
     let daemon = TestDaemon::spawn_and_wait(runtime.path(), &home);
     assert!(daemon.gateway_addr.is_ipv6());

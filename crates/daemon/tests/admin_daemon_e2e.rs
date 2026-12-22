@@ -52,7 +52,7 @@ impl DaemonProcess {
         if !config_path.exists() {
             std::fs::write(
                 &config_path,
-                "# test config: isolated ephemeral gateway endpoint\n[gateway]\nlisten = \"127.0.0.1:0\"\n",
+                "# test config: isolated ephemeral gateway endpoint\n[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
             )
             .expect("write test config");
             std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))

@@ -160,11 +160,15 @@ async fn daemon_node_listener_accepts_ready_handshake_and_rejects_revoked_peer()
     let address_a = format!("127.0.0.1:{port_a}");
     write_config(
         &home_a,
-        &format!("[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port_a}\"\n"),
+        &format!(
+            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
     );
     write_config(
         &home_b,
-        &format!("[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port_b}\"\n"),
+        &format!(
+            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
     );
 
     let mut daemon_a = Daemon::spawn(runtime_a, home_a.clone());

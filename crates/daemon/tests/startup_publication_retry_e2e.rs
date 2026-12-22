@@ -66,7 +66,7 @@ fn write_config(home: &Path, gateway_port: u16, node_port: u16) {
         .create(home)
         .expect("create home");
     let config = format!(
-        "[gateway]\nlisten = \"127.0.0.1:{gateway_port}\"\n[node]\nlisten = \"127.0.0.1:{node_port}\"\n"
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
     );
     let path = home.join("config.toml");
     std::fs::write(&path, config).expect("write config");

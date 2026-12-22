@@ -244,7 +244,7 @@ fn legacy_config_logs_migration_hint_and_daemon_config_logs_gateway_exposure_war
     );
     let legacy_log = read_log(&legacy_home);
     assert!(
-        legacy_log.contains("WARN legacy [gateway]/[node] configuration detected"),
+        legacy_log.contains("WARN legacy configuration detected"),
         "legacy config must log the migration hint: {legacy_log}"
     );
     assert!(
@@ -295,7 +295,7 @@ fn legacy_config_logs_migration_hint_and_daemon_config_logs_gateway_exposure_war
     assert!(daemon_log.contains("remote node services"));
     assert!(daemon_log.contains("firewall rules are not changed"));
     assert!(
-        !daemon_log.contains("legacy [gateway]/[node] configuration detected"),
+        !daemon_log.contains("legacy configuration detected"),
         "daemon schema must not log the legacy migration hint: {daemon_log}"
     );
 }

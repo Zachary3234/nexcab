@@ -167,11 +167,15 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
     let address_a = format!("127.0.0.1:{port_a}");
     write_config(
         &home_a,
-        &format!("[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port_a}\"\n"),
+        &format!(
+            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
     );
     write_config(
         &home_b,
-        &format!("[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port_b}\"\n"),
+        &format!(
+            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
     );
 
     let mut daemon_a = Daemon::spawn(runtime_a, home_a.clone());
@@ -302,9 +306,12 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
 }
 
 #[test]
-fn legacy_gateway_only_config_defaults_to_loopback_ephemeral_node_listener() {
+fn config_without_daemon_table_defaults_to_loopback_ephemeral_node_listener() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home-legacy");
+    // The `[gateway]` table is ignored; with no `[daemon]`/`[node]` table the
+    // legacy node defaults (loopback ephemeral, passive) still apply and the
+    // gateway falls back to the loopback default.
     write_config(&home, "[gateway]\nlisten = \"127.0.0.1:0\"\n");
     let mut daemon = Daemon::spawn(temp.path().join("run-legacy"), home.clone());
     daemon.wait_for_socket();
@@ -330,7 +337,9 @@ fn occupied_node_port_fails_startup_cleanly_and_restart_succeeds() {
     let port = occupant.local_addr().expect("occupied addr").port();
     write_config(
         &home,
-        &format!("[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port}\"\n"),
+        &format!(
+            "[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
     );
     let runtime = temp.path().join("run-conflict");
     let mut daemon = Daemon::spawn(runtime.clone(), home.clone());
@@ -376,11 +385,15 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
     let address_a = format!("127.0.0.1:{port_a}");
     write_config(
         &home_a,
-        &format!("[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port_a}\"\n"),
+        &format!(
+            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
     );
     write_config(
         &home_b,
-        &format!("[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port_b}\"\n"),
+        &format!(
+            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+        ),
     );
 
     let mut daemon_a = Daemon::spawn(runtime_a, home_a.clone());
