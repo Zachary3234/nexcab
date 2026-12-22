@@ -16,3 +16,6 @@ __pycache__/
 
 # Node dependencies for repository scripts
 /node_modules/
+
+# pi agent background task artifacts (not source)
+.pi/tasks/

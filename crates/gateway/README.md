@@ -11,11 +11,13 @@
 - `mapping`：从原始请求目标解析路径/查询、剥离 `/api` 公开前缀、精确/前缀路由匹配、上游 URI 映射、保留路径分类、本地目录 JSON 生成与 `/tcp/` 保留路径族分类/本地跳转解析；
 - `tcp`：`/tcp/node:{node_ref}/{service_id}` 远程解析钩子 `TcpEntryResolver`（daemon 注入，返回分配端口）与错误分类 `TcpRedirectError`；
 - `server`：`GatewayServer`/`GatewayListener`、HTTP/1.1 与 HTTP/1.0 解析、流式双向转发、全双工上传与响应、背压、取消释放、错误分类、资源预算、`/tcp/` 302/错误响应渲染与可控停止/收尾；
-- `lifecycle`：进程级停止协调器 `StopCoordinator`、首因与共享绝对期限、失败位与完成时刻评估。
+- `lifecycle`：进程级停止协调器 `StopCoordinator`、首因与共享绝对期限、失败位与完成时刻评估；
+- `pool`：P5 上游 HTTP 连接池核心（CAB-008/CAB-014）——按完整身份隔离的上游连接身份与生命周期、并发/空闲/排队限额、空闲与寿命淘汰、服务变更失效、单次重选预算与 T0 停止语义。**当前为隔离验证完成的核心模块，尚未接入生产代理路径**；接入属独立启用步骤，须先经独立评审（见「部分实现」）。
 
 边界之外：
 
 - 只读取 `SnapshotProvider` 返回的不可变 `RouteSnapshot`；**不访问 SQLite、服务 TOML 文件或 `ServiceRegistry`**，路由源适配器 `RegistryRouteSource` 在 `nexcab-daemon::gateway`；
+- 连接池核心不执行任何 I/O（拨号由注入的 `UpstreamDialer` 完成并自带建连截止），不感知 Hyper 适配；业务流（跨节点 SSH 通道）绝不入池；
 - 不包含节点的传输层（`nexcab-transport`）；`/api/node:` 路由由注入的 `RemoteNodeRouter` 提供（CAB-014，见 `nexcab-daemon::invoke`），未注入时保持 501；
 - 不包含远程目录（CAB-012）：`/api/directory/{node_ref}` 返回 404；
 - 不按健康状态拦截（CAB-013）；撤销宽限期的强制通道关闭由 `nexcab-daemon::invoke` 在 gateway 代理通道外发起（CAB-015）；不实现 TCP 监听/转发或端口分配（CAB-016，在 `nexcab-daemon`）；`/tcp/` 跳转族只做分类与重定向渲染，远程解析委托注入的 `TcpEntryResolver`，不创建监听器、不改变映射；
@@ -89,6 +91,18 @@ match route_request(&snapshot, "GET", "/api/directory") {
 | `TcpRedirectError` | `Unauthorized`（撤销/改私有/投影不再共享）、`NotFound`（node_ref/条目/映射不存在）、`Unavailable`（映射非 active/无端口、会话或协议未就绪、通道不可用） |
 | `TcpRedirectFuture` | `Pin<Box<dyn Future<Output = Result<u16, TcpRedirectError>> + Send + 'a>>` |
 
+### `pool`
+
+| 接口/常量 | 说明 |
+|---|---|
+| `UpstreamPool<S>` | 按 `PoolKey` 隔离的上游连接池；`new(dialer, limits)` 返回 `Arc` 供两个 runtime 共享全局限额；`acquire(key, validity, on_stale)`、`invalidate_entry(entry_id)`、`stop()`、`spawn_reaper(interval)`、`stats()`、`key_stats(key)` |
+| `PoolKey` / `CallerDomain` | 池身份：服务条目 ID + 不可复用登记权威（`host:port`）+ 调用方安全域；`CallerDomain::Local` 为本机网关域，`Owner { peer_node_id, grant_epoch, session_generation }` 为 CAB-014 owner 启用预留维度 |
+| `PoolLimits` | 冻结初值（非 SLA）：每服务在途 16/空闲 2，全局在途 128/空闲 32，排队每服务 16/全局 128、等待上限 1s，空闲 30s、寿命 5min；零值回退默认，每服务上限钳制到全局 |
+| `Lease<S>` | 一次一连接的在途租约；`stream_mut()` 供本次请求使用，`mark_clean()` 显式确认事务干净后才允许还池，drop 默认关闭 |
+| `AcquireError` | `PoolFull`/`WaitTimeout`/`Stopped`（调用方映射 503）、`InvalidKey`（重新解析路由）、`Stale`（单次重选预算耗尽，可回退池外新建）、`Dial(io::Error)`（沿用既有建连失败映射） |
+| `UpstreamDialer<S>` / `DialFuture<S>` | 注入拨号闭包，返回装箱 future；建连截止（本机 10s、owner 5s）由拨号方持有 |
+| 默认常量 | `DEFAULT_PER_SERVICE_IN_FLIGHT`、`DEFAULT_PER_SERVICE_IDLE`、`DEFAULT_GLOBAL_IN_FLIGHT`、`DEFAULT_GLOBAL_IDLE`、`DEFAULT_PER_SERVICE_QUEUED`、`DEFAULT_GLOBAL_QUEUED`、`DEFAULT_WAIT_BUDGET`、`DEFAULT_IDLE_TIMEOUT`、`DEFAULT_CONNECTION_LIFETIME`、`DEFAULT_REAP_INTERVAL` |
+
 ### `lifecycle`
 
 | 接口 | 说明 |
@@ -108,6 +122,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 - **头与连接管理**：剥离逐跳头（`Connection` 及其列名、`Keep-Alive`、`Proxy-*`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`）；`Host` 重写为 upstream 权威地址；`Expect: 100-continue` 由网关应答并从上游请求移除；上游连接一次请求后关闭；满足分帧条件且客户端 keep-alive 时可顺序复用客户端连接。
 - **资源与并发**：监听入口与公开 `serve_connection` 共用同一实例并发许可与活跃计数，超限连接立即关闭且不触达 upstream；每连接读写缓冲受 `GatewayLimits` 预算约束；固定头/行/头数/chunk/trailer 上限；上游连接超时 10 秒，无全局读取超时（支持长流）。
 - **生命周期**：监听、任务集合与连接停止信号在可展开边界外持有；停止优先于分派，accept 错误走统一收尾；按 `D = min(G + 100ms, T0 + 120ms)` 排空、截止后 abort 并安全收齐至 `T0 + 120ms` 诊断、线程目标 `T0 + 160ms`、总释放 `T0 + 200ms`；panic 路径跳过自然排空直接取消并收齐；统一分类 join 结果（预期取消/意外取消/panic 分离失败位）。
+- **上游连接池（核心，未接入生产代理路径）**：每 key = 服务条目 + 登记权威 + 调用方安全域；每连接最多一个在途请求，仅在租约显式 `mark_clean` 且 key 仍有效、空闲预算允许时还池，其余路径（提前响应且上传未确认、`Connection: close`、截断、I/O 错误、失效、停止）一律关闭；排队等待完成后重验有效性；空闲 30s/寿命 5min 由惰性取出检查与后台 reaper 淘汰，超预算时最旧空闲先淘汰；服务变更经 `invalidate_entry` 立即关闭空闲并拒收在途归还；acquire 内陈旧空闲项至多重选一次（共用调用方截止，不依赖 HTTP 方法推断），第二个陈旧项耗尽预算返回 `Stale`；`stop()` 按进程级 T0 立即清空闲、取消排队、拒绝新 acquire、停止后归还不入池；池自身不持有时钟、不延长共享预算。
 
 ## 内部实现与源码地图
 
@@ -116,10 +131,12 @@ match route_request(&snapshot, "GET", "/api/directory") {
 | [`src/lib.rs`](src/lib.rs) | 模块导出与公共常量/函数重导出 |
 | [`src/mapping.rs`](src/mapping.rs) | 原始目标解析、公开路径分类、`/tcp/` 族分类与本地跳转解析、精确/前缀路由映射、目录 JSON 渲染 |
 | [`src/lifecycle.rs`](src/lifecycle.rs) | `StopCoordinator`、首因/T0、失败位、绝对期限与完成时刻评估 |
+| [`src/pool.rs`](src/pool.rs) | 上游连接池核心：身份 key、限额与排队票据（RAII，镜像调用预算）、还池/关闭判定、失效、单次重选预算、T0 停止、reaper 与统计 |
 | [`src/server.rs`](src/server.rs) | HTTP 解析/转发/全双工/背压/取消/预算、`/tcp/` 302/错误响应渲染与 `TcpEntryResolver` 注入、`GatewayServer`、`GatewayListener` 生命周期收尾（join 分类、最终收齐超限、退出守卫与模拟注入） |
 | [`src/tcp.rs`](src/tcp.rs) | `TcpEntryResolver`/`TcpRedirectError`/`TcpRedirectFuture` 远程解析钩子 |
 | [`tests/http_gateway.rs`](tests/http_gateway.rs) | 真实 TCP 集成测试：映射与编码路径、流式双向、取消与恢复、方法/头/HEAD、keep-alive、保留目录、禁用组、Until-EOF、非法路径零上游 accept、请求/响应消息边界、chunked trailers、全双工提前响应、双向慢端背压（32 MiB）、静默上游取消、同实例恢复、并发/缓冲预算、错误后连接关闭、单响应头竞争、公开/监听共享预算 |
 | [`tests/tcp_entry.rs`](tests/tcp_entry.rs) | `/tcp/` 真实 TCP 集成测试：本地 302/404/405、禁用组与非 `tcp_port`、IPv6/主机名 Location、含斜杠 service_id 与查询串忽略、保留前缀优先与形状错误 400/404、远程无解析器 501、注入解析器的 302 与 403/404/503 映射、302 头与空 body、错误连接关闭、`/api` 与网关外表面不变 |
+| [`tests/upstream_pool.rs`](tests/upstream_pool.rs) | 连接池隔离实验：编号回环上游 fixture（accept 编号、按连接记录请求与关闭），由上游连接编号证明复用与隔离——同 key 顺序复用、跨条目/权威/安全域隔离、在途上限排队后复用空闲、池满/等待超时 503 族、空闲/寿命淘汰与最旧先淘汰、全局空闲上限、服务变更失效、陈旧单次重选与预算耗尽、脏关闭不重放、T0 停止、排队票据取消释放、全局在途共享 |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`tokio 1.54`（`io-util`/`macros`/`net`/`rt`/`sync`/`time`，测试另用 `rt-multi-thread`）；不依赖 SQLite/daemon |
 
 ## 上下游依赖关系
@@ -131,6 +148,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 ## 已实现功能
 
 - 精确/前缀路由匹配与四项 CAB-008 路径映射契约、原始编码路径与保留路径处理。
+- P5 上游连接池核心（`pool`）：完整身份隔离、冻结限额与排队票据、还池/关闭判定、空闲/寿命/最旧先淘汰、服务变更失效、单次重选预算、T0 停止与 reaper；隔离实验以编号上游 fixture 证明复用与隔离（`tests/upstream_pool.rs` 16 例）与核心单测（`pool::tests` 4 例）。
 - 本地目录 JSON（仅启用服务组、确定性排序、不含 upstream）。
 - `/tcp/` 保留路径族：原始路径分类、本地 `tcp_port` 条目 302 跳转（只读快照）、远程解析钩子与 302/403/404/503/501 映射、非 GET 405 与形状错误 400/404。
 - HTTP/1.1/1.0 请求解析、响应生成、分帧校验与错误分类（400/404/405/431/501/502/505）。
@@ -143,6 +161,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 ## 部分实现 / 原型 / 未实现项
 
 - **仅明文 HTTP/1.0/1.1**：不支持 TLS、HTTP/2、WebSocket/Upgrade（101 返回 502）、代理认证、请求/响应压缩变换。
+- **连接池尚未接入生产代理路径**：`pool` 为隔离验证完成的核心模块；按 P5 裁决 C「先隔离验证再独立启用」，接入 `proxy_service_*` 与 Hyper HTTP/1 适配的多请求复用改造（含逐请求 trailer 捕获重绑定）是独立启用步骤，须先经独立评审与负责人核验；未接入前生产路径仍为每请求独立拨号并发送 `Connection: close`。业务流（跨节点 SSH 通道）按契约绝不入池。
 - **跨节点与后续能力边界**：`/api/node:` 的入口路由与 owner 侧 HTTP 管线由 `nexcab-daemon::invoke` 接入（CAB-014），拒绝码映射 403/404/503/502/504；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；撤销宽限期由 daemon 层实现（CAB-015）；TCP 监听/转发/端口分配在 `nexcab-daemon`（CAB-016），本 crate 仅提供 `/tcp/` 跳转分类与重定向，远程解析需注入 `TcpEntryResolver`（未注入 501）。
 - **消息边界仅定向补证**：已覆盖契约内的分帧/头/chunk/trailer/提前 EOF/竞争边界，但未进行完整漏洞挖掘或请求走私审计，不代表全面安全签署。
 - **性能未测量**：无吞吐、尾延迟、连接数或 24 小时稳定性基准；请求/响应体无总字节上限（流式有界缓冲设计，但不拒绝超大流）。
@@ -150,6 +169,8 @@ match route_request(&snapshot, "GET", "/api/directory") {
 ## 测试
 
 `cargo test --locked -p nexcab-gateway`
+
+连接池定向：`cargo test --locked -p nexcab-gateway --test upstream_pool`（隔离实验）与 `cargo test --locked -p nexcab-gateway pool::tests`（核心单测）。
 
 ## 已知限制
 

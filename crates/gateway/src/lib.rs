@@ -16,6 +16,7 @@
 mod http;
 pub mod lifecycle;
 pub mod mapping;
+pub mod pool;
 pub mod remote;
 pub mod server;
 pub mod tcp;
@@ -34,6 +35,13 @@ pub use lifecycle::{
 pub use mapping::{
     GATEWAY_PREFIX, GatewayResolution, ServiceRoute, classify_public_path, map_service_route,
     parse_request_target, render_directory_json, route_request, upstream_authority,
+};
+pub use pool::{
+    AcquireError, CallerDomain, DEFAULT_CONNECTION_LIFETIME, DEFAULT_GLOBAL_IDLE,
+    DEFAULT_GLOBAL_IN_FLIGHT, DEFAULT_GLOBAL_QUEUED, DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_PER_SERVICE_IDLE, DEFAULT_PER_SERVICE_IN_FLIGHT, DEFAULT_PER_SERVICE_QUEUED,
+    DEFAULT_REAP_INTERVAL, DEFAULT_WAIT_BUDGET, DialFuture, KeyStats, Lease, PoolKey, PoolLimits,
+    PoolStats, UpstreamDialer, UpstreamPool,
 };
 pub use remote::{
     OwnerForwardPolicy, RemoteNodeRouter, RemoteRouteError, RemoteStream, RequestMeta,
