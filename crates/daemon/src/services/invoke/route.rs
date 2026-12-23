@@ -98,6 +98,25 @@ struct ResolvedInvocation {
     registered_path: String,
 }
 
+/// Classifies the owner's one-shot reply to a PLAIN `service.invoke`.
+///
+/// Frozen W0 §3.1: a plain invocation only accepts a `service.accept` whose
+/// `upgrade` is absent. An accept carrying an `upgrade` value on a plain
+/// call is a protocol error (fail closed): the business stream is closed
+/// (the stream argument drops on every error path), no HTTP bytes are ever
+/// written to it, and the call is never retried as a plain GET.
+fn plain_invoke_open_reply(
+    reply: NodeMessage,
+    stream: Box<dyn RemoteStream>,
+) -> Result<Box<dyn RemoteStream>, RemoteRouteError> {
+    match reply {
+        NodeMessage::ServiceAccept(accept) if accept.upgrade.is_none() => Ok(stream),
+        NodeMessage::ServiceAccept(_) => Err(RemoteRouteError::ProtocolError),
+        NodeMessage::ServiceReject(reject) => Err(reject_route_error(reject.code)),
+        _ => Err(RemoteRouteError::ProtocolError),
+    }
+}
+
 /// Maps one owner `service.reject` code to the entry-side route error.
 fn reject_route_error(code: ServiceRejectCode) -> RemoteRouteError {
     match code {
@@ -159,11 +178,7 @@ impl RemoteNodeRouter for InvocationCoordinator {
                     Ok(Ok(None)) | Ok(Err(_)) => return Err(RemoteRouteError::ProtocolError),
                     Err(_) => return Err(RemoteRouteError::Deadline),
                 };
-            match reply {
-                NodeMessage::ServiceAccept(_) => Ok(Box::new(stream) as Box<dyn RemoteStream>),
-                NodeMessage::ServiceReject(reject) => Err(reject_route_error(reject.code)),
-                _ => Err(RemoteRouteError::ProtocolError),
-            }
+            plain_invoke_open_reply(reply, Box::new(stream) as Box<dyn RemoteStream>)
         })
     }
 
@@ -234,5 +249,81 @@ impl RemoteNodeRouter for InvocationCoordinator {
                 _ => Err(RemoteRouteError::ProtocolError),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexcab_protocol::node_message::{ServiceAccept, ServiceReject};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    /// Frozen W0 §3.1/§5.2 behavior fixture (plain side): a plain
+    /// invocation receiving an accept carrying `upgrade:"websocket"` is a
+    /// protocol error and fails closed — the business stream is closed, no
+    /// HTTP bytes are written to it, and there is no plain-GET fallback.
+    #[tokio::test]
+    async fn plain_invoke_rejects_accept_carrying_upgrade() {
+        let (mine, mut peer) = duplex(64);
+        let result = plain_invoke_open_reply(
+            NodeMessage::ServiceAccept(ServiceAccept {
+                upgrade: Some(UpgradeKind::WebSocket),
+            }),
+            Box::new(mine) as Box<dyn RemoteStream>,
+        );
+        let error = result.err().expect("accept with upgrade must be rejected");
+        assert_eq!(error, RemoteRouteError::ProtocolError);
+        // Fail closed: the stream the error path drops closes the business
+        // channel; the peer observes EOF and never any bytes.
+        let mut buf = [0u8; 8];
+        let read = peer.read(&mut buf).await.expect("peer read");
+        assert_eq!(read, 0, "business stream must be closed, got {read} bytes");
+    }
+
+    /// A plain empty `service.accept {}` remains the only plain admission:
+    /// the admitted stream is the very business stream, usable unchanged.
+    #[tokio::test]
+    async fn plain_invoke_admits_plain_accept_only() {
+        let (mine, mut peer) = duplex(64);
+        let mut admitted = plain_invoke_open_reply(
+            NodeMessage::ServiceAccept(ServiceAccept { upgrade: None }),
+            Box::new(mine) as Box<dyn RemoteStream>,
+        )
+        .expect("plain accept admits");
+        admitted
+            .write_all(b"GET / HTTP/1.1\r\n")
+            .await
+            .expect("admitted stream write");
+        let mut buf = [0u8; 32];
+        let count = peer.read(&mut buf).await.expect("peer read");
+        assert_eq!(&buf[..count], b"GET / HTTP/1.1\r\n");
+    }
+
+    /// Rejection codes keep their existing mapping; a plain call reading any
+    /// other message (for example a nested `service.invoke`) is a protocol
+    /// error.
+    #[tokio::test]
+    async fn plain_invoke_maps_reject_codes_and_other_messages() {
+        let (mine, _peer) = duplex(64);
+        let result = plain_invoke_open_reply(
+            NodeMessage::ServiceReject(ServiceReject {
+                code: ServiceRejectCode::NotFound,
+            }),
+            Box::new(mine) as Box<dyn RemoteStream>,
+        );
+        let error = result.err().expect("reject code must map");
+        assert_eq!(error, RemoteRouteError::NotFound);
+
+        let (mine, _peer) = duplex(64);
+        let result = plain_invoke_open_reply(
+            NodeMessage::ServiceInvoke(ServiceInvoke {
+                service_path: "/v1/".to_owned(),
+                grant_id: None,
+                upgrade: None,
+            }),
+            Box::new(mine) as Box<dyn RemoteStream>,
+        );
+        let error = result.err().expect("other message must be rejected");
+        assert_eq!(error, RemoteRouteError::ProtocolError);
     }
 }
