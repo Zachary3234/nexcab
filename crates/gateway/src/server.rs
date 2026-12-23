@@ -1,14 +1,15 @@
 //! Streaming HTTP/1.1 gateway server.
 //!
 //! The server reads immutable snapshots through [`SnapshotProvider`], forwards
-//! matched requests to plain-HTTP upstreams without buffering complete
-//! bodies, streams responses back, and closes upstream connections on client
-//! cancellation or framing errors.
+//! matched requests to plain-HTTP and HTTPS upstreams without buffering
+//! complete bodies, streams responses back, and closes upstream connections
+//! on client cancellation or framing errors. HTTPS upstreams dial through
+//! [`crate::tls`] with operating-system trust roots only.
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::timeout_at;
 
 use crate::http::{self, BoxBody, PreflightOptions};
 use crate::lifecycle::{
@@ -36,6 +37,8 @@ use crate::lifecycle::{
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
 use crate::remote::{RemoteNodeRouter, RemoteRouteError, RemoteStream};
 use crate::tcp::{TcpEntryResolver, TcpRedirectError};
+use crate::tls::{UpstreamStream, connect_https_upstream, connect_plain_upstream};
+use crate::trust::{TrustLoader, deadline_exceeded_error};
 
 /// Maximum bytes accepted for one request line plus request headers.
 pub const MAX_REQUEST_HEAD_BYTES: usize = 32 * 1024;
@@ -153,6 +156,7 @@ pub struct GatewayServer {
     remote_router: Option<Arc<dyn RemoteNodeRouter>>,
     remote_no_progress_timeout: Duration,
     tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
+    trust: Arc<TrustLoader>,
 }
 
 impl GatewayServer {
@@ -176,6 +180,10 @@ impl GatewayServer {
             remote_router: None,
             remote_no_progress_timeout: REMOTE_NO_PROGRESS_TIMEOUT,
             tcp_resolver: None,
+            // Each server owns a bounded blocking trust pool; the daemon may
+            // share one pool across its business components through
+            // `with_trust_loader`.
+            trust: Arc::new(TrustLoader::new()),
         }
     }
 
@@ -198,6 +206,18 @@ impl GatewayServer {
             self.remote_no_progress_timeout = timeout;
         }
         self
+    }
+
+    /// Shares an existing bounded trust-loading pool with this server
+    /// instead of creating a dedicated one.
+    pub fn with_trust_loader(mut self, trust: Arc<TrustLoader>) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// Returns the trust-loading pool used by HTTPS dials of this server.
+    pub fn trust_loader(&self) -> &Arc<TrustLoader> {
+        &self.trust
     }
 
     /// Returns the snapshot source used by this server.
@@ -424,6 +444,7 @@ impl GatewayServer {
         let router = self.remote_router.clone();
         let remote_no_progress_timeout = self.remote_no_progress_timeout;
         let tcp_resolver = self.tcp_resolver.clone();
+        let trust = Arc::clone(&self.trust);
         let options = preflight_options(limits);
         let _ = http::serve_connection(
             stream,
@@ -431,6 +452,7 @@ impl GatewayServer {
                 let source = Arc::clone(&source);
                 let router = router.clone();
                 let tcp_resolver = tcp_resolver.clone();
+                let trust = Arc::clone(&trust);
                 async move {
                     handle_hyper_request(
                         source,
@@ -438,6 +460,7 @@ impl GatewayServer {
                         router,
                         remote_no_progress_timeout,
                         tcp_resolver,
+                        &trust,
                         request,
                     )
                     .await
@@ -781,6 +804,7 @@ async fn handle_hyper_request(
     router: Option<Arc<dyn RemoteNodeRouter>>,
     remote_no_progress_timeout: Duration,
     tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
+    trust: &TrustLoader,
     request: Request<Incoming>,
 ) -> Result<Response<BoxBody>, Infallible> {
     let (method, target) = match request.extensions().get::<http::RequestMeta>() {
@@ -893,7 +917,9 @@ async fn handle_hyper_request(
             b"{\"error\":\"method_not_allowed\"}\n",
         )),
         GatewayResolution::LocalDirectory { json } => Ok(directory_response(&json, keep_alive)),
-        GatewayResolution::Service(route) => Ok(proxy_service_hyper(request, route, limits).await),
+        GatewayResolution::Service(route) => {
+            Ok(proxy_service_hyper(request, route, limits, trust).await)
+        }
     }
 }
 
@@ -1227,8 +1253,9 @@ async fn proxy_service_hyper(
     request: Request<Incoming>,
     route: ServiceRoute,
     _limits: GatewayLimits,
+    trust: &TrustLoader,
 ) -> Response<BoxBody> {
-    proxy_service_with_timeouts(request, route, UPSTREAM_CONNECT_TIMEOUT, false, None).await
+    proxy_service_with_timeouts(request, route, UPSTREAM_CONNECT_TIMEOUT, false, None, trust).await
 }
 
 /// Proxies one already-routed owner request to its local upstream with the
@@ -1238,6 +1265,7 @@ pub async fn proxy_service_direct_with_timeouts(
     route: ServiceRoute,
     connect_timeout: Duration,
     no_progress_timeout: Duration,
+    trust: &TrustLoader,
 ) -> Response<BoxBody> {
     proxy_service_with_timeouts(
         request,
@@ -1245,6 +1273,7 @@ pub async fn proxy_service_direct_with_timeouts(
         connect_timeout,
         true,
         Some(no_progress_timeout),
+        trust,
     )
     .await
 }
@@ -1255,17 +1284,32 @@ async fn proxy_service_with_timeouts(
     connect_timeout: Duration,
     timeout_as_504: bool,
     idle_timeout: Option<Duration>,
+    trust: &TrustLoader,
 ) -> Response<BoxBody> {
     let raw_trailers = request
         .extensions()
         .get::<http::RequestMeta>()
         .map(|meta| Arc::clone(&meta.raw_trailers));
-    let upstream =
-        match connect_upstream_with_timeout(&route.host, route.port, connect_timeout).await {
-            Ok(stream) => stream,
-            Err(error) => return connect_failure_response(&error, timeout_as_504),
-        };
-    let _ = upstream.set_nodelay(true);
+    let upstream = match connect_upstream_with_timeout(
+        &route.host,
+        route.port,
+        route.tls,
+        connect_timeout,
+        trust,
+    )
+    .await
+    {
+        Ok(stream) => stream,
+        Err(error) => return connect_failure_response(&error, timeout_as_504),
+    };
+    match &upstream {
+        UpstreamStream::Plain(stream) => {
+            let _ = stream.set_nodelay(true);
+        }
+        UpstreamStream::Tls(stream) => {
+            let _ = stream.get_ref().0.set_nodelay(true);
+        }
+    }
     let client = match http::http_client_validated(upstream, raw_trailers).await {
         Ok(client) => client,
         Err(_) => {
@@ -1293,8 +1337,9 @@ async fn proxy_service_with_timeouts(
 pub async fn proxy_service_direct(
     request: Request<Incoming>,
     route: ServiceRoute,
+    trust: &TrustLoader,
 ) -> Response<BoxBody> {
-    proxy_service_hyper(request, route, GatewayLimits::default()).await
+    proxy_service_hyper(request, route, GatewayLimits::default(), trust).await
 }
 
 async fn proxy_remote_hyper(
@@ -1596,11 +1641,12 @@ fn connect_failure_response(error: &io::Error, timeout_as_504: bool) -> Response
     }
 }
 
-async fn connect_with_deadline<F>(connect: F, connect_timeout: Duration) -> io::Result<TcpStream>
+#[cfg(test)]
+async fn connect_with_deadline<T, F>(connect: F, connect_timeout: Duration) -> io::Result<T>
 where
-    F: std::future::Future<Output = io::Result<TcpStream>>,
+    F: std::future::Future<Output = io::Result<T>>,
 {
-    match timeout(connect_timeout, connect).await {
+    match tokio::time::timeout(connect_timeout, connect).await {
         Ok(result) => result,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -1609,34 +1655,39 @@ where
     }
 }
 
+/// Connects one upstream within one shared absolute connect deadline.
+///
+/// The deadline is created once here and covers queue waiting, trust-root
+/// loading, DNS resolution, TCP connect and (for `https://` routes) the TLS
+/// handshake; it is never reset. The local gateway path keeps the 10 s
+/// default and the cross-node owner path the 5 s default. A TLS handshake,
+/// certificate, ALPN or trust failure surfaces as a non-timeout connect
+/// error and is never retried as plaintext. Plain paths never enter the
+/// trust loader.
 async fn connect_upstream_with_timeout(
     host: &str,
     port: u16,
+    tls: bool,
     connect_timeout: Duration,
-) -> io::Result<TcpStream> {
-    let connect = async {
-        if let Ok(address) = host.parse::<IpAddr>() {
-            return TcpStream::connect(SocketAddr::new(address, port)).await;
+    trust: &TrustLoader,
+) -> io::Result<UpstreamStream> {
+    let deadline = Instant::now() + connect_timeout;
+    if tls {
+        connect_https_upstream(host, port, trust, deadline)
+            .await
+            .map(UpstreamStream::Tls)
+    } else {
+        match timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            connect_plain_upstream(host, port),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(deadline_exceeded_error("upstream connection timed out")),
         }
-        let mut addresses = tokio::net::lookup_host((host, port)).await?;
-        let mut last_error = None;
-        let mut attempted = false;
-        for address in addresses.by_ref() {
-            attempted = true;
-            match TcpStream::connect(address).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        if !attempted {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "upstream host resolved to no addresses",
-            ));
-        }
-        Err(last_error.unwrap_or_else(|| io::Error::other("upstream connection failed")))
-    };
-    connect_with_deadline(connect, connect_timeout).await
+    }
 }
 
 #[cfg(test)]
@@ -1834,6 +1885,87 @@ mod lifecycle_tests {
         // Local CAB-008 path keeps mapping every connect failure to 502.
         assert_eq!(
             connect_failure_response(&timed_out, false)
+                .status()
+                .as_u16(),
+            502
+        );
+    }
+}
+
+#[cfg(test)]
+mod https_connect_tests {
+    use super::*;
+
+    /// A stalled TLS upstream must be bounded by the shared connect
+    /// deadline: the TCP connect succeeds, the handshake never completes,
+    /// and the deadline is not reset by the successful connect.
+    #[tokio::test]
+    async fn https_handshake_stall_is_bounded_by_shared_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stall listener");
+        let addr = listener.local_addr().expect("stall addr");
+        let held = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
+        let held_slot = Arc::clone(&held);
+        let acceptor = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                // Hold the connection open without sending any TLS byte.
+                held_slot.lock().expect("held streams").push(stream);
+            }
+        });
+        let trust = TrustLoader::new();
+        let started = Instant::now();
+        let error = connect_upstream_with_timeout(
+            "127.0.0.1",
+            addr.port(),
+            true,
+            Duration::from_millis(300),
+            &trust,
+        )
+        .await
+        .expect_err("stalled TLS handshake must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "deadline must be honoured, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "deadline must not extend, elapsed {:?}",
+            started.elapsed()
+        );
+        acceptor.abort();
+    }
+
+    /// TLS handshake deadline and certificate failures map per path: the
+    /// owner path keeps 504 for connect deadlines and 502 for certificate
+    /// or handshake failures; the local path keeps 502 for both.
+    #[test]
+    fn tls_handshake_failures_map_per_path() {
+        let timed_out = io::Error::new(io::ErrorKind::TimedOut, "upstream connection timed out");
+        let cert_failure = io::Error::new(io::ErrorKind::InvalidData, "certificate rejected");
+        assert_eq!(
+            connect_failure_response(&timed_out, true).status().as_u16(),
+            504
+        );
+        assert_eq!(
+            connect_failure_response(&cert_failure, true)
+                .status()
+                .as_u16(),
+            502
+        );
+        assert_eq!(
+            connect_failure_response(&timed_out, false)
+                .status()
+                .as_u16(),
+            502
+        );
+        assert_eq!(
+            connect_failure_response(&cert_failure, false)
                 .status()
                 .as_u16(),
             502

@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::peer::PeerManager;
 use crate::services::ServiceRegistry;
+use nexcab_gateway::TrustLoader;
 use tokio::sync::watch;
 
 use super::budget::{InvocationBudget, InvocationLimits};
@@ -30,6 +31,10 @@ pub struct InvocationCoordinator {
     pub(super) revoked_inbound: Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
     pub(super) revocations: Mutex<Vec<RevocationSnapshot>>,
     pub(super) next_revocation: AtomicU64,
+    /// Bounded blocking pool for owner-path HTTPS trust loading. The owner
+    /// path dials local upstreams like the gateway forwarding path, so it
+    /// owns a dedicated pool rather than creating threads per dial.
+    pub(super) trust: Arc<TrustLoader>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +95,7 @@ impl InvocationCoordinator {
             revoked_inbound: Mutex::new(BTreeMap::new()),
             revocations: Mutex::new(Vec::new()),
             next_revocation: AtomicU64::new(1),
+            trust: Arc::new(TrustLoader::new()),
         }
     }
 

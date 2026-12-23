@@ -256,6 +256,8 @@ pub struct ServiceRoute {
     pub authority: String,
     /// Mapped upstream origin-form target (path plus optional raw query).
     pub target: String,
+    /// Whether the upstream was declared with an `https://` URI.
+    pub tls: bool,
 }
 
 /// Outcome of resolving one gateway request against a snapshot.
@@ -335,6 +337,7 @@ pub fn map_service_route(matched: &RouteMatch<'_>, parsed: ParsedTarget<'_>) -> 
         port: upstream.port(),
         authority: upstream_authority(upstream.host(), upstream.port()),
         target,
+        tls: upstream.is_https(),
     }
 }
 

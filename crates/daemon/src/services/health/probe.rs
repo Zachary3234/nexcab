@@ -9,8 +9,9 @@ use http_body_util::{BodyExt, Empty};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use nexcab_core::{HealthCheck, RouteSnapshot, Visibility};
+use nexcab_gateway::TrustLoader;
 use nexcab_protocol::node_message::{HealthReport, ServiceStatus};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
@@ -155,13 +156,17 @@ impl ProbeTracker {
 ///
 /// Probes are display-only: results are recorded on the coordinator and never
 /// affect routing, directories or session liveness.
+///
+/// This convenience form creates a dedicated trust pool per round; the
+/// background probe service keeps one pool for its lifetime instead.
 pub async fn probe_snapshot(
     health: &Arc<HealthCoordinator>,
     snapshot: &RouteSnapshot,
     timeout: Duration,
 ) {
+    let trust = Arc::new(TrustLoader::new());
     let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
-    probe_snapshot_with_shutdown(health, snapshot, timeout, shutdown_rx).await;
+    probe_snapshot_with_shutdown(health, snapshot, timeout, shutdown_rx, trust).await;
 }
 
 /// Runs one active probe round that stops as soon as `shutdown` flips.
@@ -175,6 +180,7 @@ pub async fn probe_snapshot_with_shutdown(
     snapshot: &RouteSnapshot,
     timeout: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    trust: Arc<TrustLoader>,
 ) {
     if *shutdown.borrow() {
         return;
@@ -195,9 +201,11 @@ pub async fn probe_snapshot_with_shutdown(
         let check = check.clone();
         let host = entry.upstream.host().to_owned();
         let port = entry.upstream.port();
+        let tls = entry.upstream.is_https();
         let entry_id = entry.entry_id.clone();
         let permit_source = Arc::clone(&semaphore);
         let mut task_shutdown = shutdown.clone();
+        let task_trust = Arc::clone(&trust);
         tasks.spawn(async move {
             if *task_shutdown.borrow() {
                 return None;
@@ -216,7 +224,7 @@ pub async fn probe_snapshot_with_shutdown(
             let success = tokio::select! {
                 biased;
                 _ = task_shutdown.changed() => return None,
-                success = probe_target(&host, port, &check, timeout) => success,
+                success = probe_target(&host, port, tls, &check, timeout, &task_trust) => success,
             };
             Some((entry_id, success))
         });
@@ -245,18 +253,31 @@ pub async fn probe_snapshot_with_shutdown(
 }
 
 /// Runs one probe attempt against `host` and the upstream or declared port.
+///
+/// `tls` marks an `https://` upstream: the HTTP probe then dials through the
+/// same gateway HTTPS transport as the forwarding path (operating-system
+/// trust roots, registered-authority certificate identity, standard ALPN
+/// `http/1.1` only, no plaintext fallback). `trust` is the probe service's
+/// own bounded trust pool: probe dials never consume business dial capacity.
+/// The probe keeps its own bounded concurrency and timeout, never consumes
+/// gateway forwarding resources, does not follow redirects and carries no
+/// entry credentials. The TCP probe only checks its explicit port and never
+/// implies TLS verification.
 pub async fn probe_target(
     host: &str,
     upstream_port: u16,
+    tls: bool,
     check: &HealthCheck,
     timeout: Duration,
+    trust: &TrustLoader,
 ) -> bool {
     match check {
-        HealthCheck::Http { path } => {
-            tokio::time::timeout(timeout, probe_http(host, upstream_port, path))
-                .await
-                .unwrap_or(false)
-        }
+        HealthCheck::Http { path } => tokio::time::timeout(
+            timeout,
+            probe_http(host, upstream_port, tls, path, timeout, trust),
+        )
+        .await
+        .unwrap_or(false),
         HealthCheck::Tcp { port, payload } => {
             tokio::time::timeout(timeout, probe_tcp(host, *port, payload.as_deref()))
                 .await
@@ -281,10 +302,35 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn probe_http(host: &str, port: u16, path: &str) -> bool {
-    let Ok(stream) = TcpStream::connect((host, port)).await else {
-        return false;
-    };
+async fn probe_http(
+    host: &str,
+    port: u16,
+    tls: bool,
+    path: &str,
+    timeout: Duration,
+    trust: &TrustLoader,
+) -> bool {
+    if tls {
+        // One monotonic absolute deadline per probe dial: trust loading,
+        // DNS, TCP and the TLS handshake share it and it is never reset.
+        let deadline = Instant::now() + timeout;
+        let Ok(stream) = nexcab_gateway::connect_https_upstream(host, port, trust, deadline).await
+        else {
+            return false;
+        };
+        probe_http_on_stream(stream, host, port, path).await
+    } else {
+        let Ok(stream) = TcpStream::connect((host, port)).await else {
+            return false;
+        };
+        probe_http_on_stream(stream, host, port, path).await
+    }
+}
+
+async fn probe_http_on_stream<S>(stream: S, host: &str, port: u16, path: &str) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let io = TokioIo::new(stream);
     let Ok((mut sender, connection)) = hyper::client::conn::http1::handshake(io).await else {
         return false;
@@ -372,6 +418,13 @@ impl HealthProbeService {
         let join = std::thread::Builder::new()
             .name("nexcab-health-probe".to_owned())
             .spawn(move || {
+                // The probe service owns a bounded trust pool of its own so
+                // probe dials never queue behind or consume business dial
+                // capacity; the pool lives and dies with this thread.
+                let trust = Arc::new(TrustLoader::with_pool(
+                    nexcab_gateway::TRUST_LOAD_WORKERS + 2,
+                    nexcab_gateway::TRUST_QUEUE_CAPACITY,
+                ));
                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -389,6 +442,7 @@ impl HealthProbeService {
                             &snapshot,
                             timeout,
                             shutdown_rx.clone(),
+                            Arc::clone(&trust),
                         )
                         .await;
                         tokio::select! {

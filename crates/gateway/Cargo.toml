@@ -15,6 +15,24 @@ httparse = "=1.10.1"
 bytes = "=1.12.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+# TLS stack: explicit feature set instead of crate defaults. The provider is
+# AWS-LC (already in the workspace through `russh`); `prefer-post-quantum`
+# keeps the default hybrid key-exchange policy unchanged. The `logging`
+# feature stays off: the gateway never logs TLS internals and its error
+# mapping must not gain a second, unmasked diagnostic channel.
+rustls = {
+  version = "=0.23.49",
+  default-features = false,
+  features = ["std", "aws_lc_rs", "tls12", "prefer-post-quantum"],
+}
+tokio-rustls = {
+  version = "=0.26.6",
+  default-features = false,
+  features = ["tls12", "aws_lc_rs"],
+}
+rustls-native-certs = "=0.8.5"
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["pem", "aws_lc_rs"] }
+tempfile = "3.27.0"

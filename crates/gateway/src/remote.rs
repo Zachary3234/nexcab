@@ -25,6 +25,7 @@ use crate::server::{
     GatewayLimits, REMOTE_NO_PROGRESS_TIMEOUT, REMOTE_UPSTREAM_CONNECT_TIMEOUT, preflight_options,
     proxy_service_direct_with_timeouts,
 };
+use crate::trust::TrustLoader;
 
 /// Boxed bidirectional byte stream to an owner node after admission.
 pub trait RemoteStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -112,16 +113,22 @@ impl Default for OwnerForwardPolicy {
 }
 
 /// Forwards one owner-side request with an explicit timeout policy.
+///
+/// `trust` is the bounded trust-loading pool used by HTTPS dials; the
+/// connect deadline covers queue waiting, trust loading, DNS, TCP and the
+/// TLS handshake without ever resetting.
 pub async fn forward_owner_request_with_policy(
     request: Request<Incoming>,
     route: ServiceRoute,
     policy: OwnerForwardPolicy,
+    trust: &TrustLoader,
 ) -> Response<BoxBody> {
     proxy_service_direct_with_timeouts(
         request,
         route,
         policy.connect_timeout,
         policy.no_progress_timeout,
+        trust,
     )
     .await
 }
@@ -131,6 +138,7 @@ pub async fn forward_owner_request_with_policy(
 pub async fn forward_owner_request(
     request: Request<Incoming>,
     route: ServiceRoute,
+    trust: &TrustLoader,
 ) -> Response<BoxBody> {
-    forward_owner_request_with_policy(request, route, OwnerForwardPolicy::default()).await
+    forward_owner_request_with_policy(request, route, OwnerForwardPolicy::default(), trust).await
 }

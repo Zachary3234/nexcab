@@ -12,6 +12,13 @@
 //! SQLite or service files. TCP listen-and-forward and port allocation live
 //! in `nexcab-daemon`; this crate only classifies `/tcp/` redirects and
 //! delegates remote resolution through [`TcpEntryResolver`].
+//!
+//! Upstream forwarding supports plain `http://` and `https://` upstreams;
+//! HTTPS dials use the operating system trust store only (no in-software CA
+//! configuration), verify the registered authority as the certificate
+//! identity, offer the standard ALPN `http/1.1` only and never downgrade to
+//! plaintext. Trust-root loading runs on the bounded [`TrustLoader`] pool so
+//! synchronous OS trust I/O never blocks the current-thread runtimes.
 
 mod http;
 pub mod lifecycle;
@@ -20,6 +27,8 @@ pub mod pool;
 pub mod remote;
 pub mod server;
 pub mod tcp;
+mod tls;
+pub mod trust;
 
 pub use http::BoxBody;
 pub use lifecycle::{
@@ -57,3 +66,5 @@ pub use server::{
     SnapshotProvider, UPSTREAM_CONNECT_TIMEOUT, proxy_service_direct,
 };
 pub use tcp::{TcpEntryResolver, TcpRedirectError, TcpRedirectFuture};
+pub use tls::connect_https_upstream;
+pub use trust::{TRUST_LOAD_WORKERS, TRUST_QUEUE_CAPACITY, TrustLoader};

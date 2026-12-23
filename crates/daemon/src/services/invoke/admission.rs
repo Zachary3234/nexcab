@@ -267,6 +267,7 @@ impl InvocationCoordinator {
         };
         let snapshot = lease.snapshot.clone();
         let lease_for_handler = Arc::clone(&lease);
+        let trust = Arc::clone(&self.trust);
         let policy = OwnerForwardPolicy {
             connect_timeout: self.limits.connect_timeout,
             no_progress_timeout: self.limits.no_progress_timeout,
@@ -293,6 +294,7 @@ impl InvocationCoordinator {
                     let lease = Arc::clone(&lease_for_handler);
                     let policy = policy;
                     let served = Arc::clone(&served);
+                    let trust = Arc::clone(&trust);
                     async move {
                         if served.swap(true, Ordering::SeqCst) {
                             return Ok(owner_error_response(400, b"bad request\n"));
@@ -312,7 +314,10 @@ impl InvocationCoordinator {
                             GatewayResolution::Service(route)
                                 if route.entry_id == lease.entry_id =>
                             {
-                                Ok(forward_owner_request_with_policy(request, route, policy).await)
+                                Ok(forward_owner_request_with_policy(
+                                    request, route, policy, &trust,
+                                )
+                                .await)
                             }
                             GatewayResolution::BadRequest(_)
                             | GatewayResolution::NotFound

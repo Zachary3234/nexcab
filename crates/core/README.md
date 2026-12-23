@@ -48,7 +48,7 @@ assert!(snapshot.match_http("/api").is_none());
 | `Visibility` | `local` / `shared` 可见性；`parse` 与 `as_str` 使用规范小写名称 |
 | `EndpointType` | `http_path` / `tcp_port` 端点类型 |
 | `HealthCheck` | `Http { path }`、`Tcp { port, payload }` 声明；`validate` 仅校验声明，不执行探测 |
-| `Upstream` | `parse(raw, endpoint_type, entry_id)`、`display()`、`host()`、`port()`、`path()`；HTTP 保留无路径与显式 `/` 的区别，TCP 仅接受回环裸 `host:port` |
+| `Upstream` | `parse(raw, endpoint_type, entry_id)`、`display()`、`host()`、`port()`、`path()`、`is_https()`；HTTP 保留无路径与显式 `/` 的区别，`https://` 声明标记 TLS 上游，TCP 仅接受回环裸 `host:port` |
 | `validate_http_path` | 共享路径语法：以 `/` 开头、长度 ≤4096 字节、无空白/控制字符/`?`/`#`/反斜杠/点段，`%` 后必须有两个 ASCII 十六进制数字 |
 | `validate_group_id` | 服务组 ID：1..=250 字节 ASCII 字母数字及 `-_.`，首字节字母数字，不以 `.` 结尾，拒绝 Windows 保留设备名首段 |
 | `ServiceEntry` / `ServiceGroup` | 字段结构、`validate()`、`effective_visibility()`、`effective_health_check()` |
@@ -68,7 +68,7 @@ assert!(snapshot.match_http("/api").is_none());
 
 关键实现细节：
 
-- 上游解析只接受 `http://`；带路径的 HTTP 上游必须使用 `http://host:port/path` 形式，拒绝查询/片段/空白/控制字符；主机名按标签长度与首尾 `-` 校验，拒绝未指定地址 `0.0.0.0`/`::`，端口限制 1..=65535。
+- 上游解析接受 `http://`、`https://` 与裸 `host:port`（裸形式与 `http://` 为明文，`https://` 声明标记 TLS 上游、由网关 `tls` 模块拨号验证）；带路径的 HTTP 上游必须使用 `http://host:port/path` 或 `https://host:port/path` 形式；其他 scheme、userinfo（`@`）、查询、片段、空白与控制字符均拒绝；主机名按标签长度与首尾 `-` 校验，拒绝未指定地址 `0.0.0.0`/`::`，端口限制 1..=65535。
 - `tcp_port` 上游拒绝 scheme 与路径，只接受 `127.0.0.0/8`、`[::1]` 或 `localhost` 的回环 `host:port`；`tcp_port` 条目禁止声明 `endpoint` 与 `auth`。
 - HTTP 重叠规则：不以 `/` 结尾的 endpoint 为精确匹配，以 `/` 结尾为前缀匹配；精确 `/v1` 与前缀 `/v1/` 不重叠，精确 `/v1/models` 与前缀 `/v1/` 重叠，根前缀 `/` 与任意绝对路径重叠。
 - `ServiceGroup::validate` 只检查单组不变量（非空条目、组内条目 ID 唯一）；跨组条目 ID 唯一、组 ID 大小写碰撞与端点冲突只在 `RouteSnapshot::build` 中检查。

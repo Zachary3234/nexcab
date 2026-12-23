@@ -149,11 +149,13 @@ impl HealthCheck {
 /// Parsed upstream target for a service entry.
 ///
 /// HTTP upstreams preserve the difference between no path (`None`) and an
-/// explicit root path (`Some("/")`). TCP upstreams are loopback-only and never
-/// carry a scheme or path.
+/// explicit root path (`Some("/")`). An `https://` declaration marks the
+/// upstream as TLS; bare `host:port` and `http://` declarations stay plain.
+/// TCP upstreams are loopback-only and never carry a scheme or path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
     display: String,
+    tls: bool,
     host: String,
     port: u16,
     path: Option<String>,
@@ -187,12 +189,17 @@ impl Upstream {
             return Err(invalid("upstream must not contain a query or fragment"));
         }
 
-        let has_scheme = raw.starts_with("http://");
+        let tls = raw.starts_with("https://");
+        let has_scheme = tls || raw.starts_with("http://");
         if raw.contains("://") && !has_scheme {
-            return Err(invalid("only http:// upstream URIs are supported"));
+            return Err(invalid(
+                "only http:// or https:// upstream URIs are supported",
+            ));
         }
-        let authority_and_path = if has_scheme {
-            &raw["http://".len()..]
+        let authority_and_path = if let Some(rest) = raw.strip_prefix("https://") {
+            rest
+        } else if let Some(rest) = raw.strip_prefix("http://") {
+            rest
         } else {
             raw
         };
@@ -205,6 +212,11 @@ impl Upstream {
             None => (authority_and_path, None),
         };
 
+        // Userinfo is not part of the upstream contract for either scheme.
+        if authority.contains('@') {
+            return Err(invalid("upstream authority must not contain userinfo"));
+        }
+
         if endpoint_type == EndpointType::TcpPort {
             if has_scheme || path.is_some() {
                 return Err(invalid(
@@ -213,7 +225,7 @@ impl Upstream {
             }
         } else if !has_scheme && path.is_some() {
             return Err(invalid(
-                "http_path upstream with a path must use an http:// URI",
+                "http_path upstream with a path must use an http:// or https:// URI",
             ));
         }
 
@@ -244,6 +256,7 @@ impl Upstream {
 
         Ok(Self {
             display: raw.to_owned(),
+            tls,
             host: host_text,
             port,
             path,
@@ -253,6 +266,11 @@ impl Upstream {
     /// Returns the original validated declaration for display.
     pub fn display(&self) -> &str {
         &self.display
+    }
+
+    /// Returns whether the upstream was declared with an `https://` URI.
+    pub fn is_https(&self) -> bool {
+        self.tls
     }
 
     /// Returns the host without IPv6 brackets.
@@ -1061,6 +1079,40 @@ mod tests {
     }
 
     #[test]
+    fn upstream_https_scheme_is_parsed_and_marked() {
+        let ip = upstream("https://127.0.0.1:443", EndpointType::HttpPath, "api");
+        assert!(ip.is_https());
+        assert_eq!(ip.host(), "127.0.0.1");
+        assert_eq!(ip.port(), 443);
+        assert_eq!(ip.path(), None);
+        assert_eq!(ip.display(), "https://127.0.0.1:443");
+
+        let nested = upstream(
+            "https://example.test:8443/v1/",
+            EndpointType::HttpPath,
+            "api",
+        );
+        assert!(nested.is_https());
+        assert_eq!(nested.host(), "example.test");
+        assert_eq!(nested.port(), 8443);
+        assert_eq!(nested.path(), Some("/v1/"));
+
+        let ipv6 = upstream("https://[::1]:443", EndpointType::HttpPath, "api");
+        assert!(ipv6.is_https());
+        assert_eq!(ipv6.host(), "::1");
+        assert_eq!(ipv6.port(), 443);
+
+        let host = upstream("https://localhost:8443/", EndpointType::HttpPath, "api");
+        assert!(host.is_https());
+        assert_eq!(host.host(), "localhost");
+
+        // Bare and http:// declarations stay plain HTTP.
+        assert!(!upstream("127.0.0.1:8080", EndpointType::HttpPath, "api").is_https());
+        assert!(!upstream("http://127.0.0.1:8080/", EndpointType::HttpPath, "api").is_https());
+        assert!(!upstream("127.0.0.1:22", EndpointType::TcpPort, "ssh").is_https());
+    }
+
+    #[test]
     fn upstream_rejects_invalid_or_unsafe_forms() {
         let cases = [
             ("", EndpointType::HttpPath),
@@ -1069,7 +1121,6 @@ mod tests {
             ("127.0.0.1:0", EndpointType::HttpPath),
             ("127.0.0.1:70000", EndpointType::HttpPath),
             ("0.0.0.0:80", EndpointType::HttpPath),
-            ("https://127.0.0.1:443", EndpointType::HttpPath),
             ("http://::1:80", EndpointType::HttpPath),
             ("127.0.0.1:80/v1", EndpointType::HttpPath),
             ("http://127.0.0.1:80/v1?x=1", EndpointType::HttpPath),
@@ -1087,6 +1138,42 @@ mod tests {
                 "expected {raw:?} ({endpoint_type}) rejected"
             );
         }
+    }
+
+    #[test]
+    fn upstream_https_rejects_unsafe_forms() {
+        // The frozen HTTPS contract extends http_path only and rejects
+        // userinfo, query, fragment, invalid paths and invalid authorities.
+        let cases = [
+            ("https://user:pass@127.0.0.1:443", EndpointType::HttpPath),
+            ("https://user@127.0.0.1:443", EndpointType::HttpPath),
+            ("https://127.0.0.1:443/v1?x=1", EndpointType::HttpPath),
+            ("https://127.0.0.1:443/v1#frag", EndpointType::HttpPath),
+            ("https://127.0.0.1:443/v 1", EndpointType::HttpPath),
+            ("https://127.0.0.1:443/v1\\x", EndpointType::HttpPath),
+            ("https://127.0.0.1", EndpointType::HttpPath),
+            ("https://127.0.0.1:0", EndpointType::HttpPath),
+            ("https://127.0.0.1:70000", EndpointType::HttpPath),
+            ("https://0.0.0.0:443", EndpointType::HttpPath),
+            ("https://127.0.0.1:443/./x", EndpointType::HttpPath),
+            ("https://127.0.0.1:443/..", EndpointType::HttpPath),
+            ("https://bad_host:443", EndpointType::HttpPath),
+            ("https://127.0.0.1:443", EndpointType::TcpPort),
+            ("https://127.0.0.1:443/v1", EndpointType::TcpPort),
+            ("ftp://127.0.0.1:443", EndpointType::HttpPath),
+            ("HTTP://127.0.0.1:443", EndpointType::HttpPath),
+            ("https://127.0.0.1:443 ", EndpointType::HttpPath),
+        ];
+        for (raw, endpoint_type) in cases {
+            assert!(
+                Upstream::parse(raw, endpoint_type, "entry").is_err(),
+                "expected {raw:?} ({endpoint_type}) rejected"
+            );
+        }
+        // Userinfo is rejected for http:// as well.
+        assert!(
+            Upstream::parse("http://user@127.0.0.1:80", EndpointType::HttpPath, "entry").is_err()
+        );
     }
 
     #[test]

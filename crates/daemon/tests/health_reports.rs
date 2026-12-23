@@ -618,14 +618,19 @@ async fn active_probe_covers_http_tcp_success_failure_and_timeout() {
     });
 
     let timeout = Duration::from_millis(200);
+    // TCP/plain probes never enter the trust loader; the pool is only
+    // required by the shared probe API.
+    let trust = nexcab_gateway::TrustLoader::new();
     assert!(
         probe_target(
             "127.0.0.1",
             ok_addr.port(),
+            false,
             &HealthCheck::Http {
                 path: "/health".to_owned()
             },
-            timeout
+            timeout,
+            &trust
         )
         .await
     );
@@ -633,10 +638,12 @@ async fn active_probe_covers_http_tcp_success_failure_and_timeout() {
         !probe_target(
             "127.0.0.1",
             fail_addr.port(),
+            false,
             &HealthCheck::Http {
                 path: "/health".to_owned()
             },
-            timeout
+            timeout,
+            &trust
         )
         .await
     );
@@ -644,10 +651,12 @@ async fn active_probe_covers_http_tcp_success_failure_and_timeout() {
         !probe_target(
             "127.0.0.1",
             silent_addr.port(),
+            false,
             &HealthCheck::Http {
                 path: "/health".to_owned()
             },
-            timeout
+            timeout,
+            &trust
         )
         .await,
         "hanging HTTP probe must fail on timeout"
@@ -656,11 +665,13 @@ async fn active_probe_covers_http_tcp_success_failure_and_timeout() {
         probe_target(
             "127.0.0.1",
             1,
+            false,
             &HealthCheck::Tcp {
                 port: tcp_addr.port(),
                 payload: Some("probe\r\n".to_owned())
             },
-            timeout
+            timeout,
+            &trust
         )
         .await,
         "TCP connect plus payload response must succeed"
@@ -669,11 +680,13 @@ async fn active_probe_covers_http_tcp_success_failure_and_timeout() {
         probe_target(
             "127.0.0.1",
             1,
+            false,
             &HealthCheck::Tcp {
                 port: tcp_addr.port(),
                 payload: None
             },
-            timeout
+            timeout,
+            &trust
         )
         .await
     );
@@ -681,11 +694,13 @@ async fn active_probe_covers_http_tcp_success_failure_and_timeout() {
         !probe_target(
             "127.0.0.1",
             1,
+            false,
             &HealthCheck::Tcp {
                 port: silent_addr.port(),
                 payload: Some("probe\r\n".to_owned())
             },
-            timeout
+            timeout,
+            &trust
         )
         .await,
         "TCP payload probe without response must fail on timeout"
@@ -698,11 +713,13 @@ async fn active_probe_covers_http_tcp_success_failure_and_timeout() {
         !probe_target(
             "127.0.0.1",
             closed_port,
+            false,
             &HealthCheck::Tcp {
                 port: closed_port,
                 payload: None
             },
-            timeout
+            timeout,
+            &trust
         )
         .await
     );
@@ -711,6 +728,597 @@ async fn active_probe_covers_http_tcp_success_failure_and_timeout() {
     fail_server.abort();
     silent_server.abort();
     tcp_server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// HTTPS probe tests run in isolated child processes (P0-2): the parent
+// provisions a `tempfile` trust bundle and re-execs this test binary so
+// `SSL_CERT_FILE` is set only inside the child, never through an in-process
+// `env::set_var` that would race the multithreaded test harness.
+// ---------------------------------------------------------------------------
+
+use std::time::{Duration, Instant};
+
+const PROBE_CHILD_ENV: &str = "NEXCAB_P5_PROBE_CHILD";
+const PROBE_SCENARIO_ENV: &str = "NEXCAB_P5_PROBE_SCENARIO";
+const PROBE_SCENARIO_OK: &str = "NEXCAB_P5_PROBE_SCENARIO_OK ";
+const PROBE_CHILD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A generated test CA with its signing issuer and PEM form.
+struct ProbeCa {
+    pem: String,
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+}
+
+fn new_probe_ca(label: &str) -> ProbeCa {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+        date_time_ymd,
+    };
+    let mut params =
+        CertificateParams::new(Vec::<String>::default()).expect("empty SAN list is valid");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.distinguished_name.push(DnType::CommonName, label);
+    params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+    params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    params.key_usages.push(KeyUsagePurpose::CrlSign);
+    params.not_before = date_time_ymd(2020, 1, 1);
+    params.not_after = date_time_ymd(4096, 1, 1);
+    let key = KeyPair::generate().expect("CA key");
+    let cert = params.self_signed(&key).expect("CA self-sign");
+    ProbeCa {
+        pem: cert.pem(),
+        issuer: Issuer::new(params, key),
+    }
+}
+
+/// Server leaf certificate variants for probe fixtures.
+#[derive(Clone, Copy)]
+enum ProbeLeaf {
+    /// SAN dns=localhost, valid, signed by the fixture CA.
+    Trusted,
+    /// SAN dns=wrong.test while the probe dials `localhost`.
+    WrongName,
+    /// SAN dns=localhost but expired in 2021.
+    Expired,
+    /// SAN dns=localhost, valid, but signed by a second CA outside the
+    /// trust bundle.
+    OtherCa,
+}
+
+fn sign_probe_leaf(
+    leaf: ProbeLeaf,
+    ca: &ProbeCa,
+    other: Option<&ProbeCa>,
+) -> (
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+) {
+    use rcgen::{
+        CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyUsagePurpose, SanType, date_time_ymd,
+    };
+    let mut params = CertificateParams::new(Vec::<String>::default()).expect("valid");
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "nexcab-probe-https-leaf");
+    params.use_authority_key_identifier_extension = true;
+    params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+    params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    match leaf {
+        ProbeLeaf::Trusted | ProbeLeaf::Expired | ProbeLeaf::OtherCa => {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName("localhost".try_into().unwrap()));
+        }
+        ProbeLeaf::WrongName => {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName("wrong.test".try_into().unwrap()));
+        }
+    }
+    match leaf {
+        ProbeLeaf::Expired => {
+            params.not_before = date_time_ymd(2020, 1, 1);
+            params.not_after = date_time_ymd(2021, 1, 1);
+        }
+        _ => {
+            params.not_before = date_time_ymd(2020, 1, 1);
+            params.not_after = date_time_ymd(4096, 1, 1);
+        }
+    }
+    let key = rcgen::KeyPair::generate().expect("leaf key");
+    let issuer = match leaf {
+        ProbeLeaf::OtherCa => &other.expect("second CA for OtherCa leaf").issuer,
+        _ => &ca.issuer,
+    };
+    let cert = params.signed_by(&key, issuer).expect("leaf signing");
+    (
+        vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())],
+        rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).expect("pkcs8 leaf key"),
+    )
+}
+
+/// A TLS upstream fixture on 127.0.0.1:0 answering `status_line` with an
+/// empty body to any request, offering the standard `http/1.1` ALPN protocol.
+struct ProbeTlsFixture {
+    port: u16,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ProbeTlsFixture {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn start_probe_tls_fixture(
+    status_line: &'static str,
+    leaf: ProbeLeaf,
+    ca: &ProbeCa,
+    other: Option<&ProbeCa>,
+) -> ProbeTlsFixture {
+    use rustls::crypto::aws_lc_rs;
+    use rustls::server::ServerConfig;
+    use tokio_rustls::TlsAcceptor;
+
+    let (chain, private_key) = sign_probe_leaf(leaf, ca, other);
+    let provider = std::sync::Arc::new(aws_lc_rs::default_provider());
+    let mut server = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("safe protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(chain, private_key)
+        .expect("server config");
+    server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(std::sync::Arc::new(server));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe TLS upstream");
+    let port = listener.local_addr().expect("probe addr").port();
+    let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(async move {
+        let response = format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let incoming = tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(_) => break,
+                },
+            };
+            let Ok(mut tls) = acceptor.accept(incoming).await else {
+                continue;
+            };
+            // Drain the request head so the client write is not lost.
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+                match tls.read(&mut byte).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => head.push(byte[0]),
+                }
+            }
+            let _ = tls.write_all(response.as_bytes()).await;
+            let _ = tls.shutdown().await;
+        }
+    });
+    ProbeTlsFixture {
+        port,
+        shutdown,
+        handle: Some(handle),
+    }
+}
+
+/// Runs one probe scenario in an isolated child process of this test binary.
+///
+/// The parent creates a temporary directory (removed on drop), points
+/// `SSL_CERT_FILE` at a bundle path inside it, clears any inherited
+/// `SSL_CERT_DIR` and re-execs this binary with `--exact` on the child
+/// scenario entry. The child runs the real production probe path and prints
+/// a completion marker; any assertion failure inside the child fails the
+/// child process and therefore this parent test.
+fn run_probe_child(scenario: &str) {
+    let temp = tempfile::Builder::new()
+        .prefix("nexcab-p5-probe-")
+        .tempdir()
+        .expect("child trust temp dir");
+    let bundle = temp.path().join("ca.pem");
+    let exe = std::env::current_exe().expect("current exe");
+    let mut child: std::process::Child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+            "https_probe_child_scenario",
+        ])
+        .env(PROBE_CHILD_ENV, "1")
+        .env(PROBE_SCENARIO_ENV, scenario)
+        .env("SSL_CERT_FILE", &bundle)
+        .env_remove("SSL_CERT_DIR")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn probe child");
+    use std::io::Read;
+    let stdout_pipe = child.stdout.take().expect("child stdout pipe");
+    let stderr_pipe = child.stderr.take().expect("child stderr pipe");
+    let reader = std::thread::spawn(move || {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let _ = stdout_pipe.take(1 << 20).read_to_end(&mut stdout);
+        let _ = stderr_pipe.take(1 << 20).read_to_end(&mut stderr);
+        (stdout, stderr)
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => panic!("failed to poll probe child: {error}"),
+        }
+        if started.elapsed() >= PROBE_CHILD_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("probe child exceeded the {PROBE_CHILD_TIMEOUT:?} bounded wait");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (stdout, stderr) = reader.join().expect("child pipe reader thread");
+    drop(temp);
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        status.success(),
+        "probe child scenario {scenario} failed (exit {:?}):\n--- stderr ---\n{stderr}",
+        status.code()
+    );
+    assert!(
+        stdout.contains(&format!("{PROBE_SCENARIO_OK}{scenario}")),
+        "probe child scenario {scenario} did not run to completion:\n{stdout}\n{stderr}"
+    );
+}
+
+/// The bundle path the parent provisioned for this child.
+fn probe_bundle_path() -> std::path::PathBuf {
+    std::env::var("SSL_CERT_FILE")
+        .expect("child SSL_CERT_FILE")
+        .into()
+}
+
+fn write_probe_bundle(contents: &str) {
+    std::fs::write(probe_bundle_path(), contents).expect("write trust bundle");
+}
+
+/// The child scenario entry: runs only inside the isolated child process and
+/// prints a completion marker. In the parent harness run this test is inert.
+#[tokio::test]
+async fn https_probe_child_scenario() {
+    let Some(scenario) = std::env::var(PROBE_SCENARIO_ENV).ok() else {
+        // Parent harness process: the real cases run in isolated children.
+        return;
+    };
+    assert_eq!(
+        std::env::var(PROBE_CHILD_ENV).as_deref(),
+        Ok("1"),
+        "scenario environment must only be seen by the child"
+    );
+    run_probe_child_scenario(&scenario).await;
+    println!("{PROBE_SCENARIO_OK}{scenario}");
+}
+
+async fn run_probe_child_scenario(scenario: &str) {
+    use nexcab_core::{HealthCheck, ServiceEntry, ServiceGroup, Upstream, Visibility};
+    use nexcab_daemon::health::{HealthCoordinator, probe_snapshot, probe_target};
+    use std::sync::Arc;
+
+    let timeout = Duration::from_secs(2);
+    let check = HealthCheck::Http {
+        path: "/health".to_owned(),
+    };
+    let trust = Arc::new(nexcab_gateway::TrustLoader::new());
+    let snapshot_for = |port: u16| {
+        nexcab_core::RouteSnapshot::build(
+            1,
+            vec![ServiceGroup {
+                group_id: "g".to_owned(),
+                name: "Group".to_owned(),
+                visibility: Visibility::Shared,
+                enabled: true,
+                health_check: None,
+                entries: vec![ServiceEntry {
+                    entry_id: "secure".to_owned(),
+                    name: "secure".to_owned(),
+                    endpoint_type: nexcab_core::EndpointType::HttpPath,
+                    endpoint: Some("/secure/".to_owned()),
+                    upstream: Upstream::parse(
+                        &format!("https://localhost:{port}/"),
+                        nexcab_core::EndpointType::HttpPath,
+                        "secure",
+                    )
+                    .expect("https upstream"),
+                    visibility: None,
+                    auth: false,
+                    health_check: Some(HealthCheck::Http {
+                        path: "/health".to_owned(),
+                    }),
+                }],
+            }],
+        )
+        .expect("snapshot")
+    };
+    let open_health = || {
+        let temp = tempfile::tempdir().expect("temp");
+        let path = temp.path().join("health.sqlite");
+        let health = Arc::new(HealthCoordinator::open(&path, LOCAL).expect("open"));
+        (temp, health)
+    };
+
+    match scenario {
+        "trusted-ok" => {
+            let ca = new_probe_ca("nexcab-probe-https-test-ca");
+            write_probe_bundle(&ca.pem);
+            let fixture =
+                start_probe_tls_fixture("HTTP/1.1 200 OK", ProbeLeaf::Trusted, &ca, None).await;
+            assert!(
+                probe_target("localhost", fixture.port, true, &check, timeout, &trust).await,
+                "trusted HTTPS probe must succeed"
+            );
+            let (_temp, health) = open_health();
+            probe_snapshot(&health, &snapshot_for(fixture.port), timeout).await;
+            assert_eq!(
+                health.local_service_status("secure"),
+                ServiceStatus::Healthy,
+                "HTTPS entry probe round must record healthy through the gateway dial"
+            );
+        }
+        "unknown-ca" => {
+            let ca = new_probe_ca("nexcab-probe-https-test-ca");
+            write_probe_bundle(&ca.pem);
+            let other = new_probe_ca("nexcab-probe-https-test-ca-b");
+            let fixture =
+                start_probe_tls_fixture("HTTP/1.1 200 OK", ProbeLeaf::OtherCa, &ca, Some(&other))
+                    .await;
+            assert!(
+                !probe_target("localhost", fixture.port, true, &check, timeout, &trust).await,
+                "untrusted CA HTTPS probe must fail"
+            );
+        }
+        "expired" => {
+            let ca = new_probe_ca("nexcab-probe-https-test-ca");
+            write_probe_bundle(&ca.pem);
+            let fixture =
+                start_probe_tls_fixture("HTTP/1.1 200 OK", ProbeLeaf::Expired, &ca, None).await;
+            assert!(
+                !probe_target("localhost", fixture.port, true, &check, timeout, &trust).await,
+                "expired certificate HTTPS probe must fail"
+            );
+        }
+        "wrong-name" => {
+            let ca = new_probe_ca("nexcab-probe-https-test-ca");
+            write_probe_bundle(&ca.pem);
+            let fixture =
+                start_probe_tls_fixture("HTTP/1.1 200 OK", ProbeLeaf::WrongName, &ca, None).await;
+            assert!(
+                !probe_target("localhost", fixture.port, true, &check, timeout, &trust).await,
+                "wrong-name HTTPS probe must fail"
+            );
+        }
+        "error-status" => {
+            let ca = new_probe_ca("nexcab-probe-https-test-ca");
+            write_probe_bundle(&ca.pem);
+            let fixture =
+                start_probe_tls_fixture("HTTP/1.1 500 X", ProbeLeaf::Trusted, &ca, None).await;
+            assert!(
+                !probe_target("localhost", fixture.port, true, &check, timeout, &trust).await,
+                "500 HTTPS probe must fail"
+            );
+        }
+        "handshake-stall" => {
+            let ca = new_probe_ca("nexcab-probe-https-test-ca");
+            write_probe_bundle(&ca.pem);
+            // Accept TCP and never send a TLS byte: the probe must fail on
+            // its own bounded timeout, not hang.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stall listener");
+            let port = listener.local_addr().expect("stall addr").port();
+            let held = Arc::new(std::sync::Mutex::new(Vec::<tokio::net::TcpStream>::new()));
+            let held_slot = Arc::clone(&held);
+            let acceptor = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    held_slot.lock().expect("held streams").push(stream);
+                }
+            });
+            assert!(
+                !probe_target(
+                    "127.0.0.1",
+                    port,
+                    true,
+                    &check,
+                    Duration::from_millis(400),
+                    &trust
+                )
+                .await,
+                "stalled TLS handshake probe must fail on its bounded timeout"
+            );
+            acceptor.abort();
+        }
+        "root-load-failure" => {
+            // Empty trust bundle: no usable roots, the probe fails closed.
+            write_probe_bundle("");
+            let ca = new_probe_ca("nexcab-probe-https-test-ca");
+            let fixture =
+                start_probe_tls_fixture("HTTP/1.1 200 OK", ProbeLeaf::Trusted, &ca, None).await;
+            assert!(
+                !probe_target("localhost", fixture.port, true, &check, timeout, &trust).await,
+                "empty trust root probe must fail closed"
+            );
+        }
+        "health-state-rules" => {
+            let ca = new_probe_ca("nexcab-probe-https-test-ca");
+            write_probe_bundle(&ca.pem);
+            let other = new_probe_ca("nexcab-probe-https-test-ca-b");
+            let untrusted =
+                start_probe_tls_fixture("HTTP/1.1 200 OK", ProbeLeaf::OtherCa, &ca, Some(&other))
+                    .await;
+            let trusted =
+                start_probe_tls_fixture("HTTP/1.1 200 OK", ProbeLeaf::Trusted, &ca, None).await;
+            let (_temp, health) = open_health();
+            // Three failing rounds mark the entry unhealthy.
+            for _ in 0..3 {
+                probe_snapshot(&health, &snapshot_for(untrusted.port), timeout).await;
+            }
+            assert_eq!(
+                health.local_service_status("secure"),
+                ServiceStatus::Unhealthy,
+                "three failed HTTPS rounds must mark the entry unhealthy"
+            );
+            // A succeeding round recovers the entry.
+            probe_snapshot(&health, &snapshot_for(trusted.port), timeout).await;
+            assert_eq!(
+                health.local_service_status("secure"),
+                ServiceStatus::Healthy,
+                "a successful HTTPS round must recover the entry"
+            );
+            // Health state never intercepts business routing: with the same
+            // (now healthy) registration the gateway still forwards, and an
+            // unhealthy display state would not block it either.
+            health.record_probe("secure", false, 1_000);
+            health.record_probe("secure", false, 2_000);
+            health.record_probe("secure", false, 3_000);
+            assert_eq!(
+                health.local_service_status("secure"),
+                ServiceStatus::Unhealthy
+            );
+            let server = Arc::new(nexcab_gateway::GatewayServer::new(Arc::new(
+                ProbeSnapshotSource {
+                    snapshot: std::sync::Mutex::new(Arc::new(snapshot_for(trusted.port))),
+                },
+            )));
+            let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind probe gateway");
+            let gateway_addr = gateway_listener.local_addr().expect("probe gateway addr");
+            let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+            let gateway_task = tokio::spawn(async move {
+                let _ = server.serve_listener(gateway_listener, shutdown_rx).await;
+            });
+            let mut client = tokio::net::TcpStream::connect(gateway_addr)
+                .await
+                .expect("connect probe gateway");
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            client
+                .write_all(
+                    b"GET /api/secure/ping HTTP/1.1\r\nHost: gateway.test\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write probe gateway request");
+            let mut raw = Vec::new();
+            client
+                .read_to_end(&mut raw)
+                .await
+                .expect("read probe gateway response");
+            let head = String::from_utf8_lossy(&raw).into_owned();
+            let status = head
+                .lines()
+                .next()
+                .and_then(|line| line.split(' ').nth(1))
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            assert_eq!(
+                status, 200,
+                "business routing must not be intercepted by health state"
+            );
+            shutdown.send(true).ok();
+            let _ = gateway_task.await;
+        }
+        other => panic!("unknown probe child scenario: {other}"),
+    }
+}
+
+/// Snapshot source for the probe routing-not-intercepted check.
+struct ProbeSnapshotSource {
+    snapshot: std::sync::Mutex<std::sync::Arc<nexcab_core::RouteSnapshot>>,
+}
+
+impl nexcab_gateway::SnapshotProvider for ProbeSnapshotSource {
+    fn snapshot(&self) -> std::sync::Arc<nexcab_core::RouteSnapshot> {
+        std::sync::Arc::clone(&self.snapshot.lock().expect("snapshot"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parent-side cases: each runs its scenario in an isolated child process.
+// ---------------------------------------------------------------------------
+
+/// The HTTP probe for an `https://` entry dials through the gateway HTTPS
+/// transport: a trusted TLS upstream reports healthy through a probe round.
+#[tokio::test]
+async fn https_probe_trusted_upstream_reports_healthy() {
+    run_probe_child("trusted-ok");
+}
+
+/// An upstream whose CA is outside the trust store fails the probe.
+#[tokio::test]
+async fn https_probe_unknown_ca_fails() {
+    run_probe_child("unknown-ca");
+}
+
+/// An expired certificate fails the probe.
+#[tokio::test]
+async fn https_probe_expired_certificate_fails() {
+    run_probe_child("expired");
+}
+
+/// A wrong-name certificate fails the probe.
+#[tokio::test]
+async fn https_probe_wrong_name_fails() {
+    run_probe_child("wrong-name");
+}
+
+/// A 500 response is not a healthy probe outcome.
+#[tokio::test]
+async fn https_probe_error_status_fails() {
+    run_probe_child("error-status");
+}
+
+/// A stalled TLS handshake fails the probe on its bounded timeout.
+#[tokio::test]
+async fn https_probe_handshake_stall_fails_on_timeout() {
+    run_probe_child("handshake-stall");
+}
+
+/// An empty trust root fails the probe closed.
+#[tokio::test]
+async fn https_probe_empty_trust_root_fails_closed() {
+    run_probe_child("root-load-failure");
+}
+
+/// Probe rounds follow the existing health-state rules and business routing
+/// is never intercepted by health state.
+#[tokio::test]
+async fn https_probe_health_state_rules_and_routing_not_intercepted() {
+    run_probe_child("health-state-rules");
 }
 
 #[tokio::test]
@@ -1055,6 +1663,7 @@ async fn probe_round_stop_cancels_queued_and_inflight_tasks() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let probe_health = std::sync::Arc::clone(&health);
     let probe_snapshot = std::sync::Arc::clone(&snapshot);
+    let probe_trust = std::sync::Arc::new(nexcab_gateway::TrustLoader::new());
     let round = tokio::spawn(async move {
         // A 5 s per-probe timeout with 16 hanging targets would otherwise take
         // at least two timeout waves (~10 s) to finish.
@@ -1063,6 +1672,7 @@ async fn probe_round_stop_cancels_queued_and_inflight_tasks() {
             &probe_snapshot,
             Duration::from_secs(5),
             shutdown_rx,
+            probe_trust,
         )
         .await;
     });

@@ -14,8 +14,8 @@ __pycache__/
 /tests/windows-validation/output/
 /tests/hyper-adapter/target/
 
-# Node dependencies for repository scripts
-/node_modules/
+# Node dependencies for repository scripts (directory or symlink)
+/node_modules
 
 # pi agent background task artifacts (not source)
 .pi/tasks/
