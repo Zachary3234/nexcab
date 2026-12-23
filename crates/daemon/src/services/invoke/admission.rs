@@ -11,9 +11,11 @@ use nexcab_protocol::node_message::{
 };
 use nexcab_protocol::version::websocket_enabled;
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::io::AsyncWriteExt;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
 use crate::session::{NegotiatedSession, write_node_message};
@@ -103,6 +105,51 @@ impl Drop for InvocationLease {
             leases.remove(&self.id);
         }
         let _ = self.permit.take();
+    }
+}
+
+/// Keeps an owner-side WebSocket invocation lease alive for as long as the
+/// upgraded connection IO exists in the detached relay task.
+///
+/// `serve_owner_ws_stream` hands the connection IO to the relay task on the
+/// committed `101` and returns; without this wrapper the lease would be
+/// dropped at handoff, removing it from the coordinator's in-flight table
+/// before revocation could capture and cancel it. The IO owns the last
+/// `Arc<InvocationLease>`, so the lease record, permits, and cancel watch
+/// sender remain live until the relay task drops the upgraded IO.
+struct LeaseGuardedStream<S> {
+    inner: S,
+    _lease: Arc<InvocationLease>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for LeaseGuardedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for LeaseGuardedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -554,7 +601,14 @@ impl InvocationCoordinator {
             entry_close: std::sync::Mutex::new(entry_close),
         };
         let mut cancel_rx = lease.cancel_receiver();
-        let mut serving = Box::pin(serve_owner_ws_stream(stream, context));
+        // The detached WS relay owns the upgraded IO after the committed 101;
+        // keep the invocation lease (and its cancel watch sender) alive until
+        // that IO drops so revocation can still capture this in-flight session.
+        let guarded = LeaseGuardedStream {
+            inner: stream,
+            _lease: Arc::clone(&lease),
+        };
+        let mut serving = Box::pin(serve_owner_ws_stream(guarded, context));
         tokio::select! {
             biased;
             _ = wait_for_cancel(&mut cancel_rx) => {

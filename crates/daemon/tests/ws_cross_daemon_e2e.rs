@@ -1125,6 +1125,52 @@ async fn ws_cross_node_revocation_closes_session() {
     }
 }
 
+/// Single-direction revocation (reverse edge stays active): the owner revokes
+/// only the entry's inbound grant. The live cross-node WebSocket must still be
+/// captured by the revocation grace and torn down; the lease cannot be dropped
+/// at the 101 handoff just because the reverse relation keeps the session up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ws_cross_node_single_direction_revocation_closes_session() {
+    let mut nodes = Nodes::start().await;
+    let gateway = nodes.gateway();
+    let target = format!("/api/node:{}/ws/", nodes.owner_id);
+
+    let mut client = WsClient::connect(gateway, ws_handshake(&target, WS_KEY, None, &[]))
+        .await
+        .expect("connect");
+    let head = client.read_head().await.expect("101 head");
+    assert!(head.starts_with("HTTP/1.1 101"), "101: {head}");
+    client
+        .write_frame(true, 0x1, b"live")
+        .await
+        .expect("write frame");
+    let (_fin, _opcode, payload) = client.read_frame().await.expect("echo");
+    assert_eq!(payload, b"live");
+
+    let closed_before = nodes.upstream.closed_count();
+    // Revoke only the entry -> owner inbound grant; the owner -> entry reverse
+    // edge stays active so the SSH session itself remains up.
+    nodes
+        .owner
+        .client()
+        .unlink(&nodes.entry_id, Some("inbound"))
+        .expect("unlink inbound");
+
+    let client_closed = client.wait_closed(Duration::from_secs(12)).await;
+    assert!(
+        client_closed.is_some(),
+        "single-direction revocation must close the client within the grace"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while nodes.upstream.closed_count() == closed_before {
+        assert!(
+            Instant::now() < deadline,
+            "single-direction revocation did not close the upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// 裁决 D (cross-node): a registry commit that disables the service group
 /// closes a live cross-node WebSocket session through the shared session
 /// table — the client connection closes promptly and the owner upstream
