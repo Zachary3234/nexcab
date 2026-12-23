@@ -999,7 +999,18 @@ async fn handle_hyper_request(
                 }
             }
         },
-        GatewayResolution::TcpRedirect { location } => tcp_redirect_response(&location),
+        GatewayResolution::TcpRedirect { location } => {
+            if context.peer.is_some_and(|peer| peer.ip().is_loopback()) {
+                tcp_redirect_response(&location)
+            } else {
+                tcp_redirect_nonlocal_response()
+            }
+        }
+        GatewayResolution::TcpRemote { .. }
+            if !context.peer.is_some_and(|peer| peer.ip().is_loopback()) =>
+        {
+            tcp_redirect_nonlocal_response()
+        }
         GatewayResolution::TcpRemote {
             node_ref,
             service_id,
@@ -1155,6 +1166,23 @@ fn local_error_response(
         }
     }
     let _ = reason;
+    response
+}
+
+/// Rejects a `/tcp/` redirect from a non-loopback client without a
+/// `Location`: the loopback target would resolve on the client's own machine.
+fn tcp_redirect_nonlocal_response() -> Response<BoxBody> {
+    let mut response = Response::new(http::full_body(
+        b"tcp redirect is only available to local clients\n".to_vec(),
+    ));
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
     response
 }
 

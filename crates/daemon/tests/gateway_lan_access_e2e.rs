@@ -12,7 +12,7 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -579,4 +579,77 @@ fn invalid_gateway_config_rejected_before_bind_without_upstream() {
 
     // No gateway ever bound, so no upstream was dialed.
     assert_eq!(upstream.accept_count(), 0);
+}
+
+fn local_nonloopback_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+fn raw_http(addr: SocketAddr, target: &str) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect gateway");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("write request");
+    stream.flush().expect("flush request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    response
+}
+
+/// T2 regression: a non-loopback client must not be redirected to its own
+/// loopback address by a `/tcp/` route, and the mapping listener is never
+/// widened. Loopback clients keep the existing 302 behaviour.
+#[test]
+fn non_loopback_tcp_redirect_is_rejected_without_location() {
+    let Some(lan_ip) = local_nonloopback_ipv4() else {
+        return;
+    };
+    let upstream = CountingUpstream::start("ok");
+    let port = free_port();
+    let service = format!(
+        "name = \"TCP redirect\"\n[[entries]]\nid = \"echo\"\nendpoint_type = \"tcp_port\"\nupstream = \"127.0.0.1:{}\"\n",
+        upstream.addr.port()
+    );
+    let temp = tempfile::tempdir().expect("tempdir");
+    let runtime = temp.path().join("run-tcp-redirect");
+    let home = temp.path().join("home-tcp-redirect");
+    let config = format!(
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"0.0.0.0:{port}\"\n"
+    );
+    let daemon = TestDaemon::spawn(&runtime, &home, &config, &[("tcp", &service)]);
+
+    let local = raw_http(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        "/tcp/echo",
+    );
+    assert!(
+        local.starts_with("HTTP/1.1 302"),
+        "loopback client keeps redirect: {local}"
+    );
+    assert!(
+        local.contains(&format!("http://127.0.0.1:{}/", upstream.addr.port())),
+        "loopback Location points at declared upstream authority: {local}"
+    );
+
+    let lan = raw_http(SocketAddr::new(IpAddr::V4(lan_ip), port), "/tcp/echo");
+    assert!(
+        lan.starts_with("HTTP/1.1 403"),
+        "non-loopback client must be rejected: {lan}"
+    );
+    assert!(
+        !lan.contains("Location:"),
+        "non-loopback rejection must not carry a Location header: {lan}"
+    );
+    assert!(
+        !lan.contains(&format!("127.0.0.1:{}", upstream.addr.port())),
+        "non-loopback rejection must not leak or point at loopback upstream: {lan}"
+    );
+    daemon.stop();
 }
