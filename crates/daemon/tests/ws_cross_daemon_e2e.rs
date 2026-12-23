@@ -37,8 +37,16 @@ use nexcab_daemon::identity::Identity;
 use nexcab_gateway::websocket_accept;
 use nexcab_platform::AdminEndpoint;
 use nexcab_transport::public_key_fingerprint;
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, SanType, date_time_ymd,
+};
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::ServerConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -76,13 +84,29 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(runtime_dir: PathBuf, home: PathBuf) -> Self {
+        Self::spawn_with_ssl_cert_file(runtime_dir, home, None)
+    }
+
+    /// Spawns a daemon with an optional `SSL_CERT_FILE` trust bundle in its
+    /// environment. The production trust path (`rustls-native-certs` via the
+    /// gateway/owner trust pools) reads that variable per dial, so the
+    /// bundle shapes the OS-trust source of exactly this daemon process.
+    fn spawn_with_ssl_cert_file(
+        runtime_dir: PathBuf,
+        home: PathBuf,
+        ssl_cert_file: Option<&Path>,
+    ) -> Self {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&runtime_dir)
             .expect("create runtime dir");
-        let child = Command::new(env!("CARGO_BIN_EXE_nexcabd"))
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nexcabd"));
+        command.env("XDG_RUNTIME_DIR", &runtime_dir);
+        if let Some(bundle) = ssl_cert_file {
+            command.env("SSL_CERT_FILE", bundle);
+        }
+        let child = command
             .arg("--home")
             .arg(&home)
             .stdin(Stdio::null())
@@ -1146,4 +1170,306 @@ async fn ws_cross_node_service_disable_closes_session() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// ===== https upstream WebSocket fixture (P5 M1 remediation, W0 §6) =====
+
+/// Generates the test trust material for the WS-over-HTTPS cross-node
+/// scenario: a self-signed CA (its PEM becomes the owner daemon's
+/// `SSL_CERT_FILE` bundle) and a leaf certificate with SAN dns=localhost
+/// signed by that CA. The leaf key/chain feed the in-process TLS server.
+fn generate_ws_https_material() -> (String, Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+    let mut ca_params =
+        CertificateParams::new(Vec::<String>::default()).expect("empty SAN list is valid");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "nexcab-ws-https-test-ca");
+    ca_params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+    ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    ca_params.key_usages.push(KeyUsagePurpose::CrlSign);
+    ca_params.not_before = date_time_ymd(2020, 1, 1);
+    ca_params.not_after = date_time_ymd(4096, 1, 1);
+    let ca_key = KeyPair::generate().expect("CA key generation");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("CA self-sign");
+    let ca_issuer: Issuer<'static, KeyPair> = Issuer::new(ca_params, ca_key);
+
+    let mut leaf_params =
+        CertificateParams::new(Vec::<String>::default()).expect("valid leaf params");
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, "nexcab-ws-https-leaf");
+    leaf_params.use_authority_key_identifier_extension = true;
+    leaf_params
+        .key_usages
+        .push(KeyUsagePurpose::DigitalSignature);
+    leaf_params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    leaf_params
+        .subject_alt_names
+        .push(SanType::DnsName("localhost".try_into().unwrap()));
+    leaf_params.not_before = date_time_ymd(2020, 1, 1);
+    leaf_params.not_after = date_time_ymd(4096, 1, 1);
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &ca_issuer)
+        .expect("leaf signing");
+
+    (
+        ca_cert.pem(),
+        vec![CertificateDer::from(leaf_cert.der().to_vec())],
+        PrivateKeyDer::try_from(leaf_key.serialize_der()).expect("pkcs8 der"),
+    )
+}
+
+/// A TLS WebSocket echo upstream on loopback: completes the WebSocket
+/// handshake over TLS (standard ALPN `http/1.1` only, like the production
+/// https dial) and echoes raw bytes back. Test-only minimal codec; the
+/// production owner gateway never parses frames (transparent bounded
+/// forwarding).
+struct TlsWsUpstream {
+    addr: SocketAddr,
+    handshakes: Arc<AtomicUsize>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TlsWsUpstream {
+    fn handshakes(&self) -> usize {
+        self.handshakes.load(Ordering::SeqCst)
+    }
+
+    async fn start(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Self {
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let mut server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("safe protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("server config");
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind TLS ws upstream");
+        let addr = listener.local_addr().expect("TLS ws addr");
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let counter = Arc::clone(&handshakes);
+        let handle = tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let incoming = tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(mut tls) = acceptor.accept(incoming).await else {
+                    continue;
+                };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    // Read the upgrade request head.
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
+                        match tls.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => head.push(byte[0]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let mut key = None;
+                    for line in text.lines() {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("sec-websocket-key")
+                        {
+                            key = Some(value.trim().to_owned());
+                        }
+                    }
+                    let Some(key) = key else {
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = tls.shutdown().await;
+                        return;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                        websocket_accept(&key)
+                    );
+                    if tls.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = tls.flush().await;
+                    // Echo every byte back until the peer closes.
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                if tls.write_all(&buf[..count]).await.is_err() {
+                                    break;
+                                }
+                                let _ = tls.flush().await;
+                            }
+                        }
+                    }
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        Self {
+            addr,
+            handshakes,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TlsWsUpstream {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// The cross-node WebSocket upstream on an owner registered with an
+/// `https://` upstream dials through the https OS-trust TLS semantics (the
+/// owner coordinator's trust pool reads the `SSL_CERT_FILE` bundle the test
+/// provisions for the owner daemon process), validates the upstream `101`,
+/// and relays bytes transparently over the TLS connection. A plaintext
+/// WebSocket upstream on the same daemon pair keeps its old behavior.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ws_cross_node_https_upstream_uses_os_trust_tls_dial() {
+    // 1. Trust material: the CA PEM bundle for the owner daemon plus the
+    //    leaf certificate chain/key for the in-process TLS upstream.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let bundle = temp.path().join("ca.pem");
+    let (ca_pem, chain, key) = generate_ws_https_material();
+    std::fs::write(&bundle, ca_pem).expect("write trust bundle");
+    std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod trust bundle");
+
+    // 2. Upstreams: the TLS WebSocket echo upstream (https) and the plain
+    //    test upstream (http) on the owner.
+    let tls = TlsWsUpstream::start(chain, key).await;
+    let plain = start_upstream().await;
+
+    // 3. Two daemons; only the owner gets the trust bundle in its
+    //    environment (the entry never dials a WS upstream).
+    let owner_home = temp.path().join("owner");
+    let entry_home = temp.path().join("entry");
+    let owner_port = free_port();
+    let entry_port = free_port();
+    write_config(&owner_home, owner_port, "passive");
+    write_config(&entry_home, entry_port, "active");
+    let mut owner = Daemon::spawn_with_ssl_cert_file(
+        temp.path().join("run-owner"),
+        owner_home.clone(),
+        Some(&bundle),
+    );
+    let mut entry =
+        Daemon::spawn_with_ssl_cert_file(temp.path().join("run-entry"), entry_home.clone(), None);
+    let owner_id = owner.wait_ready();
+    let entry_id = entry.wait_ready();
+    assert_eq!(
+        owner_id,
+        identity_for(&owner_home).node_id(),
+        "owner node id"
+    );
+    assert_eq!(
+        entry_id,
+        identity_for(&entry_home).node_id(),
+        "entry node id"
+    );
+
+    // 4. The owner registers a WebSocket-enabled https entry and a
+    //    WebSocket-enabled plaintext entry.
+    let toml = format!(
+        "name = \"WS HTTPS Cross-Node\"\nvisibility = \"shared\"\n\
+         [[entries]]\nid = \"tlsws\"\nendpoint_type = \"http_path\"\nendpoint = \"/wstls/\"\n\
+         upstream = \"https://localhost:{tls_port}\"\nwebsocket = true\nws_allow_missing_origin = true\n\
+         [[entries]]\nid = \"plainws\"\nendpoint_type = \"http_path\"\nendpoint = \"/ws/\"\n\
+         upstream = \"http://{plain}\"\nwebsocket = true\nws_allow_missing_origin = true\n",
+        tls_port = tls.addr.port(),
+        plain = plain.addr,
+    );
+    owner
+        .client()
+        .service_add("ws-https", &toml)
+        .expect("service_add");
+
+    // 5. Mutual link and functional readiness through the plaintext entry.
+    let owner_identity = identity_for(&owner_home);
+    let pin = public_key_fingerprint(owner_identity.keypair().public_key());
+    let invite = owner.client().invite("mutual", 120).expect("invite");
+    let linked = entry
+        .client()
+        .link(&format!("127.0.0.1:{owner_port}"), &invite.token, &pin)
+        .expect("link");
+    assert_eq!(linked.state, "committed", "link committed");
+    let gateway = entry.gateway_addr();
+    wait_functional_ready(gateway, &owner_id, &plain).await;
+
+    // 6. The https WebSocket upstream works end to end over the owner's
+    //    OS-trust TLS dial.
+    let target = format!("/api/node:{owner_id}/wstls/");
+    let mut client = WsClient::connect(gateway, ws_handshake(&target, WS_KEY, None, &[]))
+        .await
+        .expect("connect gateway");
+    let head = client.read_head().await.expect("101 head");
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "expected the committed 101 over the https upstream, got: {head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&websocket_accept(WS_KEY).to_lowercase()),
+        "accept value must match the client key: {head}"
+    );
+    assert_eq!(tls.handshakes(), 1, "TLS upstream dialed exactly once");
+    client
+        .write_frame(true, 0x1, b"tls-relay")
+        .await
+        .expect("write frame");
+    let (_fin, opcode, payload) = client.read_frame().await.expect("echo frame");
+    assert_eq!(opcode, 0x1);
+    assert_eq!(
+        payload, b"tls-relay",
+        "https upstream relay must be byte-transparent"
+    );
+
+    // 7. The plaintext WebSocket upstream on the same pair keeps working.
+    let plain_target = format!("/api/node:{owner_id}/ws/");
+    let mut plain_client =
+        WsClient::connect(gateway, ws_handshake(&plain_target, WS_KEY, None, &[]))
+            .await
+            .expect("connect gateway (plain)");
+    let head = plain_client.read_head().await.expect("101 head (plain)");
+    assert!(head.starts_with("HTTP/1.1 101"), "plain 101: {head}");
+    plain_client
+        .write_frame(true, 0x1, b"plain-relay")
+        .await
+        .expect("write frame");
+    let (_fin, _opcode, payload) = plain_client.read_frame().await.expect("echo (plain)");
+    assert_eq!(payload, b"plain-relay");
+    assert_eq!(plain.ws_handshake_count(), 1, "plain upstream dialed once");
 }

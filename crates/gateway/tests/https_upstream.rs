@@ -24,8 +24,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use nexcab_core::{EndpointType, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream, Visibility};
-use nexcab_gateway::{GatewayServer, SnapshotProvider, TrustLoader};
+use nexcab_core::{
+    EndpointType, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream, Visibility, WebSocketPolicy,
+};
+use nexcab_gateway::{GatewayServer, SnapshotProvider, TrustLoader, websocket_accept};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, SanType, date_time_ymd,
@@ -856,8 +858,290 @@ async fn run_child_scenario(scenario: &str) {
         "root-missing" => scenario_root_missing().await,
         "root-rotation" => scenario_root_rotation().await,
         "replaced-config" => scenario_replaced_config().await,
+        "ws-https-upstream" => scenario_ws_https_upstream().await,
+        "ws-https-untrusted-fails-502" => scenario_ws_https_untrusted().await,
         other => panic!("unknown https child scenario: {other}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket over an `https://` upstream (P5 M1 remediation, W0 §6).
+//
+// The WebSocket upstream dial reuses the https dial semantics: an entry
+// registered with an `https://` upstream dials through the same
+// `connect_https_upstream` OS-trust TLS path (fresh trust snapshot per dial,
+// registered-authority identity, ALPN `http/1.1` only, never a plaintext
+// downgrade). These scenarios run in isolated children so the trust bundle
+// is the real `SSL_CERT_FILE` source the production dial reads.
+// ---------------------------------------------------------------------------
+
+/// A TLS upstream that completes the WebSocket handshake and echoes raw
+/// bytes back. Test-only minimal codec: it reads the request head, answers
+/// `101` with `base64(sha1(key||GUID))` and relays bytes verbatim; the
+/// production gateway never parses frames here (transparent forwarding).
+struct WsTlsUpstream {
+    addr: SocketAddr,
+    handshakes: Arc<AtomicUsize>,
+    shutdown: watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WsTlsUpstream {
+    async fn start(leaf: Leaf, trust: &TlsTrust, other: Option<&TlsTrust>) -> Self {
+        let (chain, key) = sign_leaf(leaf, trust, other);
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let mut server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("safe protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("server config");
+        // Offer the standard HTTP/1.1 ALPN protocol identifier only, like
+        // the plain forwarding upstreams.
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ws tls upstream");
+        let addr = listener.local_addr().expect("ws tls addr");
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
+        let counter = Arc::clone(&handshakes);
+        let handle = tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let incoming = tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(_) => break,
+                    },
+                };
+                let Ok(mut tls) = acceptor.accept(incoming).await else {
+                    continue;
+                };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    // Read the upgrade request head.
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
+                        match tls.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => head.push(byte[0]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let mut key = None;
+                    for line in text.lines() {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("sec-websocket-key")
+                        {
+                            key = Some(value.trim().to_owned());
+                        }
+                    }
+                    let Some(key) = key else {
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = tls.shutdown().await;
+                        return;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                        websocket_accept(&key)
+                    );
+                    if tls.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = tls.flush().await;
+                    // Echo every byte back until the peer closes.
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                if tls.write_all(&buf[..count]).await.is_err() {
+                                    break;
+                                }
+                                let _ = tls.flush().await;
+                            }
+                        }
+                    }
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        Self {
+            addr,
+            handshakes,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for WsTlsUpstream {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// A snapshot with one WebSocket-enabled entry (missing Origin allowed; the
+/// scenario client sends no Origin).
+fn ws_https_snapshot(entry_id: &str, endpoint: &str, upstream: &str) -> RouteSnapshot {
+    let groups = vec![ServiceGroup {
+        group_id: "ws-https-group".to_owned(),
+        name: "WS HTTPS Group".to_owned(),
+        visibility: Visibility::Local,
+        enabled: true,
+        health_check: None,
+        entries: vec![ServiceEntry {
+            entry_id: entry_id.to_owned(),
+            name: format!("Entry {entry_id}"),
+            endpoint_type: EndpointType::HttpPath,
+            endpoint: Some(endpoint.to_owned()),
+            upstream: Upstream::parse(upstream, EndpointType::HttpPath, entry_id)
+                .expect("valid upstream"),
+            visibility: None,
+            auth: false,
+            health_check: None,
+            ws: Some(WebSocketPolicy {
+                allowed_origins: Vec::new(),
+                allow_missing_origin: true,
+                subprotocols: Vec::new(),
+            }),
+        }],
+    }];
+    RouteSnapshot::build(1, groups).expect("valid snapshot")
+}
+
+/// Sends one raw WebSocket upgrade request through the gateway and returns
+/// the response head plus the live stream (positioned after the head).
+async fn ws_upgrade_head(addr: SocketAddr, target: &str) -> (String, TcpStream) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect gateway");
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: gateway.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {RFC_KEY}\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write ws handshake");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
+        match stream.read(&mut byte).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => head.push(byte[0]),
+        }
+    }
+    (String::from_utf8_lossy(&head).into_owned(), stream)
+}
+
+/// RFC 6455 §1.3 canonical client key for the WS scenarios.
+const RFC_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+/// An `https://` WebSocket upstream works end to end through the OS-trust
+/// TLS dial: the gateway dials with the https semantics (fresh trust
+/// snapshot from the `SSL_CERT_FILE` bundle, registered-authority identity,
+/// ALPN `http/1.1`), validates the upstream `101`, commits its own `101` and
+/// relays bytes transparently over the TLS connection.
+async fn scenario_ws_https_upstream() {
+    let trust = https_trust();
+    write_bundle(&trust.ca.pem());
+    let upstream = WsTlsUpstream::start(Leaf::TrustedDns, trust, None).await;
+    let gateway = start_gateway(ws_https_snapshot(
+        "rt",
+        "/ws/",
+        &format!("https://localhost:{}", upstream.addr.port()),
+    ))
+    .await;
+
+    let (head, mut stream) = ws_upgrade_head(gateway.addr, "/api/ws/").await;
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "expected the committed 101 over the TLS upstream, got: {head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&websocket_accept(RFC_KEY).to_lowercase()),
+        "accept value must match the client key: {head}"
+    );
+    // Transparent relay over the TLS connection.
+    let payload = b"ws-https-relay-payload";
+    stream.write_all(payload).await.expect("relay write");
+    let mut echoed = vec![0u8; payload.len()];
+    stream
+        .read_exact(&mut echoed)
+        .await
+        .expect("relay echo read");
+    assert_eq!(echoed, payload, "relay must be byte-transparent");
+    assert_eq!(
+        upstream.handshakes.load(Ordering::SeqCst),
+        1,
+        "upstream dialed exactly once"
+    );
+    drop(stream);
+}
+
+/// An `https://` WebSocket upstream whose certificate is outside the trust
+/// bundle fails closed with 502: no plaintext downgrade, no handshake bytes
+/// ever reach the (wrong-CA) upstream.
+async fn scenario_ws_https_untrusted() {
+    let trust = https_trust();
+    let other = new_ca("nexcab-gateway-https-test-ca-other");
+    // The bundle carries only the primary CA; the upstream leaf is signed
+    // by the second CA, so the OS-trust verification must fail.
+    write_bundle(&trust.ca.pem());
+    let upstream = WsTlsUpstream::start(Leaf::OtherCa, trust, Some(&other)).await;
+    let gateway = start_gateway(ws_https_snapshot(
+        "rt",
+        "/ws/",
+        &format!("https://localhost:{}", upstream.addr.port()),
+    ))
+    .await;
+
+    let (head, stream) = ws_upgrade_head(gateway.addr, "/api/ws/").await;
+    assert!(
+        head.starts_with("HTTP/1.1 502"),
+        "untrusted TLS upstream must fail closed with 502, got: {head}"
+    );
+    assert_eq!(
+        upstream.handshakes.load(Ordering::SeqCst),
+        0,
+        "the untrusted upstream must never receive a handshake"
+    );
+    drop(stream);
+}
+
+// Parent cases: each runs in an isolated child with `SSL_CERT_FILE`.
+
+/// The local WebSocket data plane over an `https://` upstream reuses the
+/// https OS-trust TLS dial semantics (W0 §6).
+#[tokio::test]
+async fn ws_upstream_https_reuses_os_trust_tls_dial() {
+    run_https_child("ws-https-upstream");
+}
+
+/// An untrusted-certificate `https://` WebSocket upstream fails closed
+/// (502); the WS path never downgrades to plaintext.
+#[tokio::test]
+async fn ws_upstream_https_untrusted_certificate_fails_502() {
+    run_https_child("ws-https-untrusted-fails-502");
 }
 
 /// A trusted DNS upstream forwards with the registered authority as Host and

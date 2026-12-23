@@ -502,11 +502,14 @@ impl GatewayServer {
             peer: stream.peer_addr().ok(),
         };
         // The relay of a committed WebSocket session outlives this
-        // connection task; it cancels on the connection stop watch.
+        // connection task; it cancels on the connection stop watch. The
+        // trust pool is shared with the HTTPS forwarding path so WebSocket
+        // upstream dials reuse the https dial semantics (W0 §6).
         let ws_context = WsServerContext::new(
             stop.clone(),
             Arc::clone(&self.ws_admission),
             Arc::clone(&self.ws_entry_sessions),
+            Arc::clone(&self.trust),
         );
         let options = preflight_options(context.limits);
         let _ = http::serve_connection(

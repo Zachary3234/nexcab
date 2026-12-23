@@ -547,6 +547,9 @@ impl InvocationCoordinator {
             entry_id: lease.entry_id().to_owned(),
             cancel: lease.cancel_receiver(),
             admission,
+            // The WS upstream reuses the https dial semantics (W0 §6): the
+            // same bounded trust pool the owner plain path dials with.
+            trust: Arc::clone(&self.trust),
             guard: std::sync::Mutex::new(Some(guard)),
             entry_close: std::sync::Mutex::new(entry_close),
         };

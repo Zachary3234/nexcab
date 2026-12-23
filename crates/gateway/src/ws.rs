@@ -51,6 +51,8 @@ use crate::http::{BoxBody, RequestMeta, empty_body, full_body};
 use crate::mapping::{GatewayResolution, ServiceRoute, route_request};
 use crate::remote::RemoteStream;
 use crate::server::{connection_tokens_hyper, is_hop_by_hop_lower};
+use crate::tls::{UpstreamStream, connect_https_upstream};
+use crate::trust::TrustLoader;
 
 /// RFC 6455 magic GUID concatenated with the client key before hashing.
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -75,6 +77,13 @@ pub const DEFAULT_MAX_CONCURRENT_WS_SESSIONS: usize = 64;
 
 /// Deadline covering the upstream dial, upgrade request send, and `101`
 /// validation. Expiry maps to 504.
+///
+/// This is the independent WebSocket handshake limit of the frozen contract
+/// (W0 §6: WS sessions are bounded only by their own in-flight/handshake/
+/// no-progress/close limits). It is deliberately distinct from the owner
+/// node-connect deadline (5 s, `DEFAULT_CONNECT_TIMEOUT` in the daemon
+/// invocation budget) that governs plain owner upstream connects: the two
+/// limits serve different transactions and are not interchangeable.
 pub const WS_UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Per-session no-progress deadline: if neither relay direction moves bytes
@@ -777,6 +786,11 @@ pub(crate) struct WsServerContext {
     admission: Arc<WsAdmission>,
     /// Live-session table keyed by route entry (registry-close hook).
     sessions: Arc<WsEntrySessions>,
+    /// Bounded OS trust pool shared with the server's HTTPS forwarding
+    /// path. WebSocket upstream dials reuse the https dial semantics
+    /// (W0 §6): `route.tls` entries dial via `connect_https_upstream`
+    /// through this pool (OS CA trust included).
+    trust: Arc<TrustLoader>,
 }
 
 impl WsServerContext {
@@ -785,11 +799,13 @@ impl WsServerContext {
         stop: watch::Receiver<bool>,
         admission: Arc<WsAdmission>,
         sessions: Arc<WsEntrySessions>,
+        trust: Arc<TrustLoader>,
     ) -> Self {
         Self {
             stop,
             admission,
             sessions,
+            trust,
         }
     }
 
@@ -805,6 +821,7 @@ impl WsServerContext {
             self.stop.clone(),
             Arc::clone(&self.admission),
             Arc::clone(&self.sessions),
+            &self.trust,
         )
         .await
     }
@@ -865,6 +882,7 @@ pub(crate) async fn handle_local_ws_upgrade(
     stop: watch::Receiver<bool>,
     admission: Arc<WsAdmission>,
     sessions: Arc<WsEntrySessions>,
+    trust: &TrustLoader,
 ) -> Response<BoxBody> {
     // The dispatcher inserts the OnUpgrade handle into the REQUEST head when
     // the request carries an Upgrade mechanism; extract it before returning
@@ -926,6 +944,7 @@ pub(crate) async fn handle_local_ws_upgrade(
             request.headers(),
             policy,
             &admission.limits,
+            trust,
         ) => match outcome {
             Ok(session) => HandshakeOutcome::Committed(session),
             Err(WsUpstreamFailure::Deadline) => HandshakeOutcome::Deadline,
@@ -1023,12 +1042,20 @@ async fn connect_upstream(host: &str, port: u16) -> io::Result<TcpStream> {
 /// within client-offer ∩ service-allow), and captures the upgraded IO with
 /// hyper's pre-read buffer. The whole exchange is bounded by
 /// `limits.handshake_timeout`; expiry maps to [`WsUpstreamFailure::Deadline`].
+///
+/// The upstream dial reuses the https dial semantics (W0 §6): an entry
+/// registered with an `https://` upstream (`route.tls`) dials through
+/// [`connect_https_upstream`] with the shared trust pool (OS CA trust,
+/// registered-authority identity, ALPN `http/1.1` only, never a plaintext
+/// downgrade) under the single handshake deadline; a plaintext entry keeps
+/// the plain TCP dial.
 async fn upstream_ws_handshake(
     route: &ServiceRoute,
     handshake: &WsHandshake,
     client_headers: &HeaderMap,
     policy: &WebSocketPolicy,
     limits: &WsLimits,
+    trust: &TrustLoader,
 ) -> Result<UpstreamWsSession, WsUpstreamFailure> {
     let target: Uri = route
         .target
@@ -1036,16 +1063,27 @@ async fn upstream_ws_handshake(
         .map_err(|_| WsUpstreamFailure::BadUpstream)?;
     let request = build_upstream_request(target, route, client_headers);
     let outcome = tokio::time::timeout(limits.handshake_timeout, async {
-        let stream = connect_upstream(&route.host, route.port)
-            .await
-            .map_err(|_| WsUpstreamFailure::UpstreamIo)?;
-        let _ = stream.set_nodelay(true);
+        // The dial shares the single handshake deadline (created once, never
+        // reset), the same semantics as the https forwarding path.
+        let deadline = Instant::now() + limits.handshake_timeout;
+        let io = if route.tls {
+            let tls = connect_https_upstream(&route.host, route.port, trust, deadline)
+                .await
+                .map_err(|_| WsUpstreamFailure::UpstreamIo)?;
+            UpstreamStream::Tls(tls)
+        } else {
+            let stream = connect_upstream(&route.host, route.port)
+                .await
+                .map_err(|_| WsUpstreamFailure::UpstreamIo)?;
+            let _ = stream.set_nodelay(true);
+            UpstreamStream::Plain(stream)
+        };
         let mut builder = hyper::client::conn::http1::Builder::new();
         builder.max_headers(crate::http::MAX_HEADER_COUNT);
         builder.max_header_size(crate::http::MAX_RESPONSE_HEAD_BYTES);
         builder.title_case_headers(true);
         let (mut sender, conn) = builder
-            .handshake(TokioIo::new(stream))
+            .handshake(TokioIo::new(io))
             .await
             .map_err(|_| WsUpstreamFailure::UpstreamIo)?;
         // Drive the client connection with upgrades enabled; the handoff
@@ -1389,6 +1427,11 @@ pub struct OwnerWsContext {
     pub cancel: watch::Receiver<bool>,
     /// Shared concurrent WebSocket session admission (holds the limits).
     pub admission: Arc<WsAdmission>,
+    /// Bounded OS trust pool for the owner-side upstream dial. The WS
+    /// upstream reuses the https dial semantics (W0 §6): an entry
+    /// registered with an `https://` upstream dials via
+    /// `connect_https_upstream` through this pool (OS CA trust included).
+    pub trust: Arc<TrustLoader>,
     /// Pre-acquired session slot, held for the whole relay session.
     ///
     /// The handler takes it exactly once (the one-request-per-channel rule
@@ -1561,6 +1604,7 @@ async fn owner_ws_request_handler(
             request.headers(),
             policy,
             &context.admission.limits,
+            &context.trust,
         ) => match outcome {
             Ok(session) => OwnerHandshakeOutcome::Committed(session),
             Err(WsUpstreamFailure::Deadline) => OwnerHandshakeOutcome::Deadline,
@@ -1602,6 +1646,15 @@ async fn owner_ws_request_handler(
     }
 }
 
+/// Outcome of the bounded entry-side owner handshake exchange.
+enum RemoteHandshakeOutcome {
+    /// The owner committed a validated `101`: the selected subprotocol and
+    /// the upgraded business-stream IO.
+    Committed(Option<String>, Upgraded),
+    /// A mapped HTTP error response (status, fixed body).
+    Rejected(StatusCode, &'static [u8]),
+}
+
 /// Failure of the entry-side owner `101` validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteWsFailure {
@@ -1621,9 +1674,16 @@ enum RemoteWsFailure {
 /// `service.accept {upgrade:"websocket"}`), so this stage forwards the
 /// client handshake over the business channel, validates the owner `101`
 /// against the client handshake, commits the `101` to the client only after
-/// validation, and starts the bounded transparent relay. A non-101 owner
-/// reply is mapped to the gateway error (504 for the owner deadline, 502
-/// otherwise) and is never retried as a plain request.
+/// validation, and starts the bounded transparent relay.
+///
+/// The whole owner exchange (client handshake, upgrade request send, `101`
+/// validation, upgraded IO handoff) is bounded by the independent WS
+/// handshake limit (`limits.handshake_timeout`, expiry 504) and observes
+/// the connection stop watch (a gateway shutdown during the handshake
+/// aborts it with 503 instead of hanging). The owner is the authority on
+/// the WS transaction's mapping: its contract error statuses
+/// (400/403/501/502/503/504) pass through; a broken channel or a
+/// malformed/mismatched `101` is 502. Never retried as a plain request.
 async fn handle_remote_ws_upgrade(
     mut request: Request<Incoming>,
     stream: Box<dyn RemoteStream>,
@@ -1694,51 +1754,98 @@ async fn handle_remote_ws_upgrade(
         .expect("valid owner upgrade request");
     *owner_request.headers_mut() = headers;
 
-    // One hyper client connection over the admitted business stream with
-    // upgrades enabled; the handoff resolves through `upgrade::on` below.
-    let mut builder = hyper::client::conn::http1::Builder::new();
-    builder.max_headers(crate::http::MAX_HEADER_COUNT);
-    builder.max_header_size(crate::http::MAX_RESPONSE_HEAD_BYTES);
-    builder.title_case_headers(true);
-    let (mut sender, conn) = match builder.handshake(TokioIo::new(stream)).await {
-        Ok(pair) => pair,
-        Err(_) => {
-            return ws_error_response(StatusCode::BAD_GATEWAY, b"bad owner channel\n");
-        }
-    };
-    let conn_task = tokio::spawn(conn.with_upgrades());
-    let mut response = match sender.send_request(owner_request).await {
-        Ok(response) => response,
-        Err(_) => {
-            drop(conn_task);
-            return ws_error_response(StatusCode::BAD_GATEWAY, b"bad owner channel\n");
-        }
-    };
+    // The owner exchange (client handshake, upgrade request send, `101`
+    // validation and the upgraded IO handoff) is bounded by the independent
+    // WS handshake limit (W0 §6: WS is governed only by its own
+    // handshake/in-flight/no-progress/close limits): expiry maps to 504
+    // following the owner-deadline convention, and the connection stop watch
+    // aborts a handshake in flight during gateway shutdown instead of
+    // hanging. The owner contract error statuses (400/403/501/502/503/504)
+    // keep their pass-through mapping below.
+    let limits = admission.limits;
+    let exchange = async {
+        // One hyper client connection over the admitted business stream with
+        // upgrades enabled; the handoff resolves through `upgrade::on` below.
+        let mut builder = hyper::client::conn::http1::Builder::new();
+        builder.max_headers(crate::http::MAX_HEADER_COUNT);
+        builder.max_header_size(crate::http::MAX_RESPONSE_HEAD_BYTES);
+        builder.title_case_headers(true);
+        let (mut sender, conn) = match builder.handshake(TokioIo::new(stream)).await {
+            Ok(pair) => pair,
+            Err(_) => {
+                return RemoteHandshakeOutcome::Rejected(
+                    StatusCode::BAD_GATEWAY,
+                    b"bad owner channel\n",
+                );
+            }
+        };
+        let conn_task = tokio::spawn(conn.with_upgrades());
+        let mut response = match sender.send_request(owner_request).await {
+            Ok(response) => response,
+            Err(_) => {
+                drop(conn_task);
+                return RemoteHandshakeOutcome::Rejected(
+                    StatusCode::BAD_GATEWAY,
+                    b"bad owner channel\n",
+                );
+            }
+        };
 
-    // The owner either committed a validated `101` or replied with an HTTP
-    // error. The owner is the authority on the WS transaction's mapping, so
-    // its contract error statuses (400/403/501/502/503/504) are passed
-    // through; a broken channel or a malformed/mismatched `101` is a bad
-    // gateway. Never downgrade to a plain request.
-    let selected = match validate_remote_101(&response, &handshake) {
-        Ok(selected) => selected,
-        Err(RemoteWsFailure::Status(status)) => {
-            drop(conn_task);
-            return ws_error_response(status, b"websocket handshake rejected\n");
-        }
-        Err(_) => {
-            drop(conn_task);
-            return ws_error_response(StatusCode::BAD_GATEWAY, b"bad owner response\n");
+        // The owner either committed a validated `101` or replied with an
+        // HTTP error. The owner is the authority on the WS transaction's
+        // mapping, so its contract error statuses (400/403/501/502/503/504)
+        // are passed through; a broken channel or a malformed/mismatched
+        // `101` is a bad gateway. Never downgrade to a plain request.
+        let selected = match validate_remote_101(&response, &handshake) {
+            Ok(selected) => selected,
+            Err(RemoteWsFailure::Status(status)) => {
+                drop(conn_task);
+                return RemoteHandshakeOutcome::Rejected(status, b"websocket handshake rejected\n");
+            }
+            Err(_) => {
+                drop(conn_task);
+                return RemoteHandshakeOutcome::Rejected(
+                    StatusCode::BAD_GATEWAY,
+                    b"bad owner response\n",
+                );
+            }
+        };
+        let upgraded = match hyper::upgrade::on(&mut response).await {
+            Ok(io) => io,
+            Err(_) => {
+                drop(conn_task);
+                return RemoteHandshakeOutcome::Rejected(
+                    StatusCode::BAD_GATEWAY,
+                    b"bad owner response\n",
+                );
+            }
+        };
+        drop(conn_task);
+        RemoteHandshakeOutcome::Committed(selected, upgraded)
+    };
+    let outcome = tokio::select! {
+        result = tokio::time::timeout(limits.handshake_timeout, exchange) => match result {
+            Err(_) => RemoteHandshakeOutcome::Rejected(
+                StatusCode::GATEWAY_TIMEOUT,
+                b"websocket handshake timed out\n",
+            ),
+            Ok(outcome) => outcome,
+        },
+        // Gateway shutdown during the handshake: abort through the stop watch
+        // instead of hanging. The exchange future drops with it (closing the
+        // business stream and releasing the session slot at scope end) and
+        // the client receives the gateway shutdown error instead.
+        _ = wait_for_stop(stop.clone()) => RemoteHandshakeOutcome::Rejected(
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"service unavailable\n",
+        ),
+    };
+    let (selected, upgraded) = match outcome {
+        RemoteHandshakeOutcome::Committed(selected, upgraded) => (selected, upgraded),
+        RemoteHandshakeOutcome::Rejected(status, body) => {
+            return ws_error_response(status, body);
         }
     };
-    let upgraded = match hyper::upgrade::on(&mut response).await {
-        Ok(io) => io,
-        Err(_) => {
-            drop(conn_task);
-            return ws_error_response(StatusCode::BAD_GATEWAY, b"bad owner response\n");
-        }
-    };
-    drop(conn_task);
 
     let response = ws_101_response(&handshake.key, selected.as_deref());
     spawn_ws_relay(on_upgrade, upgraded, stop, guard, admission, None);
