@@ -234,6 +234,17 @@ where
             let is_head = request.method() == hyper::Method::HEAD;
             let mut response = (handler)(request).await?;
             response = guard_informational(response);
+            if response
+                .extensions()
+                .get::<crate::ws::WsUpgradeCommitted>()
+                .is_some()
+            {
+                // The handler committed a WebSocket `101`: switch this
+                // connection's IO stack to transparent tunnel mode before
+                // Hyper writes the head, so the relayed bytes are neither
+                // head-validated nor response-observed.
+                shared.note_upgraded();
+            }
             let status = response.status();
             let raw_trailers = response
                 .extensions_mut()
@@ -269,7 +280,14 @@ where
         builder.max_buf_size(max_buf_size);
     }
     let joined = tokio::io::join(preflight, writer.clone());
-    let mut connection = Box::pin(builder.serve_connection(TokioIo::new(joined), service));
+    // `with_upgrades()` hands the connection IO to a committed upgrade via
+    // `hyper::upgrade::OnUpgrade`; the plain `Connection` future would only
+    // mark a pending upgrade manual and drop the IO.
+    let mut connection = Box::pin(
+        builder
+            .serve_connection(TokioIo::new(joined), service)
+            .with_upgrades(),
+    );
     let mut stop_enabled = true;
     if *stop.borrow() {
         stop_gate.stop();
@@ -295,6 +313,14 @@ where
         }
     };
     drop(connection);
+    if shared.is_upgraded() {
+        // The committed `101` handed the connection IO to the WebSocket
+        // relay task through Hyper's upgrade handoff. This task must not
+        // write a deferred error response or shut down the shared write
+        // half: after a committed `101` only WebSocket bytes travel on this
+        // connection, and the relay owns the IO until it ends.
+        return Ok(());
+    }
     let error = shared.error.lock().expect("preflight error lock").clone();
     let hyper_result_error = hyper_result.is_err();
     let injected = shared.preflight_error_injected.load(Ordering::SeqCst);

@@ -7,7 +7,7 @@ use nexcab_protocol::node_message::{
     DirectorySync, DirectoryUpdate, HealthReport, NodeMessage, RelationRevoke, ServiceInvoke,
     SessionHeartbeat, TcpOpen, decode_message,
 };
-use nexcab_protocol::version::tcp_channel_enabled;
+use nexcab_protocol::version::{tcp_channel_enabled, websocket_enabled};
 use nexcab_transport::{TransportSession, TransportStream};
 use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::sync::mpsc;
@@ -56,6 +56,9 @@ pub struct DispatchedSession {
     classify_timeout: Duration,
     /// Whether negotiated protocol minor >= 1.2 and `tcp` capability == 3.
     tcp_enabled: bool,
+    /// Whether the session negotiated `websocket:1` on protocol 1.x (minor
+    /// >= 1): only such sessions may carry WebSocket-form `service.invoke`.
+    ws_enabled: bool,
     last_heartbeat_seq: u64,
     closed: Option<CloseReason>,
 }
@@ -66,6 +69,7 @@ impl fmt::Debug for DispatchedSession {
             .debug_struct("DispatchedSession")
             .field("ready", &self.ready)
             .field("tcp_enabled", &self.tcp_enabled)
+            .field("ws_enabled", &self.ws_enabled)
             .field("last_heartbeat_seq", &self.last_heartbeat_seq)
             .field("closed", &self.closed)
             .finish_non_exhaustive()
@@ -111,6 +115,8 @@ impl DispatchedSession {
         });
         let tcp_enabled =
             tcp_channel_enabled(ready.negotiated.protocol, &ready.negotiated.capabilities);
+        let ws_enabled =
+            websocket_enabled(ready.negotiated.protocol, &ready.negotiated.capabilities);
         Self {
             ready,
             control_write: writer,
@@ -120,6 +126,7 @@ impl DispatchedSession {
             classifiers: JoinSet::new(),
             classify_timeout,
             tcp_enabled,
+            ws_enabled,
             last_heartbeat_seq: 0,
             closed: None,
         }
@@ -316,8 +323,9 @@ impl DispatchedSession {
                 Step::Incoming(Some(stream)) => {
                     let timeout = self.classify_timeout;
                     let tcp_enabled = self.tcp_enabled;
+                    let ws_enabled = self.ws_enabled;
                     self.classifiers.spawn(async move {
-                        classify_business_stream(stream, timeout, tcp_enabled).await
+                        classify_business_stream(stream, timeout, tcp_enabled, ws_enabled).await
                     });
                 }
                 Step::Incoming(None) => {
@@ -413,6 +421,7 @@ async fn classify_business_stream(
     mut stream: TransportStream,
     timeout: Duration,
     tcp_enabled: bool,
+    ws_enabled: bool,
 ) -> Result<ClassifiedStream, ()> {
     let payload = match tokio::time::timeout(timeout, read_node_frame_async(&mut stream)).await {
         Ok(Ok(Some(payload))) => payload,
@@ -422,6 +431,21 @@ async fn classify_business_stream(
         }
     };
     match decode_message(&payload) {
+        // P5 WebSocket contract: a WebSocket-form `service.invoke` (`ws:`
+        // path prefix + explicit upgrade intent) is accepted only on a
+        // session that negotiated `websocket:1`. On any other session the
+        // business stream is shut down without a reply frame (no
+        // `service.accept`/`service.reject`), matching the `tcp.open` gate;
+        // the session and its other streams continue. The owner admission
+        // re-verifies the form and the session generation independently.
+        Ok(NodeMessage::ServiceInvoke(invoke)) if invoke.is_websocket_form() => {
+            if ws_enabled {
+                Ok(ClassifiedStream::Invoke { invoke, stream })
+            } else {
+                let _ = stream.shutdown().await;
+                Err(())
+            }
+        }
         Ok(NodeMessage::ServiceInvoke(invoke)) => Ok(ClassifiedStream::Invoke { invoke, stream }),
         // P2 Ready sessions require the 1.1 grant binding on directory sync
         // requests; a missing grant closes the violating stream.

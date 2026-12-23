@@ -86,6 +86,7 @@ fn snapshot_with_entries(
             enabled,
             health_check: None,
             entries: vec![ServiceEntry {
+                ws: None,
                 entry_id: (*entry_id).to_owned(),
                 name: format!("Entry {entry_id}"),
                 endpoint_type: EndpointType::HttpPath,

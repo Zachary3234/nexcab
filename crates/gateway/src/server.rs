@@ -40,6 +40,7 @@ use crate::remote::{RemoteNodeRouter, RemoteRouteError, RemoteStream};
 use crate::tcp::{TcpEntryResolver, TcpRedirectError};
 use crate::tls::{UpstreamStream, connect_https_upstream, connect_plain_upstream};
 use crate::trust::{TrustLoader, deadline_exceeded_error};
+use crate::ws::{WsLimits, WsServerContext};
 
 /// Maximum bytes accepted for one request line plus request headers.
 pub const MAX_REQUEST_HEAD_BYTES: usize = 32 * 1024;
@@ -159,6 +160,8 @@ pub struct GatewayServer {
     tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
     gateway_auth: Option<Arc<dyn CredentialValidator>>,
     trust: Arc<TrustLoader>,
+    ws_admission: Arc<crate::ws::WsAdmission>,
+    ws_entry_sessions: Arc<crate::ws::WsEntrySessions>,
 }
 
 impl GatewayServer {
@@ -187,7 +190,40 @@ impl GatewayServer {
             // share one pool across its business components through
             // `with_trust_loader`.
             trust: Arc::new(TrustLoader::new()),
+            ws_admission: crate::ws::WsAdmission::new(WsLimits::default()),
+            ws_entry_sessions: crate::ws::WsEntrySessions::new(),
         }
+    }
+
+    /// Overrides the WebSocket session admission limits (concurrent-session
+    /// bound, handshake/no-progress deadlines, close budget). WebSocket
+    /// business flows never enter the upstream connection pool; this
+    /// admission is their only concurrency bound.
+    pub fn with_ws_limits(mut self, limits: WsLimits) -> Self {
+        self.ws_admission = crate::ws::WsAdmission::new(limits);
+        self
+    }
+
+    /// Injects the live-session table the daemon attaches to the service
+    /// registry: a registry commit that removes, disables, privatizes, or
+    /// withdraws the WebSocket policy of an entry closes the sessions
+    /// routed through it (frozen contract 裁决 D). The daemon shares one
+    /// table per node; without injection the server keeps a private table
+    /// (registry-driven closes are then not wired, everything else is
+    /// unchanged).
+    pub fn with_ws_entry_sessions(mut self, sessions: Arc<crate::ws::WsEntrySessions>) -> Self {
+        self.ws_entry_sessions = sessions;
+        self
+    }
+
+    /// Returns the current number of live WebSocket sessions.
+    pub fn active_ws_sessions(&self) -> usize {
+        self.ws_admission.active_sessions()
+    }
+
+    /// Returns the live-session table keyed by route entry.
+    pub fn ws_entry_sessions(&self) -> Arc<crate::ws::WsEntrySessions> {
+        Arc::clone(&self.ws_entry_sessions)
     }
 
     /// Attaches the cross-node router used for `/api/node:{node_ref}` routes.
@@ -465,12 +501,20 @@ impl GatewayServer {
             gateway_auth: self.gateway_auth.clone(),
             peer: stream.peer_addr().ok(),
         };
+        // The relay of a committed WebSocket session outlives this
+        // connection task; it cancels on the connection stop watch.
+        let ws_context = WsServerContext::new(
+            stop.clone(),
+            Arc::clone(&self.ws_admission),
+            Arc::clone(&self.ws_entry_sessions),
+        );
         let options = preflight_options(context.limits);
         let _ = http::serve_connection(
             stream,
             move |request| {
                 let context = context.clone();
-                async move { handle_hyper_request(&context, request).await }
+                let ws_context = ws_context.clone();
+                async move { handle_hyper_request(&context, ws_context, request).await }
             },
             options,
             stop,
@@ -821,6 +865,7 @@ struct ConnectionContext {
 
 async fn handle_hyper_request(
     context: &ConnectionContext,
+    ws_context: WsServerContext,
     mut request: Request<Incoming>,
 ) -> Result<Response<BoxBody>, Infallible> {
     let (method, target) = match request.extensions().get::<http::RequestMeta>() {
@@ -892,23 +937,64 @@ async fn handle_hyper_request(
                 &[],
                 b"cross-node routing is not implemented\n",
             ),
-            Some(router) => match router.open_service(&node_ref, &service_path).await {
-                Err(error) => remote_error_response(error),
-                Ok(stream) => {
-                    let mut forwarded_target = service_path;
-                    if let Some(query) = query {
-                        forwarded_target.push('?');
-                        forwarded_target.push_str(&query);
+            Some(router) => {
+                if crate::ws::is_ws_upgrade_candidate(&request) {
+                    // P5 cross-node WebSocket: the router gates on the current
+                    // Ready session generation's negotiated `websocket:1`
+                    // capability and rejects before any business stream opens
+                    // (501, never a plain-invoke downgrade). The session slot is
+                    // acquired here so the bound is enforced before the owner
+                    // admission consumes any budget.
+                    match ws_context.try_acquire_remote_ws_session() {
+                        None => local_error_response(
+                            503,
+                            "Service Unavailable",
+                            "text/plain; charset=utf-8",
+                            &[],
+                            b"overloaded\n",
+                        ),
+                        Some(guard) => {
+                            match router.open_service_ws(&node_ref, &service_path).await {
+                                Err(error) => remote_error_response(error),
+                                Ok(stream) => {
+                                    let mut forwarded_target = service_path;
+                                    if let Some(query) = query {
+                                        forwarded_target.push('?');
+                                        forwarded_target.push_str(&query);
+                                    }
+                                    ws_context
+                                        .handle_remote_upgrade(
+                                            request,
+                                            stream,
+                                            forwarded_target,
+                                            node_ref.clone(),
+                                            guard,
+                                        )
+                                        .await
+                                }
+                            }
+                        }
                     }
-                    proxy_remote_hyper(
-                        request,
-                        stream,
-                        forwarded_target,
-                        Some(context.remote_no_progress_timeout),
-                    )
-                    .await
+                } else {
+                    match router.open_service(&node_ref, &service_path).await {
+                        Err(error) => remote_error_response(error),
+                        Ok(stream) => {
+                            let mut forwarded_target = service_path;
+                            if let Some(query) = query {
+                                forwarded_target.push('?');
+                                forwarded_target.push_str(&query);
+                            }
+                            proxy_remote_hyper(
+                                request,
+                                stream,
+                                forwarded_target,
+                                Some(context.remote_no_progress_timeout),
+                            )
+                            .await
+                        }
+                    }
                 }
-            },
+            }
         },
         GatewayResolution::TcpRedirect { location } => tcp_redirect_response(&location),
         GatewayResolution::TcpRemote {
@@ -963,7 +1049,11 @@ async fn handle_hyper_request(
         ),
         GatewayResolution::LocalDirectory { json } => directory_response(&json, keep_alive),
         GatewayResolution::Service(route) => {
-            proxy_service_hyper(request, route, context.limits, &context.trust).await
+            if crate::ws::is_ws_upgrade_candidate(&request) {
+                ws_context.handle_upgrade(request, route).await
+            } else {
+                proxy_service_hyper(request, route, context.limits, &context.trust).await
+            }
         }
     };
     // A validated first-connection credential seeds the gateway cookie
@@ -1096,7 +1186,7 @@ fn directory_response(json: &str, keep_alive: bool) -> Response<BoxBody> {
     response
 }
 
-fn connection_tokens_hyper(headers: &HeaderMap) -> BTreeSet<String> {
+pub(crate) fn connection_tokens_hyper(headers: &HeaderMap) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
     for value in headers.get_all(hyper::header::CONNECTION) {
         if let Ok(text) = value.to_str() {
@@ -1111,7 +1201,7 @@ fn connection_tokens_hyper(headers: &HeaderMap) -> BTreeSet<String> {
     tokens
 }
 
-fn is_hop_by_hop_lower(name_lower: &str, connection_tokens: &BTreeSet<String>) -> bool {
+pub(crate) fn is_hop_by_hop_lower(name_lower: &str, connection_tokens: &BTreeSet<String>) -> bool {
     matches!(
         name_lower,
         "connection"
@@ -1344,6 +1434,13 @@ fn remote_error_response(error: RemoteRouteError) -> Response<BoxBody> {
             "text/plain; charset=utf-8",
             &[],
             b"gateway timeout\n",
+        ),
+        RemoteRouteError::NotImplemented => local_error_response(
+            501,
+            "Not Implemented",
+            "text/plain; charset=utf-8",
+            &[],
+            b"websocket is not available for this service\n",
         ),
     }
 }

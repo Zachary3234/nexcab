@@ -4,14 +4,14 @@ use std::collections::BTreeSet;
 
 use nexcab_core::{
     EndpointType, HealthCheck, ServiceEntry, ServiceGroup, ValidationError, Visibility,
-    validate_group_id,
+    WebSocketPolicy, validate_group_id,
 };
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 use super::{ServiceError, map_validation_error};
 
 const ROOT_KEYS: [&str; 5] = ["name", "visibility", "enabled", "health_check", "entries"];
-const ENTRY_KEYS: [&str; 8] = [
+const ENTRY_KEYS: [&str; 12] = [
     "id",
     "name",
     "endpoint_type",
@@ -20,6 +20,10 @@ const ENTRY_KEYS: [&str; 8] = [
     "visibility",
     "auth",
     "health_check",
+    "websocket",
+    "ws_allowed_origins",
+    "ws_subprotocols",
+    "ws_allow_missing_origin",
 ];
 const HEALTH_KEYS_HTTP: [&str; 2] = ["type", "path"];
 const HEALTH_KEYS_TCP: [&str; 3] = ["type", "port", "payload"];
@@ -164,6 +168,24 @@ fn expect_value_bool(value: &Value, group_id: &str, field: &str) -> Result<bool,
         .ok_or_else(|| invalid(group_id, format!("field {field:?} must be a boolean")))
 }
 
+fn expect_value_string_array(
+    value: &Value,
+    group_id: &str,
+    field: &str,
+) -> Result<Vec<String>, ServiceError> {
+    let array = value.as_array().ok_or_else(|| {
+        invalid(
+            group_id,
+            format!("field {field:?} must be an array of strings"),
+        )
+    })?;
+    let mut items = Vec::new();
+    for item in array.iter() {
+        items.push(expect_value_string(item, group_id, field)?);
+    }
+    Ok(items)
+}
+
 fn parse_visibility(value: &str, group_id: &str) -> Result<Visibility, ServiceError> {
     Visibility::parse(value).ok_or_else(|| ServiceError::Validation {
         group_id: group_id.to_owned(),
@@ -236,6 +258,10 @@ fn parse_entry_pairs<'a>(
     let mut visibility: Option<Visibility> = None;
     let mut auth: Option<bool> = None;
     let mut health_check: Option<HealthCheck> = None;
+    let mut websocket: Option<bool> = None;
+    let mut ws_allowed_origins: Option<Vec<String>> = None;
+    let mut ws_subprotocols: Option<Vec<String>> = None;
+    let mut ws_allow_missing_origin: Option<bool> = None;
 
     for (key, value) in pairs {
         if !ENTRY_KEYS.contains(&key) {
@@ -263,6 +289,28 @@ fn parse_entry_pairs<'a>(
             "auth" => auth = Some(expect_value_bool(value, group_id, "entry.auth")?),
             "health_check" => {
                 health_check = Some(parse_health_check_value(value, group_id)?);
+            }
+            "websocket" => websocket = Some(expect_value_bool(value, group_id, "entry.websocket")?),
+            "ws_allowed_origins" => {
+                ws_allowed_origins = Some(expect_value_string_array(
+                    value,
+                    group_id,
+                    "entry.ws_allowed_origins",
+                )?);
+            }
+            "ws_subprotocols" => {
+                ws_subprotocols = Some(expect_value_string_array(
+                    value,
+                    group_id,
+                    "entry.ws_subprotocols",
+                )?);
+            }
+            "ws_allow_missing_origin" => {
+                ws_allow_missing_origin = Some(expect_value_bool(
+                    value,
+                    group_id,
+                    "entry.ws_allow_missing_origin",
+                )?);
             }
             _ => unreachable!("unknown entry keys were rejected"),
         }
@@ -297,6 +345,16 @@ fn parse_entry_pairs<'a>(
                 format!("tcp_port entry {entry_id:?} must not declare auth"),
             ));
         }
+        if websocket.is_some()
+            || ws_allowed_origins.is_some()
+            || ws_subprotocols.is_some()
+            || ws_allow_missing_origin.is_some()
+        {
+            return Err(invalid(
+                group_id,
+                format!("tcp_port entry {entry_id:?} must not declare WebSocket fields"),
+            ));
+        }
     } else if endpoint.is_none() {
         return Err(ServiceError::Validation {
             group_id: group_id.to_owned(),
@@ -308,6 +366,26 @@ fn parse_entry_pairs<'a>(
 
     let parsed_upstream = nexcab_core::Upstream::parse(&upstream_text, endpoint_type, &entry_id)
         .map_err(|error| map_validation_error(group_id, error))?;
+    let ws = if websocket.unwrap_or(false) {
+        Some(WebSocketPolicy {
+            allowed_origins: ws_allowed_origins.unwrap_or_default(),
+            allow_missing_origin: ws_allow_missing_origin.unwrap_or(false),
+            subprotocols: ws_subprotocols.unwrap_or_default(),
+        })
+    } else {
+        if ws_allowed_origins.is_some()
+            || ws_subprotocols.is_some()
+            || ws_allow_missing_origin.is_some()
+        {
+            return Err(invalid(
+                group_id,
+                format!(
+                    "entry {entry_id:?} declares WebSocket policy fields without \"websocket = true\""
+                ),
+            ));
+        }
+        None
+    };
     let entry = ServiceEntry {
         entry_id: entry_id.clone(),
         name: name.unwrap_or(entry_id),
@@ -317,6 +395,7 @@ fn parse_entry_pairs<'a>(
         visibility,
         auth: auth.unwrap_or(false),
         health_check,
+        ws,
     };
     entry
         .validate()
@@ -504,6 +583,83 @@ upstream = "127.0.0.1:8080"
         assert!(group.enabled);
         assert_eq!(group.entries[0].name, "api");
         assert!(!group.entries[0].auth);
+        assert_eq!(group.entries[0].ws, None);
+    }
+
+    #[test]
+    fn parses_websocket_policy_fields() {
+        let group = parse_service_group(
+            "ws",
+            r#"
+[[entries]]
+id = "rt"
+endpoint_type = "http_path"
+endpoint = "/rt/"
+upstream = "127.0.0.1:9001"
+websocket = true
+ws_allowed_origins = ["http://127.0.0.1:5080", "https://localhost"]
+ws_subprotocols = ["chat"]
+ws_allow_missing_origin = true
+"#,
+        )
+        .expect("valid websocket document");
+        let entry = &group.entries[0];
+        let ws = entry.ws.as_ref().expect("websocket policy present");
+        assert_eq!(
+            ws.allowed_origins,
+            vec![
+                "http://127.0.0.1:5080".to_owned(),
+                "https://localhost".to_owned()
+            ]
+        );
+        assert_eq!(ws.subprotocols, vec!["chat".to_owned()]);
+        assert!(ws.allow_missing_origin);
+    }
+
+    #[test]
+    fn websocket_enabled_without_policy_fields_uses_defaults() {
+        let group = parse_service_group(
+            "ws",
+            r#"
+[[entries]]
+id = "rt"
+endpoint_type = "http_path"
+endpoint = "/rt/"
+upstream = "127.0.0.1:9001"
+websocket = true
+"#,
+        )
+        .expect("valid document");
+        let ws = group.entries[0]
+            .ws
+            .as_ref()
+            .expect("websocket policy present");
+        assert!(ws.allowed_origins.is_empty());
+        assert!(ws.subprotocols.is_empty());
+        assert!(!ws.allow_missing_origin);
+    }
+
+    #[test]
+    fn rejects_websocket_misconfigurations() {
+        let cases = [
+            // WS policy fields without enabling websocket.
+            "entries = [ { id = \"a\", endpoint_type = \"http_path\", endpoint = \"/a\", upstream = \"127.0.0.1:80\", ws_allowed_origins = [\"http://x\"] } ]",
+            // WebSocket fields on a tcp_port entry.
+            "entries = [ { id = \"a\", endpoint_type = \"tcp_port\", upstream = \"127.0.0.1:22\", websocket = true } ]",
+            "entries = [ { id = \"a\", endpoint_type = \"tcp_port\", upstream = \"127.0.0.1:22\", ws_subprotocols = [\"x\"] } ]",
+            // Malformed origin value rejected by core validation.
+            "entries = [ { id = \"a\", endpoint_type = \"http_path\", endpoint = \"/a\", upstream = \"127.0.0.1:80\", websocket = true, ws_allowed_origins = [\"not-an-origin\"] } ]",
+            // Non-array origins value.
+            "entries = [ { id = \"a\", endpoint_type = \"http_path\", endpoint = \"/a\", upstream = \"127.0.0.1:80\", websocket = true, ws_allowed_origins = \"http://x\" } ]",
+            // Non-boolean websocket value.
+            "entries = [ { id = \"a\", endpoint_type = \"http_path\", endpoint = \"/a\", upstream = \"127.0.0.1:80\", websocket = \"yes\" } ]",
+        ];
+        for content in cases {
+            assert!(
+                parse_service_group("bad", content).is_err(),
+                "expected invalid websocket document rejected: {content}"
+            );
+        }
     }
 
     #[test]

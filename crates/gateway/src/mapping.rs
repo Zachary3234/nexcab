@@ -7,7 +7,9 @@
 
 use std::fmt;
 
-use nexcab_core::{EndpointType, RouteMatch, RouteSnapshot, Upstream, validate_http_path};
+use nexcab_core::{
+    EndpointType, RouteMatch, RouteSnapshot, Upstream, WebSocketPolicy, validate_http_path,
+};
 use serde::Serialize;
 
 /// Public gateway route prefix.
@@ -258,6 +260,8 @@ pub struct ServiceRoute {
     pub target: String,
     /// Whether the upstream was declared with an `https://` URI.
     pub tls: bool,
+    /// Entry WebSocket upgrade policy; `None` disables WebSocket upgrades.
+    pub ws: Option<WebSocketPolicy>,
 }
 
 /// Outcome of resolving one gateway request against a snapshot.
@@ -338,6 +342,7 @@ pub fn map_service_route(matched: &RouteMatch<'_>, parsed: ParsedTarget<'_>) -> 
         authority: upstream_authority(upstream.host(), upstream.port()),
         target,
         tls: upstream.is_https(),
+        ws: matched.entry.ws.clone(),
     }
 }
 
@@ -499,6 +504,7 @@ mod tests {
 
     fn http_entry(entry_id: &str, endpoint: &str, upstream: &str) -> ServiceEntry {
         ServiceEntry {
+            ws: None,
             entry_id: entry_id.to_owned(),
             name: format!("Entry {entry_id}"),
             endpoint_type: EndpointType::HttpPath,
@@ -746,6 +752,7 @@ mod tests {
                     entries: vec![
                         http_entry("api", "/web/", "127.0.0.1:80"),
                         ServiceEntry {
+                            ws: None,
                             entry_id: "ssh".to_owned(),
                             name: "SSH".to_owned(),
                             endpoint_type: EndpointType::TcpPort,
@@ -811,6 +818,7 @@ mod tests {
                     entries: vec![
                         http_entry("b-api", "/中文/", "127.0.0.1:8080"),
                         ServiceEntry {
+                            ws: None,
                             entry_id: "a-ssh".to_owned(),
                             name: "SSH 22".to_owned(),
                             endpoint_type: EndpointType::TcpPort,
@@ -888,6 +896,7 @@ mod tests {
 
     fn tcp_entry(entry_id: &str, upstream: &str) -> ServiceEntry {
         ServiceEntry {
+            ws: None,
             entry_id: entry_id.to_owned(),
             name: format!("Entry {entry_id}"),
             endpoint_type: EndpointType::TcpPort,

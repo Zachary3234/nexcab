@@ -152,6 +152,7 @@ impl UpstreamCounter {
 
 fn tcp_entry(entry_id: &str, upstream: &str) -> ServiceEntry {
     ServiceEntry {
+        ws: None,
         entry_id: entry_id.to_owned(),
         name: format!("Entry {entry_id}"),
         endpoint_type: EndpointType::TcpPort,
@@ -166,6 +167,7 @@ fn tcp_entry(entry_id: &str, upstream: &str) -> ServiceEntry {
 
 fn http_entry(entry_id: &str, endpoint: &str, upstream: &str) -> ServiceEntry {
     ServiceEntry {
+        ws: None,
         entry_id: entry_id.to_owned(),
         name: format!("Entry {entry_id}"),
         endpoint_type: EndpointType::HttpPath,

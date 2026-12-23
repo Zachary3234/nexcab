@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nexcab_core::{RouteSnapshot, ServiceGroup, ValidationError, validate_group_id};
+use nexcab_gateway::WsEntrySessions;
 
 use crate::atomic_file::{write_new_file, write_replace_file};
 use crate::services::config::{parse_service_group, render_enabled_update};
@@ -278,6 +279,7 @@ pub struct ServiceRegistry {
     state: Mutex<RegistryState>,
     snapshot: RwLock<Arc<RouteSnapshot>>,
     tcp: Mutex<Option<std::sync::Weak<crate::tcp::forward::TcpCoordinator>>>,
+    ws_sessions: Mutex<Option<Arc<WsEntrySessions>>>,
 }
 
 impl fmt::Debug for ServiceRegistry {
@@ -340,6 +342,7 @@ impl ServiceRegistry {
                 }),
                 snapshot: RwLock::new(Arc::new(snapshot)),
                 tcp: Mutex::new(None),
+                ws_sessions: Mutex::new(None),
             },
             RouteChangeConsumer::new(receiver),
         ))
@@ -352,6 +355,18 @@ impl ServiceRegistry {
 
     pub(crate) fn attach_tcp(&self, tcp: &Arc<crate::tcp::forward::TcpCoordinator>) {
         *self.tcp.lock().expect("registry tcp coordinator") = Some(Arc::downgrade(tcp));
+    }
+
+    /// Attaches the gateway's live local WebSocket session table.
+    ///
+    /// After every committed snapshot publication, the registry checks the
+    /// table's entries against the new snapshot and closes the sessions of
+    /// entries that were removed, disabled, privatized, or lost their
+    /// WebSocket policy (frozen contract 裁决 D). The startup path attaches
+    /// the table before the gateway starts serving, so no commit can slip
+    /// between gateway start and registration.
+    pub fn attach_ws_sessions(&self, sessions: Arc<WsEntrySessions>) {
+        *self.ws_sessions.lock().expect("registry ws sessions lock") = Some(sessions);
     }
 
     /// Returns the current immutable route snapshot.
@@ -627,6 +642,38 @@ impl ServiceRegistry {
             tcp.schedule_captured(&captured, t0);
         }
         drop(admission);
+        // 裁决 D: a commit that removes, disables, privatizes, or withdraws
+        // the WebSocket policy of an entry must close the live local
+        // WebSocket sessions routed through it. The check runs against the
+        // published snapshot after publication, mirroring the TCP entry
+        // hook above; closing only wakes relay waiters and never blocks the
+        // commit. An entry that stays enabled, shared, HTTP, and WebSocket
+        // enabled (for example after an upstream-only update) keeps its
+        // sessions.
+        if let Some(sessions) = self
+            .ws_sessions
+            .lock()
+            .expect("registry ws sessions lock")
+            .as_ref()
+        {
+            let stale = sessions
+                .active_entries()
+                .into_iter()
+                .filter(|(group_id, entry_id)| {
+                    !published.iter_entries().any(|(group, entry)| {
+                        group.group_id == *group_id
+                            && entry.entry_id == *entry_id
+                            && group.enabled
+                            && entry.effective_visibility(group) == nexcab_core::Visibility::Shared
+                            && entry.endpoint_type == nexcab_core::EndpointType::HttpPath
+                            && entry.ws.is_some()
+                    })
+                })
+                .collect::<Vec<_>>();
+            for (group_id, entry_id) in stale {
+                sessions.close_entry(&group_id, &entry_id);
+            }
+        }
         let notification = match state.sender.try_send(RouteChangeNotification {
             kind: prepared.kind,
             group_id: prepared.group_id,

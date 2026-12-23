@@ -914,6 +914,7 @@ fn boundary_group_model(group_id: &str, total: usize, last_extra: usize) -> Serv
             format!("/{group_id}/{index}")
         };
         entries.push(ServiceEntry {
+            ws: None,
             entry_id: format!("{group_id}-entry-{index}"),
             name: format!("name-{index}"),
             endpoint_type: CoreEndpointType::HttpPath,

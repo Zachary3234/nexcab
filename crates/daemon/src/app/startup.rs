@@ -28,6 +28,7 @@ fn spawn_gateway(
     tcp_resolver: Option<Arc<dyn nexcab_gateway::TcpEntryResolver>>,
     gateway_auth: Option<Arc<dyn nexcab_gateway::CredentialValidator>>,
     coordinator: Arc<StopCoordinator>,
+    ws_sessions: Arc<nexcab_gateway::WsEntrySessions>,
 ) -> Result<GatewayService, String> {
     #[cfg(test)]
     if let Some(trigger) = test_hooks::trigger_path() {
@@ -46,6 +47,7 @@ fn spawn_gateway(
         tcp_resolver,
         gateway_auth,
         coordinator,
+        ws_sessions,
     )
 }
 
@@ -245,6 +247,22 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
                 crate::services::gateway_auth::GatewayTokenStore::from_config(&gateway_auth_config),
             ) as Arc<dyn nexcab_gateway::CredentialValidator>
         });
+    // Local WebSocket sessions are closed by registry commits (remove,
+    // disable, privatize, WebSocket policy withdrawal) through the shared
+    // session table (frozen contract 裁决 D). Attach the table to the
+    // registry before the gateway starts serving so no commit can slip
+    // between gateway start and registration.
+    let ws_sessions = nexcab_gateway::WsEntrySessions::new();
+    runtime
+        .services()
+        .attach_ws_sessions(Arc::clone(&ws_sessions));
+    // 裁决 D (cross-node): the same table closes live cross-node WebSocket
+    // sessions on registry commits. Attach it to the invocation coordinator
+    // that owns the owner-side WS admission, before the gateway starts
+    // serving, so no commit can slip between attachment and registration.
+    runtime
+        .invoke()
+        .attach_ws_sessions(Arc::clone(&ws_sessions));
     let gateway = match spawn_gateway(
         listen_addr,
         runtime.gateway_routes(),
@@ -252,6 +270,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         Some(tcp_resolver),
         gateway_auth,
         Arc::clone(&coordinator),
+        ws_sessions,
     ) {
         Ok(gateway) => gateway,
         Err(error) => {

@@ -149,6 +149,7 @@ use std::time::{Duration, Instant};
 use nexcab_gateway::{
     CredentialValidator, GatewayListener, GatewayServeOutcome, GatewayServer, RemoteNodeRouter,
     StopCause, StopCoordinator, TcpEntryResolver, TcpRedirectError, TcpRedirectFuture,
+    WsEntrySessions,
 };
 
 use crate::directory_sync::DirectorySyncCoordinator;
@@ -323,6 +324,7 @@ fn run_gateway_thread(
     ready_tx: SyncSender<Result<SocketAddr, String>>,
     coordinator: Arc<StopCoordinator>,
     fault: ServiceFault,
+    ws_sessions: Arc<WsEntrySessions>,
 ) -> GatewayThreadResult {
     let mut guard = ThreadExitGuard::new(Arc::clone(&coordinator));
     let result = run_gateway_thread_inner(
@@ -334,6 +336,7 @@ fn run_gateway_thread(
         &ready_tx,
         &coordinator,
         fault,
+        ws_sessions,
     );
     guard.mark_handled();
     result
@@ -349,6 +352,7 @@ fn run_gateway_thread_inner(
     ready_tx: &SyncSender<Result<SocketAddr, String>>,
     coordinator: &Arc<StopCoordinator>,
     fault: ServiceFault,
+    ws_sessions: Arc<WsEntrySessions>,
 ) -> GatewayThreadResult {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -406,7 +410,7 @@ fn run_gateway_thread_inner(
         }
     };
 
-    let mut server = GatewayServer::new(routes);
+    let mut server = GatewayServer::new(routes).with_ws_entry_sessions(ws_sessions);
     if let Some(router) = router {
         server = server.with_remote_router(router);
     }
@@ -503,6 +507,7 @@ pub struct GatewayService {
     ready_rx: Receiver<Result<SocketAddr, String>>,
     join: Option<JoinHandle<GatewayThreadResult>>,
     coordinator: Arc<StopCoordinator>,
+    ws_sessions: Arc<WsEntrySessions>,
 }
 
 impl GatewayService {
@@ -514,6 +519,12 @@ impl GatewayService {
     /// `gateway_auth` optionally attaches the inbound credential validator
     /// shared with the access-control entry decision; when absent the gateway
     /// performs no inbound validation (the trusted-network default).
+    ///
+    /// `ws_sessions` is the live local WebSocket session table shared with
+    /// the service registry: registry commits close the sessions of entries
+    /// that were removed, disabled, privatized, or lost their WebSocket
+    /// policy (frozen contract 裁决 D). The startup path attaches the same
+    /// table to the registry before spawning this service.
     pub fn spawn(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
@@ -521,6 +532,7 @@ impl GatewayService {
         tcp_resolver: Option<Arc<dyn TcpEntryResolver>>,
         gateway_auth: Option<Arc<dyn CredentialValidator>>,
         coordinator: Arc<StopCoordinator>,
+        ws_sessions: Arc<WsEntrySessions>,
     ) -> Result<Self, String> {
         Self::spawn_with_fault(
             listen_addr,
@@ -530,9 +542,11 @@ impl GatewayService {
             gateway_auth,
             coordinator,
             ServiceFault::None,
+            ws_sessions,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_with_fault(
         listen_addr: SocketAddr,
         routes: Arc<RegistryRouteSource>,
@@ -541,9 +555,11 @@ impl GatewayService {
         gateway_auth: Option<Arc<dyn CredentialValidator>>,
         coordinator: Arc<StopCoordinator>,
         fault: ServiceFault,
+        ws_sessions: Arc<WsEntrySessions>,
     ) -> Result<Self, String> {
         let (ready_tx, ready_rx) = sync_channel(1);
         let coordinator_clone = Arc::clone(&coordinator);
+        let ws_sessions_clone = Arc::clone(&ws_sessions);
         let join = thread::Builder::new()
             .name("nexcab-gateway".to_owned())
             .spawn(move || {
@@ -556,6 +572,7 @@ impl GatewayService {
                     ready_tx,
                     coordinator_clone,
                     fault,
+                    ws_sessions_clone,
                 )
             })
             .map_err(|error| format!("gateway thread spawn failed: {error}"))?;
@@ -563,7 +580,14 @@ impl GatewayService {
             ready_rx,
             join: Some(join),
             coordinator,
+            ws_sessions,
         })
+    }
+
+    /// Returns the live local WebSocket session table shared with the
+    /// service registry (裁决 D close hook).
+    pub fn ws_entry_sessions(&self) -> Arc<WsEntrySessions> {
+        Arc::clone(&self.ws_sessions)
     }
 
     #[cfg(test)]
@@ -580,6 +604,7 @@ impl GatewayService {
             None,
             coordinator,
             ServiceFault::PanicAfterReady { trigger: None },
+            WsEntrySessions::new(),
         )
     }
 
@@ -601,6 +626,7 @@ impl GatewayService {
             ServiceFault::PanicAfterReady {
                 trigger: Some(trigger),
             },
+            WsEntrySessions::new(),
         )
     }
 
@@ -758,6 +784,7 @@ mod tests {
             None,
             None,
             Arc::clone(&coordinator),
+            WsEntrySessions::new(),
         )
         .expect("spawn");
         drop(service);

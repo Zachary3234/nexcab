@@ -73,7 +73,10 @@ fn service_accept_sample_roundtrips_canonically() {
     let frame = decode_hex(sample!("service_accept.frame.hex"));
     let payload = single_frame(&frame);
     let message = decode_message(&payload).expect("decode service.accept sample");
-    assert_eq!(message, NodeMessage::ServiceAccept(ServiceAccept {}));
+    assert_eq!(
+        message,
+        NodeMessage::ServiceAccept(ServiceAccept { upgrade: None })
+    );
     assert_eq!(message.kind(), "service.accept");
     let reencoded = encode_message(&message).expect("encode service.accept");
     assert_eq!(reencoded, payload);
@@ -113,6 +116,7 @@ fn service_invoke_invalid_grant_id_is_rejected() {
     let message = NodeMessage::ServiceInvoke(ServiceInvoke {
         service_path: "/v1".to_owned(),
         grant_id: Some("abcd".to_owned()),
+        upgrade: None,
     });
     let error = encode_message(&message).expect_err("short grant id must be rejected");
     assert!(
@@ -129,6 +133,7 @@ fn service_invoke_empty_service_path_is_rejected() {
     let message = NodeMessage::ServiceInvoke(ServiceInvoke {
         service_path: String::new(),
         grant_id: Some(GRANT_ID.to_owned()),
+        upgrade: None,
     });
     let error = encode_message(&message).expect_err("empty service path must be rejected");
     assert!(
@@ -150,10 +155,31 @@ fn every_service_reject_code_roundtrips() {
         ServiceRejectCode::UpstreamFailure,
         ServiceRejectCode::ProtocolError,
         ServiceRejectCode::Deadline,
+        ServiceRejectCode::NotImplemented,
     ] {
         let message = NodeMessage::ServiceReject(ServiceReject { code });
         let payload = encode_message(&message).expect("encode service.reject");
         let decoded = decode_message(&payload).expect("decode service.reject");
         assert_eq!(decoded, message);
     }
+}
+
+/// The P5 WebSocket addition is additive: the existing seven codes keep
+/// their canonical wire names and the new code maps to `not_implemented`.
+#[test]
+fn service_reject_code_wire_names_are_stable() {
+    assert_eq!(ServiceRejectCode::Unauthorized.as_str(), "unauthorized");
+    assert_eq!(ServiceRejectCode::NotFound.as_str(), "not_found");
+    assert_eq!(ServiceRejectCode::Unavailable.as_str(), "unavailable");
+    assert_eq!(ServiceRejectCode::Overloaded.as_str(), "overloaded");
+    assert_eq!(
+        ServiceRejectCode::UpstreamFailure.as_str(),
+        "upstream_failure"
+    );
+    assert_eq!(ServiceRejectCode::ProtocolError.as_str(), "protocol_error");
+    assert_eq!(ServiceRejectCode::Deadline.as_str(), "deadline");
+    assert_eq!(
+        ServiceRejectCode::NotImplemented.as_str(),
+        "not_implemented"
+    );
 }

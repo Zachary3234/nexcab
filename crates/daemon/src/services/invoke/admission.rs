@@ -2,19 +2,21 @@
 
 use nexcab_core::{EndpointType, RouteSnapshot, Visibility};
 use nexcab_gateway::{
-    BoxBody, GatewayResolution, OwnerForwardPolicy, RequestMeta, forward_owner_request_with_policy,
-    plain_error_response, route_request, serve_authorized_stream,
+    BoxBody, GatewayResolution, OwnerForwardPolicy, OwnerWsContext, RequestMeta,
+    forward_owner_request_with_policy, plain_error_response, route_request,
+    serve_authorized_stream, serve_owner_ws_stream,
 };
 use nexcab_protocol::node_message::{
-    NodeMessage, ServiceAccept, ServiceInvoke, ServiceReject, ServiceRejectCode,
+    NodeMessage, ServiceAccept, ServiceInvoke, ServiceReject, ServiceRejectCode, UpgradeKind,
 };
+use nexcab_protocol::version::websocket_enabled;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
-use crate::session::write_node_message;
+use crate::session::{NegotiatedSession, write_node_message};
 
 use super::budget::{AdmitError, InvocationPermit};
 use super::coordinator::{InvocationCoordinator, LeaseRecord};
@@ -33,6 +35,8 @@ pub struct InvocationLease {
     epoch: u64,
     entry_id: String,
     generation: u64,
+    /// Whether this lease admitted a WebSocket-form invocation.
+    websocket: bool,
     snapshot: Arc<RouteSnapshot>,
     cancel: watch::Receiver<bool>,
 }
@@ -79,6 +83,11 @@ impl InvocationLease {
     /// Session generation at admission time.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Whether this lease admitted a WebSocket-form invocation.
+    pub fn websocket(&self) -> bool {
+        self.websocket
     }
 
     /// Forced-cancellation receiver signalled when a revocation grace timer
@@ -151,12 +160,18 @@ impl InvocationCoordinator {
     /// The verification runs both before queueing (fail fast) and again after
     /// a queue wait obtains the budget permit, so changes made while queued
     /// cannot bypass admission. The post-wait snapshot is bound to the lease.
+    ///
+    /// `service_path` is the registered path: for a WebSocket-form
+    /// invocation the caller passes the path with the reserved `ws:` prefix
+    /// removed, so the same entry matches exactly. `websocket` records the
+    /// WS upgrade intent on the lease (frozen contract §3.2.2).
     pub async fn admit(
         self: &Arc<Self>,
         peer: &str,
         generation: u64,
         service_path: &str,
         grant_id: Option<&str>,
+        websocket: bool,
     ) -> Result<InvocationLease, AdmitError> {
         let Some(grant_id) = grant_id else {
             return Err(AdmitError::Unauthorized);
@@ -201,6 +216,7 @@ impl InvocationCoordinator {
             epoch,
             entry_id: entry_id.clone(),
             generation,
+            websocket,
             cancel: cancel_tx,
         };
         self.leases
@@ -216,6 +232,7 @@ impl InvocationCoordinator {
             epoch,
             entry_id,
             generation,
+            websocket,
             snapshot,
             cancel: cancel_rx,
         })
@@ -223,11 +240,38 @@ impl InvocationCoordinator {
 
     /// Serves one inbound business stream on the owner node.
     ///
-    /// Sends a one-time `service.accept` or `service.reject` reply after
-    /// admission. After accept, only raw HTTP/1.1 bytes flow on the channel:
-    /// the owner re-matches the actual request URI against the fixed snapshot
-    /// and admitted entry (HTTP 400 on mismatch) and proxies to its upstream.
+    /// Plain invocations send a one-time `service.accept` or `service.reject`
+    /// reply after admission; after accept, only raw HTTP/1.1 bytes flow on
+    /// the channel: the owner re-matches the actual request URI against the
+    /// fixed snapshot and admitted entry (HTTP 400 on mismatch) and proxies
+    /// to its upstream. WebSocket-form invocations take the dedicated branch
+    /// with the independent P5 checks and the `service.accept
+    /// {upgrade:"websocket"}` confirmation.
     pub async fn serve_inbound<S>(
+        self: Arc<Self>,
+        peer: String,
+        generation: u64,
+        negotiated: NegotiatedSession,
+        invoke: ServiceInvoke,
+        stream: S,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        // P5 WebSocket contract: a WebSocket-form `service.invoke` takes the
+        // dedicated branch below and is never treated as a plain path. The
+        // session classifier already gates the form on negotiated
+        // `websocket:1`; the owner re-verifies independently.
+        if invoke.is_websocket_form() {
+            self.serve_inbound_websocket(peer, generation, negotiated, invoke, stream)
+                .await;
+            return;
+        }
+        self.serve_inbound_plain(peer, generation, invoke, stream)
+            .await;
+    }
+
+    /// Serves one plain inbound business stream on the owner node.
+    async fn serve_inbound_plain<S>(
         self: Arc<Self>,
         peer: String,
         generation: u64,
@@ -249,7 +293,7 @@ impl InvocationCoordinator {
             return;
         }
         let lease = match self
-            .admit(&peer, generation, &invoke.service_path, grant_id)
+            .admit(&peer, generation, &invoke.service_path, grant_id, false)
             .await
         {
             Ok(lease) => Arc::new(lease),
@@ -280,9 +324,12 @@ impl InvocationCoordinator {
         // or while awaiting the post-failure `shutdown`, and none of those
         // waits may keep the channel open or the lease/permits held.
         let post_admission = async move {
-            if write_node_message(&mut stream, &NodeMessage::ServiceAccept(ServiceAccept {}))
-                .await
-                .is_err()
+            if write_node_message(
+                &mut stream,
+                &NodeMessage::ServiceAccept(ServiceAccept { upgrade: None }),
+            )
+            .await
+            .is_err()
             {
                 let _ = stream.shutdown().await;
                 return;
@@ -346,6 +393,175 @@ impl InvocationCoordinator {
                 drop(post_admission);
             }
             _ = post_admission.as_mut() => {}
+        }
+        drop(lease);
+    }
+
+    /// Serves one WebSocket-form inbound business stream on the owner node.
+    ///
+    /// Independent verification order (frozen contract §3.2):
+    ///
+    /// 1. wire form and session negotiation: the current session generation
+    ///    must have negotiated `websocket:1`; a WS form on any other session
+    ///    shuts the business stream down without any reply frame (no
+    ///    `service.accept`/`service.reject`);
+    /// 2. permissions and resources: the existing `verify_admission` runs on
+    ///    the registered path with the `ws:` prefix removed (same entry,
+    ///    `http_path`, shared visibility, unrevoked grant), queueing and the
+    ///    post-wait re-verification bind the lease with the WS intent;
+    /// 3. service policy: the entry must explicitly enable WebSocket (a
+    ///    `WebSocketPolicy` present); without it the owner replies
+    ///    `service.reject {not_implemented}` (HTTP 501);
+    /// 4. the WS session bound (zero borrow, zero return pool semantics),
+    ///    then registration against the route entry in the session table
+    ///    shared with the owner registry (frozen contract 裁决 D, cross-node:
+    ///    a remove/disable/privatize/policy-withdrawal commit closes the
+    ///    live session and cancels a handshake in flight);
+    /// 5. only then the one-time `service.accept {upgrade:"websocket"}`;
+    /// 6. post-accept re-verification, upstream `101` validation and the
+    ///    bounded transparent relay run in the gateway WS data plane, under
+    ///    the lease cancellation fence and the registry-close handle.
+    async fn serve_inbound_websocket<S>(
+        self: Arc<Self>,
+        peer: String,
+        generation: u64,
+        negotiated: NegotiatedSession,
+        invoke: ServiceInvoke,
+        mut stream: S,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        // 1. Negotiation re-check: never accept a WS form on a session that
+        // did not negotiate `websocket:1` (the classifier gates this too;
+        // the owner verifies independently). No reply frame on violation.
+        if !websocket_enabled(negotiated.protocol, &negotiated.capabilities) {
+            let _ = stream.shutdown().await;
+            return;
+        }
+        // The codec enforces the `ws:` prefix + intent pairing; re-check the
+        // form defensively before touching any state.
+        let Some(registered_path) = invoke.websocket_registered_path() else {
+            let _ = stream.shutdown().await;
+            return;
+        };
+        let registered_path = registered_path.to_owned();
+        let grant_id = invoke.grant_id.as_deref();
+        if grant_id.is_none() || !is_valid_grant_id(grant_id.unwrap_or_default()) {
+            // A WS form without a valid grant binding is an admission
+            // failure like any other: reject, never a plain-call fallback.
+            let _ = write_node_message(
+                &mut stream,
+                &NodeMessage::ServiceReject(ServiceReject {
+                    code: ServiceRejectCode::Unauthorized,
+                }),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        // 2. Permissions and resources: the same admission gate runs on the
+        // registered path (prefix removed) and binds the WS intent.
+        let lease = match self
+            .admit(&peer, generation, &registered_path, grant_id, true)
+            .await
+        {
+            Ok(lease) => Arc::new(lease),
+            Err(error) => {
+                let _ = write_node_message(
+                    &mut stream,
+                    &NodeMessage::ServiceReject(ServiceReject {
+                        code: error.reject_code(),
+                    }),
+                )
+                .await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+        };
+        // 3. Service policy (the pre-admission-decidable part): the entry
+        // must explicitly enable WebSocket. Checked against the lease-bound
+        // snapshot re-verified under the admission/revocation gate.
+        let ws_policy_present = lease
+            .snapshot
+            .match_http(&registered_path)
+            .is_some_and(|matched| matched.entry.ws.is_some());
+        if !ws_policy_present {
+            let _ = write_node_message(
+                &mut stream,
+                &NodeMessage::ServiceReject(ServiceReject {
+                    code: ServiceRejectCode::NotImplemented,
+                }),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        // 4. WS session bound: WS business flows never enter the pool (zero
+        // borrow, zero return); the independent session admission is their
+        // only concurrency bound. Over the bound: reject before the accept.
+        let admission = Arc::clone(self.ws_admission());
+        let Some(guard) = admission.try_acquire() else {
+            let _ = write_node_message(
+                &mut stream,
+                &NodeMessage::ServiceReject(ServiceReject {
+                    code: ServiceRejectCode::Overloaded,
+                }),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            return;
+        };
+        // 裁决 D (cross-node): register the live session against its route
+        // entry before the accept reply, through the table shared with the
+        // owner registry. A commit that removes, disables, privatizes, or
+        // withdraws the WebSocket policy then cancels a handshake in flight
+        // (no accept-bound session survives) and closes a committed session.
+        // Without an attached table the session keeps the previous
+        // lease/connection-governed teardown.
+        let entry_close = self.ws_sessions_table().and_then(|sessions| {
+            let matched = lease.snapshot.match_http(&registered_path)?;
+            let (registration, cancel) =
+                sessions.register(&matched.group.group_id, &matched.entry.entry_id);
+            Some((cancel, registration))
+        });
+        // 5. The one-time explicit upgrade confirmation. A plain empty
+        // `service.accept` is never sent for a WS-form invocation.
+        if write_node_message(
+            &mut stream,
+            &NodeMessage::ServiceAccept(ServiceAccept {
+                upgrade: Some(UpgradeKind::WebSocket),
+            }),
+        )
+        .await
+        .is_err()
+        {
+            let _ = stream.shutdown().await;
+            return;
+        }
+        // 6. Post-accept stage in the gateway WS data plane, cancel-aware:
+        // the grace deadline may arrive while writing, serving or shutting
+        // down, and none of those waits may keep the channel open or the
+        // lease/permits held.
+        let context = OwnerWsContext {
+            snapshot: lease.snapshot.clone(),
+            entry_id: lease.entry_id().to_owned(),
+            cancel: lease.cancel_receiver(),
+            admission,
+            guard: std::sync::Mutex::new(Some(guard)),
+            entry_close: std::sync::Mutex::new(entry_close),
+        };
+        let mut cancel_rx = lease.cancel_receiver();
+        let mut serving = Box::pin(serve_owner_ws_stream(stream, context));
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                // Drop the serving future before any further polling: the
+                // channel, the upgraded IOs and the session slot release
+                // with it, then the lease drop releases permits and the
+                // in-flight record.
+                drop(serving);
+            }
+            _ = serving.as_mut() => {}
         }
         drop(lease);
     }

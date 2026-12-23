@@ -26,6 +26,14 @@ pub const MAX_NAME_BYTES: usize = 256;
 pub const MAX_ENDPOINT_BYTES: usize = 4096;
 /// Maximum length in bytes for an optional TCP health-check payload.
 pub const MAX_HEALTH_PAYLOAD_BYTES: usize = 4096;
+/// Maximum length in bytes for one configured WebSocket Origin value.
+pub const MAX_WS_ORIGIN_BYTES: usize = 256;
+/// Maximum length in bytes for one configured WebSocket subprotocol token.
+pub const MAX_WS_SUBPROTOCOL_BYTES: usize = 127;
+/// Maximum number of configured WebSocket Origin values per entry.
+pub const MAX_WS_ORIGINS: usize = 64;
+/// Maximum number of configured WebSocket subprotocols per entry.
+pub const MAX_WS_SUBPROTOCOLS: usize = 64;
 
 /// Visibility of a service group or entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,6 +517,160 @@ fn validate_entry_id(entry_id: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// WebSocket upgrade policy for one HTTP service entry.
+///
+/// Presence of the policy is the explicit per-entry WebSocket enablement
+/// required by the gateway contract. The upstream may only select one
+/// client-offered subprotocol that also appears in [`Self::subprotocols`];
+/// the first-version gateway rejects any negotiated WebSocket extension.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WebSocketPolicy {
+    /// Accepted Origin values, matched exactly as `scheme://host[:port]`.
+    ///
+    /// An empty list rejects every Origin-bearing handshake.
+    pub allowed_origins: Vec<String>,
+    /// Whether a handshake without an Origin header is accepted.
+    ///
+    /// Native (non-browser) clients send no Origin; the default rejects them.
+    pub allow_missing_origin: bool,
+    /// Subprotocols the upstream may select from, in configuration order.
+    ///
+    /// An empty list allows no subprotocol negotiation.
+    pub subprotocols: Vec<String>,
+}
+
+impl WebSocketPolicy {
+    /// Validates the configured Origin and subprotocol values.
+    fn validate(&self, entry_id: &str) -> Result<(), ValidationError> {
+        if self.allowed_origins.len() > MAX_WS_ORIGINS {
+            return Err(ValidationError::FieldTooLong {
+                field: "entry.ws_allowed_origins",
+                max: MAX_WS_ORIGINS,
+            });
+        }
+        let mut seen_origins = BTreeSet::new();
+        for origin in &self.allowed_origins {
+            if let Err(reason) = validate_ws_origin(origin) {
+                return Err(ValidationError::InvalidWebSocketOrigin {
+                    entry_id: entry_id.to_owned(),
+                    origin: origin.clone(),
+                    reason,
+                });
+            }
+            if !seen_origins.insert(origin) {
+                return Err(ValidationError::DuplicateWebSocketOrigin {
+                    entry_id: entry_id.to_owned(),
+                    origin: origin.clone(),
+                });
+            }
+        }
+        if self.subprotocols.len() > MAX_WS_SUBPROTOCOLS {
+            return Err(ValidationError::FieldTooLong {
+                field: "entry.ws_subprotocols",
+                max: MAX_WS_SUBPROTOCOLS,
+            });
+        }
+        let mut seen_subprotocols = BTreeSet::new();
+        for subprotocol in &self.subprotocols {
+            if validate_ws_subprotocol(subprotocol).is_err() {
+                return Err(ValidationError::InvalidWebSocketSubprotocol {
+                    entry_id: entry_id.to_owned(),
+                    subprotocol: subprotocol.clone(),
+                });
+            }
+            if !seen_subprotocols.insert(subprotocol) {
+                return Err(ValidationError::DuplicateWebSocketSubprotocol {
+                    entry_id: entry_id.to_owned(),
+                    subprotocol: subprotocol.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates one configured WebSocket Origin as `scheme://host[:port]`.
+fn validate_ws_origin(origin: &str) -> Result<(), String> {
+    if origin.is_empty() {
+        return Err("must not be empty".to_owned());
+    }
+    if origin.len() > MAX_WS_ORIGIN_BYTES {
+        return Err(format!("exceeds maximum length {MAX_WS_ORIGIN_BYTES}"));
+    }
+    if origin.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("must not contain control or whitespace characters".to_owned());
+    }
+    let (scheme, authority) = origin
+        .split_once("://")
+        .ok_or_else(|| "must be scheme://host[:port]".to_owned())?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return Err("scheme must be http or https".to_owned());
+    }
+    if authority.contains(['/', '?', '#', '\\']) {
+        return Err("must not contain a path, query, or fragment".to_owned());
+    }
+    validate_ws_authority(authority)
+}
+
+fn validate_ws_authority(authority: &str) -> Result<(), String> {
+    if authority.is_empty() {
+        return Err("host must not be empty".to_owned());
+    }
+    if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| "bracketed IPv6 host is unterminated".to_owned())?;
+        let tail = &authority[close + 1..];
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return Err("unexpected characters after the bracketed host".to_owned());
+        }
+        if let Some(port) = tail.strip_prefix(':') {
+            return validate_ws_port(port);
+        }
+        return Ok(());
+    }
+    let mut parts = authority.split(':');
+    let host = parts.next().unwrap_or_default();
+    if host.is_empty() {
+        return Err("host must not be empty".to_owned());
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => Ok(()),
+        (Some(port), None) => validate_ws_port(port),
+        _ => Err("more than one colon in host[:port]".to_owned()),
+    }
+}
+
+fn validate_ws_port(port: &str) -> Result<(), String> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("port must be numeric".to_owned());
+    }
+    let parsed: u16 = port
+        .parse()
+        .map_err(|_| "port is out of range".to_owned())?;
+    if parsed == 0 {
+        return Err("port must be 1..=65535".to_owned());
+    }
+    Ok(())
+}
+
+/// Validates one configured WebSocket subprotocol token.
+///
+/// Accepts printable ASCII without spaces, commas, or control characters so
+/// the value survives the comma-separated `Sec-WebSocket-Protocol` wire list.
+fn validate_ws_subprotocol(subprotocol: &str) -> Result<(), String> {
+    if subprotocol.is_empty() {
+        return Err("must not be empty".to_owned());
+    }
+    if subprotocol.len() > MAX_WS_SUBPROTOCOL_BYTES {
+        return Err(format!("exceeds maximum length {MAX_WS_SUBPROTOCOL_BYTES}"));
+    }
+    if subprotocol.contains([',', ' ']) || subprotocol.chars().any(char::is_control) {
+        return Err("must not contain commas, spaces, or control characters".to_owned());
+    }
+    Ok(())
+}
+
 /// One service entry inside a group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceEntry {
@@ -528,6 +690,10 @@ pub struct ServiceEntry {
     pub auth: bool,
     /// Optional entry health-check override.
     pub health_check: Option<HealthCheck>,
+    /// Optional WebSocket upgrade policy (HTTP entries only).
+    ///
+    /// `None` disables WebSocket upgrades for this entry.
+    pub ws: Option<WebSocketPolicy>,
 }
 
 impl ServiceEntry {
@@ -562,6 +728,14 @@ impl ServiceEntry {
         }
         if let Some(health_check) = &self.health_check {
             health_check.validate("entry.health_check")?;
+        }
+        if let Some(ws) = &self.ws {
+            if self.endpoint_type == EndpointType::TcpPort {
+                return Err(ValidationError::WebSocketOnTcpEntry {
+                    entry_id: self.entry_id.clone(),
+                });
+            }
+            ws.validate(&self.entry_id)?;
         }
         Ok(())
     }
@@ -682,6 +856,26 @@ pub enum ValidationError {
     },
     /// Health-check declaration is invalid.
     InvalidHealthCheck { field: String, reason: String },
+    /// TCP entry declares a WebSocket policy.
+    WebSocketOnTcpEntry { entry_id: String },
+    /// Configured WebSocket Origin is malformed.
+    InvalidWebSocketOrigin {
+        entry_id: String,
+        origin: String,
+        reason: String,
+    },
+    /// Configured WebSocket Origin repeats within one entry.
+    DuplicateWebSocketOrigin { entry_id: String, origin: String },
+    /// Configured WebSocket subprotocol is malformed.
+    InvalidWebSocketSubprotocol {
+        entry_id: String,
+        subprotocol: String,
+    },
+    /// Configured WebSocket subprotocol repeats within one entry.
+    DuplicateWebSocketSubprotocol {
+        entry_id: String,
+        subprotocol: String,
+    },
 }
 
 impl fmt::Display for ValidationError {
@@ -767,6 +961,36 @@ impl fmt::Display for ValidationError {
             Self::InvalidHealthCheck { field, reason } => {
                 write!(formatter, "{field} is invalid: {reason}")
             }
+            Self::WebSocketOnTcpEntry { entry_id } => write!(
+                formatter,
+                "tcp_port entry {entry_id:?} must not declare a WebSocket policy"
+            ),
+            Self::InvalidWebSocketOrigin {
+                entry_id,
+                origin,
+                reason,
+            } => write!(
+                formatter,
+                "entry {entry_id:?} WebSocket origin {origin:?} is invalid: {reason}"
+            ),
+            Self::DuplicateWebSocketOrigin { entry_id, origin } => write!(
+                formatter,
+                "entry {entry_id:?} repeats WebSocket origin {origin:?}"
+            ),
+            Self::InvalidWebSocketSubprotocol {
+                entry_id,
+                subprotocol,
+            } => write!(
+                formatter,
+                "entry {entry_id:?} WebSocket subprotocol {subprotocol:?} is invalid"
+            ),
+            Self::DuplicateWebSocketSubprotocol {
+                entry_id,
+                subprotocol,
+            } => write!(
+                formatter,
+                "entry {entry_id:?} repeats WebSocket subprotocol {subprotocol:?}"
+            ),
         }
     }
 }
@@ -934,8 +1158,9 @@ impl RouteSnapshot {
 #[cfg(test)]
 mod tests {
     use super::{
-        EndpointType, HealthCheck, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream, Visibility,
-        http_endpoints_overlap, validate_group_id, validate_http_path,
+        EndpointType, HealthCheck, RouteSnapshot, ServiceEntry, ServiceGroup, Upstream,
+        ValidationError, Visibility, WebSocketPolicy, http_endpoints_overlap, validate_group_id,
+        validate_http_path,
     };
 
     fn group_with_id(group_id: &str) -> ServiceGroup {
@@ -970,7 +1195,89 @@ mod tests {
             visibility: None,
             auth: false,
             health_check: None,
+            ws: None,
         }
+    }
+
+    fn ws_entry(entry_id: &str, ws: WebSocketPolicy) -> ServiceEntry {
+        ServiceEntry {
+            ws: Some(ws),
+            ..http_entry(entry_id, "/ws/")
+        }
+    }
+
+    #[test]
+    fn websocket_policy_accepts_valid_origins_and_subprotocols() {
+        let entry = ws_entry(
+            "ws",
+            WebSocketPolicy {
+                allowed_origins: vec![
+                    "http://127.0.0.1:5080".to_owned(),
+                    "https://localhost".to_owned(),
+                    "http://[::1]:8080".to_owned(),
+                ],
+                allow_missing_origin: true,
+                subprotocols: vec!["chat".to_owned(), "superchat".to_owned()],
+            },
+        );
+        assert!(entry.validate().is_ok());
+    }
+
+    #[test]
+    fn websocket_policy_rejects_malformed_or_duplicate_origins() {
+        let mut entry = ws_entry("ws", WebSocketPolicy::default());
+        entry.ws.as_mut().unwrap().allowed_origins = vec!["ftp://x".to_owned()];
+        assert!(matches!(
+            entry.validate(),
+            Err(ValidationError::InvalidWebSocketOrigin { .. })
+        ));
+        let mut entry = ws_entry("ws", WebSocketPolicy::default());
+        entry.ws.as_mut().unwrap().allowed_origins =
+            vec!["http://a".to_owned(), "http://a".to_owned()];
+        assert!(matches!(
+            entry.validate(),
+            Err(ValidationError::DuplicateWebSocketOrigin { .. })
+        ));
+        let mut entry = ws_entry("ws", WebSocketPolicy::default());
+        entry.ws.as_mut().unwrap().allowed_origins = vec!["http://a/".to_owned()];
+        assert!(matches!(
+            entry.validate(),
+            Err(ValidationError::InvalidWebSocketOrigin { .. })
+        ));
+        let mut entry = ws_entry("ws", WebSocketPolicy::default());
+        entry.ws.as_mut().unwrap().allowed_origins = vec!["null".to_owned()];
+        assert!(matches!(
+            entry.validate(),
+            Err(ValidationError::InvalidWebSocketOrigin { .. })
+        ));
+    }
+
+    #[test]
+    fn websocket_policy_rejects_malformed_or_duplicate_subprotocols() {
+        let mut entry = ws_entry("ws", WebSocketPolicy::default());
+        entry.ws.as_mut().unwrap().subprotocols = vec!["a b".to_owned()];
+        assert!(matches!(
+            entry.validate(),
+            Err(ValidationError::InvalidWebSocketSubprotocol { .. })
+        ));
+        let mut entry = ws_entry("ws", WebSocketPolicy::default());
+        entry.ws.as_mut().unwrap().subprotocols = vec!["a".to_owned(), "a".to_owned()];
+        assert!(matches!(
+            entry.validate(),
+            Err(ValidationError::DuplicateWebSocketSubprotocol { .. })
+        ));
+    }
+
+    #[test]
+    fn websocket_policy_is_rejected_on_tcp_entries() {
+        let mut entry = ws_entry("ws", WebSocketPolicy::default());
+        entry.endpoint_type = EndpointType::TcpPort;
+        entry.endpoint = None;
+        entry.upstream = upstream("127.0.0.1:22", EndpointType::TcpPort, "ws");
+        assert!(matches!(
+            entry.validate(),
+            Err(ValidationError::WebSocketOnTcpEntry { .. })
+        ));
     }
 
     fn group(group_id: &str, enabled: bool, entries: Vec<ServiceEntry>) -> ServiceGroup {
@@ -1192,6 +1499,7 @@ mod tests {
             visibility: None,
             auth: false,
             health_check: None,
+            ws: None,
         };
         assert!(tcp.validate().is_ok());
         tcp.endpoint = Some("/unexpected".to_owned());
@@ -1289,6 +1597,7 @@ mod tests {
                     visibility: None,
                     auth: false,
                     health_check: None,
+                    ws: None,
                 },
             ],
         );
@@ -1417,6 +1726,7 @@ mod tests {
                             visibility: None,
                             auth: false,
                             health_check: None,
+                            ws: None,
                         },
                     ],
                 ),

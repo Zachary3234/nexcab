@@ -48,6 +48,11 @@ pub enum RemoteRouteError {
     ProtocolError,
     /// Admission or upstream deadline expired.
     Deadline,
+    /// WebSocket is not available for this invocation: the entry session
+    /// did not negotiate the `websocket` capability (rejected before any
+    /// business stream opens), or the owner reported `not_implemented`.
+    /// Maps to HTTP 501.
+    NotImplemented,
 }
 
 /// Future returned by a [`RemoteNodeRouter`] opening one service channel.
@@ -60,6 +65,21 @@ pub trait RemoteNodeRouter: Send + Sync {
     /// positioned after `service.accept`.
     fn open_service<'a>(&'a self, node_ref: &'a str, service_path: &'a str)
     -> RemoteOpenFuture<'a>;
+
+    /// Resolves, authorizes and opens one cross-node WebSocket invocation,
+    /// returning the stream positioned after the explicit
+    /// `service.accept {upgrade:"websocket"}` confirmation.
+    ///
+    /// The current Ready session generation of `node_ref` must have
+    /// negotiated the `websocket` capability; otherwise the request is
+    /// rejected before any business stream opens (`NotImplemented`, HTTP
+    /// 501) and never degraded to a plain invoke. A plain empty
+    /// `service.accept` is never treated as WebSocket admission.
+    fn open_service_ws<'a>(
+        &'a self,
+        node_ref: &'a str,
+        service_path: &'a str,
+    ) -> RemoteOpenFuture<'a>;
 }
 
 /// Serves one HTTP/1.1 connection over an already-authorized byte stream.

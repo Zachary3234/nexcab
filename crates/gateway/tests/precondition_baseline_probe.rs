@@ -50,6 +50,7 @@ async fn start_gateway(upstream_port: u16) -> GatewayGuard {
         enabled: true,
         health_check: None,
         entries: vec![ServiceEntry {
+            ws: None,
             entry_id: "m".to_owned(),
             name: "Entry".to_owned(),
             endpoint_type: EndpointType::HttpPath,

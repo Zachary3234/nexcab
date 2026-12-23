@@ -84,10 +84,41 @@ impl PeerDirectory for TestDirectory {
     }
 }
 
-fn dispatcher(node_id: &str) -> Arc<SessionDispatcher> {
+/// Per-node `websocket` capability declaration for the frozen mixed-version
+/// matrix (P5 W4). Production declares `websocket:[1]` unconditionally;
+/// the harness mirrors that and the old/future variants cell by cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsDecl {
+    /// Old node: no `websocket` key in `hello.capabilities`.
+    Absent,
+    /// Current node: `websocket:[1]` (the production declaration).
+    V1,
+    /// Future-only declaration: `websocket:[2]` (no common version with V1).
+    V2,
+}
+
+impl WsDecl {
+    fn capability_map(self) -> CapabilityMap {
+        let mut capabilities = CapabilityMap::new();
+        if self != WsDecl::Absent {
+            let version = if self == WsDecl::V2 {
+                2
+            } else {
+                nexcab_protocol::version::WEBSOCKET_CAPABILITY_VERSION
+            };
+            capabilities.insert(
+                nexcab_protocol::version::CAPABILITY_WEBSOCKET.to_owned(),
+                vec![version],
+            );
+        }
+        capabilities
+    }
+}
+
+fn dispatcher_with_decl(node_id: &str, decl: WsDecl) -> Arc<SessionDispatcher> {
     Arc::new(SessionDispatcher::new(
         HandshakeConfig::new(node_id.to_owned())
-            .with_capabilities(CapabilityMap::new())
+            .with_capabilities(decl.capability_map())
             .with_handshake_timeout(Duration::from_secs(5)),
     ))
 }
@@ -133,6 +164,7 @@ struct TestUpstream {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<UpstreamRecord>>>,
     closed_streams: Arc<AtomicUsize>,
+    ws_handshakes: Arc<AtomicUsize>,
 }
 
 impl TestUpstream {
@@ -143,8 +175,10 @@ impl TestUpstream {
         let addr = listener.local_addr().expect("upstream addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let closed_streams = Arc::new(AtomicUsize::new(0));
+        let ws_handshakes = Arc::new(AtomicUsize::new(0));
         let requests_clone = Arc::clone(&requests);
         let closed_clone = Arc::clone(&closed_streams);
+        let ws_clone = Arc::clone(&ws_handshakes);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -152,8 +186,9 @@ impl TestUpstream {
                 };
                 let requests = Arc::clone(&requests_clone);
                 let closed = Arc::clone(&closed_clone);
+                let ws = Arc::clone(&ws_clone);
                 tokio::spawn(async move {
-                    handle_upstream(stream, requests, closed).await;
+                    handle_upstream(stream, requests, closed, ws).await;
                 });
             }
         });
@@ -161,6 +196,7 @@ impl TestUpstream {
             addr,
             requests,
             closed_streams,
+            ws_handshakes,
         }
     }
 
@@ -171,12 +207,17 @@ impl TestUpstream {
     fn request_count(&self) -> usize {
         self.requests.lock().expect("requests").len()
     }
+
+    fn ws_handshake_count(&self) -> usize {
+        self.ws_handshakes.load(Ordering::SeqCst)
+    }
 }
 
 async fn handle_upstream(
     mut stream: TcpStream,
     requests: Arc<Mutex<Vec<UpstreamRecord>>>,
     closed: Arc<AtomicUsize>,
+    ws_handshakes: Arc<AtomicUsize>,
 ) {
     let mut head = Vec::new();
     let pending_body;
@@ -202,6 +243,8 @@ async fn handle_upstream(
     let target = first.split(' ').nth(1).unwrap_or("").to_owned();
     let mut host = String::new();
     let mut content_length = 0usize;
+    let mut ws_key = String::new();
+    let mut ws_upgrade = false;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim().to_ascii_lowercase();
@@ -209,7 +252,37 @@ async fn handle_upstream(
                 host = value.trim().to_owned();
             } else if name == "content-length" {
                 content_length = value.trim().parse().unwrap_or(0);
+            } else if name == "sec-websocket-key" {
+                ws_key = value.trim().to_owned();
+            } else if name == "upgrade" && value.trim().eq_ignore_ascii_case("websocket") {
+                ws_upgrade = true;
             }
+        }
+    }
+    // P5 WebSocket: an upgrade candidate on the WS entry completes the
+    // handshake (test-only minimal codec) and echoes every frame back.
+    if target.starts_with("/ws") && ws_upgrade && !ws_key.is_empty() {
+        let accept = nexcab_gateway::websocket_accept(&ws_key);
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if stream.write_all(response.as_bytes()).await.is_err() {
+            closed.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        let _ = stream.flush().await;
+        ws_handshakes.fetch_add(1, Ordering::SeqCst);
+        loop {
+            let Some((opcode, payload)) = read_ws_test_frame(&mut stream).await else {
+                closed.fetch_add(1, Ordering::SeqCst);
+                return;
+            };
+            let frame = encode_ws_test_frame(opcode, &payload, None);
+            if stream.write_all(&frame).await.is_err() {
+                closed.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            let _ = stream.flush().await;
         }
     }
     let mut body = pending_body;
@@ -375,6 +448,10 @@ struct Harness {
     id_b: String,
     db_a: std::path::PathBuf,
     db_b: std::path::PathBuf,
+    key_a: NodeKeypair,
+    key_b: NodeKeypair,
+    dir_a: Arc<TestDirectory>,
+    dir_b: Arc<TestDirectory>,
     upstream: TestUpstream,
     registry_a: Arc<ServiceRegistry>,
     coord_a: Arc<DirectorySyncCoordinator>,
@@ -400,6 +477,14 @@ struct HarnessOptions {
     upstream_override: Option<String>,
     limits: InvocationLimits,
     remote_revocation: bool,
+    /// Declares `websocket:[1]` on both session handshakes and registers a
+    /// WebSocket-enabled `/v1/ws/` entry on the owner (P5 W2 scenarios).
+    websocket: bool,
+    /// Per-node capability declarations overriding `websocket` for the
+    /// frozen mixed-version matrix cells (P5 W4). `None` falls back to
+    /// `websocket`: both nodes V1 when enabled, both Absent when not.
+    owner_ws: Option<WsDecl>,
+    entry_ws: Option<WsDecl>,
 }
 
 impl Default for HarnessOptions {
@@ -411,6 +496,9 @@ impl Default for HarnessOptions {
                 ..InvocationLimits::default()
             },
             remote_revocation: false,
+            websocket: false,
+            owner_ws: None,
+            entry_ws: None,
         }
     }
 }
@@ -428,6 +516,19 @@ async fn start_harness(options: HarnessOptions) -> Harness {
 
     let upstream = TestUpstream::start().await;
     let upstream_url = options.upstream_override.unwrap_or_else(|| upstream.url());
+    let websocket = options.websocket;
+    // Frozen mixed-version matrix (P5 W4): per-node capability declarations,
+    // falling back to the scenario-wide `websocket` flag.
+    let owner_ws = options.owner_ws.unwrap_or(if websocket {
+        WsDecl::V1
+    } else {
+        WsDecl::Absent
+    });
+    let entry_ws = options.entry_ws.unwrap_or(if websocket {
+        WsDecl::V1
+    } else {
+        WsDecl::Absent
+    });
 
     let services_a = temp.path().join("services-a");
     fs::create_dir(&services_a).expect("services a");
@@ -438,6 +539,18 @@ async fn start_harness(options: HarnessOptions) -> Harness {
     registry_a
         .add_group("v2", &group_toml("other", "/v2/", &upstream_url, "shared"))
         .expect("add second shared group");
+    if websocket {
+        // P5 W2: a WebSocket-enabled owner entry backed by the same test
+        // upstream (its `/ws` path completes the handshake and echoes).
+        registry_a
+            .add_group(
+                "ws",
+                &format!(
+                    "name = \"WebSocket Group\"\nvisibility = \"shared\"\n[[entries]]\nid = \"rt\"\nendpoint_type = \"http_path\"\nendpoint = \"/ws/\"\nupstream = \"{upstream_url}\"\nwebsocket = true\nws_allow_missing_origin = true\n"
+                ),
+            )
+            .expect("add websocket group");
+    }
 
     let services_b = temp.path().join("services-b");
     fs::create_dir(&services_b).expect("services b");
@@ -496,7 +609,7 @@ async fn start_harness(options: HarnessOptions) -> Harness {
     let manager_a = PeerManager::new_with_coordinators(
         id_a.clone(),
         key_a.clone(),
-        dispatcher(&id_a),
+        dispatcher_with_decl(&id_a, owner_ws),
         dir_a.clone(),
         runtime_config(),
         None,
@@ -509,7 +622,7 @@ async fn start_harness(options: HarnessOptions) -> Harness {
     let manager_b = PeerManager::new_with_coordinators(
         id_b.clone(),
         key_b.clone(),
-        dispatcher(&id_b),
+        dispatcher_with_decl(&id_b, entry_ws),
         dir_b.clone(),
         runtime_config(),
         None,
@@ -604,6 +717,10 @@ async fn start_harness(options: HarnessOptions) -> Harness {
         id_b,
         db_a,
         db_b,
+        key_a,
+        key_b,
+        dir_a,
+        dir_b,
         upstream,
         registry_a,
         coord_a,
@@ -617,6 +734,63 @@ async fn start_harness(options: HarnessOptions) -> Harness {
         admin,
         admin_endpoint,
         nodes_a,
+    }
+}
+
+impl Harness {
+    /// Replaces the owner node's session dispatcher and listener with a
+    /// fresh generation (frozen mixed-version matrix 换代/重连 cell, P5
+    /// W4). The entry worker re-dials the new owner address; the new
+    /// session generation negotiates independently and never inherits the
+    /// old generation's capability or admission.
+    async fn regenerate_owner(&mut self, decl: WsDecl) {
+        // Capture the current Ready generation: the regenerated owner must
+        // produce a *new* generation that never inherits the old generation's
+        // capability or admission. The entry-side dispatcher assigns the
+        // generation (first session 1, reconnect 2), so waiting for a
+        // generation change also skips the stale old-generation Ready state.
+        let old_generation = self.node_b.manager.current_generation(&self.id_a);
+        self.node_a.stop().await;
+        let manager_a = PeerManager::new_with_coordinators(
+            self.id_a.clone(),
+            self.key_a.clone(),
+            dispatcher_with_decl(&self.id_a, decl),
+            self.dir_a.clone(),
+            runtime_config(),
+            None,
+            Some(Arc::clone(&self.coord_a)),
+            None,
+        );
+        manager_a.attach_invocation(Arc::clone(&self.invoke_a));
+        self.invoke_a.attach_peer_manager(&manager_a);
+        self.nodes_a.attach_peer_manager(manager_a.clone());
+        // Store the fresh manager before listening: `TestNode::listen` clones
+        // `self.manager` into the accept loop, so the loop must offer accepted
+        // sessions to the regenerated manager, not the shut-down original.
+        self.node_a.manager = manager_a.clone();
+        let addr_a = self
+            .node_a
+            .listen(vec![self.key_b.public_key().clone()])
+            .await;
+        self.dir_b.set(
+            &self.id_a,
+            PeerEnvironment {
+                mode: NodeMode::Active,
+                has_active_grant: true,
+                addresses: vec![addr_a],
+                credential: Some(DialCredential::PublicKey(self.key_a.public_key().clone())),
+            },
+        );
+        manager_a.start();
+        wait_until(
+            || {
+                let generation = self.node_b.manager.current_generation(&self.id_a);
+                let new_generation_ready = generation.is_some() && generation != old_generation;
+                new_generation_ready && self.coord_b.is_routable(&self.id_a).unwrap_or(false)
+            },
+            "regenerated owner session ready at a new generation and directory projection synced",
+        )
+        .await;
     }
 }
 
@@ -839,6 +1013,7 @@ async fn raw_channel_path_mismatch_returns_400_and_unknown_grant_rejects() {
             ServiceInvoke {
                 service_path: "/v1/".to_owned(),
                 grant_id: Some("b".repeat(64)),
+                upgrade: None,
             },
         )
         .await
@@ -867,6 +1042,7 @@ async fn raw_channel_path_mismatch_returns_400_and_unknown_grant_rejects() {
             ServiceInvoke {
                 service_path: "/v1/".to_owned(),
                 grant_id: Some(GRANT.to_owned()),
+                upgrade: None,
             },
         )
         .await
@@ -1921,12 +2097,11 @@ async fn default_grace_is_five_seconds_and_old_timer_does_not_touch_new_grant_ep
     assert!(second_leases);
     let lease_records: Vec<(u64, String, u64)> = (1..64)
         .filter_map(|id| {
-            harness
-                .invoke_a
-                .lease_record(id)
-                .map(|(peer, grant, epoch, _entry, _generation)| {
+            harness.invoke_a.lease_record(id).map(
+                |(peer, grant, epoch, _entry, _generation, _websocket)| {
                     (id, format!("{peer}:{grant}"), epoch)
-                })
+                },
+            )
         })
         .collect();
     assert_eq!(lease_records.len(), 2, "two leases tracked");
@@ -2091,6 +2266,532 @@ async fn admin_unlink_notifies_peer_to_revoke_matching_edge_only_once() {
     let _ = tokio::time::timeout(Duration::from_secs(2), slow)
         .await
         .expect("entry request finishes after forced cancellation");
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+// ===== P5 W2: cross-node WebSocket over real SSH sessions =====
+
+/// RFC 6455 §1.3 canonical client key.
+const WS_TEST_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+/// Encodes one WebSocket frame; `mask_key` `Some` produces a masked
+/// client-to-server frame, `None` an unmasked server-to-client frame.
+/// Test-only minimal codec (the production gateway never parses frames).
+fn encode_ws_test_frame(opcode: u8, payload: &[u8], mask_key: Option<[u8; 4]>) -> Vec<u8> {
+    let len = payload.len();
+    assert!(len <= 0xffff, "test frame codec caps at 65535");
+    let mut out = Vec::with_capacity(14 + len);
+    out.push(0x80 | opcode);
+    match mask_key {
+        Some(key) => {
+            if len < 126 {
+                out.push(0x80 | len as u8);
+            } else {
+                out.push(0x80 | 126);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            out.extend_from_slice(&key);
+            for (index, byte) in payload.iter().enumerate() {
+                out.push(byte ^ key[index % 4]);
+            }
+        }
+        None => {
+            if len < 126 {
+                out.push(len as u8);
+            } else {
+                out.push(126);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            out.extend_from_slice(payload);
+        }
+    }
+    out
+}
+
+/// Reads one WebSocket frame from a stream (handles masked and unmasked
+/// frames; 64-bit lengths are out of scope). Test-only.
+async fn read_ws_test_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).await.ok()?;
+    let opcode = header[0] & 0x0f;
+    let masked = header[1] & 0x80 != 0;
+    let mut length = (header[1] & 0x7f) as usize;
+    if length == 126 {
+        let mut extended = [0u8; 2];
+        stream.read_exact(&mut extended).await.ok()?;
+        length = u16::from_be_bytes(extended) as usize;
+    } else if length == 127 {
+        return None;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).await.ok()?;
+    }
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload).await.ok()?;
+    if masked {
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+/// A TCP stream with a read buffer that preserves bytes beyond a consumed
+/// head (the `101` head and the first frame may share a TCP segment).
+/// Test-only.
+struct BufferedTest {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl BufferedTest {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    /// Reads up to and including the first `\r\n\r\n`, bounded at 64 KiB.
+    async fn read_head(&mut self) -> std::io::Result<Vec<u8>> {
+        loop {
+            if let Some(position) = self.buf[self.pos..]
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let end = self.pos + position + 4;
+                let head = self.buf[self.pos..end].to_vec();
+                self.buf = self.buf[end..].to_vec();
+                self.pos = 0;
+                return Ok(head);
+            }
+            if self.buf.len() > 64 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "head too large",
+                ));
+            }
+            self.buf.resize(self.buf.len() + 8192, 0);
+            let start = self.buf.len() - 8192;
+            let read = self.stream.read(&mut self.buf[start..]).await?;
+            self.buf.truncate(start + read);
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "closed before head complete",
+                ));
+            }
+        }
+    }
+
+    /// Reads one WebSocket frame from the buffered stream.
+    async fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        // Refill until two header bytes are available.
+        while self.buf.len() - self.pos < 2 {
+            self.buf.resize(self.buf.len() + 8192, 0);
+            let start = self.buf.len() - 8192;
+            let read = match self.stream.read(&mut self.buf[start..]).await {
+                Ok(read) => read,
+                Err(_) => return None,
+            };
+            self.buf.truncate(start + read);
+            if read == 0 {
+                return None;
+            }
+        }
+        let header = [self.buf[self.pos], self.buf[self.pos + 1]];
+        let opcode = header[0] & 0x0f;
+        let masked = header[1] & 0x80 != 0;
+        let mut length = (header[1] & 0x7f) as usize;
+        let mut consumed = 2usize;
+        if length == 126 {
+            while self.buf.len() - self.pos < consumed + 2 {
+                self.buf.resize(self.buf.len() + 8192, 0);
+                let start = self.buf.len() - 8192;
+                let read = self.stream.read(&mut self.buf[start..]).await.ok()?;
+                self.buf.truncate(start + read);
+                if read == 0 {
+                    return None;
+                }
+            }
+            length = u16::from_be_bytes([
+                self.buf[self.pos + consumed],
+                self.buf[self.pos + consumed + 1],
+            ]) as usize;
+            consumed += 2;
+        } else if length == 127 {
+            return None;
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            while self.buf.len() - self.pos < consumed + 4 {
+                self.buf.resize(self.buf.len() + 8192, 0);
+                let start = self.buf.len() - 8192;
+                let read = self.stream.read(&mut self.buf[start..]).await.ok()?;
+                self.buf.truncate(start + read);
+                if read == 0 {
+                    return None;
+                }
+            }
+            mask.copy_from_slice(&self.buf[self.pos + consumed..self.pos + consumed + 4]);
+            consumed += 4;
+        }
+        while self.buf.len() - self.pos < consumed + length {
+            self.buf.resize(self.buf.len() + 8192, 0);
+            let start = self.buf.len() - 8192;
+            let read = self.stream.read(&mut self.buf[start..]).await.ok()?;
+            self.buf.truncate(start + read);
+            if read == 0 {
+                return None;
+            }
+        }
+        let mut payload = self.buf[self.pos + consumed..self.pos + consumed + length].to_vec();
+        if masked {
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+        }
+        self.pos += consumed + length;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+        Some((opcode, payload))
+    }
+}
+
+/// Builds one WebSocket handshake GET for a gateway target.
+fn ws_handshake_request(target: &str, key: &str) -> String {
+    format!(
+        "GET {target} HTTP/1.1\r\nHost: gateway.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+    )
+}
+
+/// Sends one WebSocket handshake GET and returns the response head text.
+async fn ws_handshake_head(addr: SocketAddr, target: &str) -> String {
+    let mut stream = BufferedTest::new(TcpStream::connect(addr).await.expect("connect gateway"));
+    stream
+        .stream
+        .write_all(ws_handshake_request(target, WS_TEST_KEY).as_bytes())
+        .await
+        .expect("write handshake");
+    stream.stream.flush().await.expect("flush handshake");
+    let head = stream.read_head().await.expect("response head");
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// The new→new cell of the frozen mixed-version matrix: both nodes declare
+/// `websocket:[1]`, the entry session negotiates it, the owner admits the
+/// WS-form invocation with the explicit upgrade confirmation, and the `101`
+/// plus a transparent frame echo travel end to end over real SSH sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_node_websocket_upgrade_end_to_end() {
+    let mut harness = start_harness(HarnessOptions {
+        websocket: true,
+        ..HarnessOptions::default()
+    })
+    .await;
+
+    let target = format!("/api/node:{}/ws/", harness.id_a);
+    let mut stream = BufferedTest::new(
+        TcpStream::connect(harness.gateway_addr)
+            .await
+            .expect("connect"),
+    );
+    stream
+        .stream
+        .write_all(ws_handshake_request(&target, WS_TEST_KEY).as_bytes())
+        .await
+        .expect("write handshake");
+    stream.stream.flush().await.expect("flush handshake");
+
+    // The owner validated the upstream 101 before committing its own; the
+    // entry re-validates and commits to the client.
+    let head = stream.read_head().await.expect("101 head");
+    let head_text = String::from_utf8_lossy(&head).into_owned();
+    assert!(
+        head_text.starts_with("HTTP/1.1 101"),
+        "expected the committed 101, got: {head_text}"
+    );
+    let expected_accept = nexcab_gateway::websocket_accept(WS_TEST_KEY);
+    assert!(
+        head_text
+            .to_ascii_lowercase()
+            .contains(&expected_accept.to_lowercase()),
+        "accept value must match the client key: {head_text}"
+    );
+    assert_eq!(
+        harness.upstream.ws_handshake_count(),
+        1,
+        "upstream dialed once"
+    );
+
+    // Transparent echo: a masked client frame comes back unmasked and
+    // byte-exact through entry relay + owner relay + upstream.
+    let payload = b"cross-node websocket echo".to_vec();
+    let mask = [9u8, 8, 7, 6];
+    let frame = encode_ws_test_frame(0x2, &payload, Some(mask));
+    stream.stream.write_all(&frame).await.expect("write frame");
+    stream.stream.flush().await.expect("flush frame");
+    let (opcode, echoed) = stream.read_frame().await.expect("echo frame");
+    assert_eq!(opcode, 0x2);
+    assert_eq!(echoed, payload, "relay must be byte-exact");
+
+    // The plain path on the same WS-capable sessions keeps its old
+    // semantics (empty accept, plain forward).
+    drop(stream);
+    let (status, body) = simple_get(
+        harness.gateway_addr,
+        &format!("/api/node:{}/v1/echo", harness.id_a),
+    )
+    .await;
+    assert_eq!(status, 200, "plain path regression: {body}");
+    assert!(body.contains("echo:/v1/echo:0"), "body: {body}");
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+/// The entry session did not negotiate `websocket:1` (harness without the
+/// capability): a WS upgrade candidate is rejected with 501 before any
+/// business stream opens — no WS-form frame, no plain GET, no upstream
+/// touch (frozen mixed-version matrix, new→old cell).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_node_websocket_without_capability_is_501_before_business_stream() {
+    let mut harness = start_harness(HarnessOptions::default()).await;
+    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let head = ws_handshake_head(harness.gateway_addr, &target).await;
+    assert!(
+        head.starts_with("HTTP/1.1 501"),
+        "expected 501 before any business stream, got: {head}"
+    );
+    assert_eq!(harness.upstream.request_count(), 0, "never proxied plain");
+    assert_eq!(
+        harness.upstream.ws_handshake_count(),
+        0,
+        "never dialed the upstream"
+    );
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+/// The owner entry has no WebSocket policy: the owner rejects the WS-form
+/// invocation with the new `not_implemented` code, which the entry maps to
+/// 501; the upstream is never dialed and no plain fallback happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_node_websocket_owner_entry_without_policy_is_501() {
+    let mut harness = start_harness(HarnessOptions {
+        websocket: true,
+        ..HarnessOptions::default()
+    })
+    .await;
+    // The plain /v1/ entry carries no WebSocket policy.
+    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let head = ws_handshake_head(harness.gateway_addr, &target).await;
+    assert!(
+        head.starts_with("HTTP/1.1 501"),
+        "expected the owner not_implemented mapping, got: {head}"
+    );
+    assert_eq!(harness.upstream.request_count(), 0, "never proxied plain");
+    assert_eq!(
+        harness.upstream.ws_handshake_count(),
+        0,
+        "never dialed the upstream"
+    );
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+/// Frozen mixed-version matrix, new→old cell (P5 W4): the entry declares
+/// `websocket:[1]` but the owner does not, so the session never negotiates
+/// the capability. The entry rejects the WS upgrade candidate with 501
+/// before any business stream opens — no WS-form frame, no plain GET, no
+/// owner admission, no upstream touch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_node_websocket_owner_without_capability_is_501() {
+    let mut harness = start_harness(HarnessOptions {
+        owner_ws: Some(WsDecl::Absent),
+        entry_ws: Some(WsDecl::V1),
+        ..HarnessOptions::default()
+    })
+    .await;
+    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let head = ws_handshake_head(harness.gateway_addr, &target).await;
+    assert!(
+        head.starts_with("HTTP/1.1 501"),
+        "expected 501 before any business stream, got: {head}"
+    );
+    assert_eq!(harness.upstream.request_count(), 0, "never proxied plain");
+    assert_eq!(
+        harness.upstream.ws_handshake_count(),
+        0,
+        "never dialed the upstream"
+    );
+    assert_eq!(
+        harness.invoke_a.in_flight(),
+        0,
+        "owner never admitted: no WS-form frame reached it"
+    );
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+/// Frozen mixed-version matrix, old→new cell (P5 W4): the owner declares
+/// `websocket:[1]` but the entry does not, so the session never negotiates
+/// the capability. The entry rejects the WS upgrade candidate with 501
+/// before any business stream opens; the old entry never sends a WS-form
+/// frame, and the new owner never force-enables WS on a session without the
+/// negotiated capability.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_node_websocket_entry_without_capability_is_501() {
+    let mut harness = start_harness(HarnessOptions {
+        websocket: true,
+        owner_ws: Some(WsDecl::V1),
+        entry_ws: Some(WsDecl::Absent),
+        ..HarnessOptions::default()
+    })
+    .await;
+    let target = format!("/api/node:{}/ws/", harness.id_a);
+    let head = ws_handshake_head(harness.gateway_addr, &target).await;
+    assert!(
+        head.starts_with("HTTP/1.1 501"),
+        "expected 501 before any business stream, got: {head}"
+    );
+    assert_eq!(harness.upstream.request_count(), 0, "never proxied plain");
+    assert_eq!(
+        harness.upstream.ws_handshake_count(),
+        0,
+        "never dialed the upstream"
+    );
+    assert_eq!(
+        harness.invoke_a.in_flight(),
+        0,
+        "owner never admitted: no WS-form frame reached it"
+    );
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+/// Frozen mixed-version matrix, capability-conflict cell (P5 W4): both
+/// nodes declare the capability but with disjoint versions (`websocket:[2]`
+/// on the owner, `websocket:[1]` on the entry), so the negotiation result
+/// has no `websocket` key. The entry rejects with 501 before any business
+/// stream opens; a declared-but-unsolvable capability never enables WS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_node_websocket_version_mismatch_is_501() {
+    let mut harness = start_harness(HarnessOptions {
+        owner_ws: Some(WsDecl::V2),
+        entry_ws: Some(WsDecl::V1),
+        ..HarnessOptions::default()
+    })
+    .await;
+    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let head = ws_handshake_head(harness.gateway_addr, &target).await;
+    assert!(
+        head.starts_with("HTTP/1.1 501"),
+        "expected 501 before any business stream, got: {head}"
+    );
+    assert_eq!(harness.upstream.request_count(), 0, "never proxied plain");
+    assert_eq!(
+        harness.upstream.ws_handshake_count(),
+        0,
+        "never dialed the upstream"
+    );
+    assert_eq!(
+        harness.invoke_a.in_flight(),
+        0,
+        "owner never admitted: no WS-form frame reached it"
+    );
+
+    harness.gateway_shutdown.send(true).ok();
+    harness.node_b.stop().await;
+    harness.node_a.stop().await;
+}
+
+/// Frozen mixed-version matrix, generation-change cell (P5 W4): generation
+/// one negotiates `websocket:1` and the WS path works end to end; the owner
+/// then reconnects without the capability (fresh dispatcher and listener).
+/// The new generation must not inherit the old capability: the WS candidate
+/// is rejected with 501 before any business stream opens, and the plain
+/// invoke on the new generation keeps its old semantics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_node_websocket_generation_swap_drops_capability() {
+    let mut harness = start_harness(HarnessOptions {
+        websocket: true,
+        ..HarnessOptions::default()
+    })
+    .await;
+    // Generation one: both nodes declare `websocket:[1]`; the WS path works.
+    let target = format!("/api/node:{}/ws/", harness.id_a);
+    let mut stream = BufferedTest::new(
+        TcpStream::connect(harness.gateway_addr)
+            .await
+            .expect("connect"),
+    );
+    stream
+        .stream
+        .write_all(ws_handshake_request(&target, WS_TEST_KEY).as_bytes())
+        .await
+        .expect("write handshake");
+    stream.stream.flush().await.expect("flush handshake");
+    let head = stream.read_head().await.expect("101 head");
+    let head_text = String::from_utf8_lossy(&head).into_owned();
+    assert!(
+        head_text.starts_with("HTTP/1.1 101"),
+        "generation one must negotiate WS: {head_text}"
+    );
+    let payload = b"generation one echo".to_vec();
+    let mask = [1u8, 2, 3, 4];
+    let frame = encode_ws_test_frame(0x1, &payload, Some(mask));
+    stream.stream.write_all(&frame).await.expect("write frame");
+    stream.stream.flush().await.expect("flush frame");
+    let (opcode, echoed) = stream.read_frame().await.expect("echo frame");
+    assert_eq!(opcode, 0x1);
+    assert_eq!(echoed, payload);
+    drop(stream);
+    assert_eq!(harness.upstream.ws_handshake_count(), 1);
+
+    // The owner reconnects without the capability: a fresh session
+    // generation that must not inherit the old generation's negotiation.
+    harness.regenerate_owner(WsDecl::Absent).await;
+
+    let head = ws_handshake_head(harness.gateway_addr, &target).await;
+    assert!(
+        head.starts_with("HTTP/1.1 501"),
+        "the new generation must reject WS before any business stream: {head}"
+    );
+    assert_eq!(
+        harness.upstream.ws_handshake_count(),
+        1,
+        "no second upstream WS dial after the capability drop"
+    );
+
+    // The plain path on the new generation keeps its old semantics.
+    let (status, body) = simple_get(
+        harness.gateway_addr,
+        &format!("/api/node:{}/v1/echo", harness.id_a),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "plain path regression on new generation: {body}"
+    );
+    assert!(body.contains("echo:/v1/echo:0"), "body: {body}");
 
     harness.gateway_shutdown.send(true).ok();
     harness.node_b.stop().await;

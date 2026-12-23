@@ -9,6 +9,7 @@
 - **节点协议基线（CAB-004，协议版本 1.0）**：4 字节大端长度前缀 + MessagePack 负载的有界节点帧、六类节点消息（`hello`、`directory.sync`、`directory.update`、`service.invoke`、`health.report`、`unlink.notify`）、协议版本协商与能力协商；CAB-015 起含 1.1 `relation.revoke` 编解码与校验。
 - **协议 1.1 握手与心跳消息（CAB-010）**：`session.ready`（协商协议 ≥1.1 + 单版本能力映射）与 `session.heartbeat { seq }`（正整数递增序号）编解码、映射形状校验与正反例样本测试（`tests/session_protocol.rs`）；1.1 目录、健康、调用应答与撤销 codec 已由 CAB-012～015 实现。
 - **协议 1.2 TCP 转发消息（P4）**：`tcp.open { entry_id, grant_id }`、`tcp.accept {}`、`tcp.reject { code }` 编解码、字段/形状/重复键/未知拒绝码校验（`tests/tcp_protocol.rs`），以及 `tcp_channel_enabled` 三门禁（协商 Minor ≥1.2、`tcp` 能力结果恰为 3 且 `tcp.complete` 能力结果恰为 1；`tcp:2`/`tcp:4`/选中 4 或缺 `tcp.complete:1` 一律停用，缺完成能力时开通道前禁用 TCP）与 `tcp_capability_map()` 本地能力声明（声明 `tcp:[3]` 与 `tcp.complete:[1]`）；R7 相关样本已逐帧核对（含 `hello_v1_2_tcp4`、`reject_tcp_endpoint_nil`、`reject_tcp_open_long_entry_id`，并新增仓库样本 `hello_v1_2_tcp_complete.frame.hex`）。
+- **WebSocket 升级意图线形式（P5，CAB-008/014）**：`websocket` 能力（版本 1）与 `websocket_enabled` 门禁（协议 1.x 且 minor ≥1 且协商结果恰为 1，更高版本不推断支持 1）及 `websocket_capability_map()` 声明（`websocket:[1]`，支持 WS 的新版节点无条件声明）；`service.invoke` 新增可选 `upgrade` 字段与 `ws:` 路径前缀形式（`ws:` 前缀与 `upgrade:"websocket"` 必须成对，总长 ≤4096；旧端经既有「路径须以 `/` 开头」规则 fail-closed，不会被误读为普通调用），`service.accept` 新增可选 `upgrade` 升级确认，`service.reject` 新增 `not_implemented` 码（映射 HTTP 501，仅在 WS 线形式且协商保护的新-新会话上由 owner 发送）；普通调用/普通准入的编码字节逐字节不变（既有样本回归）。测试：`tests/websocket_protocol.rs`。
 - **入网控制消息（CAB-009，协议 1.1 入网专用）**：独立 `enrollment` 模块的 `enroll.request/response/confirm/committed/recover/status/error` 命名映射编解码、字段/版本/grant 形状校验与正反例样本测试，与 Ready `NodeMessage` 隔离。
 - **本机管理协议（1.0 / 1.1 / 1.2 / 1.3 / 1.4 / 1.5）**：本机管理流的 64 KiB 有界帧、请求/响应信封、`ping`/`status`、`service_*`/`reload`、CAB-009 `invite`/`link`/`unlink`、只读节点诊断 `node_list`/`node_show`、对端拨号地址维护 `node_address_list`/`node_address_set`/`node_address_clear` 与 TCP 映射管理 `tcp_mapping_list`/`tcp_mapping_show`/`tcp_mapping_set_port`/`tcp_mapping_set_auto` 请求（1.5）、服务/节点/地址/映射视图、错误码和版本协商。
 
@@ -62,7 +63,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | 接口 | 说明 |
 |---|---|
 | `NodeMessage` 枚举 | `Hello`、`DirectorySync`、`DirectoryUpdate`、`ServiceInvoke`、`HealthReport`、`UnlinkNotify`、`SessionReady`、`SessionHeartbeat`、`ServiceAccept`、`ServiceReject`、`RelationRevoke`、`TcpOpen`、`TcpAccept`、`TcpReject`；`kind()` 返回线上类型名，`validate()` 校验消息不变量 |
-| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync::default()`、`DirectoryUpdate { node_id, node_name, version, entries, grant_id }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path, grant_id }`、`ServiceAccept {}`、`ServiceReject { code }`、`ServiceRejectCode`、`HealthReport { node_id, directory_version, services, report_seq, grant_id }`、`ServiceHealth`、`UnlinkNotify { node_id }`、`SessionReady { protocol, capabilities }`、`SessionHeartbeat { seq }` |
+| 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync::default()`、`DirectoryUpdate { node_id, node_name, version, entries, grant_id }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path, grant_id, upgrade? }`（`upgrade` 为 P5 可选升级意图，缺失即普通调用）、`ServiceAccept { upgrade? }`（P5 可选升级确认，缺失即普通准入）、`ServiceReject { code }`、`ServiceRejectCode`（既有七码 + P5 `not_implemented`）、`HealthReport { node_id, directory_version, services, report_seq, grant_id }`、`ServiceHealth`、`UnlinkNotify { node_id }`、`SessionReady { protocol, capabilities }`、`SessionHeartbeat { seq }` |
 | `encode_message` / `decode_message` | 命名映射（`rmp_serde::to_vec_named`）编码；解码前先用私有 `raw_value` 解析原始 MessagePack，验证信封与各层结构均为映射、拒绝已知结构重复键、拒绝未知类型/缺失字段/尾随字节，再经 serde 解码并校验 |
 | `MessageError` / `ValidationError` | 编解码、形状、重复键、未知类型、尾随字节与字段校验失败 |
 | `NODE_ID_HEX_LEN` | 节点 ID 为 64 位 ASCII 十六进制字符 |
@@ -75,6 +76,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | `PROTOCOL_VERSION` | 节点协议基线 `1.0` |
 | `CapabilityMap` / `NegotiatedCapabilities` | 能力名到显式正整数版本列表的映射及协商结果 |
 | `validate_capabilities` / `validate_negotiated_capabilities` / `negotiate_capabilities` | 校验名称（≤64 字节小写 ASCII 字母数字及 `.-_`）、版本为正且不重复（协商结果要求单版本为正）；逐项选最高共同版本，无共同版本则禁用，能力结果不授予服务权限 |
+| `CAPABILITY_WEBSOCKET` / `WEBSOCKET_CAPABILITY_VERSION` / `websocket_enabled` / `websocket_capability_map` | P5 WebSocket 能力名与版本 1；门禁为协议 1.x 且 minor ≥1 且协商结果恰为 1（选中其他版本一律不启用）；本地声明 `websocket:[1]` |
 | `VersionError` / `CapabilityError` | 版本与能力错误 |
 
 ### `admin`（本机管理协议）
@@ -128,6 +130,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 - 节点协议 1.0 的两类帧编解码（阻塞 `read_frame`/`write_frame` 与增量 `NodeFrameDecoder`），含分片、连续帧、超限前置拒绝、空负载拒绝与错误后毒化。
 - 六类节点消息的结构、命名映射编解码、原始形状校验、重复键拒绝、未知可选字段兼容、地址与字段校验。
 - 节点协议版本与能力协商规则（major 兼容、取较小 minor、最高共同能力版本）。
+- P5 WebSocket 升级意图线形式：`websocket:[1]` 能力声明与 `websocket_enabled` 门禁、`service.invoke` 的 `ws:` 路径前缀 + `upgrade` 成对形式（含 4096 总长上限与配对拒绝）、`service.accept` 的 `upgrade` 确认、`service.reject` 的 `not_implemented`（501）码；普通调用/准入编码字节不变（`tests/websocket_protocol.rs` 与既有样本回归）。
 - 管理协议 1.1 的请求/响应信封、全部请求类型、服务视图、错误码及真实编码测量所需的编解码接口。
 - 管理协议 1.5 的 TCP 映射管理请求/响应、`TcpMappingView`/`MappingMode`/`MappingState` 与六个专属错误码；1.4 协议信封兼容（既有 1.0～1.4 编码不变、未知字段忽略规则不变）。
 - 协议样本的完整帧十六进制 fixture 读取与往返验证（测试加载 `docs/protocols/samples/*.hex`）。
@@ -145,7 +148,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 
 ## 已知限制
 
-- 节点协议仅支持 `http://` 上游语义之外的既有帧/消息约束；协议不定义 TLS/HTTP2/WebSocket，跨节点传输能力属于后续任务和 `nexcab-transport`。
+- 节点协议仅支持 `http://` 上游语义之外的既有帧/消息约束；协议定义 WebSocket 升级意图线形式（`websocket` 能力、`ws:` 形式与 `upgrade` 字段），但不定义 WebSocket 帧协议、TLS 或 HTTP2；帧协议与数据面（握手校验、有界透明字节转发）在 `nexcab-gateway`，跨节点传输能力属于 `nexcab-transport`。
 - 节点帧解码器出错后不可复用，调用方必须关闭流；同一分片若先完成合法帧后遇到后续错误，该分片的帧会被丢弃并返回错误（流必须关闭）。
 - 节点消息解码要求原始 MessagePack 为单一值且无尾随字节；未知消息类型直接拒绝，未知可选字段仅在已知映射内被忽略。
 - 管理协议负载上限 64 KiB；服务配置 TOML 与查询响应大小约束由服务端在提交前预校验，本 crate 不做业务大小拒绝。

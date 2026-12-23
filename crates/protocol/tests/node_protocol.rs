@@ -513,6 +513,7 @@ fn all_positive_samples_decode_and_reencode_canonically() {
             NodeMessage::ServiceInvoke(ServiceInvoke {
                 service_path: "/v1/chat/completions".to_string(),
                 grant_id: None,
+                upgrade: None,
             }),
         ),
         (
@@ -769,6 +770,7 @@ fn message_validation_rejects_invalid_fields() {
     let invalid_path = NodeMessage::ServiceInvoke(ServiceInvoke {
         service_path: "v1/models".to_string(),
         grant_id: None,
+        upgrade: None,
     });
     assert!(matches!(
         encode_message(&invalid_path),

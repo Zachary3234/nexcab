@@ -25,6 +25,15 @@ const REVERSE_GRANT: &str = "444444444444444444444444444444444444444444444444444
 
 const GROUP: &str = "name = \"Api\"\nvisibility = \"shared\"\n\n[[entries]]\nid = \"api\"\nendpoint_type = \"http_path\"\nendpoint = \"/v1/\"\nupstream = \"http://127.0.0.1:9/\"\n";
 
+/// Plain protocol 1.1 session with no negotiated capabilities: the WS gate
+/// is disabled, matching the plain-invocation scenarios these tests cover.
+fn plain_session() -> nexcab_daemon::session::NegotiatedSession {
+    nexcab_daemon::session::NegotiatedSession {
+        protocol: nexcab_protocol::version::ProtocolVersion::new(1, 1),
+        capabilities: nexcab_protocol::version::NegotiatedCapabilities::new(),
+    }
+}
+
 fn seed(db: &std::path::Path, peer: &str, direction: &str, state: &str, epoch: i64, grant: &str) {
     let conn = Connection::open(db).expect("open db");
     conn.execute(
@@ -211,15 +220,18 @@ async fn run_stalled_accept_case(behavior: Behavior, label: &str) {
     let s = setup();
     seed(&s.db, CALLER_B, "inbound", "active", 1, GRANT_B);
     seed(&s.db, CALLER_B, "outbound", "active", 1, REVERSE_GRANT);
-    s.coordinator.on_session_ready(CALLER_B, 1);
+    s.coordinator
+        .on_session_ready(CALLER_B, 1, &plain_session());
     let (stream, dropped, writes, flushes, shutdowns) = ControlledStream::new(behavior);
     let coordinator = Arc::clone(&s.coordinator);
     let task = tokio::spawn(coordinator.serve_inbound(
         CALLER_B.to_owned(),
         1,
+        plain_session(),
         ServiceInvoke {
             service_path: "/v1/".to_owned(),
             grant_id: Some(GRANT_B.to_owned()),
+            upgrade: None,
         },
         stream,
     ));
@@ -287,7 +299,8 @@ async fn run_stalled_accept_case(behavior: Behavior, label: &str) {
     seed(&s.db, CALLER_B, "inbound", "active", 3, NEW_GRANT);
     let lease = tokio::time::timeout(
         Duration::from_millis(500),
-        s.coordinator.admit(CALLER_B, 1, "/v1/", Some(NEW_GRANT)),
+        s.coordinator
+            .admit(CALLER_B, 1, "/v1/", Some(NEW_GRANT), false),
     )
     .await
     .unwrap_or_else(|_| panic!("{label}: permits were not reusable after grace"))
@@ -321,8 +334,10 @@ async fn revocation_commit_for_peer_b_does_not_block_peer_c_admission() {
     let s = setup();
     seed(&s.db, CALLER_B, "inbound", "active", 1, GRANT_B);
     seed(&s.db, CALLER_C, "inbound", "active", 1, GRANT_C);
-    s.coordinator.on_session_ready(CALLER_B, 1);
-    s.coordinator.on_session_ready(CALLER_C, 1);
+    s.coordinator
+        .on_session_ready(CALLER_B, 1, &plain_session());
+    s.coordinator
+        .on_session_ready(CALLER_C, 1, &plain_session());
 
     let store = Arc::clone(&s.store);
     let coordinator = Arc::clone(&s.coordinator);
@@ -354,7 +369,8 @@ async fn revocation_commit_for_peer_b_does_not_block_peer_c_admission() {
 
     let admission = tokio::time::timeout(
         Duration::from_millis(250),
-        s.coordinator.admit(CALLER_C, 1, "/v1/", Some(GRANT_C)),
+        s.coordinator
+            .admit(CALLER_C, 1, "/v1/", Some(GRANT_C), false),
     )
     .await;
     let _ = release_tx.send(());

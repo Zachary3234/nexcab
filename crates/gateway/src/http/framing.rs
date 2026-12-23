@@ -199,6 +199,13 @@ impl ResponseWireObserver {
     }
 
     pub(super) fn feed(&mut self, data: &[u8]) -> usize {
+        if self.shared.is_upgraded() {
+            // Post-upgrade tunnel: the committed `101` head and every byte
+            // after it are WebSocket traffic, not HTTP responses. Never
+            // observe them; counting or framing failures here would corrupt
+            // the relayed session.
+            return 0;
+        }
         let mut completed = 0usize;
         let mut index = 0usize;
         while index < data.len() && !self.failed {

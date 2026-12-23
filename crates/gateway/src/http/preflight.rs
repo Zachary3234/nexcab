@@ -24,6 +24,12 @@ struct RequestHeadParsed {
     target: String,
     http_1_0: bool,
     body: Option<RequestBody>,
+    /// HTTP/1.1 head carrying an explicit WebSocket upgrade intent
+    /// (`Upgrade: websocket`). Trailing bytes after such a head belong to
+    /// the upgraded session (or are discarded when the candidate is
+    /// rejected, which always closes the connection); they must never be
+    /// parsed as a subsequent request head.
+    upgrade_intent: bool,
 }
 
 enum RequestState {
@@ -75,6 +81,9 @@ pub struct PreflightRead<S> {
     eof_returned: bool,
     deferred_required_responses: usize,
     max_line_bytes: usize,
+    /// Set when the most recently accepted head carried a WebSocket upgrade
+    /// intent; trailing bytes are then held instead of head-parsed.
+    hold_after_head: bool,
 }
 
 impl<S: AsyncRead + Unpin> PreflightRead<S> {
@@ -101,6 +110,7 @@ impl<S: AsyncRead + Unpin> PreflightRead<S> {
             eof_returned: false,
             deferred_required_responses: 0,
             max_line_bytes: options.max_line_bytes,
+            hold_after_head: false,
         }
     }
 
@@ -145,6 +155,12 @@ impl<S: AsyncRead + Unpin> PreflightRead<S> {
                 let mut parsed = validate_request_head(&self.head_buf, self.policy)?;
                 let http_1_0 = parsed.http_1_0;
                 let chunked_request = matches!(parsed.body, Some(RequestBody::Chunked(_)));
+                if parsed.upgrade_intent {
+                    // Hold trailing bytes: a WebSocket upgrade candidate
+                    // either commits (the tunnel delivers them) or is
+                    // rejected with a connection-closing response.
+                    self.hold_after_head = true;
+                }
                 let raw_trailers: TrailerCapture = Arc::new(Mutex::new(Vec::new()));
                 if let Some(RequestBody::Chunked(scanner)) = &mut parsed.body {
                     scanner.trailer_capture = Some(Arc::clone(&raw_trailers));
@@ -219,6 +235,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for PreflightRead<S> {
     ) -> Poll<io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
+        }
+        if self.shared.is_upgraded() {
+            return self.poll_read_tunnel(cx, buf);
         }
         loop {
             if self.out_pos < self.out.len()
@@ -303,6 +322,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for PreflightRead<S> {
                 return Poll::Pending;
             }
             if self.raw_pos < self.raw.len() {
+                if self.hold_after_head && matches!(self.state, RequestState::Head) {
+                    // WebSocket upgrade candidate: park the buffered bytes
+                    // for the post-upgrade tunnel read instead of parsing
+                    // them as a subsequent request head. Hyper's read-ahead
+                    // stays pending until the connection is upgraded (the
+                    // relay reads through the tunnel) or ends.
+                    if let Some(stop) = &self.stop {
+                        stop.register(cx.waker());
+                    }
+                    return Poll::Pending;
+                }
                 if self.pause_feed {
                     self.pause_feed = false;
                     if self.out.is_empty() {
@@ -369,6 +399,60 @@ impl<S: AsyncRead + Unpin> AsyncRead for PreflightRead<S> {
                     self.raw.extend_from_slice(readbuf.filled());
                 }
             }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> PreflightRead<S> {
+    /// Transparent post-upgrade tunnel read.
+    ///
+    /// After a committed WebSocket `101` the connection carries only raw
+    /// WebSocket bytes: bytes buffered during the request phase (pre-read
+    /// first frames that shared the handshake segment) are delivered without
+    /// head validation, then the inner reader is streamed through. Zero
+    /// filled bytes signal EOF and end the relay direction. A stopped
+    /// connection ends the tunnel as a backstop; the relay's own stop watch
+    /// is the primary cancellation path.
+    fn poll_read_tunnel(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.out_pos < self.out.len() {
+            let available = &self.out[self.out_pos..];
+            let count = available.len().min(buf.remaining());
+            buf.put_slice(&available[..count]);
+            self.out_pos += count;
+            if self.out_pos == self.out.len() {
+                self.out.clear();
+                self.out_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if self.raw_pos < self.raw.len() {
+            let available = &self.raw[self.raw_pos..];
+            let count = available.len().min(buf.remaining());
+            buf.put_slice(&available[..count]);
+            self.raw_pos += count;
+            if self.raw_pos == self.raw.len() {
+                self.raw.clear();
+                self.raw_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(stop) = &self.stop
+            && stop.is_stopped()
+        {
+            return Poll::Ready(Ok(()));
+        }
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Pending => {
+                if let Some(stop) = &self.stop {
+                    stop.register(cx.waker());
+                }
+                Poll::Pending
+            }
+            other => other,
         }
     }
 }
@@ -468,11 +552,19 @@ fn validate_request_head(
     let mut content_length: Option<u64> = None;
     let mut transfer_chunked = false;
     let mut transfer_seen = false;
+    let mut websocket_upgrade_intent = false;
     for header in request.headers.iter() {
         if header.name.is_empty() {
             continue;
         }
         check_header_syntax(header.name.as_bytes(), header.value)?;
+        if header.name.eq_ignore_ascii_case("upgrade")
+            && std::str::from_utf8(header.value)
+                .map(|value| value.trim().eq_ignore_ascii_case("websocket"))
+                .unwrap_or(false)
+        {
+            websocket_upgrade_intent = true;
+        }
         if header.name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(PreflightError::bad_head("duplicate Content-Length"));
@@ -519,6 +611,7 @@ fn validate_request_head(
         target: target.to_owned(),
         http_1_0: !http_1_1,
         body,
+        upgrade_intent: http_1_1 && websocket_upgrade_intent,
     })
 }
 

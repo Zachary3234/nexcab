@@ -293,26 +293,106 @@ pub enum ServiceStatus {
     Unknown,
 }
 
+/// Explicit upgrade intent carried by `service.invoke` and confirmed by
+/// `service.accept`.
+///
+/// The field is optional and omitted when absent, so plain invocations and
+/// plain admissions keep their existing wire bytes. The only legal value
+/// today is `"websocket"`; the enumeration leaves room for future upgrade
+/// kinds without a new message type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpgradeKind {
+    /// WebSocket upgrade intent (`Upgrade: websocket`); the frozen wire
+    /// value is exactly `"websocket"`.
+    #[serde(rename = "websocket")]
+    WebSocket,
+}
+
+impl UpgradeKind {
+    /// Returns the canonical wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebSocket => "websocket",
+        }
+    }
+}
+
+/// Reserved `service_path` scheme prefix marking a WebSocket upgrade call.
+///
+/// A WebSocket-form invocation carries `service_path = "ws:" + <registered
+/// path starting with '/'>` together with `upgrade: "websocket"`. The old
+/// codec rejects the form through the existing "path must start with '/'"
+/// rule (`InvalidServicePath`), so a business stream carrying it is shut
+/// down without any reply frame instead of being misread as a plain call.
+pub const WS_PATH_PREFIX: &str = "ws:";
+
+/// Maximum total length in bytes of a `service.invoke` `service_path`,
+/// including the reserved `ws:` prefix of the WebSocket form.
+pub const SERVICE_PATH_MAX_BYTES: usize = 4096;
+
 /// Service invocation metadata carried inside a business channel.
 ///
 /// Protocol 1.1 adds the optional `grant_id` binding the invocation to one
-/// directed authorization edge; P2 Ready sessions require it.
+/// directed authorization edge; P2 Ready sessions require it. The P5
+/// WebSocket contract adds the optional `upgrade` intent: a plain call has
+/// neither a `ws:` path prefix nor the field, a WebSocket call carries both
+/// and the two must agree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInvoke {
-    /// Registered service path requested by the entry node.
+    /// Registered service path requested by the entry node; plain form
+    /// starts with `/`, WebSocket form starts with `ws:`.
     pub service_path: String,
     /// Authorization grant id bound to this invocation (64 lowercase hex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_id: Option<String>,
+    /// Explicit upgrade intent; present only for WebSocket-form calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<UpgradeKind>,
 }
 
 impl ServiceInvoke {
+    /// Returns whether this invocation uses the WebSocket wire form
+    /// (`ws:` path prefix paired with the explicit upgrade intent).
+    pub fn is_websocket_form(&self) -> bool {
+        self.service_path.starts_with(WS_PATH_PREFIX) && self.upgrade.is_some()
+    }
+
+    /// Returns the registered path of a WebSocket-form invocation with the
+    /// reserved `ws:` prefix removed, or `None` for a plain call.
+    pub fn websocket_registered_path(&self) -> Option<&str> {
+        self.service_path.strip_prefix(WS_PATH_PREFIX)
+    }
+
     fn validate(&self) -> Result<(), ValidationError> {
-        if self.service_path.is_empty()
-            || self.service_path.len() > 4096
-            || !self.service_path.starts_with('/')
-        {
-            return Err(ValidationError::InvalidServicePath);
+        match self.service_path.strip_prefix(WS_PATH_PREFIX) {
+            // WebSocket form: the reserved prefix requires the explicit
+            // upgrade intent, a non-empty registered path starting with `/`,
+            // and the frozen total-length bound including the prefix.
+            Some(registered) => {
+                if self.upgrade.is_none() {
+                    return Err(ValidationError::UpgradeIntentMismatch);
+                }
+                if registered.is_empty()
+                    || !registered.starts_with('/')
+                    || self.service_path.len() > SERVICE_PATH_MAX_BYTES
+                {
+                    return Err(ValidationError::InvalidServicePath);
+                }
+            }
+            // Plain form: the existing rules are unchanged, and a plain path
+            // must not carry an upgrade intent (the field-only form would be
+            // ignored by old endpoints and misread as a plain call).
+            None => {
+                if self.service_path.is_empty()
+                    || self.service_path.len() > SERVICE_PATH_MAX_BYTES
+                    || !self.service_path.starts_with('/')
+                {
+                    return Err(ValidationError::InvalidServicePath);
+                }
+                if self.upgrade.is_some() {
+                    return Err(ValidationError::UpgradeIntentMismatch);
+                }
+            }
         }
         if let Some(grant_id) = &self.grant_id {
             validate_grant_id(grant_id)?;
@@ -322,8 +402,17 @@ impl ServiceInvoke {
 }
 
 /// Protocol 1.1 one-time admission success reply from the owner node.
+///
+/// The optional `upgrade` field confirms a WebSocket-form invocation; a
+/// plain admission keeps the field absent so the existing empty-body wire
+/// bytes are unchanged. An entry node must never treat a plain empty
+/// `service.accept` as WebSocket admission.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ServiceAccept {}
+pub struct ServiceAccept {
+    /// Upgrade kind confirmed for a WebSocket-form invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<UpgradeKind>,
+}
 
 impl ServiceAccept {
     fn validate(&self) -> Result<(), ValidationError> {
@@ -349,6 +438,12 @@ pub enum ServiceRejectCode {
     ProtocolError,
     /// Admission or upstream deadline expired; maps to HTTP 504.
     Deadline,
+    /// WebSocket is not enabled for the requested entry; maps to HTTP 501.
+    ///
+    /// Sent by the owner only on WebSocket-form invocations of sessions that
+    /// negotiated the `websocket` capability; old endpoints never receive it
+    /// (an unknown enum value fails closed as a decode error).
+    NotImplemented,
 }
 
 impl ServiceRejectCode {
@@ -362,6 +457,7 @@ impl ServiceRejectCode {
             Self::UpstreamFailure => "upstream_failure",
             Self::ProtocolError => "protocol_error",
             Self::Deadline => "deadline",
+            Self::NotImplemented => "not_implemented",
         }
     }
 }
@@ -673,6 +769,10 @@ pub enum ValidationError {
     InvalidAddress { index: usize },
     /// Service invoke path must start with `/`.
     InvalidServicePath,
+    /// The `ws:` path prefix and the `upgrade` intent must agree: a
+    /// WebSocket-form path requires `upgrade: "websocket"` and a plain path
+    /// must not carry any upgrade intent.
+    UpgradeIntentMismatch,
     /// HTTP path service is missing its registered endpoint.
     MissingHttpEndpoint { entry_id: String },
     /// TCP service must not publish an endpoint path in the directory.
@@ -718,6 +818,11 @@ impl fmt::Display for ValidationError {
                     "service_path must start with '/' and fit the path limit"
                 )
             }
+            Self::UpgradeIntentMismatch => write!(
+                formatter,
+                "service_path and upgrade must agree: a 'ws:' path requires \
+                 upgrade 'websocket' and a plain path carries no upgrade intent"
+            ),
             Self::MissingHttpEndpoint { entry_id } => write!(
                 formatter,
                 "http_path service {entry_id:?} requires an endpoint path"
@@ -1087,6 +1192,9 @@ fn validate_service_invoke_shape(body: &RawValue) -> Result<(), MessageError> {
             "grant_id" => {
                 expect_str(value, "service.invoke.grant_id")?;
             }
+            "upgrade" => {
+                expect_str(value, "service.invoke.upgrade")?;
+            }
             _ => {}
         }
     }
@@ -1094,7 +1202,11 @@ fn validate_service_invoke_shape(body: &RawValue) -> Result<(), MessageError> {
 }
 
 fn validate_service_accept_shape(body: &RawValue) -> Result<(), MessageError> {
-    expect_string_map(body, "service.accept.body")?;
+    for (key, value) in expect_string_map(body, "service.accept.body")? {
+        if key == "upgrade" {
+            expect_str(value, "service.accept.upgrade")?;
+        }
+    }
     Ok(())
 }
 

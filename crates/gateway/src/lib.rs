@@ -33,6 +33,7 @@ pub mod server;
 pub mod tcp;
 mod tls;
 pub mod trust;
+pub mod ws;
 
 pub use auth::{
     CredentialOutcome, CredentialValidator, EntryContext, EntryDecision, GATEWAY_COOKIE_NAME,
@@ -76,3 +77,10 @@ pub use server::{
 pub use tcp::{TcpEntryResolver, TcpRedirectError, TcpRedirectFuture};
 pub use tls::connect_https_upstream;
 pub use trust::{TRUST_LOAD_WORKERS, TRUST_QUEUE_CAPACITY, TrustLoader};
+pub use ws::{
+    DEFAULT_MAX_CONCURRENT_WS_SESSIONS, OwnerWsContext, WS_CLOSE_BUDGET, WS_NO_PROGRESS_TIMEOUT,
+    WS_RELAY_BUFFER_BYTES, WS_UPSTREAM_HANDSHAKE_TIMEOUT, WsAdmission, WsEntrySessions,
+    WsHandshake, WsLimits, WsPolicyRejection, WsRequestRejection, WsSessionGuard,
+    WsSessionRegistration, evaluate_ws_policy, parse_ws_handshake, serve_owner_ws_stream,
+    websocket_accept,
+};

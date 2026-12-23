@@ -90,7 +90,7 @@ pub(super) async fn run_ready_session(
         coordinator.on_session_ready(&peer_id, generation);
     }
     if let Some(coordinator) = &invoke {
-        coordinator.on_session_ready(&peer_id, generation);
+        coordinator.on_session_ready(&peer_id, generation, &negotiated);
     }
     if let Some(coordinator) = &tcp {
         coordinator.on_session_ready(&peer_id, generation, &negotiated);
@@ -220,11 +220,13 @@ pub(super) async fn run_ready_session(
                             if event_generation == generation {
                                 let coordinator = Arc::clone(coordinator);
                                 let peer_id = peer_id.clone();
+                                let negotiated = negotiated.clone();
                                 inbound_invocations.spawn(async move {
                                     coordinator
                                         .serve_inbound(
                                             peer_id,
                                             event_generation,
+                                            negotiated,
                                             invoke_metadata,
                                             *stream,
                                         )

@@ -264,6 +264,7 @@ fn legacy_1_1_samples_stay_compatible_at_the_1_0_codec_boundary() {
     let NodeMessage::ServiceInvoke(ServiceInvoke {
         service_path,
         grant_id,
+        ..
     }) = &message
     else {
         panic!("expected service.invoke");

@@ -219,6 +219,13 @@ pub struct PreflightShared {
     pub(super) request_meta: Mutex<VecDeque<RequestMeta>>,
     /// Whether wire framing could not be confirmed.
     pub wire_framing_failed: AtomicBool,
+    /// Whether a WebSocket upgrade was committed on this connection.
+    ///
+    /// Once set, the connection IO stack switches to transparent tunnel mode:
+    /// the request reader stops validating request heads and the response
+    /// writers stop observing response framing, because only WebSocket bytes
+    /// travel on the connection after the committed `101`.
+    upgraded: AtomicBool,
     /// Waker for a preflight reader waiting for prior responses before
     /// reporting a subsequent request-head error.
     response_waker: Mutex<Option<Waker>>,
@@ -238,8 +245,19 @@ impl PreflightShared {
             response_output_meta: Mutex::new(VecDeque::new()),
             request_meta: Mutex::new(VecDeque::new()),
             wire_framing_failed: AtomicBool::new(false),
+            upgraded: AtomicBool::new(false),
             response_waker: Mutex::new(None),
         })
+    }
+
+    /// Returns whether a WebSocket upgrade was committed on this connection.
+    pub(super) fn is_upgraded(&self) -> bool {
+        self.upgraded.load(Ordering::SeqCst)
+    }
+
+    /// Marks this connection as upgraded (committed WebSocket `101`).
+    pub(super) fn note_upgraded(&self) {
+        self.upgraded.store(true, Ordering::SeqCst);
     }
 
     pub(super) fn record_error(&self, error: PreflightError) {

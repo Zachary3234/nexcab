@@ -42,6 +42,12 @@ pub const CAPABILITY_TCP_COMPLETE: &str = "tcp.complete";
 /// The only TCP completion-marker capability version implemented here.
 pub const TCP_COMPLETE_CAPABILITY_VERSION: u32 = 1;
 
+/// Capability name negotiated for WebSocket upgrade invocations.
+pub const CAPABILITY_WEBSOCKET: &str = "websocket";
+
+/// The only WebSocket capability version implemented by this node.
+pub const WEBSOCKET_CAPABILITY_VERSION: u32 = 1;
+
 /// Returns whether a session may send or accept protocol 1.2 `tcp.*` messages.
 ///
 /// TCP forwarding requires all gates: the negotiated protocol minor is at
@@ -75,6 +81,36 @@ pub fn tcp_capability_map() -> CapabilityMap {
     map.insert(
         CAPABILITY_TCP_COMPLETE.to_owned(),
         vec![TCP_COMPLETE_CAPABILITY_VERSION],
+    );
+    map
+}
+
+/// Returns whether a session may exchange WebSocket upgrade intents.
+///
+/// WebSocket upgrades require all gates: the negotiated protocol major is 1
+/// with minor at least 1 (Ready sessions already require this), and the
+/// negotiated `websocket` capability version is exactly 1. A negotiated
+/// version other than 1 (for example a future-only selection) never enables
+/// the version-1 implementation. Capability results never grant service
+/// access; per-entry WebSocket policy, grants and owner admission still
+/// apply invocation by invocation.
+pub fn websocket_enabled(protocol: ProtocolVersion, capabilities: &NegotiatedCapabilities) -> bool {
+    protocol.major == 1
+        && protocol.minor >= 1
+        && capabilities.get(CAPABILITY_WEBSOCKET) == Some(&WEBSOCKET_CAPABILITY_VERSION)
+}
+
+/// Returns the capability map announcing local WebSocket upgrade support.
+///
+/// Nodes supporting WebSocket declare `websocket:[1]` unconditionally in
+/// `hello.capabilities`; per-entry service policy decides admission for each
+/// invocation, so directory or configuration changes never require a
+/// renegotiated handshake.
+pub fn websocket_capability_map() -> CapabilityMap {
+    let mut map = CapabilityMap::new();
+    map.insert(
+        CAPABILITY_WEBSOCKET.to_owned(),
+        vec![WEBSOCKET_CAPABILITY_VERSION],
     );
     map
 }

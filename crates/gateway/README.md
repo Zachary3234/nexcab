@@ -12,8 +12,9 @@
 - `auth`：共享入口判定 `decide_entry`（来源上下文 + 入站凭据校验）、`?token=` 首连凭据提取与查询剥离、`nexcab_gateway_token` cookie 读取/剥离/种植与注入式 `CredentialValidator` 校验；
 - `tcp`：`/tcp/node:{node_ref}/{service_id}` 远程解析钩子 `TcpEntryResolver`（daemon 注入，返回分配端口）与错误分类 `TcpRedirectError`；
 - `server`：`GatewayServer`/`GatewayListener`、HTTP/1.1 与 HTTP/1.0 解析、流式双向转发、全双工上传与响应、背压、取消释放、错误分类、资源预算、`/tcp/` 302/错误响应渲染与可控停止/收尾；
+- `ws`：本机 WebSocket 数据面（P5，CAB-008/014）：仅对显式启用 WebSocket 的本地 `http_path` 条目执行受控 HTTP/1.1 `Upgrade` 事务——握手校验、Origin/子协议策略、会话准入上限、上游 `101` 校验通过后才提交 `101`，随后以固定每方向缓冲做有界透明双向转发（不整帧/整消息累积），取消/EOF/无进展拆除带有限关闭预算；WS 会话不进入连接池，上游连接被该会话独占直至拆除。每个已提交的本机会话在 `WsEntrySessions` 表中按 `(group_id, entry_id)` 登记，daemon 把同一张表接到服务登记提交路径：登记项被删除/禁用/改私有/撤下 WebSocket 策略时，对应会话经裁决 D 关闭双端（best-effort 1001 Close，绝不使用保留码 1006）；握手在途时登记项被撤下同样取消（不提交 `101`）；入口节点的跨节点 WS 升级（P5 W2）在注入的 `RemoteNodeRouter::open_service_ws` 成功打开 owner 业务流后转发客户端握手、校验 owner `101`（`Sec-WebSocket-Accept` 与客户端 key 一致）后提交并中继，owner 的非 101 应答按 501/503/504/502 映射，绝不降级为普通代理；
 - `lifecycle`：进程级停止协调器 `StopCoordinator`、首因与共享绝对期限、失败位与完成时刻评估；
-- `pool`：P5 上游 HTTP 连接池核心（CAB-008/CAB-014）——按完整身份隔离的上游连接身份与生命周期、并发/空闲/排队限额、空闲与寿命淘汰、服务变更失效、单次重选预算与 T0 停止语义。**当前为隔离验证完成的核心模块，尚未接入生产代理路径**；接入属独立启用步骤，须先经独立评审（见「部分实现」）。
+- `pool`：P5 上游 HTTP 连接池核心（CAB-008/CAB-014）——按完整身份隔离的上游连接身份与生命周期、并发/空闲/排队限额、空闲与寿命淘汰、服务变更失效、单次重选预算与 T0 停止语义。**当前为隔离验证完成的核心模块，尚未接入生产代理路径**；接入属独立启用步骤，须先经独立评审（见「部分实现」）；
 - `tls`：上游 TLS 拨号——`connect_https_upstream` 每次拨号加载 OS 信任根，登记 DNS 名用 SNI 与 DNS SAN 验证、IP 字面量用 IP SAN 验证且不发 SNI，ALPN 仅提供标准 `http/1.1`（拒绝协商出的 `h2`、非标准 `h1` 与未知协议；无协商时按 HTTP/1.1 继续），TLS、证书或信任加载失败按连接错误映射、不降级明文；
 - `trust`：`TrustLoader` 有界阻塞工作域——同步 OS 信任读取/解析移出 current-thread runtime，固定小工作槽 + 有界等待队列，调用方单一单调绝对截止覆盖排队、根加载、DNS、TCP 与握手；每次拨号取新鲜信任快照（不缓存、不回退），迟到结果丢弃；停止不等待 worker：drop 仅置停止标记并关闭通道，排队作业快速失败（不执行加载），在途作业结果仍受调用方截止约束，各 worker 线程自行退出，因此 drop 不会突破调用方停止预算（如网关线程 join、健康探针 150ms 预算）；信任边界：按 `rustls-native-certs` 库语义尊重 OS 约定的 `SSL_CERT_FILE`/`SSL_CERT_DIR` 环境覆盖（见模块文档），软件自身不提供任何 CA 配置。
 
@@ -24,7 +25,7 @@
 - 不包含节点的传输层（`nexcab-transport`）；`/api/node:` 路由由注入的 `RemoteNodeRouter` 提供（CAB-014，见 `nexcab-daemon::invoke`），未注入时保持 501；
 - 不包含远程目录（CAB-012）：`/api/directory/{node_ref}` 返回 404；
 - 不按健康状态拦截（CAB-013）；撤销宽限期的强制通道关闭由 `nexcab-daemon::invoke` 在 gateway 代理通道外发起（CAB-015）；不实现 TCP 监听/转发或端口分配（CAB-016，在 `nexcab-daemon`）；`/tcp/` 跳转族只做分类与重定向渲染，远程解析委托注入的 `TcpEntryResolver`，不创建监听器、不改变映射；
-- 上游支持 `http://` 与 `https://`（`https://` 经 `tls` 模块 TLS 拨号上游，信任根来自 OS 信任库）；入站仍为明文 HTTP/1.0/1.1、不做 TLS 终止；不支持 WebSocket/Upgrade（返回 502）、代理认证或压缩变换。
+- 上游支持 `http://` 与 `https://`（`https://` 经 `tls` 模块 TLS 拨号上游，信任根来自 OS 信任库）；入站仍为明文 HTTP/1.0/1.1、不做 TLS 终止；WebSocket/Upgrade 仅支持显式启用的条目（见 `ws` 模块），跨节点 WS 转发（P5 W2）要求会话协商 `websocket:1` 且 owner 条目启用 WebSocket 策略，未实现 WS 专属限额的数值裁决；不支持代理认证或压缩变换。
 
 ## 适用场景与调用方式
 
@@ -172,12 +173,14 @@ match route_request(&snapshot, "GET", "/api/directory") {
 - 并发连接与缓冲预算、头部/chunk/trailer 预算、上游连接超时。
 - 上游中断后同实例恢复；错误后连接关闭且不解析剩余正文；trailers 原样转发且 `Trailer` 声明头剥离；上传失败与提前响应竞争只写一个响应头。
 - `GatewayListener` 受控监听生命周期、共享 `StopCoordinator` 绝对期限排空/中止/安全收齐与 join 结果分类，兼容旧 `serve_listener`/`serve_listener_with_policy` 包装。
+- 本机 WebSocket 数据面：`Upgrade: websocket` 候选握手（RFC 6455 校验与 `Sec-WebSocket-Accept` 计算）、条目级启用门槛（501）、Origin/子协议策略（403）、畸形候选 400、上游 `101` 异常 502、握手期限 504、准入上限 503；提交后透明有界中继、Ping/Pong/Close/分帧透传、停止/无进展/登记项撤下拆除（best-effort 1001 Close，绝不使用保留码 1006）；`WsEntrySessions` 会话表由 daemon 接到登记提交路径，登记项删除/禁用/改私有/撤策略即关闭对应双端（裁决 D）；自动化测试见 `tests/ws_local_data_plane.rs` 与 `nexcab-daemon` 的 `../daemon/tests/ws_local_e2e.rs`（真实 daemon 端到端）。
+- 跨节点 WebSocket 升级（P5 W2）：`/api/node:` 路由上的 `Upgrade: websocket` 候选经 `RemoteNodeRouter::open_service_ws` 打开 owner 业务流（会话未协商 `websocket:1` 时 501，普通调用零字节；owner 拒绝 `not_implemented` 映射 501、`Overloaded` 503、握手期限 504），入口转发客户端握手（含客户端 `Sec-WebSocket-Key`，accept 值端到端一致）、校验 owner `101` 后提交并透明中继；owner 侧由 `nexcab-daemon::invoke` 的 WS 线形式准入（`service.invoke` `ws:` 前缀 + `upgrade` 与 `service.accept {upgrade:"websocket"}` 显式确认）；owner 是 WS 事务 HTTP 映射的权威，其 400/403/501/502/503/504 错误状态透传给客户端（不统一折叠为 502），入口仅在通道损坏或 `101` 校验失败时返 502；owner 侧活跃跨节点 WS 会话登记在网关 `WsEntrySessions` 表（daemon 把同一张表接到 `ServiceRegistry` 与 `InvocationCoordinator`），登记项被删除/禁用/改私有/撤下 WS 策略时经裁决 D 关闭双端（握手在途取消、不提交 `101`，已提交会话 best-effort 1001 Close）；自动化测试见 `nexcab-daemon` 的 `crates/daemon/tests/invoke_gateway.rs`（跨节点端到端与混版矩阵逐格）、`invoke_websocket.rs`（owner 准入）与 `ws_cross_daemon_e2e.rs`（真实双 daemon、真实 russh SSH 通道端到端）。
 - 自动化测试覆盖 H1 四个映射用例与 H2 精确/前缀重叠双序（后者在 `nexcab-daemon` 的 `gateway_service` 测试中）。
 - 入口判定与入站凭据认证（P5 CAB-008/014）：缺失/错误/有效/已撤销凭据、keep-alive 后续请求重验、token→cookie 流程、凭据不进入业务上游/节点通道/错误体、业务 `Authorization` 与业务 cookie 保留、`/tcp/` 族先判定后分类、畸形目标保持原 400；`tests/gateway_auth.rs` 真实 TCP 集成验证，默认关闭路径由既有套件回归。
 
 ## 部分实现 / 原型 / 未实现项
 
-- **入站仅明文 HTTP/1.0/1.1**：不支持入站 TLS 终止、HTTP/2、WebSocket/Upgrade（101 返回 502）、代理认证、请求/响应压缩变换；上游侧 `https://` TLS 拨号已实现（见 `tls` 模块）。
+- **入站仅明文 HTTP/1.0/1.1**：不支持入站 TLS 终止、HTTP/2、代理认证、请求/响应压缩变换；WebSocket 数据面覆盖本机条目与跨节点升级（P5 W2，需会话协商 `websocket:1` 与 owner 条目启用），WS 专属限额的数值裁决待主契约裁决；上游侧 `https://` TLS 拨号已实现（见 `tls` 模块）。
 - **连接池尚未接入生产代理路径**：`pool` 为隔离验证完成的核心模块；按 P5 裁决 C「先隔离验证再独立启用」，接入 `proxy_service_*` 与 Hyper HTTP/1 适配的多请求复用改造（含逐请求 trailer 捕获重绑定）是独立启用步骤，须先经独立评审与负责人核验；未接入前生产路径仍为每请求独立拨号并发送 `Connection: close`。业务流（跨节点 SSH 通道）按契约绝不入池。
 - **跨节点与后续能力边界**：`/api/node:` 的入口路由与 owner 侧 HTTP 管线由 `nexcab-daemon::invoke` 接入（CAB-014），拒绝码映射 403/404/503/502/504；`/api/directory/{node_ref}` 仅返回 404（CAB-012）；不按健康状态拦截（CAB-013）；撤销宽限期由 daemon 层实现（CAB-015）；TCP 监听/转发/端口分配在 `nexcab-daemon`（CAB-016），本 crate 仅提供 `/tcp/` 跳转分类与重定向，远程解析需注入 `TcpEntryResolver`（未注入 501）。
 - **入站认证边界**：默认不做入站校验（可信网络前提）；开启后凭据校验实现由 daemon 注入（本 crate 不持有令牌存储），运行期撤销依赖注入存储的每请求重验，管理面撤销命令尚未提供；LAN 来源 ACL 与认证共用同一入口判定上下文（`EntryContext.peer`），来源规则由访问控制工作项贡献；401 质询方案（`WWW-Authenticate`）未定义，当前不发送质询头。

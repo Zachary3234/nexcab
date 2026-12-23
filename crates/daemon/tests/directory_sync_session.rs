@@ -107,6 +107,7 @@ fn set_relation(path: &Path, peer: &str, direction: &str, grant_id: &str) {
 
 fn http_entry(entry_id: &str, name: &str, endpoint: &str) -> ServiceEntry {
     ServiceEntry {
+        ws: None,
         entry_id: entry_id.to_owned(),
         name: name.to_owned(),
         endpoint_type: CoreEndpointType::HttpPath,

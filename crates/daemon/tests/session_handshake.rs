@@ -12,7 +12,7 @@ use nexcab_protocol::enrollment::{EnrollmentErrorCode, GrantRef, InviteMode};
 use nexcab_protocol::node_frame::encode_frame;
 use nexcab_protocol::node_message::{
     DirectorySync, Hello, NodeMessage, RelationRevoke, ServiceInvoke, SessionHeartbeat,
-    SessionReady, UnlinkNotify, decode_message, encode_message,
+    SessionReady, UnlinkNotify, UpgradeKind, decode_message, encode_message,
 };
 use nexcab_protocol::version::{CapabilityMap, NegotiatedCapabilities, ProtocolVersion};
 use nexcab_transport::enrollment::{
@@ -922,6 +922,7 @@ async fn pre_ready_business_stream_is_closed_and_post_ready_streams_are_classifi
                 &NodeMessage::ServiceInvoke(ServiceInvoke {
                     service_path: "/early/".to_string(),
                     grant_id: None,
+                    upgrade: None,
                 }),
             )
             .await;
@@ -983,6 +984,7 @@ async fn pre_ready_business_stream_is_closed_and_post_ready_streams_are_classifi
         &NodeMessage::ServiceInvoke(ServiceInvoke {
             service_path: "/api/".to_string(),
             grant_id: None,
+            upgrade: None,
         }),
     )
     .await;
@@ -1249,6 +1251,7 @@ async fn business_streams_flow_both_directions_and_violating_streams_are_closed(
         .open_business_stream(&ServiceInvoke {
             service_path: "/api/".to_string(),
             grant_id: None,
+            upgrade: None,
         })
         .await
         .expect("client opens business stream");
@@ -1299,6 +1302,7 @@ async fn business_streams_flow_both_directions_and_violating_streams_are_closed(
         .open_business_stream(&ServiceInvoke {
             service_path: "/v2/".to_string(),
             grant_id: None,
+            upgrade: None,
         })
         .await
         .expect("server opens business stream");
@@ -1415,6 +1419,7 @@ async fn raw_peer_violating_and_silent_business_streams_do_not_close_the_session
                 &NodeMessage::ServiceInvoke(ServiceInvoke {
                     service_path: "/ok/".to_string(),
                     grant_id: None,
+                    upgrade: None,
                 }),
             )
             .await;
@@ -1755,6 +1760,7 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
         &NodeMessage::ServiceInvoke(ServiceInvoke {
             service_path: "/early/".to_string(),
             grant_id: None,
+            upgrade: None,
         }),
     )
     .await;
@@ -1777,6 +1783,7 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
         &NodeMessage::ServiceInvoke(ServiceInvoke {
             service_path: "/late/".to_string(),
             grant_id: None,
+            upgrade: None,
         }),
     )
     .await;
@@ -1858,6 +1865,7 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
                 &NodeMessage::ServiceInvoke(ServiceInvoke {
                     service_path: "/early-passive/".to_string(),
                     grant_id: None,
+                    upgrade: None,
                 }),
             )
             .await;
@@ -1887,6 +1895,7 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
                 &NodeMessage::ServiceInvoke(ServiceInvoke {
                     service_path: "/late-passive/".to_string(),
                     grant_id: None,
+                    upgrade: None,
                 }),
             )
             .await;
@@ -2336,4 +2345,220 @@ async fn post_ready_relation_revoke_notification_and_legacy_unlink_notify_rules(
         }
         drop(session);
     }
+}
+
+// ===== P5 WebSocket business stream classification gate =====
+
+/// A WS-form `service.invoke` (`ws:` path prefix + explicit upgrade intent)
+/// on a session that did not negotiate `websocket:1` shuts the business
+/// stream down without any reply frame (frozen contract #6, matching the
+/// `tcp.open` gate); the session and its other streams continue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_form_on_unnegotiated_session_closes_without_reply() {
+    let server_key = NodeKeypair::generate().expect("server key");
+    let client_key = NodeKeypair::generate().expect("client key");
+    let client_key_openssh = public_key_openssh(client_key.public_key()).expect("client key");
+    let mut listener = ReadyListener::start(&server_key, &client_key_openssh).await;
+    let addr = listener.addr;
+
+    // The server declares websocket:[1]; the client hello does not, so the
+    // negotiated map stays empty and the session must not enable WS.
+    let server_dispatcher = Arc::new(SessionDispatcher::new(
+        HandshakeConfig::new(server_key.node_id()).with_capabilities(caps(&[("websocket", &[1])])),
+    ));
+
+    let dial_task = {
+        let client_key = client_key.clone();
+        let server_key = server_key.clone();
+        tokio::spawn(async move {
+            let session = raw_connect(addr, &client_key, &server_key).await;
+            let mut control = session.open_stream().await.expect("control");
+            write_message(
+                &mut control,
+                &hello_message(&client_key.node_id(), ProtocolVersion::new(1, 1), caps(&[])),
+            )
+            .await;
+            let _server_hello = read_message(&mut control, BOUND).await;
+            let _server_ready = read_message(&mut control, BOUND).await;
+            write_message(
+                &mut control,
+                &NodeMessage::SessionReady(SessionReady {
+                    protocol: ProtocolVersion::new(1, 1),
+                    capabilities: negotiated(&[]),
+                }),
+            )
+            .await;
+            // WS-form invoke on a business stream.
+            let mut business = session.open_stream().await.expect("business");
+            write_message(
+                &mut business,
+                &NodeMessage::ServiceInvoke(ServiceInvoke {
+                    service_path: "ws:/rt/".to_string(),
+                    grant_id: None,
+                    upgrade: Some(UpgradeKind::WebSocket),
+                }),
+            )
+            .await;
+            let kinds = collect_until_close(&mut business, BOUND).await;
+            (session, control, kinds)
+        })
+    };
+
+    let server_session = listener.next_session().await;
+    let mut server = {
+        let server_dispatcher = Arc::clone(&server_dispatcher);
+        tokio::time::timeout(BOUND, server_dispatcher.accept(server_session))
+            .await
+            .expect("accept bound")
+            .expect("server accept")
+    };
+    // The dispatcher classifies incoming business streams only while
+    // `next_event` is polled, so pump the server session concurrently with
+    // the client task (which blocks reading the violating stream).
+    let (events_tx, mut events_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), server.next_event()).await {
+                Ok(SessionEvent::Closed { .. }) | Err(_) => break,
+                Ok(event) => {
+                    if events_tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let (session, mut control, kinds) = dial_task.await.expect("dial task");
+    assert!(
+        kinds.is_empty(),
+        "a WS form on an unnegotiated session must not receive any frame, got {kinds:?}"
+    );
+
+    // The session survives the violating stream: a heartbeat on the control
+    // stream is still delivered and classified.
+    write_message(
+        &mut control,
+        &NodeMessage::SessionHeartbeat(SessionHeartbeat { seq: 1 }),
+    )
+    .await;
+    match tokio::time::timeout(BOUND, events_rx.recv())
+        .await
+        .expect("heartbeat bound")
+        .expect("event channel")
+    {
+        SessionEvent::Heartbeat { seq, .. } => assert_eq!(seq, 1),
+        other => panic!("expected heartbeat, got {other:?}"),
+    }
+    drop(session);
+    listener.stop().await;
+}
+
+/// A WS-form `service.invoke` on a session that negotiated `websocket:1`
+/// (both sides declare the capability) is classified as a business stream
+/// with the form intact and never treated as a plain path; a plain invoke
+/// on the same session keeps its existing classification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_form_on_negotiated_session_is_classified() {
+    let server_key = NodeKeypair::generate().expect("server key");
+    let client_key = NodeKeypair::generate().expect("client key");
+    let client_key_openssh = public_key_openssh(client_key.public_key()).expect("client key");
+    let mut listener = ReadyListener::start(&server_key, &client_key_openssh).await;
+    let addr = listener.addr;
+    let grant_id = "c".repeat(64);
+
+    let server_dispatcher = Arc::new(SessionDispatcher::new(
+        HandshakeConfig::new(server_key.node_id()).with_capabilities(caps(&[("websocket", &[1])])),
+    ));
+
+    let dial_task = {
+        let client_key = client_key.clone();
+        let server_key = server_key.clone();
+        let grant_id = grant_id.clone();
+        tokio::spawn(async move {
+            let session = raw_connect(addr, &client_key, &server_key).await;
+            let mut control = session.open_stream().await.expect("control");
+            write_message(
+                &mut control,
+                &hello_message(
+                    &client_key.node_id(),
+                    ProtocolVersion::new(1, 1),
+                    caps(&[("websocket", &[1])]),
+                ),
+            )
+            .await;
+            let _server_hello = read_message(&mut control, BOUND).await;
+            let _server_ready = read_message(&mut control, BOUND).await;
+            write_message(
+                &mut control,
+                &NodeMessage::SessionReady(SessionReady {
+                    protocol: ProtocolVersion::new(1, 1),
+                    capabilities: negotiated(&[("websocket", 1)]),
+                }),
+            )
+            .await;
+            // WS-form invoke.
+            let mut business = session.open_stream().await.expect("business");
+            write_message(
+                &mut business,
+                &NodeMessage::ServiceInvoke(ServiceInvoke {
+                    service_path: "ws:/rt/".to_string(),
+                    grant_id: Some(grant_id.clone()),
+                    upgrade: Some(UpgradeKind::WebSocket),
+                }),
+            )
+            .await;
+            // Plain invoke on a second stream: unchanged classification.
+            let mut plain = session.open_stream().await.expect("plain stream");
+            write_message(
+                &mut plain,
+                &NodeMessage::ServiceInvoke(ServiceInvoke {
+                    service_path: "/api/".to_string(),
+                    grant_id: Some(grant_id),
+                    upgrade: None,
+                }),
+            )
+            .await;
+            (session, control)
+        })
+    };
+
+    let server_session = listener.next_session().await;
+    let mut server = {
+        let server_dispatcher = Arc::clone(&server_dispatcher);
+        tokio::time::timeout(BOUND, server_dispatcher.accept(server_session))
+            .await
+            .expect("accept bound")
+            .expect("server accept")
+    };
+    let (_session, _control) = dial_task.await.expect("dial task");
+
+    // The WS-form stream is classified with the form intact.
+    match tokio::time::timeout(BOUND, server.next_event())
+        .await
+        .expect("business bound")
+    {
+        SessionEvent::BusinessStream { invoke, .. } => {
+            assert!(
+                invoke.is_websocket_form(),
+                "WS form must survive classification: {invoke:?}"
+            );
+            assert_eq!(invoke.service_path, "ws:/rt/");
+            assert_eq!(invoke.upgrade, Some(UpgradeKind::WebSocket));
+            assert_eq!(invoke.websocket_registered_path(), Some("/rt/"));
+        }
+        other => panic!("expected business stream, got {other:?}"),
+    }
+    // The plain invoke keeps its existing classification.
+    match tokio::time::timeout(BOUND, server.next_event())
+        .await
+        .expect("plain bound")
+    {
+        SessionEvent::BusinessStream { invoke, .. } => {
+            assert!(!invoke.is_websocket_form());
+            assert_eq!(invoke.service_path, "/api/");
+            assert_eq!(invoke.upgrade, None);
+        }
+        other => panic!("expected plain business stream, got {other:?}"),
+    }
+    listener.stop().await;
 }

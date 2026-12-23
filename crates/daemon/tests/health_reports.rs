@@ -1058,6 +1058,7 @@ async fn run_probe_child_scenario(scenario: &str) {
                     health_check: Some(HealthCheck::Http {
                         path: "/health".to_owned(),
                     }),
+                    ws: None,
                 }],
             }],
         )
@@ -1355,6 +1356,7 @@ async fn probe_snapshot_marks_unhealthy_after_three_failures_and_recovers() {
     let _ = &health;
 
     let entry = |entry_id: &str, port: u16, check: Option<HealthCheck>| ServiceEntry {
+        ws: None,
         entry_id: entry_id.to_owned(),
         name: entry_id.to_owned(),
         endpoint_type: nexcab_core::EndpointType::HttpPath,
@@ -1627,6 +1629,7 @@ async fn probe_round_stop_cancels_queued_and_inflight_tasks() {
         .map(|index| {
             let entry_id = format!("hang{index}");
             ServiceEntry {
+                ws: None,
                 entry_id: entry_id.clone(),
                 name: entry_id.clone(),
                 endpoint_type: nexcab_core::EndpointType::HttpPath,

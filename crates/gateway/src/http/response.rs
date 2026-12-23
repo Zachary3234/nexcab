@@ -259,6 +259,10 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ResponseTrailerWriter<W> {
                 Poll::Pending => return Poll::Pending,
             }
         }
+        if self.shared.is_upgraded() {
+            // Post-upgrade tunnel: write WebSocket bytes through untouched.
+            return Pin::new(&mut self.raw).poll_write(cx, buf);
+        }
         if matches!(self.phase, ResponseWirePhase::UntilEof) {
             return Pin::new(&mut self.raw).poll_write(cx, buf);
         }
@@ -295,8 +299,16 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ResponseTrailerWriter<W> {
     }
 }
 
+// The post-upgrade tunnel bypass in `poll_write` keeps the relayed WebSocket
+// bytes out of `process_input`; `poll_flush`/`poll_shutdown` already pass
+// through to the wrapped writer once any queued head bytes are drained.
+
 pub(super) fn guard_informational(response: Response<BoxBody>) -> Response<BoxBody> {
-    if response.status().is_informational() {
+    // A committed WebSocket `101` is an informational status by HTTP range
+    // but is the legal terminal state of an upgrade transaction; only other
+    // 1xx responses are rejected here.
+    if response.status().is_informational() && response.status() != StatusCode::SWITCHING_PROTOCOLS
+    {
         let mut guarded = Response::new(full_body("bad upstream response\n"));
         *guarded.status_mut() = StatusCode::BAD_GATEWAY;
         guarded.headers_mut().insert(

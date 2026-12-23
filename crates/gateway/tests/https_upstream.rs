@@ -499,6 +499,7 @@ fn https_snapshot(entry_id: &str, endpoint: &str, upstream: &str) -> RouteSnapsh
             visibility: None,
             auth: false,
             health_check: None,
+            ws: None,
         }],
     }];
     RouteSnapshot::build(1, groups).expect("valid snapshot")
@@ -1215,6 +1216,7 @@ async fn scenario_mixed_coexist() {
                 visibility: None,
                 auth: false,
                 health_check: None,
+                ws: None,
             },
             ServiceEntry {
                 entry_id: "secure".to_owned(),
@@ -1230,6 +1232,7 @@ async fn scenario_mixed_coexist() {
                 visibility: None,
                 auth: false,
                 health_check: None,
+                ws: None,
             },
         ],
     }];
@@ -1684,6 +1687,7 @@ async fn owner_path_real_tls_failures_map_per_path() {
         authority: format!("127.0.0.1:{}", stall_addr.port()),
         target: "/".to_owned(),
         tls: true,
+        ws: None,
     };
     let status = owner_pipeline_status(stall_route, policy, Arc::clone(&trust)).await;
     assert_eq!(
@@ -1711,6 +1715,7 @@ async fn owner_path_real_tls_failures_map_per_path() {
         authority: format!("localhost:{}", upstream.port()),
         target: "/".to_owned(),
         tls: true,
+        ws: None,
     };
     let status = owner_pipeline_status(
         cert_route,
@@ -1796,6 +1801,7 @@ async fn slow_trust_load_is_bounded_and_does_not_block_the_runtime() {
                 visibility: None,
                 auth: false,
                 health_check: None,
+                ws: None,
             },
             ServiceEntry {
                 entry_id: "secure".to_owned(),
@@ -1811,6 +1817,7 @@ async fn slow_trust_load_is_bounded_and_does_not_block_the_runtime() {
                 visibility: None,
                 auth: false,
                 health_check: None,
+                ws: None,
             },
         ],
     }];
@@ -1939,6 +1946,7 @@ async fn slow_trust_load_is_bounded_and_does_not_block_the_runtime() {
             authority: format!("127.0.0.1:{}", stall_addr.port()),
             target: "/".to_owned(),
             tls: true,
+            ws: None,
         };
         let status = owner_pipeline_status(
             route,
@@ -2019,6 +2027,7 @@ async fn slow_trust_load_is_bounded_and_does_not_block_the_runtime() {
         authority: format!("localhost:{}", recovery_upstream.port()),
         target: "/".to_owned(),
         tls: true,
+        ws: None,
     };
     let default_policy = nexcab_gateway::OwnerForwardPolicy::default();
     let first = owner_pipeline_status(

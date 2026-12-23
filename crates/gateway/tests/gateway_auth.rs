@@ -134,6 +134,7 @@ fn http_snapshot(upstream: &str) -> RouteSnapshot {
             visibility: None,
             auth: false,
             health_check: None,
+            ws: None,
         }],
     }];
     RouteSnapshot::build(1, groups).expect("valid snapshot")
@@ -156,6 +157,7 @@ fn tcp_snapshot(upstream: &str) -> RouteSnapshot {
             visibility: None,
             auth: false,
             health_check: None,
+            ws: None,
         }],
     }];
     RouteSnapshot::build(1, groups).expect("valid snapshot")
@@ -926,6 +928,20 @@ impl RemoteNodeRouter for MockNodeRouter {
                 .await
                 .map_err(|_| RemoteRouteError::Unavailable)?;
             Ok(Box::new(stream) as Box<dyn RemoteStream>)
+        })
+    }
+
+    fn open_service_ws<'a>(
+        &'a self,
+        _node_ref: &'a str,
+        _service_path: &'a str,
+    ) -> RemoteOpenFuture<'a> {
+        // This mock does not provide cross-node WebSocket routing; the
+        // entry maps the failure to HTTP 501 without opening a stream.
+        Box::pin(async move {
+            let result: Result<Box<dyn RemoteStream>, RemoteRouteError> =
+                Err(RemoteRouteError::NotImplemented);
+            result
         })
     }
 }

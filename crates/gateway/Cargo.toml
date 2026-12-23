@@ -31,6 +31,11 @@ tokio-rustls = {
   features = ["tls12", "aws_lc_rs"],
 }
 rustls-native-certs = "=0.8.5"
+# WebSocket handshake digest/encoding. Both versions are already present in the
+# workspace lockfile as transitive dependencies (russh/ssh-key and the Argon2
+# stack); pinning the locked versions adds no new packages to the tree.
+sha1 = "=0.11.0"
+base64ct = { version = "=1.8.3", features = ["alloc"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

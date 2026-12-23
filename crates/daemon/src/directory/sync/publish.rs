@@ -421,6 +421,7 @@ mod startup_contention_tests {
                 enabled: true,
                 health_check: None,
                 entries: vec![ServiceEntry {
+                    ws: None,
                     entry_id: "api".to_owned(),
                     name: "API".to_owned(),
                     endpoint_type: CoreEndpointType::TcpPort,

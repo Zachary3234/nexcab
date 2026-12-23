@@ -113,6 +113,7 @@ fn snapshot(entry_id: &str) -> RouteSnapshot {
             enabled: true,
             health_check: None,
             entries: vec![ServiceEntry {
+                ws: None,
                 entry_id: entry_id.to_owned(),
                 name: entry_id.to_owned(),
                 endpoint_type: CoreEndpointType::HttpPath,

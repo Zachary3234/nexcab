@@ -1187,6 +1187,7 @@ dependencies = [
 name = "nexcab-gateway"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "bytes",
  "http-body-util",
  "httparse",
@@ -1198,6 +1199,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha1",
  "tempfile",
  "tokio",
  "tokio-rustls",

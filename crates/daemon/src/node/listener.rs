@@ -152,11 +152,20 @@ impl EnrollmentService {
                     .build()
                     .map_err(|error| format!("node listener runtime: {error}"))?;
                 let mut handshake = HandshakeConfig::new(thread_node_id.clone());
+                // P5 WebSocket contract: a node supporting WebSocket declares
+                // `websocket:[1]` unconditionally (frozen contract #7); the
+                // per-entry service policy decides admission invocation by
+                // invocation, so directory or configuration changes never
+                // require a renegotiated handshake.
+                let mut capabilities = nexcab_protocol::version::websocket_capability_map();
                 if tcp.is_some() {
                     handshake = handshake
-                        .with_protocol(nexcab_protocol::version::ProtocolVersion::new(1, 2))
-                        .with_capabilities(nexcab_protocol::version::tcp_capability_map());
+                        .with_protocol(nexcab_protocol::version::ProtocolVersion::new(1, 2));
+                    for (name, versions) in nexcab_protocol::version::tcp_capability_map() {
+                        capabilities.insert(name, versions);
+                    }
                 }
+                handshake = handshake.with_capabilities(capabilities);
                 let dispatcher = Arc::new(SessionDispatcher::new(handshake));
                 let directory: Arc<dyn PeerDirectory> = Arc::new(StorePeerDirectory::new(
                     Arc::clone(&store),
