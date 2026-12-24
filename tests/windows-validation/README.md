@@ -17,3 +17,20 @@ cargo check --manifest-path tests/windows-validation/win-stop/micro/Cargo.toml
 ```
 
 Windows 在原生 MSVC shell 使用同样的 manifest 路径构建。运行 `win-stop/scripts/build-native.ps1` 时显式传 SrcDir、CargoHome、TargetDir、LogDir；运行 `run-probe.ps1` 时传 ProbeExe、BinDir、ChildExe、全新 WorkDir、ArtifactsDir、ResultLog。ChildExe 必须是包含 `app::windows_tests::child_driver` 用例的产品测试可执行文件（由产品 `cargo test --no-run` 生成），不能是 `nexcabd.exe` 或探针自身。停止探针可直接查看 `--help`：在任何写盘前打印用法并退出 0；未知参数、缺值、缺必要路径、`--work`/`--artifacts` 已存在或复用旧 home/barrier 目录都会非零退出且不修改已有数据。输出放在 `output/` 或仓外目录；失败路径自测命令为 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/windows-validation/win-stop/scripts/test-failure-paths.ps1`（仅 Windows PowerShell，伪 cargo 不执行真实构建）；构建探针后可用 `test-probe-entry.ps1 -ProbeExe <探针exe>` 在临时隔离目录核对帮助零写盘与错误拒绝。
+
+## 标准脚本流程（推荐）
+
+为避免每次重新试错，Windows 原生验证优先使用以下仓库脚本；所有路径按调用者当前文件系统位置解析，日志与运行目录应放在仓库外或独立临时目录。
+
+- `scripts/windows-native-gates.ps1`：标准原生门禁驱动。接收 `-SrcDir`、`-CargoHome`、`-TargetDir`、`-LogDir`；可选 `-ExpectedRustcRelease`（如 `1.100.0`）、`-LockSha256`、`-Offline`、`-SkipFetch`、`-RunTests`、`-UsePrebuiltNasm`。脚本通过 `.NET Process` 异步捕获 stdout/stderr（避免旧版 PowerShell 重定向写空日志），记录每步退出码/日志字节数、`toolchain`/`step` 摘要、二进制 SHA-256，并递归定位包含 `app::windows_tests::child_driver: test` 的唯一产品测试可执行文件写入 `child-exe.txt` 与 `gates-summary.log`。示例（虚构路径）：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows-validation\scripts\windows-native-gates.ps1 `
+    -SrcDir C:\work\nexcab-src -CargoHome C:\work\cargo-home -TargetDir C:\work\target -LogDir C:\work\gates-logs `
+    -ExpectedRustcRelease 1.100.0 -SkipFetch
+  ```
+- `scripts/console-daemon.ps1` + `scripts/ConsoleDaemonDriver.cs`：控制台感知的守护进程标准起停脚本（Windows 优雅停止需要控制台与定向 `CTRL_BREAK_EVENT`）。
+  - `-Action Run -DaemonExe <nexcabd.exe> -HomeDir <home> -WorkDir <run-dir>`：阻塞等待守护进程；在长连接 SSH/CI 后台会话中运行。分配控制台、以新进程组启动、写 `daemon.pid`/`daemon.exit`、stdout/stderr 日志。
+  - `-Action Status -CliExe <nexcab.exe> -WorkDir <run-dir> [-InstanceName <name>]`：以同一实例环境执行管理 `status` 握手。
+  - `-Action Stop -WorkDir <run-dir> [-StopTimeoutSeconds 10]`：按 `daemon.pid` 附加目标控制台并发送 `CTRL_BREAK_EVENT`，等待退出并报告退出码。
+  - `-InstanceName` 会设置进程级 `USERNAME`，用于同用户多实例的管理命名管道隔离；`-EnvPairs KEY=VALUE` 可传递测试进程环境（如信任材料路径）。就绪判定仍应同时核对本次 PID 的监听日志与 `status` RPC 成功。
+- `win-stop/scripts/build-native.ps1` 已改用 `cmd.exe` 文件重定向 + 退出码等待，不再使用旧版 PowerShell 的 `*>` 原生命令重定向；其回归仍由 `test-failure-paths.ps1` 覆盖。
