@@ -51,14 +51,29 @@ try {
             @('test-build', @('test', '--workspace', '--locked', '--no-run')),
             @('test', @('test', '--workspace', '--locked', '--no-fail-fast'))
         )
+        $cargoCommand = Get-Command cargo -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $cargoPath = $cargoCommand.Source
         foreach ($step in $steps) {
             $name = $step[0]
             $arguments = $step[1]
-            & cargo @arguments *> (Join-Path $logDirPath "native-$name.log")
-            $code = $LASTEXITCODE
-            if ($null -eq $code) {
-                throw "native step $name did not report an exit code"
-            }
+            $logPath = Join-Path $logDirPath "native-$name.log"
+            # Old Windows PowerShell can write empty logs and report false
+            # failures when native cargo output is redirected with `*>`.
+            # Let cmd.exe perform file redirection and wait on its exit code.
+            $argLine = ($arguments | ForEach-Object {
+                if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+            }) -join ' '
+            $cmdLine = '/d /s /c ""' + $cargoPath + '" ' + $argLine + ' > "' + $logPath + '" 2>&1"'
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+            $psi.Arguments = $cmdLine
+            $psi.WorkingDirectory = $srcPath
+            $psi.UseShellExecute = $false
+            $process = New-Object System.Diagnostics.Process
+            $process.StartInfo = $psi
+            [void]$process.Start()
+            $process.WaitForExit()
+            $code = $process.ExitCode
             Write-Output "STEP $name EXIT=$code"
             if ($code -ne 0) {
                 throw "native step $name failed with exit $code"
