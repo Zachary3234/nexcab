@@ -6,7 +6,7 @@ use nexcab_gateway::{
     forward_owner_request_with_policy, plain_error_response, route_request,
     serve_authorized_stream, serve_owner_ws_stream,
 };
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     NodeMessage, ServiceAccept, ServiceInvoke, ServiceReject, ServiceRejectCode, UpgradeKind,
 };
 use nexcab_protocol::version::websocket_enabled;

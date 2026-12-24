@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     EndpointType as WireEndpointType, NodeMessage, ServiceRejectCode, TcpOpen,
 };
 use nexcab_protocol::version::tcp_channel_enabled;

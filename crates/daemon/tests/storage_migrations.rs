@@ -10,8 +10,8 @@ use nexcab_daemon::directory_store::{DirectoryStore, StoreError};
 use nexcab_daemon::storage::{
     MIGRATIONS, Migration, MigrationContract, StorageError, migrate, open_database, schema_version,
 };
-use nexcab_protocol::node_frame::NodeFrameDecoder;
-use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message, encode_message};
+use nexcab_protocol::framing::NodeFrameDecoder;
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message, encode_message};
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 

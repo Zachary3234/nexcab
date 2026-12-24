@@ -8,7 +8,7 @@
 //! daemon keeps serving subsequent connections. The interface supports service
 //! registration requests backed by the shared [`ServiceRegistry`] snapshot.
 
-pub mod shutdown_stream;
+pub mod stream;
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -23,7 +23,7 @@ use nexcab_protocol::admin::{
     NotificationStatus, TcpMappingView, decode_request, encode_response,
 };
 use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, write_frame};
-use nexcab_protocol::node_message::EndpointType as WireEndpointType;
+use nexcab_protocol::message::EndpointType as WireEndpointType;
 
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::health::HealthCoordinator;
@@ -1619,7 +1619,7 @@ mod tests {
     use nexcab_protocol::admin::{
         MappingMode as WireMappingMode, MappingState as WireMappingState,
     };
-    use nexcab_protocol::node_message::{
+    use nexcab_protocol::message::{
         DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
     };
 

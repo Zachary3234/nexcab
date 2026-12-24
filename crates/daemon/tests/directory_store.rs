@@ -6,8 +6,8 @@
 use std::path::Path;
 
 use nexcab_daemon::directory_store::{DirectoryStore, StoreError};
-use nexcab_protocol::node_frame::NodeFrameDecoder;
-use nexcab_protocol::node_message::{
+use nexcab_protocol::framing::NodeFrameDecoder;
+use nexcab_protocol::message::{
     DirectoryEntry, DirectoryUpdate, EndpointType, MessageError, NodeMessage, ServiceStatus,
     ServiceSummary, ValidationError, decode_message,
 };

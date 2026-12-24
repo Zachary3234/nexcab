@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     HealthReport, NodeMessage, ServiceHealth, ServiceStatus, encode_message,
 };
 use rusqlite::{Connection, OptionalExtension, params};

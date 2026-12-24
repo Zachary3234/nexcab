@@ -17,7 +17,7 @@
 //! Adversarial frames are hand-encoded MessagePack so duplicate keys and
 //! invalid values can be expressed without serde's map overwrite semantics.
 
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     MessageError, NodeMessage, ServiceAccept, ServiceInvoke, ServiceReject, ServiceRejectCode,
     UpgradeKind, ValidationError, decode_message, encode_message,
 };

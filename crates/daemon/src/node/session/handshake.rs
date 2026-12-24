@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nexcab_protocol::node_message::{Hello, NodeMessage, SessionReady};
+use nexcab_protocol::message::{Hello, NodeMessage, SessionReady};
 use nexcab_protocol::version::negotiate_capabilities;
 use nexcab_transport::{AuthenticatedPeer, TransportSession, TransportStream};
 

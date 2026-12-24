@@ -9,7 +9,7 @@
 use std::fmt;
 use std::path::Path;
 
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     DirectoryUpdate, MessageError, NodeMessage, decode_message, encode_message,
 };
 use rusqlite::{Connection, OptionalExtension, params};

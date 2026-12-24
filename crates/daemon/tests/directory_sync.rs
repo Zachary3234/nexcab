@@ -14,7 +14,7 @@ use nexcab_core::{
 use nexcab_daemon::directory_sync::{
     ApplyOutcome, DirectorySyncCoordinator, DirectorySyncError, PublishOutcome, SyncState,
 };
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
 };
 use rusqlite::{Connection, params};

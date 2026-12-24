@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexcab_protocol::node_message::ServiceRejectCode;
+use nexcab_protocol::message::ServiceRejectCode;
 use tokio::sync::Notify;
 
 /// Default per-service in-flight invocation budget.

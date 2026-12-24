@@ -1,10 +1,10 @@
 //! Ready-session event loop for heartbeats, directory sync, health, and streams.
 
-use nexcab_protocol::node_message::RelationRevoke;
+use nexcab_protocol::message::RelationRevoke;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexcab_protocol::node_message::NodeMessage;
+use nexcab_protocol::message::NodeMessage;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;

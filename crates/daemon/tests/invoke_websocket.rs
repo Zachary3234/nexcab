@@ -22,7 +22,7 @@ use nexcab_daemon::directory_sync::DirectorySyncCoordinator;
 use nexcab_daemon::enrollment::EnrollmentStore;
 use nexcab_daemon::invoke::InvocationCoordinator;
 use nexcab_daemon::services::ServiceRegistry;
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     NodeMessage, ServiceAccept, ServiceInvoke, ServiceRejectCode, UpgradeKind, decode_message,
 };
 use nexcab_protocol::version::{NegotiatedCapabilities, ProtocolVersion};

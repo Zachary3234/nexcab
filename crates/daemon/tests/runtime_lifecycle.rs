@@ -11,8 +11,8 @@ use nexcab_daemon::identity::NODE_KEY_FILE_NAME;
 use nexcab_daemon::logging::{Logger, REDACTED_PLACEHOLDER};
 use nexcab_daemon::runtime::{DaemonRuntime, INITIAL_CONFIG_CONTENT, RuntimeError};
 use nexcab_daemon::storage::StorageError;
-use nexcab_protocol::node_frame::NodeFrameDecoder;
-use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message};
+use nexcab_protocol::framing::NodeFrameDecoder;
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message};
 use rusqlite::Connection;
 
 const SAMPLE_FRAME_HEX: &str =

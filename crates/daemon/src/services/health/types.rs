@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nexcab_protocol::node_message::{MessageError, ServiceStatus};
+use nexcab_protocol::message::{MessageError, ServiceStatus};
 use rusqlite::Connection;
 
 use crate::storage::StorageError;

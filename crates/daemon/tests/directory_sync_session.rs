@@ -19,7 +19,7 @@ use nexcab_daemon::peer::{
     PeerRuntimeConfig,
 };
 use nexcab_daemon::session::{HandshakeConfig, SessionDispatcher};
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     DirectoryEntry, DirectoryUpdate, EndpointType, NodeMessage, ServiceStatus, ServiceSummary,
     encode_message,
 };

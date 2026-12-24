@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use nexcab_protocol::node_frame::{NodeFrameDecoder, encode_frame};
-use nexcab_protocol::node_message::{
+use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
+use nexcab_protocol::message::{
     MessageError, NodeMessage, ServiceInvoke, SessionHeartbeat, SessionReady, ValidationError,
     decode_message, encode_message,
 };
@@ -334,7 +334,7 @@ fn relation_revoke_samples_validate_and_roundtrip() {
 #[test]
 fn relation_revoke_validation_rejects_bad_identity_and_empty_or_bad_grants() {
     use nexcab_protocol::enrollment::GrantRef;
-    use nexcab_protocol::node_message::RelationRevoke;
+    use nexcab_protocol::message::RelationRevoke;
 
     let sender = "b".repeat(64);
     let owner = "a".repeat(64);

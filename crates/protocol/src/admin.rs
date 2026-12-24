@@ -1050,13 +1050,13 @@ mod tests {
     }
 
     fn raw_map(
-        value: &crate::raw_value::RawValue,
-    ) -> std::collections::BTreeMap<String, &crate::raw_value::RawValue> {
+        value: &crate::raw::RawValue,
+    ) -> std::collections::BTreeMap<String, &crate::raw::RawValue> {
         match value {
-            crate::raw_value::RawValue::Map(entries) => entries
+            crate::raw::RawValue::Map(entries) => entries
                 .iter()
                 .map(|(key, value)| match key {
-                    crate::raw_value::RawValue::Str(name) => (name.clone(), value),
+                    crate::raw::RawValue::Str(name) => (name.clone(), value),
                     other => panic!("non-string map key: {other:?}"),
                 })
                 .collect(),
@@ -1064,7 +1064,7 @@ mod tests {
         }
     }
 
-    fn raw_keys(value: &crate::raw_value::RawValue) -> std::collections::BTreeSet<String> {
+    fn raw_keys(value: &crate::raw::RawValue) -> std::collections::BTreeSet<String> {
         raw_map(value).into_keys().collect()
     }
 
@@ -1080,7 +1080,7 @@ mod tests {
             },
         })
         .expect("encode node list");
-        let raw = crate::raw_value::parse_exact(&list).expect("parse node list");
+        let raw = crate::raw::parse_exact(&list).expect("parse node list");
         assert_eq!(
             raw_keys(&raw),
             ["body".to_owned(), "protocol".to_owned()]
@@ -1095,7 +1095,7 @@ mod tests {
                 .into_iter()
                 .collect()
         );
-        let crate::raw_value::RawValue::Array(nodes) = body["nodes"] else {
+        let crate::raw::RawValue::Array(nodes) = body["nodes"] else {
             panic!("nodes must be an array");
         };
         assert_eq!(nodes.len(), 1);
@@ -1119,7 +1119,7 @@ mod tests {
             },
         })
         .expect("encode node show");
-        let raw = crate::raw_value::parse_exact(&show).expect("parse node show");
+        let raw = crate::raw::parse_exact(&show).expect("parse node show");
         let envelope = raw_map(&raw);
         let body = raw_map(envelope["body"]);
         assert_eq!(
@@ -1166,7 +1166,7 @@ mod tests {
             },
         })
         .expect("encode minimal node show");
-        let raw = crate::raw_value::parse_exact(&minimal).expect("parse minimal node show");
+        let raw = crate::raw::parse_exact(&minimal).expect("parse minimal node show");
         let envelope = raw_map(&raw);
         let body = raw_map(envelope["body"]);
         let detail = raw_map(body["node"]);
@@ -1333,7 +1333,7 @@ mod tests {
             },
         })
         .expect("encode full tcp mapping show");
-        let raw = crate::raw_value::parse_exact(&full).expect("parse full tcp mapping show");
+        let raw = crate::raw::parse_exact(&full).expect("parse full tcp mapping show");
         let envelope = raw_map(&raw);
         assert_eq!(
             raw_keys(envelope["body"]),
@@ -1364,7 +1364,7 @@ mod tests {
             },
         })
         .expect("encode minimal tcp mapping list");
-        let raw = crate::raw_value::parse_exact(&minimal).expect("parse minimal tcp mapping list");
+        let raw = crate::raw::parse_exact(&minimal).expect("parse minimal tcp mapping list");
         let envelope = raw_map(&raw);
         let body = raw_map(envelope["body"]);
         assert_eq!(
@@ -1373,7 +1373,7 @@ mod tests {
                 .into_iter()
                 .collect()
         );
-        let crate::raw_value::RawValue::Array(mappings) = body["mappings"] else {
+        let crate::raw::RawValue::Array(mappings) = body["mappings"] else {
             panic!("mappings must be an array");
         };
         assert_eq!(mappings.len(), 1);

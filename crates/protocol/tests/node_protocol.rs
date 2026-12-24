@@ -7,11 +7,11 @@
 use std::collections::BTreeMap;
 use std::io::{self, Cursor, Read};
 
-use nexcab_protocol::node_frame::{
+use nexcab_protocol::framing::{
     MAX_NODE_FRAME_BYTES, NODE_FRAME_HEADER_BYTES, NodeFrameDecoder, NodeFrameError, encode_frame,
     read_frame, write_frame,
 };
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     DirectoryEntry, DirectorySync, DirectoryUpdate, EndpointType, HealthReport, Hello,
     MessageError, NodeMessage, ServiceHealth, ServiceInvoke, ServiceStatus, ServiceSummary,
     UnlinkNotify, ValidationError, decode_message, encode_message,

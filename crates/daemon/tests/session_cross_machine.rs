@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use nexcab_daemon::session::{CloseReason, HandshakeConfig, SessionDispatcher, SessionEvent};
 use nexcab_protocol::enrollment::{EnrollmentErrorCode, GrantRef, InviteMode};
-use nexcab_protocol::node_message::ServiceInvoke;
+use nexcab_protocol::message::ServiceInvoke;
 use nexcab_protocol::version::{CapabilityMap, ProtocolVersion};
 use nexcab_transport::enrollment::{
     EnrollmentAuthority, EnrollmentServer, EnrollmentServerConfig, EnrollmentView,

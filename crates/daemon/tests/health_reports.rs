@@ -6,7 +6,7 @@ use nexcab_daemon::directory_sync::{ApplyOutcome, DirectorySyncCoordinator};
 use nexcab_daemon::health::{
     HEALTH_REPORT_TTL_MS, HealthCoordinator, HealthError, ProbeTracker, ReportOutcome,
 };
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     DirectoryEntry, DirectoryUpdate, EndpointType, HealthReport, ServiceHealth, ServiceStatus,
     ServiceSummary,
 };

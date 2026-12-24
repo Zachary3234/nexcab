@@ -1,7 +1,7 @@
 //! Pure directory snapshot content helpers: shared entries, normalization and digest.
 
 use nexcab_core::{EndpointType as CoreEndpointType, RouteSnapshot, Visibility};
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     DirectoryEntry, DirectoryUpdate, EndpointType, NodeMessage, ServiceStatus, ServiceSummary,
     encode_message,
 };

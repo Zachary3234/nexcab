@@ -1,7 +1,7 @@
 //! Entry-node routing to remote owners and owner stream opening.
 
 use nexcab_gateway::{RemoteNodeRouter, RemoteRouteError, RemoteStream};
-use nexcab_protocol::node_message::{NodeMessage, ServiceInvoke, ServiceRejectCode, UpgradeKind};
+use nexcab_protocol::message::{NodeMessage, ServiceInvoke, ServiceRejectCode, UpgradeKind};
 
 use crate::session::read_node_message;
 
@@ -31,8 +31,7 @@ impl InvocationCoordinator {
             return Ok(None);
         };
         for entry in &update.entries {
-            if entry.service.endpoint_type != nexcab_protocol::node_message::EndpointType::HttpPath
-            {
+            if entry.service.endpoint_type != nexcab_protocol::message::EndpointType::HttpPath {
                 continue;
             }
             let Some(endpoint) = entry.service.endpoint.as_deref() else {
@@ -255,7 +254,7 @@ impl RemoteNodeRouter for InvocationCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexcab_protocol::node_message::{ServiceAccept, ServiceReject};
+    use nexcab_protocol::message::{ServiceAccept, ServiceReject};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     /// Frozen W0 §3.1/§5.2 behavior fixture (plain side): a plain

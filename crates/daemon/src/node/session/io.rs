@@ -1,9 +1,9 @@
 //! Node message framing helpers for session control and business streams.
 
-use nexcab_protocol::node_frame::{
+use nexcab_protocol::framing::{
     MAX_NODE_FRAME_BYTES, NODE_FRAME_HEADER_BYTES, NodeFrameError, encode_frame,
 };
-use nexcab_protocol::node_message::{NodeMessage, decode_message, encode_message};
+use nexcab_protocol::message::{NodeMessage, decode_message, encode_message};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::types::SessionError;

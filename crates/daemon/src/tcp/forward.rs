@@ -47,7 +47,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use nexcab_protocol::node_message::ServiceRejectCode;
+use nexcab_protocol::message::ServiceRejectCode;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::Instant;

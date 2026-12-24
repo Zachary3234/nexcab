@@ -26,7 +26,7 @@ use nexcab_platform::paths::{DirectoryPolicy, HomeError, ensure_directory};
 use nexcab_transport::{NodeKeypair, TransportError};
 
 #[cfg(not(windows))]
-use crate::atomic_file::write_new_file;
+use crate::atomic::write_new_file;
 
 /// File name of the private key inside the identity directory.
 pub const NODE_KEY_FILE_NAME: &str = "node_key";
@@ -256,7 +256,7 @@ mod windows {
 
     fn install(dir: &Path, key: &Path) -> Result<Option<Identity>, IdentityError> {
         let pair = NodeKeypair::generate()?;
-        let mut file = acl::create_key(&crate::atomic_file::next_temp_path(dir))?;
+        let mut file = acl::create_key(&crate::atomic::next_temp_path(dir))?;
         let before = (|| -> Result<_, IdentityError> {
             let id = acl::verify_key(&file, true)?;
             #[cfg(test)]

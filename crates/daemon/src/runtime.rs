@@ -6,7 +6,7 @@
 //! SQLite database. Shutdown flushes and closes the log and closes the SQLite
 //! connection so file descriptors and locks are released before a restart.
 
-pub(crate) mod atomic_file;
+pub(crate) mod atomic;
 pub mod config;
 pub mod identity;
 pub mod logging;
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use nexcab_platform::paths::{HomeError, HomeLayout};
 use nexcab_protocol::admin::DaemonStatus;
 
-use crate::atomic_file::write_new_file;
+use crate::atomic::write_new_file;
 use crate::config::{ConfigError, DAEMON_CONFIG_TEMPLATE, DaemonConfig, load_config};
 use crate::directory_store::{DirectoryStore, StoreError};
 use crate::directory_sync::DirectorySyncCoordinator;

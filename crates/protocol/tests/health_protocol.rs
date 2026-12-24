@@ -1,7 +1,7 @@
 //! Protocol 1.1 health report codec samples and validation checks.
 
-use nexcab_protocol::node_frame::{NodeFrameDecoder, encode_frame};
-use nexcab_protocol::node_message::{
+use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
+use nexcab_protocol::message::{
     HealthReport, MessageError, NodeMessage, ServiceHealth, ServiceStatus, ValidationError,
     decode_message, encode_message,
 };

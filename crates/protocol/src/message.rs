@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::enrollment::GrantRef;
-use crate::raw_value::{RawParseError, RawValue, parse_exact};
+use crate::raw::{RawParseError, RawValue, parse_exact};
 use crate::version::{
     CapabilityError, CapabilityMap, NegotiatedCapabilities, ProtocolVersion, VersionError,
     validate_capabilities, validate_negotiated_capabilities,

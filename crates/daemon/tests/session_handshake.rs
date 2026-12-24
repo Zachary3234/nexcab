@@ -9,8 +9,8 @@ use nexcab_daemon::session::{
     CloseReason, HandshakeConfig, SessionDispatcher, SessionError, SessionEvent, SessionHub,
 };
 use nexcab_protocol::enrollment::{EnrollmentErrorCode, GrantRef, InviteMode};
-use nexcab_protocol::node_frame::encode_frame;
-use nexcab_protocol::node_message::{
+use nexcab_protocol::framing::encode_frame;
+use nexcab_protocol::message::{
     DirectorySync, Hello, NodeMessage, RelationRevoke, ServiceInvoke, SessionHeartbeat,
     SessionReady, UnlinkNotify, UpgradeKind, decode_message, encode_message,
 };

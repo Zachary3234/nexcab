@@ -27,7 +27,7 @@ use nexcab_protocol::admin::{AdminRequest, AdminRequestBody, decode_response, en
 use nexcab_protocol::frame::MAX_ADMIN_FRAME_BYTES;
 #[cfg(unix)]
 use nexcab_protocol::frame::{read_frame, write_frame};
-use nexcab_protocol::node_message::DirectoryUpdate;
+use nexcab_protocol::message::DirectoryUpdate;
 use rusqlite::Connection;
 
 /// Writes an isolated new-schema config so parallel tests never bind the

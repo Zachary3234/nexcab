@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use nexcab_core::{RouteSnapshot, ServiceGroup, ValidationError, validate_group_id};
 use nexcab_gateway::WsEntrySessions;
 
-use crate::atomic_file::{write_new_file, write_replace_file};
+use crate::atomic::{write_new_file, write_replace_file};
 use crate::services::config::{parse_service_group, render_enabled_update};
 use crate::services::{ServiceError, map_validation_error};
 
@@ -250,7 +250,7 @@ impl ServiceFileStore for TomlFileStore {
         match fs::remove_file(&path) {
             Ok(()) => {
                 if let Some(parent) = path.parent() {
-                    crate::atomic_file::sync_directory(parent);
+                    crate::atomic::sync_directory(parent);
                 }
                 Ok(true)
             }

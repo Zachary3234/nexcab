@@ -801,7 +801,7 @@ mod tcp_resolver_tests {
     use std::sync::Arc;
 
     use nexcab_gateway::TcpEntryResolver;
-    use nexcab_protocol::node_message::{
+    use nexcab_protocol::message::{
         DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
     };
     use nexcab_protocol::version::{NegotiatedCapabilities, ProtocolVersion};

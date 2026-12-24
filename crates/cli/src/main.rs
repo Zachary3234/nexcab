@@ -21,7 +21,7 @@
 //! only full node ids.
 
 mod alias;
-mod peer_ref;
+mod peer;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ use nexcab_protocol::admin::{
 };
 
 use alias::{AliasError, AliasLock, AliasStore, validate_alias};
-use peer_ref::{ResolutionError, is_full_node_id, validate_peer_reference};
+use peer::{ResolutionError, is_full_node_id, validate_peer_reference};
 
 const EXIT_OK: u8 = 0;
 const EXIT_USAGE: u8 = 2;
@@ -820,7 +820,7 @@ fn resolve_reference_locked(
         Ok(nodes) => nodes,
         Err(error) => return Err(report_node_error(error)),
     };
-    peer_ref::resolve_peer(reference, &nodes, aliases).map_err(report_resolution_error)
+    peer::resolve_peer(reference, &nodes, aliases).map_err(report_resolution_error)
 }
 
 /// Runs one peer-addressed command after resolving the reference to a full

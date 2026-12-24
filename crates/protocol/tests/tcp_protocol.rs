@@ -8,8 +8,8 @@
 //! `hello_v1_2_tcp4` and overlong `entry_id` cases are covered by constructed
 //! messages instead.
 
-use nexcab_protocol::node_frame::{NodeFrameDecoder, encode_frame};
-use nexcab_protocol::node_message::{
+use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
+use nexcab_protocol::message::{
     EndpointType, Hello, MessageError, NodeMessage, TcpAccept, TcpOpen, TcpReject, TcpRejectCode,
     ValidationError, decode_message, encode_message,
 };
@@ -387,7 +387,7 @@ fn hello_v1_2_samples_negotiate_tcp_capability_matrix() {
 #[test]
 fn directory_tcp_entry_still_omits_endpoint_in_messages() {
     // Guard that adding tcp.* did not alter the existing directory contract.
-    let directory_entry = nexcab_protocol::node_message::ServiceSummary {
+    let directory_entry = nexcab_protocol::message::ServiceSummary {
         entry_id: "webui-tcp".to_owned(),
         name: "webui".to_owned(),
         endpoint_type: EndpointType::TcpPort,

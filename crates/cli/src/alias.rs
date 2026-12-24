@@ -37,7 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nexcab_platform::{DirectoryPolicy, HomeError, HomeLayout, ensure_directory};
 use toml_edit::{DocumentMut, Item, Value};
 
-use crate::peer_ref::is_full_node_id;
+use crate::peer::is_full_node_id;
 
 /// Alias file name inside the node home directory.
 pub const ALIASES_FILE_NAME: &str = "aliases.toml";

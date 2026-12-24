@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use nexcab_gateway::SignalCheck;
 use nexcab_protocol::admin::{NodeInviteResult, NodeRelationView};
 use nexcab_protocol::enrollment::GrantRef as ProtocolGrantRef;
-use nexcab_protocol::node_message::RelationRevoke;
+use nexcab_protocol::message::RelationRevoke;
 use nexcab_transport::{
     NodeKeypair, invite_nonce_hash, public_key_openssh, random_hex, sign_invite_token,
 };

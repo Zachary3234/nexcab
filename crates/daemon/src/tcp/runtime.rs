@@ -86,7 +86,7 @@ fn rows(values: Vec<RowOutcome<BoundLoopback>>) -> Vec<(MappingKey, AllocationOu
 }
 impl Allocator {
     fn desired(&self) -> Result<Vec<MappingKey>, AllocationError> {
-        use nexcab_protocol::node_message::{
+        use nexcab_protocol::message::{
             EndpointType as WireEndpointType, NodeMessage, decode_message,
         };
         let mut statement = self.connection.prepare("SELECT p.source_node_id, p.snapshot, p.grant_id FROM remote_directory_projections p JOIN relations r ON r.peer = p.source_node_id AND r.direction = 'outbound' AND r.state = 'active' AND r.grant_id = p.grant_id").map_err(error)?;
@@ -1039,7 +1039,7 @@ impl Drop for MappingWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexcab_protocol::node_message::{
+    use nexcab_protocol::message::{
         DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
     };
     use rusqlite::params;

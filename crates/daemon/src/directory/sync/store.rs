@@ -1,6 +1,6 @@
 //! Generation fencing and SQLite persistence helpers for directory snapshots.
 
-use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message};
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message};
 use rusqlite::params;
 
 use super::types::{CoordinatorState, DirectorySyncError, PublishedDirectory};

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use nexcab_protocol::node_message::{
+use nexcab_protocol::message::{
     DirectorySync, DirectoryUpdate, HealthReport, NodeMessage, RelationRevoke, ServiceInvoke,
     SessionHeartbeat, TcpOpen, decode_message,
 };

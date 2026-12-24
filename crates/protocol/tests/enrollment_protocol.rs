@@ -3,7 +3,7 @@
 use nexcab_protocol::enrollment::{
     EnrollmentCodecError, EnrollmentMessage, decode_enrollment_message, encode_enrollment_message,
 };
-use nexcab_protocol::node_frame::{NodeFrameDecoder, encode_frame};
+use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
 
 macro_rules! sample {
     ($name:literal) => {

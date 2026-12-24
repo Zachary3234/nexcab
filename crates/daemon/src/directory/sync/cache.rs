@@ -1,6 +1,6 @@
 //! Consumer cache application, watermark handling and routing status.
 
-use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message, encode_message};
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message, encode_message};
 use rusqlite::{OptionalExtension, params};
 
 use super::content::{content_digest, normalize_update};
@@ -128,7 +128,7 @@ impl DirectorySyncCoordinator {
             .entries
             .iter()
             .filter(|entry| {
-                entry.service.endpoint_type == nexcab_protocol::node_message::EndpointType::TcpPort
+                entry.service.endpoint_type == nexcab_protocol::message::EndpointType::TcpPort
             })
             .map(|entry| entry.service.entry_id.clone())
             .collect();
@@ -136,7 +136,7 @@ impl DirectorySyncCoordinator {
             .iter()
             .flat_map(|update| update.entries.iter())
             .filter(|entry| {
-                entry.service.endpoint_type == nexcab_protocol::node_message::EndpointType::TcpPort
+                entry.service.endpoint_type == nexcab_protocol::message::EndpointType::TcpPort
                     && !valid_tcp_entries.contains(&entry.service.entry_id)
             })
             .map(|entry| entry.service.entry_id.clone())

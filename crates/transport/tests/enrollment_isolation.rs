@@ -10,8 +10,8 @@ use nexcab_protocol::enrollment::{
     EnrollmentMessage, EnrollmentState, GrantRef, GrantResult, InviteMode,
     decode_enrollment_message, encode_enrollment_message,
 };
-use nexcab_protocol::node_frame::encode_frame;
-use nexcab_protocol::node_message::{DirectorySync, NodeMessage, encode_message};
+use nexcab_protocol::framing::encode_frame;
+use nexcab_protocol::message::{DirectorySync, NodeMessage, encode_message};
 use russh::Channel;
 use russh::client::{
     Config as ClientSshConfig, Handler as ClientHandlerTrait, KeyboardInteractiveAuthResponse,

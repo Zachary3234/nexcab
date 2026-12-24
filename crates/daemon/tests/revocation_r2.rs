@@ -11,7 +11,7 @@ use nexcab_daemon::directory_sync::DirectorySyncCoordinator;
 use nexcab_daemon::enrollment::{Direction, EnrollmentStore};
 use nexcab_daemon::invoke::{InvocationCoordinator, InvocationLimits};
 use nexcab_daemon::services::ServiceRegistry;
-use nexcab_protocol::node_message::ServiceInvoke;
+use nexcab_protocol::message::ServiceInvoke;
 use rusqlite::{Connection, params};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 

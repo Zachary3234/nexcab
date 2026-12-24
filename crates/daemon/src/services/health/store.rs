@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, decode_message};
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::types::HealthError;

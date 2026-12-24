@@ -961,7 +961,7 @@ fn main() {
             #[cfg(windows)]
             let sqlite_hash_with_marker = {
                 use nexcab_daemon::directory_store::DirectoryStore;
-                use nexcab_protocol::node_message::DirectoryUpdate;
+                use nexcab_protocol::message::DirectoryUpdate;
 
                 let mut store = DirectoryStore::open(&sqlite).expect("open store for marker");
                 let schema = store.schema_version();

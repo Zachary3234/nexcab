@@ -3,8 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use nexcab_protocol::node_frame::NodeFrameError;
-use nexcab_protocol::node_message::{
+use nexcab_protocol::framing::NodeFrameError;
+use nexcab_protocol::message::{
     DirectoryUpdate, HealthReport, MessageError, RelationRevoke, ServiceInvoke, TcpOpen,
 };
 use nexcab_protocol::version::{

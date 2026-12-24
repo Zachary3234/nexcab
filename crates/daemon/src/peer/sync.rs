@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use nexcab_protocol::node_message::NodeMessage;
+use nexcab_protocol::message::NodeMessage;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
@@ -44,7 +44,7 @@ pub(super) async fn spawn_directory_pull(
         else {
             return Ok(());
         };
-        let request = NodeMessage::DirectorySync(nexcab_protocol::node_message::DirectorySync {
+        let request = NodeMessage::DirectorySync(nexcab_protocol::message::DirectorySync {
             grant_id: Some(grant_id.clone()),
         });
         if !matches!(

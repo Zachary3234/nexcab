@@ -10,7 +10,7 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use nexcab_core::{HealthCheck, RouteSnapshot, Visibility};
 use nexcab_gateway::TrustLoader;
-use nexcab_protocol::node_message::{HealthReport, ServiceStatus};
+use nexcab_protocol::message::{HealthReport, ServiceStatus};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -141,7 +141,7 @@ impl ProbeTracker {
                 .entries
                 .iter()
                 .map(
-                    |(entry_id, state)| nexcab_protocol::node_message::ServiceHealth {
+                    |(entry_id, state)| nexcab_protocol::message::ServiceHealth {
                         entry_id: entry_id.clone(),
                         status: state.service_status(),
                     },

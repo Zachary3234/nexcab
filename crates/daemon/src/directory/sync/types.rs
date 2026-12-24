@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use nexcab_protocol::node_message::{DirectoryUpdate, MessageError};
+use nexcab_protocol::message::{DirectoryUpdate, MessageError};
 use rusqlite::Connection;
 
 use crate::storage::StorageError;

@@ -1,6 +1,6 @@
 //! Health view reads, cache revalidation and report expiry.
 
-use nexcab_protocol::node_message::ServiceStatus;
+use nexcab_protocol::message::ServiceStatus;
 
 use super::store::{current_outbound_grant, current_projection_version};
 use super::types::{

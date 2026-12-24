@@ -28,7 +28,7 @@ use nexcab_daemon::session::{HandshakeConfig, SessionDispatcher};
 use nexcab_gateway::{GatewayServer, RemoteNodeRouter};
 use nexcab_platform::AdminEndpoint;
 use nexcab_protocol::admin::{DaemonStatus, NodeRelationView};
-use nexcab_protocol::node_message::{NodeMessage, ServiceInvoke, ServiceRejectCode};
+use nexcab_protocol::message::{NodeMessage, ServiceInvoke, ServiceRejectCode};
 use nexcab_protocol::version::CapabilityMap;
 use nexcab_transport::{NodeKeypair, PublicKey, ServerConfig, TransportListener};
 use rusqlite::{Connection, params};
@@ -2215,7 +2215,7 @@ async fn admin_unlink_notifies_peer_to_revoke_matching_edge_only_once() {
 
     // Duplicate and stale notifications are ignored without another epoch
     // bump; unrelated edge identities are ignored as well.
-    let duplicate = nexcab_protocol::node_message::RelationRevoke {
+    let duplicate = nexcab_protocol::message::RelationRevoke {
         node_id: harness.id_a.clone(),
         grants: vec![nexcab_protocol::enrollment::GrantRef {
             caller: harness.id_b.clone(),
@@ -2227,7 +2227,7 @@ async fn admin_unlink_notifies_peer_to_revoke_matching_edge_only_once() {
         .node_a
         .manager
         .notify_relation_revoke(&harness.id_b, duplicate);
-    let stale = nexcab_protocol::node_message::RelationRevoke {
+    let stale = nexcab_protocol::message::RelationRevoke {
         node_id: harness.id_a.clone(),
         grants: vec![nexcab_protocol::enrollment::GrantRef {
             caller: harness.id_b.clone(),
@@ -2239,7 +2239,7 @@ async fn admin_unlink_notifies_peer_to_revoke_matching_edge_only_once() {
         .node_a
         .manager
         .notify_relation_revoke(&harness.id_b, stale);
-    let unrelated = nexcab_protocol::node_message::RelationRevoke {
+    let unrelated = nexcab_protocol::message::RelationRevoke {
         node_id: harness.id_a.clone(),
         grants: vec![nexcab_protocol::enrollment::GrantRef {
             caller: "f".repeat(64),

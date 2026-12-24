@@ -1,7 +1,7 @@
 //! Protocol 1.1 directory sync/update codec samples and grant binding checks.
 
-use nexcab_protocol::node_frame::{NodeFrameDecoder, encode_frame};
-use nexcab_protocol::node_message::{
+use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
+use nexcab_protocol::message::{
     DirectoryEntry, DirectorySync, DirectoryUpdate, EndpointType, MessageError, NodeMessage,
     ServiceStatus, ServiceSummary, ValidationError, decode_message, encode_message,
 };

@@ -22,8 +22,8 @@
 - 协议样本测试（`tests/node_protocol.rs`）直接加载 `docs/protocols/samples/` 下的十六进制完整帧，校验解码、重编码与拒绝路径。
 
 ```rust
-use nexcab_protocol::node_frame::{NodeFrameDecoder, encode_frame};
-use nexcab_protocol::node_message::{DirectorySync, NodeMessage, decode_message, encode_message};
+use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
+use nexcab_protocol::message::{DirectorySync, NodeMessage, decode_message, encode_message};
 
 // Node frames use a 4-byte big-endian length plus a non-empty MessagePack payload (max 1 MiB).
 let payload = encode_message(&NodeMessage::DirectorySync(DirectorySync::default())).expect("encode message");
@@ -49,7 +49,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | `FrameError` | `Io`、`Truncated`、`FrameTooLarge { length }` |
 | `write_frame` / `read_frame` | 4 字节大端长度 + 负载；超限在分配负载前拒绝；帧边界干净 EOF 返回 `Ok(None)`；部分帧返回 `Truncated`；重试 `Interrupted` |
 
-### `node_frame`（节点帧）
+### `framing`（节点帧）
 
 | 接口 | 说明 |
 |---|---|
@@ -58,13 +58,13 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 | `encode_frame` / `write_frame` / `read_frame` | 有界节点帧编解码；零长度负载拒绝 |
 | `NodeFrameDecoder` | `new`、`feed(&mut self, chunk) -> Result<Vec<Vec<u8>>, NodeFrameError>`、`finish()`；容忍任意分片与连续多帧，头部完成即校验长度，出错后毒化，必须关闭流 |
 
-### `node_message`（节点消息）
+### `message`（节点消息）
 
 | 接口 | 说明 |
 |---|---|
 | `NodeMessage` 枚举 | `Hello`、`DirectorySync`、`DirectoryUpdate`、`ServiceInvoke`、`HealthReport`、`UnlinkNotify`、`SessionReady`、`SessionHeartbeat`、`ServiceAccept`、`ServiceReject`、`RelationRevoke`、`TcpOpen`、`TcpAccept`、`TcpReject`；`kind()` 返回线上类型名，`validate()` 校验消息不变量 |
 | 消息结构 | `Hello { node_id, addresses, protocol, capabilities }`、`DirectorySync::default()`、`DirectoryUpdate { node_id, node_name, version, entries, grant_id }`、`DirectoryEntry { service, status, last_updated }`、`ServiceSummary`、`EndpointType`、`ServiceStatus`、`ServiceInvoke { service_path, grant_id, upgrade? }`（`upgrade` 为 P5 可选升级意图，缺失即普通调用）、`ServiceAccept { upgrade? }`（P5 可选升级确认，缺失即普通准入）、`ServiceReject { code }`、`ServiceRejectCode`（既有七码 + P5 `not_implemented`）、`HealthReport { node_id, directory_version, services, report_seq, grant_id }`、`ServiceHealth`、`UnlinkNotify { node_id }`、`SessionReady { protocol, capabilities }`、`SessionHeartbeat { seq }` |
-| `encode_message` / `decode_message` | 命名映射（`rmp_serde::to_vec_named`）编码；解码前先用私有 `raw_value` 解析原始 MessagePack，验证信封与各层结构均为映射、拒绝已知结构重复键、拒绝未知类型/缺失字段/尾随字节，再经 serde 解码并校验 |
+| `encode_message` / `decode_message` | 命名映射（`rmp_serde::to_vec_named`）编码；解码前先用私有 `raw` 解析原始 MessagePack，验证信封与各层结构均为映射、拒绝已知结构重复键、拒绝未知类型/缺失字段/尾随字节，再经 serde 解码并校验 |
 | `MessageError` / `ValidationError` | 编解码、形状、重复键、未知类型、尾随字节与字段校验失败 |
 | `NODE_ID_HEX_LEN` | 节点 ID 为 64 位 ASCII 十六进制字符 |
 
@@ -101,9 +101,9 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出 |
 | [`src/frame.rs`](src/frame.rs) | 本机管理帧有界编解码 |
-| [`src/node_frame.rs`](src/node_frame.rs) | 节点帧有界编解码与增量 `NodeFrameDecoder` |
-| [`src/node_message.rs`](src/node_message.rs) | 节点消息结构、命名映射编码/解码、原始形状校验入口 |
-| [`src/raw_value.rs`](src/raw_value.rs) | 私有原始 MessagePack 解析器，保留 map/array 区别并限制嵌套深度 64 |
+| [`src/framing.rs`](src/framing.rs) | 节点帧有界编解码与增量 `NodeFrameDecoder` |
+| [`src/message.rs`](src/message.rs) | 节点消息结构、命名映射编码/解码、原始形状校验入口 |
+| [`src/raw.rs`](src/raw.rs) | 私有原始 MessagePack 解析器，保留 map/array 区别并限制嵌套深度 64 |
 | [`src/version.rs`](src/version.rs) | 节点协议版本、能力校验与协商 |
 | [`src/admin.rs`](src/admin.rs) | 管理协议版本、请求/响应/视图/错误码 |
 | [`tests/node_protocol.rs`](tests/node_protocol.rs) | 协议集成测试：样本解码/重编码、分片与连续帧、超限/空帧/截断、畸形消息、版本表、能力矩阵、字段校验、`upstream` 不发布、未知可选字段、位置数组拒绝、显式 `nil` 拒绝、地址边界、重复键拒绝 |

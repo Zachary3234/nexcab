@@ -20,7 +20,7 @@ use nexcab_daemon::peer::{
     PeerRuntimeConfig,
 };
 use nexcab_daemon::session::{HandshakeConfig, SessionDispatcher};
-use nexcab_protocol::node_message::ServiceStatus;
+use nexcab_protocol::message::ServiceStatus;
 use nexcab_protocol::version::CapabilityMap;
 use nexcab_transport::{NodeKeypair, PublicKey, ServerConfig, TransportListener};
 use rusqlite::{Connection, params};

@@ -1,12 +1,12 @@
 //! Peer manager handle coordinating per-peer workers and shared state.
 
 use super::RemoteRevocationHandler;
-use nexcab_protocol::node_message::RelationRevoke;
+use nexcab_protocol::message::RelationRevoke;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexcab_protocol::node_message::ServiceInvoke;
+use nexcab_protocol::message::ServiceInvoke;
 use nexcab_transport::{NodeKeypair, TransportSession, TransportStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;

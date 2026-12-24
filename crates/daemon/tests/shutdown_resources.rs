@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use nexcab_daemon::runtime::DaemonRuntime;
-use nexcab_protocol::node_message::DirectoryUpdate;
+use nexcab_protocol::message::DirectoryUpdate;
 use rusqlite::Connection;
 
 fn open_fd_count() -> usize {

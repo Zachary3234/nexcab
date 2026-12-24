@@ -6,9 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use nexcab_core::{EndpointType, RouteSnapshot, ServiceEntry, ServiceGroup, Visibility};
-use nexcab_protocol::node_message::{
-    NodeMessage, ServiceRejectCode, TcpAccept, TcpOpen, TcpReject,
-};
+use nexcab_protocol::message::{NodeMessage, ServiceRejectCode, TcpAccept, TcpOpen, TcpReject};
 use nexcab_protocol::version::tcp_channel_enabled;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;

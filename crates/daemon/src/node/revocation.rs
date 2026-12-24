@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use nexcab_protocol::node_message::RelationRevoke;
+use nexcab_protocol::message::RelationRevoke;
 
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::enrollment::{Direction, EnrollmentError, EnrollmentStore};

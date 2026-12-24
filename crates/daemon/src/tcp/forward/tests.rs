@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use nexcab_protocol::node_message::{NodeMessage, ServiceRejectCode, TcpOpen, TcpReject};
+use nexcab_protocol::message::{NodeMessage, ServiceRejectCode, TcpOpen, TcpReject};
 use nexcab_protocol::version::ProtocolVersion;
 use rusqlite::{Connection, params};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -1968,7 +1968,7 @@ async fn production_directory_remove_readd_keeps_invalidation_and_drops_manual_r
     directory.attach_tcp(&fixture.coord).expect("attach TCP");
     set_relation(&fixture.db, PEER_ID, "outbound", GRANT);
     directory.on_session_ready(PEER_ID, 1);
-    let mut update = nexcab_protocol::node_message::DirectoryUpdate {
+    let mut update = nexcab_protocol::message::DirectoryUpdate {
         node_id: PEER_ID.into(),
         node_name: "Peer".into(),
         version: 1,

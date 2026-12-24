@@ -523,19 +523,17 @@ pub fn decode_enrollment_message(
     }
     // Validate the outer envelope shape with the same raw MessagePack parser
     // used by node messages: a top-level map with string `type` and map `body`.
-    let raw = crate::raw_value::parse_exact(payload).map_err(|error| match error {
-        crate::raw_value::RawParseError::TrailingBytes { .. } => {
-            EnrollmentCodecError::TrailingBytes
-        }
+    let raw = crate::raw::parse_exact(payload).map_err(|error| match error {
+        crate::raw::RawParseError::TrailingBytes { .. } => EnrollmentCodecError::TrailingBytes,
         other => EnrollmentCodecError::Decode(format!("{other:?}")),
     })?;
-    let crate::raw_value::RawValue::Map(envelope) = raw else {
+    let crate::raw::RawValue::Map(envelope) = raw else {
         return Err(EnrollmentCodecError::InvalidShape);
     };
     let mut kind: Option<String> = None;
     let mut body_seen = false;
     for (key, value) in &envelope {
-        let crate::raw_value::RawValue::Str(key) = key else {
+        let crate::raw::RawValue::Str(key) = key else {
             return Err(EnrollmentCodecError::InvalidShape);
         };
         match key.as_str() {
@@ -545,7 +543,7 @@ pub fn decode_enrollment_message(
                         "duplicate envelope type key".to_owned(),
                     ));
                 }
-                let crate::raw_value::RawValue::Str(value) = value else {
+                let crate::raw::RawValue::Str(value) = value else {
                     return Err(EnrollmentCodecError::InvalidShape);
                 };
                 kind = Some(value.clone());
@@ -556,7 +554,7 @@ pub fn decode_enrollment_message(
                         "duplicate envelope body key".to_owned(),
                     ));
                 }
-                if !matches!(value, crate::raw_value::RawValue::Map(_)) {
+                if !matches!(value, crate::raw::RawValue::Map(_)) {
                     return Err(EnrollmentCodecError::InvalidShape);
                 }
                 body_seen = true;

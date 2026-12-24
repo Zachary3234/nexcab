@@ -7,7 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nexcab_protocol::node_message::{MessageError, decode_message};
+use nexcab_protocol::message::{MessageError, decode_message};
 
 struct TrackingAllocator;
 

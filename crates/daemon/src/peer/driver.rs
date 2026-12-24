@@ -1,6 +1,6 @@
 //! Dial, accept, and transport error-classification drivers for one peer.
 
-use nexcab_protocol::node_message::RelationRevoke;
+use nexcab_protocol::message::RelationRevoke;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

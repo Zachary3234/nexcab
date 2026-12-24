@@ -30,7 +30,7 @@ use nexcab_daemon::session::{HandshakeConfig, SessionDispatcher, write_node_mess
 use nexcab_daemon::tcp::forward::{
     EntryDenial, EntryOutcome, MAX_ENTRY_REJECTION_RECORDS, TcpCoordinator, TcpLimits,
 };
-use nexcab_protocol::node_message::{NodeMessage, ServiceRejectCode, TcpOpen};
+use nexcab_protocol::message::{NodeMessage, ServiceRejectCode, TcpOpen};
 use nexcab_protocol::version::{CapabilityMap, ProtocolVersion, tcp_capability_map};
 use nexcab_transport::{NodeKeypair, ServerConfig, TransportListener};
 use rusqlite::{Connection, params};

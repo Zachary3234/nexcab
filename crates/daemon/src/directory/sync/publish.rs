@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use nexcab_core::RouteSnapshot;
-use nexcab_protocol::node_message::{DirectoryUpdate, NodeMessage, encode_message};
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, encode_message};
 use rusqlite::{OptionalExtension, params};
 
 use super::content::{content_digest, normalize_update, shared_entries};

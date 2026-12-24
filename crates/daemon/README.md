@@ -233,7 +233,7 @@ shutdown: closing storage and log
 | [`src/runtime.rs`](src/runtime.rs) | `DaemonRuntime` 初始化顺序（布局→配置→日志→身份→存储→服务）与 `shutdown` 清理顺序；启动时创建映射管理命令通道并持有 `TcpMappingHandle`（`tcp_mappings()`）；启动目录发布有界重试入口 `publish_directory_at_startup_until` 与截止常量 `STARTUP_PUBLICATION_TIMEOUT`（5s） |
 | [`src/runtime/identity.rs`](src/runtime/identity.rs) | Ed25519 身份密钥加载/创建、Unix 权限位与 Windows DACL 校验（经 `windows_acl::verify_key` 按句柄校验和无覆盖重命名，发布者关闭前遇共享冲突最多重试 2 秒，超时报 IdentityBusy）、`Debug` 脱敏 |
 | [`src/runtime/logging.rs`](src/runtime/logging.rs) | 追加日志、PEM 块脱敏、单行化清洗 |
-| [`src/runtime/atomic_file.rs`](src/runtime/atomic_file.rs) | 同目录短临时文件 + `sync_all` + 硬链接（新建）/rename（替换）原子写入；Unix 目录同步尽力而为 |
+| [`src/runtime/atomic.rs`](src/runtime/atomic.rs) | 同目录短临时文件 + `sync_all` + 硬链接（新建）/rename（替换）原子写入；Unix 目录同步尽力而为 |
 | [`src/storage.rs`](src/storage.rs) | SQLite 连接设置、版本化迁移引擎、v1 schema 契约校验 |
 | [`src/directory/store.rs`](src/directory/store.rs) | `directory_snapshots` 表的目录快照读写与消息/元数据一致性校验 |
 | [`src/services/mod.rs`](src/services/mod.rs) | 服务模块导出与 `ServiceError` |
@@ -242,7 +242,7 @@ shutdown: closing storage and log
 | [`src/services/view.rs`](src/services/view.rs) | 管理视图转换与提交前查询响应 64 KiB 预校验 |
 | [`src/services/gateway.rs`](src/services/gateway.rs) | `RegistryRouteSource`、`GatewayService` 专用线程、启动握手、`ThreadExitGuard`、受控 panic 捕获、`GatewayThreadResult`；`DaemonTcpEntryResolver` 实现 `nexcab_gateway::TcpEntryResolver`（`/tcp/node:` 跳转解析）并经 `GatewayService` 可选接入 `with_tcp_entry_resolver`；可选 `with_gateway_auth` 接入入站凭据校验 |
 | [`src/services/gateway_auth.rs`](src/services/gateway_auth.rs) | `GatewayTokenStore`：配置驱动的凭据存储（BTreeSet 令牌，无进程内撤销集），实现 `nexcab_gateway::CredentialValidator`；`from_config`/`token_count`；`Debug` 仅暴露计数不泄露凭据值 |
-| [`src/admin/shutdown_stream.rs`](src/admin/shutdown_stream.rs) | 中断感知管理流包装 |
+| [`src/admin/stream.rs`](src/admin/stream.rs) | 中断感知管理流包装 |
 | [`src/node.rs`](src/node.rs) | 节点模块声明与公开重导出；`session` 子模块入口 |
 | [`src/node/types.rs`](src/node/types.rs) | `NodeError`、协议/daemon 模式与状态转换、管理视图转换和时间辅助 |
 | [`src/node/manager.rs`](src/node/manager.rs) | `NodeManager` 构造、身份/存储/对端挂接、邀请签发与 `unlink` 及撤销宽限期刷新；`unlink` 对 SQLite 锁竞争的有界重试（5s 截止、约 5ms 间隔，等待前释放全部串行化 guard 与存储锁，成功仅提交一次） |
