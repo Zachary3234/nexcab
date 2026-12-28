@@ -22,7 +22,7 @@ def encoded(obj):
     return json.dumps(obj).encode()
 
 
-class Rehearsal(unittest.TestCase):
+class ArchiveFixture(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
@@ -47,10 +47,15 @@ class Rehearsal(unittest.TestCase):
 
     def package(self, platform, license_case="valid", sentinel=False, executable=None, *, extra=None, omit=None,
                 change_lock=False, binary_source="build", addon=ADDON_FIXTURE, readme=None):
-        versions = {app: f"{app} 0.1.0+dev.unknown" for app in ("nexcab", "nexcabd")}
+        formal = self.release["channel"] == "release"
+        display = "0.1.0" if formal else "0.1.0+dev.unknown"
+        versions = {app: f"{app} {display}" for app in ("nexcab", "nexcabd")}
         source = dict(lock_sha256=digest((ROOT / "Cargo.lock").read_bytes()),
                       build=dict(binary_source=binary_source), git=dict(head="unknown", tree="unknown",
                       dirty=None), binaries=versions, toolchain={"cargo": "fixture", "rustc": "fixture"})
+        if formal:
+            source["git"] = dict(head=self.release["source_commit"],
+                                 tree=self.release["source_tree"], dirty=False)
         modes, sources = package_inventory(platform)
         files = {name: sources[name].read_bytes() if name in sources else b"fixture"
                  for name in modes}
@@ -76,7 +81,7 @@ class Rehearsal(unittest.TestCase):
             files["README.md"] = b"NEXCAB_SENSITIVE_SENTINEL"
         records = [dict(path=k, mode=modes[k], size=len(v), sha256=digest(v)) for k,v in files.items()]
         files["manifest.json"] = encoded(dict(product="nexcab", platform=platform, arch="x86_64",
-            version="0.1.0", channel="dev", source=source, license=license, files=records))
+            version="0.1.0", channel=self.release["channel"], source=source, license=license, files=records))
         files["SHA256SUMS"] = "".join(sorted(f"{digest(v)}  {k}\n" for k,v in files.items())).encode()
         path = self.root / f"nexcab-0.1.0-{platform}-x86_64.{PLATFORMS[platform]}"
         if executable:
@@ -107,6 +112,8 @@ class Rehearsal(unittest.TestCase):
         self.trust.write_bytes(encoded(self.receipt))
         return rehearse(self.manifest, self.trust, pin or digest(self.trust.read_bytes()), tag)
 
+
+class Rehearsal(ArchiveFixture):
     def test_snapshot_never_authorizes(self):
         result = self.check()
         self.assertTrue(result["offline_checks"])

@@ -23,6 +23,70 @@ python3 -B tests/release/rehearse.py --manifest "$MANIFEST" \
 
 若发现坏包，先停止分发，保全原包、验收记录和摘要，按平台与版本通知受影响用户。首发无正式前版，原型数据目录须隔离。无已证实的恢复路径时停服保留数据，等待修复。修复后使用新版本和新标签重新构建、双平台验收并复核审批，不覆盖旧制品。
 
+## 正式首发核对
+
+[首发操作指南](../../docs/development/2026-12-28-首发操作指南.md)说明执行顺序与责任。[first.py](first.py) 只核对首次 `v0.1.0` 建标前和建标后的材料。它复用 [rehearse.py](rehearse.py) 检查两个正式包，用[版本检查器](../../scripts/check-versions.js)重新验证受信输入。运行环境为 Linux、Python 3.11+、Node.js 20+、Git 完整历史和已准备好离线依赖的项目 Rust 工具链。检查脚本自身须经独立核准。它不会写真实台账、创建引用、上传或公开制品。
+
+### 输入文件
+
+使用一次性、禁止并发改写的只读材料副本。所有 JSON 使用 UTF-8，摘要按文件原始字节计算，均使用小写十六进制 SHA-256。准备两个在源码树以外、互不包含的独立目录。脚本仅比对内容，受信材料和摘要必须从独立渠道取得。
+
+- **暂存目录**只放 `manifest.json`、两份正式归档以及各自的原始 `.sha256` 文件。沿用上文正式清单格式，`size` 是正整数字节数。清单另含下列 `versions` 对象，表示[首发基线](../../docs/architecture/2026-12-24-首次部署版本契约.md#首发版本值)。其他构建参数、目标、工具链、安装与限制说明由验收人逐项核实。
+- **受信目录**保存下表列出的文件。`binding` 对象始终含同一组 `group`、`tag`、`source_commit`、`source_tree`、`manifest_sha256`。如需把内部清单交给用户，先核对可公开字段，不能把内部材料上传到分发区。
+
+```json
+{
+  "node": "1.0", "enrollment": "1.0", "admin": "1.0",
+  "capabilities": {"tcp": 1, "tcp.complete": 1, "websocket": 1},
+  "sqlite": {"application_id": "0x4E584342", "user_version": 1},
+  "aliases": 1
+}
+```
+
+| 文件 | 核对内容 |
+| --- | --- |
+| `candidate.json` | 已验收的候选清单，`channel=candidate`，含 `version`、`tag`、`source_commit`、`source_tree` 及双平台 `packages`。要求正式提交沿用候选历史，实际候选包及审批由负责人留存，脚本只核对登记和源码。 |
+| `frozen.json`、`declaration.json` | 实际交给版本检查器的外部冻结清单和完整变更声明。此入口固定用 JSON。声明的 `approver`、精确重置条目的审批人以及清单的 `approvals.owner` 必须引用同一负责人标识。不要修改已批文件来拼出匹配。其他格式由保管方按原件另行核准。 |
+| `receipt.json` | 上文独立验收回执。原样保存建标前的 `used_tags` 和同一正式提交的完整 PR 报告。不能在建标后向旧回执追加本次标签，也不能删除旧历史。 |
+| `review.json`、`qa.json`、`owner.json` | 每份含 `role`、`id`、`actor`、`decision`、`binding`。`role` 是同名角色，`id` 与清单预留的该角色标识一致，`actor` 是独立身份标识，`decision` 必须为 `approved`。三份记录必须有不同的标识和不同的实际审批人。 |
+| `reset.json` | 只接受由外部负责人针对本次正式组签发的首发重置授权。含 `decision=approved`、`binding` 及与输入清单相同的 `candidate_manifest_sha256`、`frozen_sha256`、`declaration_sha256`、`approval_sha256`。 |
+| `inputs.json` | 一次冻结的 `group`、`candidate_manifest_sha256`、`frozen_sha256`、`declaration_sha256`、`receipt_sha256`、`reset_sha256` 和 `approval_sha256`。最后一项是以 `review`、`qa`、`owner` 为键的三份文件摘要。其余摘要依次对应候选清单、冻结清单、声明、回执和首发授权。 |
+| `state.json` | 当前台账与远端观察的受信只读导出，含 `binding`、`inputs_sha256`、`state`、`reset` 和 `remote_tag_target`。最后一项为建标前已确认不存在时的 `null`，或建标后远端标签实际解引用的提交号。无法查证时停止。 |
+
+### 核对命令
+
+从干净的 S_f 执行，源码外另备两组受信的 Linux 原生编译输出。`DEV_BIN` 是同一提交的开发构建目录，`RELEASE_BIN` 是正式构建目录，两者下各有 `nexcab` 和 `nexcabd`。检查器会运行所选程序的 `--version`，须先独立核实身份和内容，不能指向暂存包、解包目录或由待验材料指定的程序。两平台原生输出及复构仍各自验收。
+
+制作独立回执时，将以下命令的完整 JSON 作为 `version_check`，并核实退出码为 0。`TRUST` 指向受信目录，`MANIFEST` 指向暂存目录的清单。其余操作使用同一批只读文件。
+
+```sh
+node scripts/check-versions.js --mode pr --check-ci --json \
+  --frozen "$TRUST/frozen.json" --declaration "$TRUST/declaration.json" \
+  --bin-nexcab "$DEV_BIN/nexcab" --bin-nexcabd "$DEV_BIN/nexcabd"
+```
+
+建标前从外部保管方取得原始 `inputs.json` 的独立摘要 `INPUTS_PIN` 和本次 `state.json` 的独立摘要 `STATE_PIN`。首次检查只受理 `none` 与 `reset-available`，已完成预检的同组续办只受理 `preflight-verified` 与 `reset-reserved`。续办必须取原始预检记录中的 `INPUTS_PIN`。
+
+```sh
+python3 -B tests/release/first.py release-preflight \
+  --manifest "$MANIFEST" --state "$TRUST/state.json" \
+  --state-sha256 "$STATE_PIN" --inputs-sha256 "$INPUTS_PIN" \
+  --dev-bin-dir "$DEV_BIN"
+```
+
+仅在外部负责人完成首次预检登记、单独获准建标、核实本地和远端标签指向并记下 `tag-created` 后，才执行下一条。使用**新的状态导出和对应的独立摘要**，仍从原预检记录取得同一个 `INPUTS_PIN`，不从新状态文件自行推导。脚本要求 `reset-reserved` 并额外运行 `--mode tag`。本地缺少引用、远端与本地不一致、标签已建但台账尚未补记时，停止并按指南核实现场。
+
+```sh
+python3 -B tests/release/first.py release-verify \
+  --manifest "$MANIFEST" --state "$TRUST/state.json" \
+  --state-sha256 "$STATE_PIN" --inputs-sha256 "$INPUTS_PIN" \
+  --dev-bin-dir "$DEV_BIN" --release-bin-dir "$RELEASE_BIN"
+```
+
+仅将退出 0 且 `checks_passed=true` 解释为本地检查通过。`release_authorized` 始终为假。脚本不连接远端，不判断外部权限、台账的真实性和时效性，也不负责已验证后的续传、发布、激活、撤回或恢复。后续状态沿用[发布规则](../../docs/development/2026-12-24-版本与发布规则.md)。
+
+在项目根目录运行 `python3 -B -m unittest discover -s tests/release -p 'test_*.py' -v` 可复验[合成材料](test_first.py)。测试中 Git 现场和版本结果为模拟输入，两种格式的归档由真实检查器核对，不能据此申请真实发布。
+
 ## Linux 快照单包预检
 
 在 Git 工作区外从受控树干净导出，使用已准备好依赖的 Linux 构建环境。以下 Bash 示例要求 `OUT` 指向全新的专属输出目录，`CARGO_HOME` 指向已准备好的依赖目录。构建前按[工程说明](../../docs/README.md)准备 russh。两次复构使用相同的虚拟路径，实际构建目录可以不同。若构建另有必须保留的编译参数，应合并到同一组参数中并记录。
