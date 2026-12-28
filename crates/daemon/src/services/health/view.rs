@@ -58,14 +58,18 @@ impl HealthCoordinator {
     /// confirmed missing projection hides views without resetting the
     /// sequence watermark.
     fn revalidate_cached_health(&self, state: &mut HealthState, peer: &str) -> ReadAuthorization {
-        let active_grant = match current_outbound_grant(&state.connection, peer) {
+        let Ok(connection) = state.connection.read() else {
+            return ReadAuthorization::Hidden;
+        };
+        let active_grant = match current_outbound_grant(&connection, peer) {
             Ok(grant) => grant,
             Err(_) => return ReadAuthorization::Hidden,
         };
-        let current_version = match current_projection_version(&state.connection, peer) {
+        let current_version = match current_projection_version(&connection, peer) {
             Ok(version) => version,
             Err(_) => return ReadAuthorization::Hidden,
         };
+        drop(connection);
         let Some(active_grant) = active_grant else {
             // Confirmed revocation: no active outbound grant, so the cached
             // views and watermark for the old grant are invalid.

@@ -1,5 +1,7 @@
 //! Invite persistence, token binding, and expiry reconciliation.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use nexcab_transport::{
     InviteTokenClaims, invite_nonce_hash, parse_public_key, public_key_openssh, verify_invite_token,
 };
@@ -7,8 +9,9 @@ use rusqlite::{OptionalExtension, params};
 
 use super::codec::{INVITE_COLUMNS, StoredOp, aggregate_grant_states, encode_grants};
 use super::types::{EnrollmentError, GrantResult, GrantState, InviteMode};
-use super::{BindAttempt, EnrollmentStore};
+use super::{BindRetry, EnrollmentStore};
 use crate::identity::Identity;
+use crate::storage::{StorageError, scheduler::Refusal};
 
 impl EnrollmentStore {
     /// Creates and persists a new invite for `nonce_hash`.
@@ -19,7 +22,8 @@ impl EnrollmentStore {
         expires_at: u64,
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         // Reconcile stale unbound invites first so a re-issued nonce is not
         // blocked by an expired record (nonce collision is still rejected for
         // pending/consumed records).
@@ -57,7 +61,8 @@ impl EnrollmentStore {
     /// Reads an invite state for tests/diagnostics.
     pub fn invite_state(&mut self, nonce_hash: &str) -> Result<Option<String>, EnrollmentError> {
         Ok(self
-            .connection
+            .database
+            .read()?
             .query_row(
                 "SELECT state FROM invites WHERE nonce_hash = ?1",
                 params![nonce_hash],
@@ -77,10 +82,7 @@ impl EnrollmentStore {
         operation_id: &str,
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        match self.try_bind_invite(claims, applicant_key, operation_id, || Ok(now))? {
-            BindAttempt::Bound => Ok(()),
-            BindAttempt::Contended(error) => Err(error),
-        }
+        self.try_bind_invite(claims, applicant_key, operation_id, now, None)
     }
 
     /// Admit a retry only after preflight, immediately before BEGIN.
@@ -90,8 +92,9 @@ impl EnrollmentStore {
         claims: &InviteTokenClaims,
         applicant_key: &str,
         operation_id: &str,
-        admit: impl FnOnce() -> Result<u64, EnrollmentError>,
-    ) -> Result<BindAttempt, EnrollmentError> {
+        verified_at: u64,
+        retry: Option<&BindRetry<'_>>,
+    ) -> Result<(), EnrollmentError> {
         let applicant = parse_public_key(applicant_key)
             .map_err(|e| EnrollmentError::InvalidToken(e.to_string()))?;
         let applicant_node = nexcab_transport::node_id_for_public_key(&applicant);
@@ -101,19 +104,24 @@ impl EnrollmentStore {
             ));
         }
         let nonce_hash = invite_nonce_hash(&claims.nonce);
-        let connection = self.checked_writer()?;
-        let now = admit()?;
-        let tx =
-            match connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-                Ok(tx) => tx,
-                Err(error) => {
-                    let error = EnrollmentError::from(error);
-                    if error.is_sqlite_contention() {
-                        return Ok(BindAttempt::Contended(error));
-                    }
-                    return Err(error);
-                }
-            };
+        let mut connection = self.checked_writer()?;
+        let now = if let Some(retry) = retry {
+            let wall_time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let current = verified_at.max(wall_time);
+            if current >= claims.expires_at {
+                return Err(EnrollmentError::Expired);
+            }
+            if retry.stopped() {
+                return Err(StorageError::from(Refusal::Closed).into());
+            }
+            current
+        } else {
+            verified_at
+        };
+        let tx = Self::begin_write(&mut connection)?;
 
         let invite = tx
             .query_row(
@@ -154,7 +162,7 @@ impl EnrollmentStore {
                 && bound_op.as_deref() == Some(operation_id)
             {
                 tx.commit()?;
-                return Ok(BindAttempt::Bound);
+                return Ok(());
             }
             return Err(EnrollmentError::Conflict(format!(
                 "invite is already {state}"
@@ -175,7 +183,7 @@ impl EnrollmentStore {
                 ));
             }
             tx.commit()?;
-            return Ok(BindAttempt::Bound);
+            return Ok(());
         }
         let changed = tx.execute(
             "UPDATE invites SET state = 'consumed', applicant = ?1, operation_id = ?2 \
@@ -200,7 +208,7 @@ impl EnrollmentStore {
             ],
         )?;
         tx.commit()?;
-        Ok(BindAttempt::Bound)
+        Ok(())
     }
 
     pub(super) fn reconcile_expiry(

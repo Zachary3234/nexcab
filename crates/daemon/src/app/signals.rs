@@ -42,7 +42,7 @@ pub(super) fn install_shutdown_handlers() {
 }
 
 #[cfg(unix)]
-pub(super) fn shutdown_requested() -> bool {
+pub(crate) fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
 }
 
@@ -128,7 +128,7 @@ pub(super) fn install_shutdown_handlers() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub(super) fn shutdown_requested() -> bool {
+pub(crate) fn shutdown_requested() -> bool {
     CONSOLE_SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
 }
 

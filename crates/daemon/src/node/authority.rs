@@ -1,9 +1,7 @@
 //! Enrollment authority implementation backed by the local enrollment store.
 
-use std::sync::{Arc, Mutex, TryLockError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 use nexcab_protocol::enrollment::{
     EnrollmentErrorCode, GrantRef as ProtocolGrantRef, InviteMode as ProtocolMode,
@@ -12,10 +10,11 @@ use nexcab_transport::enrollment::{BindFuture, EnrollmentAuthority, EnrollmentVi
 use nexcab_transport::{InviteTokenClaims, node_id_for_public_key, parse_public_key};
 
 use crate::enrollment::{
-    BindAttempt, EnrollmentError, EnrollmentStore, GrantRef, GrantState, OperationView,
+    BindRetry, EnrollmentError, EnrollmentStore, GrantRef, GrantState, OperationView,
 };
 use crate::identity::Identity;
 use crate::peer::PeerManager;
+use crate::storage::scheduler::retry::{self, Limit};
 
 use super::types::{daemon_grant_ref, daemon_mode, now_secs, protocol_mode, protocol_state};
 
@@ -104,51 +103,30 @@ impl EnrollmentAuthority for DaemonAuthority {
         Box::pin(async move {
             let applicant = parse_public_key(applicant_key_openssh)
                 .map_err(|_| EnrollmentErrorCode::InvalidToken)?;
-            let mut attempt = self
-                .store
-                .lock()
-                .expect("enrollment store")
-                .try_bind_invite(claims, applicant_key_openssh, operation_id, || Ok(now))
-                .map_err(Self::map_error)?;
-            let deadline = Instant::now() + Duration::from_millis(50);
-            let stopped = || {
-                self.shutdown
-                    .as_ref()
-                    .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+            let binding = BindRetry {
+                shutdown: self.shutdown.as_ref(),
             };
-            while let BindAttempt::Contended(error) = attempt {
-                // Only a failed BEGIN reaches this loop. Never yield with a
-                // store guard, and never block to reacquire it after a wait.
-                let mut store = loop {
-                    if stopped() || Instant::now() >= deadline {
-                        return Err(Self::map_error(error));
-                    }
-                    if now_secs() >= claims.expires_at {
-                        return Err(EnrollmentErrorCode::TokenExpired);
-                    }
-                    let wake = (Instant::now() + Duration::from_millis(5)).min(deadline);
-                    tokio::time::sleep_until(wake).await;
-                    if stopped() || Instant::now() >= deadline {
-                        return Err(Self::map_error(error));
-                    }
-                    match self.store.try_lock() {
-                        Err(TryLockError::WouldBlock) => continue,
-                        result => break result.expect("enrollment store"),
-                    }
-                };
-                attempt = store
-                    .try_bind_invite(claims, applicant_key_openssh, operation_id, || {
-                        let current = now.max(now_secs());
-                        if current >= claims.expires_at {
+            retry::asynchronous(
+                Limit::Binding,
+                || binding.stopped(),
+                |repeated| {
+                    let binding = &binding;
+                    async move {
+                        if repeated && now_secs() >= claims.expires_at {
                             return Err(EnrollmentError::Expired);
                         }
-                        if stopped() || Instant::now() >= deadline {
-                            return Err(error);
-                        }
-                        Ok(current)
-                    })
-                    .map_err(Self::map_error)?;
-            }
+                        retry::lock(&self.store, repeated)?.try_bind_invite(
+                            claims,
+                            applicant_key_openssh,
+                            operation_id,
+                            now,
+                            repeated.then_some(binding),
+                        )
+                    }
+                },
+            )
+            .await
+            .map_err(Self::map_error)?;
             Ok(node_id_for_public_key(&applicant))
         })
     }
@@ -256,6 +234,7 @@ impl DaemonAuthority {
 #[cfg(test)]
 mod tests {
     use std::task::{Context, Waker};
+    use std::time::Duration;
 
     use nexcab_transport::{NodeKeypair, invite_nonce_hash, public_key_openssh};
     use rusqlite::Connection;

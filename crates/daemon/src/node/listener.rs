@@ -104,8 +104,8 @@ impl EnrollmentService {
     /// Spawns the listener and peer manager with directory synchronisation and
     /// display-only health reporting attached when present.
     ///
-    /// The optional `tcp` tuple carries the TCP coordinator, the mapping
-    /// database path and the receiver side of the bounded management command
+    /// The optional `tcp` tuple carries the TCP coordinator, the validated
+    /// mapping allocator and the receiver side of the bounded management command
     /// channel. The channel receiver is owned by the mapping worker thread:
     /// when the worker stops, the receiver drops and pending management and
     /// gateway requests fail immediately instead of blocking.
@@ -121,7 +121,7 @@ impl EnrollmentService {
         invoke: Option<Arc<InvocationCoordinator>>,
         tcp: Option<(
             Arc<crate::tcp::forward::TcpCoordinator>,
-            PathBuf,
+            crate::tcp::runtime::Allocator,
             mpsc::Receiver<crate::tcp::management::TcpMappingCommand>,
         )>,
     ) -> Result<Self, String> {
@@ -134,16 +134,19 @@ impl EnrollmentService {
         let host_key = manager.host_key().clone();
         let node_id = manager.node_id().to_owned();
         let thread_node_id = node_id.clone();
-        let tcp_pool = config.tcp_pool;
         let node_listener = config.node_listener.clone();
         let bind_plan = node_listener.bind_plan();
         let mode = config.node_mode;
         let invoke_coordinator = invoke.clone();
         let configured_peers = config.node_peers.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel(1);
         let failure = Arc::new(AtomicBool::new(false));
         let thread_failure = Arc::clone(&failure);
+        let deadline = Instant::now().checked_add(startup_timeout);
+        let startup = tcp.as_ref().and_then(|(_, allocator, _)| {
+            allocator.scheduler().observe_node(Arc::clone(&failure));
+            deadline.map(|end| allocator.scheduler().startup(end))
+        });
         let join = std::thread::Builder::new()
             .name("nexcab-node-enroll".to_owned())
             .spawn(move || -> Result<(), String> {
@@ -268,9 +271,8 @@ impl EnrollmentService {
                 let mut tcp_runtime = {
                     let _entered = runtime.enter();
                     match tcp {
-                        Some((coordinator, path, commands)) => match crate::tcp::runtime::MappingWorker::spawn_with_commands(
-                            path,
-                            tcp_pool,
+                        Some((coordinator, allocator, commands)) => match crate::tcp::runtime::MappingWorker::spawn(
+                            allocator,
                             coordinator,
                             commands,
                         ) {
@@ -305,7 +307,7 @@ impl EnrollmentService {
                     return Err(error);
                 }
                 peer_manager.start();
-                if ready_tx.send(Ok(addrs)).is_err() || peer_tx.send(peer_manager.clone()).is_err() {
+                if ready_tx.send(Ok((addrs, peer_manager.clone()))).is_err() {
                     runtime.block_on(async {
                         peer_manager.shutdown().await;
                         if let Some(worker) = tcp_runtime.as_mut() { let _ = worker.shutdown().await; }
@@ -384,15 +386,23 @@ impl EnrollmentService {
                 result
             })
             .map_err(|error| format!("node listener thread spawn failed: {error}"))?;
-        match ready_rx.recv_timeout(startup_timeout) {
-            Ok(Ok(addrs)) => {
+        let remaining = deadline.map_or(startup_timeout, |end| {
+            end.saturating_duration_since(Instant::now())
+        });
+        match ready_rx.recv_timeout(remaining) {
+            Ok(Ok((addrs, peers))) => {
                 let addr = addrs
                     .first()
                     .copied()
                     .ok_or_else(|| "node listener bound no addresses".to_owned())?;
-                let peers = peer_rx
-                    .recv_timeout(startup_timeout)
-                    .map_err(|_| "peer manager did not start in time".to_owned())?;
+                if let Some(startup) = startup
+                    && let Err(reason) = startup.accept()
+                {
+                    let _ = shutdown_tx.send(true);
+                    return Err(format!(
+                        "node startup cancelled: {reason}; node thread may be unjoined"
+                    ));
+                }
                 manager.attach_peer_manager(peers.clone());
                 Ok(Self {
                     join: Some(join),
@@ -405,6 +415,7 @@ impl EnrollmentService {
                 })
             }
             Ok(Err(error)) => {
+                drop(startup);
                 let _ = shutdown_tx.send(true);
                 if join.is_finished() {
                     let _ = join.join();
@@ -416,6 +427,7 @@ impl EnrollmentService {
                 }
             }
             Err(_) => {
+                drop(startup);
                 let _ = shutdown_tx.send(true);
                 if join.is_finished() {
                     let _ = join.join();
@@ -558,7 +570,11 @@ mod tests {
             Some(directory.clone()),
             None,
             None,
-            Some((tcp, path.clone(), tcp_commands)),
+            Some((
+                tcp,
+                crate::tcp::runtime::Allocator::open(&path, config.tcp_pool).unwrap(),
+                tcp_commands,
+            )),
         )
         .unwrap();
         // The management handle stays alive for the test duration; stopping

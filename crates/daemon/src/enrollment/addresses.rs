@@ -19,7 +19,7 @@ use super::types::EnrollmentError;
 impl EnrollmentStore {
     /// Returns whether `peer` currently has at least one active relation.
     pub fn has_active_relation(&mut self, peer: &str) -> Result<bool, EnrollmentError> {
-        let count: i64 = self.connection.query_row(
+        let count: i64 = self.database.read()?.query_row(
             "SELECT COUNT(*) FROM relations WHERE peer = ?1 AND state = 'active'",
             params![peer],
             |row| row.get(0),
@@ -37,7 +37,8 @@ impl EnrollmentStore {
         peer: &str,
     ) -> Result<Option<Vec<String>>, EnrollmentError> {
         let row: Option<(String,)> = self
-            .connection
+            .database
+            .read()?
             .query_row(
                 "SELECT addresses FROM peer_dial_addresses WHERE peer = ?1",
                 params![peer],
@@ -65,7 +66,8 @@ impl EnrollmentStore {
         addresses: &[String],
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM relations WHERE peer = ?1 AND state = 'active'",
             params![peer],
@@ -88,7 +90,8 @@ impl EnrollmentStore {
     /// Returns whether an override row existed. Requires an active relation
     /// for the peer (`EnrollmentError::NotFound` otherwise).
     pub fn clear_peer_address_override(&mut self, peer: &str) -> Result<bool, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM relations WHERE peer = ?1 AND state = 'active'",
             params![peer],

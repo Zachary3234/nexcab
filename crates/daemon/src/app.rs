@@ -19,6 +19,7 @@ mod tests;
 #[cfg(all(test, windows))]
 mod windows_tests;
 
+pub(crate) use signals::shutdown_requested;
 pub use startup::run_daemon;
 
 const EXIT_OK: u8 = 0;

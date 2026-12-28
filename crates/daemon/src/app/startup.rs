@@ -156,12 +156,23 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
 
     #[cfg(test)]
     test_hooks::barrier("initialize");
-    let mut runtime = match DaemonRuntime::initialize(home.as_deref()) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            return finalize_daemon(coordinator, None, None, None, Some(error.to_string()));
-        }
-    };
+    let mut runtime =
+        match DaemonRuntime::initialize_process(home.as_deref(), Arc::clone(&coordinator)) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                if startup_stop_observed(&coordinator, None) {
+                    return startup_abort(
+                        coordinator,
+                        None,
+                        None,
+                        None,
+                        "initialize",
+                        Some(error.to_string()),
+                    );
+                }
+                return finalize_daemon(coordinator, None, None, None, Some(error.to_string()));
+            }
+        };
     runtime
         .nodes()
         .attach_unlink_stop_check(enrollment_write_stop_check(

@@ -146,10 +146,10 @@ impl DirectorySyncCoordinator {
         let digest = content_digest(&normalized);
         let encoded = encode_snapshot(&normalized)?;
 
-        verify_write_preconditions(&state.connection, TempPolicy::Empty)?;
-        let tx = state
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut connection = state.connection.write()?;
+        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        connection.check()?;
+        let tx = connection.begin_immediate()?;
         let authorized: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM relations \
@@ -203,6 +203,7 @@ impl DirectorySyncCoordinator {
                 })?;
                 if version < stored_version {
                     drop(tx);
+                    drop(connection);
                     if delivery == Delivery::Push {
                         // Same-generation out-of-order push: ignore without
                         // touching the watermark, routing state or diagnostics.
@@ -282,6 +283,7 @@ impl DirectorySyncCoordinator {
                 }
             }
         };
+        drop(connection);
         let state_sync = state.sync.entry(peer.to_owned()).or_default();
         state_sync.synced = true;
         state_sync.rollback = None;
@@ -300,6 +302,7 @@ impl DirectorySyncCoordinator {
         let state = self.state.lock().expect("directory sync state");
         let row: Option<(i64, String)> = state
             .connection
+            .read()?
             .query_row(
                 "SELECT version, digest FROM remote_directory_watermarks WHERE source_node_id = ?1",
                 params![source],
@@ -321,6 +324,7 @@ impl DirectorySyncCoordinator {
         let state = self.state.lock().expect("directory sync state");
         let row: Option<(String, i64, String, Vec<u8>)> = state
             .connection
+            .read()?
             .query_row(
                 "SELECT node_name, version, grant_id, snapshot FROM remote_directory_projections \
                  WHERE source_node_id = ?1",
@@ -351,9 +355,9 @@ impl DirectorySyncCoordinator {
     /// Returns the observable sync status for one source node.
     pub fn sync_status(&self, source: &str) -> Result<SyncStatus, DirectorySyncError> {
         let state = self.state.lock().expect("directory sync state");
+        let connection = state.connection.read()?;
         let watermark = {
-            let row: Option<(i64, String)> = state
-                .connection
+            let row: Option<(i64, String)> = connection
                 .query_row(
                     "SELECT version, digest FROM remote_directory_watermarks WHERE source_node_id = ?1",
                     params![source],
@@ -371,14 +375,14 @@ impl DirectorySyncCoordinator {
             )
             .transpose()?
         };
-        let projection_version: Option<i64> = state
-            .connection
+        let projection_version: Option<i64> = connection
             .query_row(
                 "SELECT version FROM remote_directory_projections WHERE source_node_id = ?1",
                 params![source],
                 |row| row.get(0),
             )
             .optional()?;
+        drop(connection);
         let projection_version = projection_version
             .map(|version| {
                 u64::try_from(version).map_err(|_| DirectorySyncError::InvalidVersion {
@@ -420,7 +424,9 @@ impl DirectorySyncCoordinator {
 #[cfg(test)]
 mod sql_wait_tests {
     use super::*;
+    use nexcab_protocol::message::{DirectoryEntry, EndpointType, ServiceStatus, ServiceSummary};
     use std::sync::Arc;
+    use std::sync::mpsc;
     use std::time::Duration;
     use tokio::time::Instant;
 
@@ -442,7 +448,7 @@ mod sql_wait_tests {
             .lock()
             .unwrap()
             .connection
-            .busy_timeout(Duration::ZERO)
+            .use_nonblocking_busy_policy()
             .unwrap();
         let blocker = rusqlite::Connection::open(path).unwrap();
         blocker.execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES (?1, 'outbound', 'active', 1, ?2, 'op')", params![PEER, GRANT]).unwrap();
@@ -542,6 +548,116 @@ mod sql_wait_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_deadline_snapshot_cannot_apply_after_state_lock_wait() {
+        assert_expired_state_lock_wait(Delivery::Response).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_deadline_push_cannot_apply_after_state_lock_wait() {
+        assert_expired_state_lock_wait(Delivery::Push).await;
+    }
+
+    async fn assert_expired_state_lock_wait(delivery: Delivery) {
+        let (_temp, coord, blocker, mut update) = setup();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        update.entries.push(DirectoryEntry {
+            service: ServiceSummary {
+                entry_id: "service".into(),
+                name: "Service".into(),
+                endpoint_type: EndpointType::TcpPort,
+                endpoint: None,
+                group_id: "group".into(),
+                group_name: "Group".into(),
+            },
+            status: ServiceStatus::Unknown,
+            last_updated: 0,
+        });
+        coord.apply_snapshot(PEER, 1, GRANT, &update).unwrap();
+        let status = coord.sync_status(PEER).unwrap();
+        let projection = coord.projection(PEER).unwrap().unwrap();
+        let notifications = coord.subscribe_projection();
+        let revision = *notifications.borrow();
+        assert_eq!(status.watermark.as_ref().unwrap().version, 1);
+        assert_eq!(projection.version, 1);
+        update.version = 2;
+        update.node_name = "Updated peer".into();
+
+        let (held, ready) = mpsc::channel();
+        let (started, wait_for_expiry) = mpsc::channel::<std::time::Instant>();
+        let holder = std::thread::spawn({
+            let coord = Arc::clone(&coord);
+            move || {
+                // Hold only the coordinator mutex, with no SQLite transaction.
+                let state = coord.state.lock().unwrap();
+                assert!(state.connection.read().unwrap().is_autocommit());
+                held.send(()).unwrap();
+                let deadline = wait_for_expiry
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+                let release = std::time::Instant::now();
+                drop(state);
+                release
+            }
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let apply = |deadline| {
+            let coord = &coord;
+            let update = &update;
+            async move {
+                match delivery {
+                    Delivery::Response => {
+                        coord
+                            .apply_snapshot_until(PEER, 1, GRANT, update, deadline)
+                            .await
+                    }
+                    Delivery::Push => {
+                        coord
+                            .apply_push_until(PEER, 1, GRANT, update, deadline)
+                            .await
+                    }
+                }
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        started.send(deadline.into_std()).unwrap();
+        assert!(Instant::now() < deadline, "apply must start before expiry");
+        let result = apply(deadline).await;
+        assert!(holder.join().unwrap() >= deadline.into_std());
+
+        let after_status = coord.sync_status(PEER).unwrap();
+        let after_projection = coord.projection(PEER).unwrap();
+        let after_revision = *notifications.borrow();
+        let applied = result.is_ok();
+        assert!(
+            !applied
+                && after_status == status
+                && after_projection.as_ref() == Some(&projection)
+                && after_revision == revision
+                && !notifications.has_changed().unwrap(),
+            "{delivery:?} after expiry: applied={applied}, watermark={:?}, projection={:?}, revision={revision}->{after_revision}",
+            after_status
+                .watermark
+                .as_ref()
+                .map(|watermark| watermark.version),
+            after_projection
+                .as_ref()
+                .map(|projection| projection.version),
+        );
+
+        assert!(matches!(
+            apply(Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap(),
+            ApplyOutcome::Applied { version: 2, .. }
+        ));
+        assert_eq!(coord.watermark(PEER).unwrap().unwrap().version, 2);
+        assert_eq!(coord.projection(PEER).unwrap().unwrap().version, 2);
+        assert_eq!(*notifications.borrow(), revision + 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn sql_retry_preserves_non_contention_errors() {
         let mut attempts = 0;
         let result: Result<(), _> =
@@ -594,5 +710,71 @@ mod sql_wait_tests {
             .unwrap();
         assert_eq!(result, 42);
         assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_wait_commit_busy_does_not_reapply_snapshot() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let (_temp, coord, blocker, mut update) = setup();
+        update.entries.push(DirectoryEntry {
+            service: ServiceSummary {
+                entry_id: "service".into(),
+                name: "Service".into(),
+                endpoint_type: EndpointType::TcpPort,
+                endpoint: None,
+                group_id: "group".into(),
+                group_name: "Group".into(),
+            },
+            status: ServiceStatus::Unknown,
+            last_updated: 0,
+        });
+        blocker
+            .execute_batch("ROLLBACK; BEGIN; SELECT COUNT(*) FROM remote_directory_watermarks")
+            .unwrap();
+        let changes = coord.subscribe_projection();
+        let revision = *changes.borrow();
+        let apply = || {
+            coord.apply_snapshot_until(
+                PEER,
+                1,
+                GRANT,
+                &update,
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+
+        // A rollback-journal reader lets the write start but prevents COMMIT.
+        let mut attempt = std::pin::pin!(apply());
+        let result = match attempt
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result,
+            Poll::Pending => {
+                blocker.execute_batch("ROLLBACK").unwrap();
+                panic!(
+                    "COMMIT BUSY triggered backoff and replay: {:?}",
+                    attempt.await
+                );
+            }
+        };
+        assert!(
+            matches!(&result, Err(DirectorySyncError::Sqlite(error)) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
+            "expected COMMIT BUSY, got {result:?}"
+        );
+        blocker.execute_batch("ROLLBACK").unwrap();
+        assert!(coord.watermark(PEER).unwrap().is_none());
+        assert!(coord.projection(PEER).unwrap().is_none());
+        assert!(!changes.has_changed().unwrap());
+
+        assert!(matches!(
+            apply().await.unwrap(),
+            ApplyOutcome::Applied { version: 1, .. }
+        ));
+        assert_eq!(coord.watermark(PEER).unwrap().unwrap().version, 1);
+        assert_eq!(coord.projection(PEER).unwrap().unwrap().version, 1);
+        assert_eq!(*changes.borrow(), revision + 1);
     }
 }

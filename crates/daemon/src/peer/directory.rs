@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::NodeMode;
 use crate::enrollment::{EnrollmentError, EnrollmentStore, PeerDialHints};
+#[cfg(test)]
+use crate::storage::scheduler::Refusal;
+use crate::storage::scheduler::retry::{self, Limit};
 
 /// Dial credential bound to an existing peer relation.
 #[derive(Clone)]
@@ -264,33 +267,12 @@ pub(super) async fn apply_remote_revoke_until(
     revoke: &RelationRevoke,
     deadline: tokio::time::Instant,
 ) -> Result<Option<std::time::Instant>, EnrollmentError> {
-    if tokio::time::Instant::now() >= deadline {
-        return Err(EnrollmentError::Sqlite(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-            Some("revocation processing deadline expired".into()),
-        )));
-    }
-    loop {
-        let error = match handler.apply_remote_revoke(sender, revoke) {
-            Ok(result) => return Ok(result),
-            Err(EnrollmentError::Sqlite(error))
-                if matches!(
-                    error.sqlite_error_code(),
-                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                ) =>
-            {
-                EnrollmentError::Sqlite(error)
-            }
-            Err(error) => return Err(error),
-        };
-        tokio::time::sleep_until(
-            (tokio::time::Instant::now() + std::time::Duration::from_millis(5)).min(deadline),
-        )
-        .await;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(error);
-        }
-    }
+    retry::asynchronous(
+        Limit::Until(deadline.into_std()),
+        || false,
+        |_| std::future::ready(handler.apply_remote_revoke(sender, revoke)),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -409,6 +391,48 @@ mod sql_revocation_tests {
             .query_row("SELECT state FROM relations", [], |row| row.get(0))
             .unwrap();
         assert_eq!(state, "active");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_remote_revoke_cannot_write_after_waiting_past_deadline() {
+        struct DelayedHandler {
+            inner: Arc<RemoteRevocationApplier>,
+            deadline: Instant,
+        }
+        impl RemoteRevocationHandler for DelayedHandler {
+            fn apply_remote_revoke(
+                &self,
+                sender: &str,
+                revoke: &RelationRevoke,
+            ) -> Result<Option<std::time::Instant>, EnrollmentError> {
+                let now = Instant::now();
+                assert!(now < self.deadline, "entered handler before the deadline");
+                // The real handler can wait on business locks before SQLite.
+                std::thread::sleep(self.deadline.duration_since(now));
+                assert!(Instant::now() >= self.deadline);
+                self.inner.apply_remote_revoke(sender, revoke)
+            }
+        }
+        let (_temp, inner, connection, revoke) = setup();
+        connection.execute_batch("ROLLBACK").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let handler = DelayedHandler { inner, deadline };
+        let result = apply_remote_revoke_until(&handler, "sender", &revoke, deadline).await;
+        let state = || {
+            connection
+                .query_row("SELECT state, epoch FROM relations", [], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .unwrap()
+        };
+        assert_eq!(state(), ("active".into(), 1), "result: {result:?}");
+        assert!(matches!(result, Err(EnrollmentError::Storage(error))
+            if crate::storage::scheduler::refusal(&error) == Some(Refusal::Expired)));
+        handler
+            .inner
+            .apply_remote_revoke("sender", &revoke)
+            .unwrap();
+        assert_eq!(state(), ("revoked".into(), 2));
     }
 
     #[tokio::test(flavor = "current_thread")]

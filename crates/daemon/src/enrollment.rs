@@ -16,49 +16,59 @@ mod relations;
 mod types;
 
 use std::path::Path;
+use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::Connection;
 
 pub use types::{
     ApplicantOperationRecord, Direction, EnrollmentError, GrantRef, GrantResult, GrantState,
     InviteMode, OperationView, PeerDialHints, PendingApplicantOperation, RelationRecord,
 };
 
+use crate::storage::scheduler::{Access, Database, Role, Scheduler, retry};
 use crate::storage::{
     FileIdentity, TempPolicy, open_component_database, open_database, verify_write_preconditions,
 };
 
-/// Only a failed BEGIN is eligible for another local binding attempt.
-pub(crate) enum BindAttempt {
-    Bound,
-    Contended(EnrollmentError),
+pub(crate) struct BindRetry<'a> {
+    pub(crate) shutdown: Option<&'a tokio::sync::watch::Receiver<bool>>,
+}
+
+impl BindRetry<'_> {
+    pub(crate) fn stopped(&self) -> bool {
+        self.shutdown
+            .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+    }
 }
 
 /// SQLite-backed enrollment authority store.
 pub struct EnrollmentStore {
-    connection: Connection,
+    database: Database,
 }
 
 impl EnrollmentStore {
     /// Starts one immediate write transaction after enforcing the ordinary
     /// connection preconditions and empty TEMP whitelist before every write.
-    pub(super) fn begin_write(&mut self) -> Result<rusqlite::Transaction<'_>, EnrollmentError> {
-        Ok(self
-            .checked_writer()?
-            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    fn begin_write<'a>(
+        connection: &'a mut Access<'_, &mut Connection>,
+    ) -> Result<rusqlite::Transaction<'a>, EnrollmentError> {
+        connection.check()?;
+        Ok(connection.begin_immediate()?)
     }
 
-    fn checked_writer(&mut self) -> Result<&mut Connection, EnrollmentError> {
-        verify_write_preconditions(&self.connection, TempPolicy::Empty)?;
-        Ok(&mut self.connection)
+    fn checked_writer(&mut self) -> Result<Access<'_, &mut Connection>, EnrollmentError> {
+        let connection = self.database.write()?;
+        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        Ok(connection)
     }
 
     /// Opens the existing dedicated database at `path` after full preflight.
     pub fn open(path: &Path) -> Result<Self, EnrollmentError> {
         let (connection, _) = open_database(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        Ok(Self { connection })
+        connection.busy_timeout(retry::DEFAULT_WAIT)?;
+        Ok(Self::from_connection(connection))
     }
 
     /// Opens the database as an attached component connection that verifies
@@ -66,20 +76,25 @@ impl EnrollmentStore {
     pub(crate) fn open_attached(
         path: &Path,
         expected: &FileIdentity,
+        scheduler: &Arc<Scheduler>,
     ) -> Result<Self, EnrollmentError> {
         let (connection, _) = open_component_database(path, Some(expected))?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        Ok(Self { connection })
+        connection.busy_timeout(retry::DEFAULT_WAIT)?;
+        Ok(Self {
+            database: Database::new(connection, scheduler, Role::Enrollment),
+        })
     }
 
     /// Creates a store over an existing migrated connection (tests).
     pub fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            database: Database::isolated(connection, Role::Enrollment),
+        }
     }
 
     /// Disables SQLite busy waiting before attachment to the node runtime.
     pub(crate) fn use_nonblocking_busy_policy(&self) -> Result<(), EnrollmentError> {
-        self.connection.busy_timeout(Duration::ZERO)?;
+        self.database.use_nonblocking_busy_policy()?;
         Ok(())
     }
 
@@ -89,9 +104,7 @@ impl EnrollmentStore {
     /// is no longer locked (important on Windows where deleting an open file is
     /// rejected). Calls after shutdown are not expected by daemon lifecycle.
     pub fn close(&mut self) -> Result<(), EnrollmentError> {
-        let replacement = Connection::open_in_memory()?;
-        let old = std::mem::replace(&mut self.connection, replacement);
-        drop(old);
+        self.database.release()?;
         Ok(())
     }
 }
@@ -107,11 +120,13 @@ mod sql_busy_tests {
         crate::storage::create_database(&path, &"a".repeat(64)).expect("create database");
         let mut store = EnrollmentStore::open(&path).unwrap();
         let standalone_timeout: i64 = store
-            .connection
+            .database
+            .read()
+            .unwrap()
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
         assert_eq!(standalone_timeout, 5000);
-        store.connection.execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES ('peer', 'outbound', 'active', 1, 'grant', 'op')", []).unwrap();
+        store.database.write().unwrap().execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES ('peer', 'outbound', 'active', 1, 'grant', 'op')", []).unwrap();
         store.use_nonblocking_busy_policy().unwrap();
         let blocker = Connection::open(path).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -125,7 +140,9 @@ mod sql_busy_tests {
         assert!(start.elapsed() < Duration::from_millis(100));
         blocker.execute_batch("ROLLBACK").unwrap();
         let state: String = store
-            .connection
+            .database
+            .read()
+            .unwrap()
             .query_row(
                 "SELECT state FROM relations WHERE peer = 'peer'",
                 [],

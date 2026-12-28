@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::storage::scheduler::{Database, Refusal, refusal, retry};
 use nexcab_protocol::message::{DirectoryUpdate, MessageError};
-use rusqlite::Connection;
 
 use crate::storage::StorageError;
 
@@ -170,12 +170,19 @@ impl DirectorySyncError {
     /// trigger aborts and unrelated SQLite failures — must fail the caller
     /// immediately. Extended result codes are classified by their base code.
     pub fn is_sqlite_contention(&self) -> bool {
+        matches!(self, Self::Sqlite(error) if retry::busy(error))
+    }
+}
+
+impl retry::Failure for DirectorySyncError {
+    fn contended(&self) -> bool {
+        self.is_sqlite_contention()
+    }
+
+    fn refusal(&self) -> Option<Refusal> {
         match self {
-            Self::Sqlite(error) => matches!(
-                error.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-            ),
-            _ => false,
+            Self::Storage(error) => refusal(error),
+            _ => None,
         }
     }
 }
@@ -339,7 +346,7 @@ pub(super) struct SyncEntry {
 }
 
 pub(super) struct CoordinatorState {
-    pub(super) connection: Connection,
+    pub(super) connection: Database,
     pub(super) peers: BTreeMap<String, PeerFence>,
     pub(super) sync: BTreeMap<String, SyncEntry>,
     /// False after a failed publish until a later publish attempt succeeds.

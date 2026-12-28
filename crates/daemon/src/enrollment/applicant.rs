@@ -29,7 +29,8 @@ impl EnrollmentStore {
         for grant in offered {
             validate_grant_ref(grant)?;
         }
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT state FROM enrollment_operations WHERE id = ?1",
@@ -85,7 +86,8 @@ impl EnrollmentStore {
         response_grants: &[GrantRef],
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -138,7 +140,8 @@ impl EnrollmentStore {
         status_grants: &[GrantResult],
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -294,7 +297,8 @@ impl EnrollmentStore {
         state: GrantState,
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -349,7 +353,8 @@ impl EnrollmentStore {
         applicant_key_openssh: &str,
     ) -> Result<Option<String>, EnrollmentError> {
         Ok(self
-            .connection
+            .database
+            .read()?
             .query_row(
                 "SELECT applicant FROM enrollment_operations WHERE applicant_key = ?1 ORDER BY updated_at DESC LIMIT 1",
                 params![applicant_key_openssh],
@@ -376,7 +381,8 @@ impl EnrollmentStore {
         for grant in grants {
             validate_grant_ref(grant)?;
         }
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let mut result_metadata = format!(
             "issuer={issuer_node}\nissuer_key={issuer_key}\naddress={issuer_address}\nmode={}\nphase=prepared",
             mode.as_str()

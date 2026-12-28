@@ -39,6 +39,7 @@ use crate::invoke::InvocationCoordinator;
 use crate::logging::{LogError, Logger};
 use crate::node::{EnrollmentService, NodeError, NodeManager};
 use crate::services::{ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceRegistry};
+use crate::storage::scheduler::{Database, Role, Scheduler};
 use crate::storage::{
     self, DatabasePreflight, DatabaseRegistration, StorageError, TargetState,
     register_database_identity,
@@ -370,9 +371,22 @@ impl fmt::Debug for DebugTcpMappingHandle {
     }
 }
 
+struct StartupOwner {
+    lock: InstanceLock,
+    process: Option<Arc<nexcab_gateway::StopCoordinator>>,
+}
+
+/// Shared only by the running instance and its open database handles.
+#[derive(Debug)]
+pub(crate) struct RuntimeFiles {
+    _registration: DatabaseRegistration,
+    _lock: InstanceLock,
+}
+
 /// Initialized daemon runtime state.
 #[derive(Debug)]
 pub struct DaemonRuntime {
+    pub(crate) scheduler: Arc<Scheduler>,
     home: HomeLayout,
     identity: Identity,
     store: Option<DirectoryStore>,
@@ -389,8 +403,7 @@ pub struct DaemonRuntime {
     tcp_mappings: DebugTcpMappingHandle,
     health_probe: Option<HealthProbeService>,
     node_service: Option<EnrollmentService>,
-    _database_registration: Option<DatabaseRegistration>,
-    _instance_lock: Option<InstanceLock>,
+    files: Option<Arc<RuntimeFiles>>,
 }
 
 impl DaemonRuntime {
@@ -402,6 +415,20 @@ impl DaemonRuntime {
 
     /// Initializes the runtime inside an already resolved home layout.
     pub fn initialize_in(home: HomeLayout) -> Result<Self, RuntimeError> {
+        Self::initialize_with_stop(home, None)
+    }
+
+    pub(crate) fn initialize_process(
+        explicit_home: Option<&Path>,
+        process: Arc<nexcab_gateway::StopCoordinator>,
+    ) -> Result<Self, RuntimeError> {
+        Self::initialize_with_stop(HomeLayout::resolve(explicit_home)?, Some(process))
+    }
+
+    fn initialize_with_stop(
+        home: HomeLayout,
+        process: Option<Arc<nexcab_gateway::StopCoordinator>>,
+    ) -> Result<Self, RuntimeError> {
         // Step 0: read-only path safety before any write or lock.
         let root_state = inspect_directory(home.root(), DirectoryPolicy::NotGroupOrWorldWritable)?;
         // Windows pins every ancestor during inspection. A missing root
@@ -424,11 +451,14 @@ impl DaemonRuntime {
             // Minimal private directories are the only pre-lock side effect.
             home.ensure_minimal_directories()?;
         }
-        let lock = InstanceLock::acquire(&home.lock_path())?;
+        let owner = StartupOwner {
+            lock: InstanceLock::acquire(&home.lock_path())?,
+            process,
+        };
         check_guard()?;
         match storage::inspect_target(&home.database_path())? {
-            TargetState::Existing => initialize_existing(home, lock),
-            TargetState::Missing => initialize_new(home, lock),
+            TargetState::Existing => initialize_existing(home, owner),
+            TargetState::Missing => initialize_new(home, owner),
         }
     }
 
@@ -701,6 +731,7 @@ impl DaemonRuntime {
     /// Called at the shared stop origin T0 so the node listener/peer workers
     /// and the health probe loop stop concurrently with gateway draining.
     pub fn request_component_stop(&self) {
+        self.scheduler.close();
         if let Some(service) = self.node_service.as_ref() {
             service.request_stop();
         }
@@ -772,8 +803,7 @@ impl DaemonRuntime {
             && self.node_service.is_none()
             && self.health_probe.is_none()
         {
-            self._database_registration = None;
-            self._instance_lock = None;
+            self.files = None;
             return Ok(());
         }
         self.request_component_stop();
@@ -790,8 +820,7 @@ impl DaemonRuntime {
             first_error = Some(RuntimeError::HealthProbe(error));
         }
         let close_result = self.take_closables().close_storage_and_log();
-        self._database_registration = None;
-        self._instance_lock = None;
+        self.files = None;
         match first_error {
             Some(error) => Err(error),
             None => close_result,
@@ -807,7 +836,7 @@ impl Drop for DaemonRuntime {
 
 fn initialize_existing(
     home: HomeLayout,
-    lock: InstanceLock,
+    owner: StartupOwner,
 ) -> Result<DaemonRuntime, RuntimeError> {
     let database_path = home.database_path();
     let preflight = DatabasePreflight::open(&database_path)?;
@@ -831,10 +860,10 @@ fn initialize_existing(
     let config = load_config(&home.config_path())?;
     let mut logger = Logger::open(&home.log_path())?;
     write_startup_header(&mut logger, &home, &config, &identity)?;
-    complete_runtime(home, lock, preflight, identity, config, logger, None)
+    complete_runtime(home, owner, preflight, identity, config, logger, None)
 }
 
-fn initialize_new(home: HomeLayout, lock: InstanceLock) -> Result<DaemonRuntime, RuntimeError> {
+fn initialize_new(home: HomeLayout, owner: StartupOwner) -> Result<DaemonRuntime, RuntimeError> {
     // Full private layout, config, identity, staging database, hard-link commit.
     home.prepare()?;
     ensure_config_file(&home.config_path())?;
@@ -854,7 +883,7 @@ fn initialize_new(home: HomeLayout, lock: InstanceLock) -> Result<DaemonRuntime,
     let residual_after_commit = match published {
         StagedPublish::Published { residual_temp } => residual_temp,
         StagedPublish::AlreadyExists { residual_temp } => {
-            return finish_already_exists(home, lock, residual_temp);
+            return finish_already_exists(home, owner, residual_temp);
         }
         StagedPublish::Failed {
             error,
@@ -877,7 +906,7 @@ fn initialize_new(home: HomeLayout, lock: InstanceLock) -> Result<DaemonRuntime,
     write_startup_header(&mut logger, &home, &config, &identity)?;
     complete_runtime(
         home,
-        lock,
+        owner,
         preflight,
         identity,
         config,
@@ -935,7 +964,7 @@ fn publish_staged_database(
 /// Defense path for an external writer that raced the exclusive hard link.
 fn finish_already_exists(
     home: HomeLayout,
-    lock: InstanceLock,
+    owner: StartupOwner,
     residual_temp: Option<PathBuf>,
 ) -> Result<DaemonRuntime, RuntimeError> {
     let residual_for_error = residual_temp.clone();
@@ -960,7 +989,7 @@ fn finish_already_exists(
         write_startup_header(&mut logger, &home, &config, &identity)?;
         complete_runtime(
             home,
-            lock,
+            owner,
             preflight,
             identity,
             config,
@@ -984,7 +1013,7 @@ fn finish_already_exists(
 
 fn complete_runtime(
     home: HomeLayout,
-    lock: InstanceLock,
+    owner: StartupOwner,
     preflight: DatabasePreflight,
     identity: Identity,
     config: DaemonConfig,
@@ -1010,10 +1039,22 @@ fn complete_runtime(
     let registration = register_database_identity(&home.database_path(), file_identity);
     logger.info(&format!("storage ready: schema_version={schema_version}"))?;
 
-    let store = DirectoryStore::from_connection(connection, schema_version);
+    let files = Arc::new(RuntimeFiles {
+        _registration: registration,
+        _lock: owner.lock,
+    });
+    let scheduler = Arc::new(Scheduler::for_files(&files));
+    if let Some(process) = owner.process {
+        scheduler.observe_stop(process);
+    }
+    let store = DirectoryStore::from_database(
+        Database::new(connection, &scheduler, Role::Directory),
+        schema_version,
+    );
     let enrollment_store = Arc::new(std::sync::Mutex::new(EnrollmentStore::open_attached(
         &home.database_path(),
         &file_identity,
+        &scheduler,
     )?));
     let nodes = Arc::new(
         NodeManager::new(enrollment_store, &identity)?
@@ -1032,10 +1073,13 @@ fn complete_runtime(
         &home.database_path(),
         identity.node_id(),
         &file_identity,
+        &scheduler,
     )?);
-    let health = Arc::new(HealthCoordinator::open(
+    let health = Arc::new(HealthCoordinator::open_attached(
         &home.database_path(),
         identity.node_id(),
+        &file_identity,
+        &scheduler,
     )?);
     if let Ok(sink_logger) = Logger::open(&home.log_path()) {
         let sink_logger = Arc::new(std::sync::Mutex::new(sink_logger));
@@ -1074,10 +1118,9 @@ fn complete_runtime(
     // Validate the TCP mapping connection's object identity and approved TEMP
     // schema before any node listener (including candidate loopback ports) is
     // bound by the node service startup path.
-    {
-        let (mapping_connection, _) = storage::open_tcp_mapping_database(&home.database_path())?;
-        drop(mapping_connection);
-    }
+    let (mapping_connection, _) = storage::open_tcp_mapping_database(&home.database_path())?;
+    let allocator =
+        crate::tcp::runtime::Allocator::attached(mapping_connection, config.tcp_pool, &scheduler);
 
     let (tcp_mappings, mapping_commands) = crate::tcp::management::command_channel();
     let node_service = EnrollmentService::spawn_with_coordinators(
@@ -1089,7 +1132,7 @@ fn complete_runtime(
         Some(Arc::clone(&directory_sync)),
         Some(Arc::clone(&health)),
         Some(Arc::clone(&invoke)),
-        Some((Arc::clone(&tcp), home.database_path(), mapping_commands)),
+        Some((Arc::clone(&tcp), allocator, mapping_commands)),
     )
     .map_err(RuntimeError::NodeService)?;
     let health_probe = match HealthProbeService::spawn(
@@ -1121,6 +1164,7 @@ fn complete_runtime(
     ));
 
     Ok(DaemonRuntime {
+        scheduler,
         home,
         identity,
         store: Some(store),
@@ -1137,8 +1181,7 @@ fn complete_runtime(
         tcp_mappings: DebugTcpMappingHandle(tcp_mappings),
         health_probe: Some(health_probe),
         node_service: Some(node_service),
-        _database_registration: Some(registration),
-        _instance_lock: Some(lock),
+        files: Some(files),
     })
 }
 

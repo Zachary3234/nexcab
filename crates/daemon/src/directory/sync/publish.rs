@@ -1,6 +1,6 @@
 //! Owner directory publication, listener notification and sync responses.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use nexcab_core::RouteSnapshot;
 use nexcab_protocol::message::DirectoryUpdate;
@@ -13,10 +13,10 @@ use super::coordinator::DirectorySyncCoordinator;
 use super::store::{decode_publication, ensure_generation};
 use super::types::{CoordinatorState, DirectorySyncError, PublishOutcome, PublishedDirectory};
 
-/// Retry interval for bounded startup publication retries while the
-/// coordinator's SQLite connection reports lock contention. Every wait runs
-/// with the coordinator state lock released, so readers stay responsive.
-const STARTUP_PUBLISH_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+use crate::storage::scheduler::{
+    Refusal,
+    retry::{self, Failure, Limit},
+};
 
 impl DirectorySyncCoordinator {
     /// Republishes the local shared directory from a route snapshot using the
@@ -47,6 +47,7 @@ impl DirectorySyncCoordinator {
         snapshot: &RouteSnapshot,
     ) -> Result<(PublishOutcome, PublishedDirectory), DirectorySyncError> {
         self.publish_mode(node_name, snapshot, true)
+            .map(|value| self.notify_published(value))
     }
 
     /// Startup rebuild using the local display name.
@@ -61,10 +62,10 @@ impl DirectorySyncCoordinator {
     /// Startup publication with a bounded retry under SQLite lock contention.
     ///
     /// Each attempt acquires the coordinator state lock, runs the startup
-    /// publish and releases the lock before any wait: only `SQLITE_BUSY` and
-    /// `SQLITE_LOCKED` failures are retried (about every 5 ms until the
-    /// deadline), and every other error — version exhaustion, trigger aborts,
-    /// codec failures — returns immediately without further attempts. The
+    /// publish and releases the lock before waiting for local admission or
+    /// a failed BEGIN. Only pre-transaction `SQLITE_BUSY` and `SQLITE_LOCKED`
+    /// can use the bounded backoff. Once BEGIN succeeds, the transaction is
+    /// never repeated, including when COMMIT encounters contention. The
     /// wait never holds the coordinator state lock, so concurrent readers and
     /// publish-available queries stay responsive. The first contention error
     /// is reported once through the attached log sink, which makes the retry
@@ -87,39 +88,34 @@ impl DirectorySyncCoordinator {
     where
         F: Fn() -> bool,
     {
-        let mut contention_reported = false;
-        loop {
-            if should_stop() {
-                return Ok(None);
+        let cancelled = std::cell::Cell::new(false);
+        let stop = || {
+            cancelled.set(cancelled.get() || should_stop());
+            cancelled.get()
+        };
+        if stop() {
+            return Ok(None);
+        }
+        let result = retry::blocking(
+            Limit::Until(deadline),
+            stop,
+            |error| {
+                self.log(&format!(
+                    "startup directory publication contended, bounded retry engaged: {error}"
+                ))
+            },
+            |_| self.publish_mode(node_name, snapshot, true),
+        );
+        match result {
+            Ok(value) => Ok(Some(self.notify_published(value))),
+            Err(_) if cancelled.get() => Ok(None),
+            Err(error) if matches!(error.refusal(), Some(Refusal::Closed | Refusal::Expired)) => {
+                let mut state = self.state.lock().expect("directory sync state");
+                state.publication_available = false;
+                state.publication_failure = Some(error.to_string());
+                Err(error)
             }
-            match self.publish_at_startup(node_name, snapshot) {
-                Ok(published) => return Ok(Some(published)),
-                Err(error) if error.is_sqlite_contention() => {
-                    // publish_at_startup already dropped the coordinator state
-                    // lock, so the bounded wait below never blocks readers.
-                    if !contention_reported {
-                        // One diagnostic per bounded retry: the first
-                        // contention makes the retry phase observable without
-                        // logging every 5 ms wake-up.
-                        contention_reported = true;
-                        self.log(&format!(
-                            "startup directory publication contended, bounded retry engaged: {error}"
-                        ));
-                    }
-                    if should_stop() {
-                        return Ok(None);
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        // The deadline expired while the lock was contended;
-                        // the failing attempt is the last contention error.
-                        return Err(error);
-                    }
-                    let wake = (now + STARTUP_PUBLISH_RETRY_INTERVAL).min(deadline);
-                    std::thread::sleep(wake - now);
-                }
-                Err(error) => return Err(error),
-            }
+            Err(error) => Err(error),
         }
     }
 
@@ -171,6 +167,7 @@ impl DirectorySyncCoordinator {
         snapshot: &RouteSnapshot,
     ) -> Result<(PublishOutcome, PublishedDirectory), DirectorySyncError> {
         self.publish_mode(node_name, snapshot, false)
+            .map(|value| self.notify_published(value))
     }
 
     fn publish_mode(
@@ -178,32 +175,41 @@ impl DirectorySyncCoordinator {
         node_name: &str,
         snapshot: &RouteSnapshot,
         startup: bool,
-    ) -> Result<(PublishOutcome, PublishedDirectory), DirectorySyncError> {
+    ) -> Result<(PublishOutcome, PublishedDirectory, bool), DirectorySyncError> {
         let mut state = self.state.lock().expect("directory sync state");
         let result = self.publish_locked(&mut state, node_name, snapshot, startup);
-        match result {
-            Ok((outcome, published, notify)) => {
+        match &result {
+            Ok(_) => {
+                if startup {
+                    state.connection.scheduler().published();
+                }
                 state.publication_available = true;
                 state.publication_failure = None;
-                drop(state);
-                if notify {
-                    let listeners = self
-                        .listeners
-                        .lock()
-                        .expect("directory sync listeners")
-                        .clone();
-                    for listener in listeners {
-                        listener(&published);
-                    }
-                }
-                Ok((outcome, published))
             }
+            Err(error) if error.refusal() == Some(Refusal::Waiting) => {}
             Err(error) => {
                 state.publication_available = false;
                 state.publication_failure = Some(error.to_string());
-                Err(error)
             }
         }
+        result
+    }
+
+    fn notify_published(
+        &self,
+        (outcome, published, notify): (PublishOutcome, PublishedDirectory, bool),
+    ) -> (PublishOutcome, PublishedDirectory) {
+        if notify {
+            let listeners = self
+                .listeners
+                .lock()
+                .expect("directory sync listeners")
+                .clone();
+            for listener in listeners {
+                listener(&published);
+            }
+        }
+        (outcome, published)
     }
 
     fn publish_locked(
@@ -226,10 +232,14 @@ impl DirectorySyncCoordinator {
         // Startup rebuild and recovery after a failed publish must persist a
         // fresh higher version instead of taking the unchanged shortcut.
         let force_new = startup || !state.publication_available;
-        verify_write_preconditions(&state.connection, TempPolicy::Empty)?;
-        let tx = state
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut connection = if startup {
+            state.connection.startup_publication()?
+        } else {
+            state.connection.write()?
+        };
+        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        connection.check()?;
+        let tx = connection.begin_immediate()?;
         let existing: Option<(i64, String)> = tx
             .query_row(
                 "SELECT version, digest FROM local_directory_publications WHERE node_id = ?1",
@@ -306,7 +316,7 @@ impl DirectorySyncCoordinator {
     pub fn local_publication(&self) -> Result<Option<PublishedDirectory>, DirectorySyncError> {
         let state = self.state.lock().expect("directory sync state");
         let row: Option<(i64, String, Vec<u8>)> = state
-            .connection
+            .connection.read()?
             .query_row(
                 "SELECT version, digest, snapshot FROM local_directory_publications WHERE node_id = ?1",
                 params![self.local_node_id],
@@ -333,8 +343,8 @@ impl DirectorySyncCoordinator {
     ) -> Result<DirectoryUpdate, DirectorySyncError> {
         let state = self.state.lock().expect("directory sync state");
         ensure_generation(&state, peer, generation)?;
-        let authorized: Option<i64> = state
-            .connection
+        let connection = state.connection.read()?;
+        let authorized: Option<i64> = connection
             .query_row(
                 "SELECT 1 FROM relations \
                  WHERE peer = ?1 AND direction = 'inbound' AND state = 'active' AND grant_id = ?2",
@@ -353,14 +363,14 @@ impl DirectorySyncCoordinator {
                 source: self.local_node_id.clone(),
             });
         }
-        let row: Option<(i64, String, Vec<u8>)> = state
-            .connection
+        let row: Option<(i64, String, Vec<u8>)> = connection
             .query_row(
                 "SELECT version, digest, snapshot FROM local_directory_publications WHERE node_id = ?1",
                 params![self.local_node_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        drop(connection);
         let Some((version, digest, snapshot)) = row else {
             return Err(DirectorySyncError::NoPublication {
                 source: self.local_node_id.clone(),
@@ -385,9 +395,10 @@ mod startup_contention_tests {
     //! contention behaviour deterministically with an independent external
     //! `BEGIN IMMEDIATE` writer.
 
+    use std::cell::Cell;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use nexcab_core::{
@@ -412,7 +423,7 @@ mod startup_contention_tests {
             .lock()
             .expect("directory sync state")
             .connection
-            .busy_timeout(Duration::ZERO)
+            .use_nonblocking_busy_policy()
             .expect("zero busy timeout");
         coord
     }
@@ -716,6 +727,207 @@ mod startup_contention_tests {
             "coordinator state lock held across the retry wait: {elapsed:?}"
         );
         await_write_lock_release(done_rx, handle);
+    }
+
+    #[test]
+    fn sqlite_deadline_startup_retry_cannot_publish_after_backoff() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let snapshot = shared_snapshot();
+        coord.publish_at_startup("node-a", &snapshot).unwrap();
+        assert_eq!(persisted_version(&path), 1);
+
+        let notifications = Arc::new(AtomicUsize::new(0));
+        coord.subscribe(Arc::new({
+            let notifications = Arc::clone(&notifications);
+            move |_| {
+                notifications.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let contended = Arc::new(AtomicBool::new(false));
+        coord.set_log_sink(Arc::new({
+            let contended = Arc::clone(&contended);
+            move |_| contended.store(true, Ordering::SeqCst)
+        }));
+
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let entered_backoff = Cell::new(false);
+        let released_after_deadline = Cell::new(false);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = coord.publish_at_startup_until("node-a", &snapshot, deadline, || {
+            if contended.load(Ordering::SeqCst)
+                && entered_backoff.replace(true)
+                && !released_after_deadline.get()
+            {
+                // Pause the caller on its next stop check, after contention
+                // and before its next write. Keep the writer until expiry.
+                {
+                    let state = coord
+                        .state
+                        .try_lock()
+                        .expect("stop predicate must run outside the coordinator state lock");
+                    assert!(!state.publication_available);
+                }
+                assert_eq!(persisted_version(&path), 1);
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                assert!(Instant::now() >= deadline);
+                writer.execute_batch("ROLLBACK").unwrap();
+                released_after_deadline.set(true);
+            }
+            false
+        });
+        assert!(
+            released_after_deadline.get(),
+            "fixture must release the SQLite writer from the retry after expiry"
+        );
+        let version = persisted_version(&path);
+        let notified = notifications.load(Ordering::SeqCst);
+        let available = coord.publication_available();
+        let contention_error = result
+            .as_ref()
+            .is_err_and(DirectorySyncError::is_sqlite_contention);
+        let published = matches!(result, Ok(Some(_)));
+        assert!(
+            contention_error && version == 1 && notified == 0 && !available,
+            "expired startup retry: published={published}, contention_error={contention_error}, version={version}, notifications={notified}, available={available}"
+        );
+        assert!(coord.publication_failure().is_some());
+        assert_eq!(publication_rows(&path), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_wait_startup_has_capacity_during_concurrent_projection_reads() {
+        use crate::directory_sync::retry_sqlite_until;
+        use crate::storage::scheduler::{Database, Role};
+        use std::sync::mpsc;
+        use std::task::{Context, Waker};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let queue = Arc::clone(coord.state.lock().unwrap().connection.scheduler());
+        queue.observe_stop(Arc::new(nexcab_gateway::StopCoordinator::new()));
+        let (started, ready) = mpsc::channel();
+        let (resume, done) = mpsc::channel();
+        let mapping = Database::new(Connection::open(&path).unwrap(), &queue, Role::Mapping);
+        let holder = std::thread::spawn(move || {
+            let _access = mapping.read().unwrap();
+            started.send(()).unwrap();
+            let _ = done.recv_timeout(Duration::from_secs(4));
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut parked = Vec::new();
+        for _ in 0..4 {
+            let mut read = Box::pin(retry_sqlite_until(deadline.into(), || {
+                coord.projection(NODE_ID)
+            }));
+            if read
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+            {
+                parked.push(read);
+            }
+        }
+        let release = Cell::new(Some(resume));
+        let result = coord.publish_at_startup_until("node-a", &shared_snapshot(), deadline, || {
+            if queue.waiting() > parked.len()
+                && let Some(sender) = release.take()
+            {
+                assert!(coord.publication_failure().is_none());
+                sender.send(()).unwrap();
+            }
+            false
+        });
+        drop(release.take());
+        holder.join().unwrap();
+        assert!(matches!(result, Ok(Some(_))), "startup failed: {result:?}");
+        assert_eq!(parked.len(), 3);
+        // The startup slot must be usable by ordinary calls immediately,
+        // even if the other three readers have not resumed yet.
+        assert_eq!(queue.waiting(), 3);
+        assert_eq!(coord.local_publication().unwrap().unwrap().version, 1);
+        for read in parked {
+            assert!(read.await.unwrap().is_none());
+        }
+        assert_eq!(queue.waiting(), 0);
+        assert_eq!(persisted_version(&path), 1);
+    }
+
+    #[test]
+    fn sqlite_wait_stop_between_attempts_wins_over_previous_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sync.sqlite");
+        let coord = coordinator_zero_wait(&path);
+        let queue = Arc::clone(coord.state.lock().unwrap().connection.scheduler());
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let busy = Arc::new(AtomicBool::new(false));
+        coord.set_log_sink(Arc::new({
+            let busy = Arc::clone(&busy);
+            move |_| busy.store(true, Ordering::SeqCst)
+        }));
+        let awake = Cell::new(false);
+        let result = coord.publish_at_startup_until(
+            "node-a",
+            &shared_snapshot(),
+            Instant::now() + Duration::from_secs(2),
+            || {
+                // The shared stop flag changes just after a successful stop
+                // check. Admission sees it before the next BEGIN can run.
+                let stopped = queue.check().is_err();
+                if busy.load(Ordering::SeqCst) && awake.replace(true) {
+                    queue.close();
+                }
+                stopped
+            },
+        );
+        assert!(awake.get() && queue.check().is_err());
+        assert!(
+            matches!(result, Ok(None)),
+            "expected cancellation, got {result:?}"
+        );
+        assert!(!coord.publication_available());
+        assert_eq!(publication_rows(&path), 0);
+    }
+
+    #[test]
+    fn expired_first_publication_does_not_invent_contention_and_notification_can_read() {
+        use crate::storage::scheduler::{Refusal, refusal};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sync.sqlite");
+        let coord = Arc::new(coordinator_zero_wait(&path));
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let snapshot = shared_snapshot();
+        coord.subscribe(Arc::new({
+            let weak = Arc::downgrade(&coord);
+            let notifications = Arc::clone(&notifications);
+            move |published| {
+                let owner = weak.upgrade().unwrap();
+                let current = owner.local_publication().unwrap().unwrap();
+                assert_eq!(current.version, published.version);
+                notifications.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let error = coord
+            .publish_at_startup_until("node-a", &snapshot, Instant::now(), || false)
+            .unwrap_err();
+        assert!(
+            matches!(error, DirectorySyncError::Storage(ref e) if refusal(e) == Some(Refusal::Expired))
+        );
+        assert!(!coord.publication_available());
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        assert_eq!(publication_rows(&path), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        coord
+            .publish_at_startup_until("node-a", &snapshot, deadline, || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        assert_eq!(persisted_version(&path), 1);
     }
 
     /// The stop predicate cancels the wait: the bounded entry returns `Ok(None)`

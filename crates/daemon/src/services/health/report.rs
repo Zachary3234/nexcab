@@ -8,12 +8,12 @@ use std::time::Duration;
 use nexcab_protocol::message::{
     HealthReport, NodeMessage, ServiceHealth, ServiceStatus, encode_message,
 };
-use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::storage::open_database;
+use crate::storage::scheduler::{Database, Role, Scheduler};
+use crate::storage::{FileIdentity, open_component_database, open_database};
 
 use super::probe::{ProbeState, ProbeTracker};
-use super::store::{current_projection_version, projection_entry_ids};
+use super::store::{current_outbound_grant, current_projection_version, projection_entry_ids};
 use super::types::{
     HEALTH_REPORT_TTL_MS, HealthCoordinator, HealthError, HealthLogSink, HealthState, HealthView,
     PeerHealth, ReportOutcome,
@@ -31,7 +31,27 @@ impl HealthCoordinator {
     /// Opens the shared database and prepares the coordinator.
     pub fn open(path: &Path, local_node_id: impl Into<String>) -> Result<Self, HealthError> {
         let (connection, _) = open_database(path)?;
-        Ok(Self {
+        Ok(Self::from_database(
+            Database::isolated(connection, Role::Health),
+            local_node_id,
+        ))
+    }
+
+    pub(crate) fn open_attached(
+        path: &Path,
+        local_node_id: impl Into<String>,
+        expected: &FileIdentity,
+        scheduler: &std::sync::Arc<Scheduler>,
+    ) -> Result<Self, HealthError> {
+        let (connection, _) = open_component_database(path, Some(expected))?;
+        Ok(Self::from_database(
+            Database::new(connection, scheduler, Role::Health),
+            local_node_id,
+        ))
+    }
+
+    fn from_database(connection: Database, local_node_id: impl Into<String>) -> Self {
+        Self {
             local_node_id: local_node_id.into(),
             report_ttl_ms: HEALTH_REPORT_TTL_MS,
             report_interval: Duration::from_millis(30_000),
@@ -41,7 +61,7 @@ impl HealthCoordinator {
             }),
             probes: Mutex::new(ProbeTracker::default()),
             log_sink: Mutex::new(None),
-        })
+        }
     }
 
     /// Attaches a diagnostics sink; records never contain secrets or upstream
@@ -84,9 +104,7 @@ impl HealthCoordinator {
     pub fn close(&self) -> Result<(), HealthError> {
         let mut state = self.state.lock().expect("health state");
         state.peers.clear();
-        let placeholder = Connection::open_in_memory()?;
-        let old = std::mem::replace(&mut state.connection, placeholder);
-        old.close().map_err(|(_, error)| HealthError::Sqlite(error))
+        state.connection.release().map_err(HealthError::Sqlite)
     }
 
     /// Records that a new session generation became Ready for `peer`.
@@ -207,15 +225,7 @@ impl HealthCoordinator {
         };
 
         let mut state = self.state.lock().expect("health state");
-        let active_grant: Option<String> = state
-            .connection
-            .query_row(
-                "SELECT grant_id FROM relations \
-                 WHERE peer = ?1 AND direction = 'outbound' AND state = 'active'",
-                params![peer],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let active_grant = current_outbound_grant(&*state.connection.read()?, peer)?;
         match active_grant {
             Some(active) if active == grant_id => {}
             Some(active) => {
@@ -238,11 +248,9 @@ impl HealthCoordinator {
             }
         }
 
-        let current_version =
-            current_projection_version(&state.connection, peer)?.ok_or_else(|| {
-                HealthError::NoDirectory {
-                    peer: peer.to_owned(),
-                }
+        let current_version = current_projection_version(&*state.connection.read()?, peer)?
+            .ok_or_else(|| HealthError::NoDirectory {
+                peer: peer.to_owned(),
             })?;
 
         {
@@ -308,7 +316,7 @@ impl HealthCoordinator {
             }
         }
 
-        let known = projection_entry_ids(&state.connection, peer)?;
+        let known = projection_entry_ids(&*state.connection.read()?, peer)?;
         let mut updated = 0usize;
         let mut ignored_unknown = 0usize;
         let mut statuses: Vec<String> = Vec::new();

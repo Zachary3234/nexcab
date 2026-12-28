@@ -14,6 +14,7 @@ use std::path::Path;
 use nexcab_protocol::message::{DirectoryUpdate, MessageError, NodeMessage};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::storage::scheduler::{Database, Role};
 use crate::storage::{
     DELETE_SNAPSHOT_SQL, SELECT_ALL_SNAPSHOTS_SQL, SELECT_SNAPSHOT_SQL, StorageError, TempPolicy,
     UPSERT_SNAPSHOT_SQL, decode_snapshot, encode_snapshot, open_database,
@@ -93,7 +94,7 @@ impl From<StorageError> for StoreError {
 /// Durable store for the latest directory snapshot of each source node.
 #[derive(Debug)]
 pub struct DirectoryStore {
-    connection: Connection,
+    connection: Database,
     schema_version: u32,
 }
 
@@ -101,15 +102,18 @@ impl DirectoryStore {
     /// Opens an existing complete v1 database after full preflight validation.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let (connection, schema_version) = open_database(path)?;
-        Ok(Self {
-            connection,
-            schema_version,
-        })
+        Ok(Self::from_connection(connection, schema_version))
     }
 
-    /// Wraps an already validated connection (used by the daemon startup path
-    /// that owns the main preflight connection).
+    /// Wraps an already validated standalone connection.
     pub fn from_connection(connection: Connection, schema_version: u32) -> Self {
+        Self::from_database(
+            Database::isolated(connection, Role::Directory),
+            schema_version,
+        )
+    }
+
+    pub(crate) fn from_database(connection: Database, schema_version: u32) -> Self {
         Self {
             connection,
             schema_version,
@@ -123,9 +127,7 @@ impl DirectoryStore {
 
     /// Closes the underlying SQLite connection and releases its resources.
     pub fn close(self) -> Result<(), StoreError> {
-        self.connection
-            .close()
-            .map_err(|(_, error)| StoreError::Sqlite(error))
+        self.connection.close().map_err(StoreError::Sqlite)
     }
 
     /// Replaces the stored snapshot for the source node identified by the update.
@@ -137,8 +139,10 @@ impl DirectoryStore {
         let version = i64::try_from(update.version).map_err(|_| StoreError::VersionOutOfRange {
             version: update.version,
         })?;
-        verify_write_preconditions(&self.connection, TempPolicy::Empty)?;
-        let transaction = self.connection.transaction()?;
+        let mut connection = self.connection.write()?;
+        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        connection.check()?;
+        let transaction = connection.transaction()?;
         transaction.execute(
             UPSERT_SNAPSHOT_SQL,
             params![update.node_id, update.node_name, version, encoded],
@@ -151,6 +155,7 @@ impl DirectoryStore {
     pub fn load_snapshot(&self, node_id: &str) -> Result<Option<DirectoryUpdate>, StoreError> {
         let row = self
             .connection
+            .read()?
             .query_row(SELECT_SNAPSHOT_SQL, params![node_id], |row| {
                 Ok(SnapshotRow {
                     node_id: row.get(0)?,
@@ -165,7 +170,8 @@ impl DirectoryStore {
 
     /// Loads every stored snapshot ordered by source node id.
     pub fn load_all(&self) -> Result<Vec<DirectoryUpdate>, StoreError> {
-        let mut statement = self.connection.prepare(SELECT_ALL_SNAPSHOTS_SQL)?;
+        let connection = self.connection.read()?;
+        let mut statement = connection.prepare(SELECT_ALL_SNAPSHOTS_SQL)?;
         let rows = statement.query_map([], |row| {
             Ok(SnapshotRow {
                 node_id: row.get(0)?,
@@ -183,10 +189,10 @@ impl DirectoryStore {
 
     /// Removes one source node's stored snapshot; returns whether a row existed.
     pub fn remove_snapshot(&mut self, node_id: &str) -> Result<bool, StoreError> {
-        verify_write_preconditions(&self.connection, TempPolicy::Empty)?;
-        let deleted = self
-            .connection
-            .execute(DELETE_SNAPSHOT_SQL, params![node_id])?;
+        let connection = self.connection.write()?;
+        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        connection.check()?;
+        let deleted = connection.execute(DELETE_SNAPSHOT_SQL, params![node_id])?;
         Ok(deleted > 0)
     }
 }

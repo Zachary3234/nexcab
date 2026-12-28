@@ -484,7 +484,8 @@ impl Worker {
                     self.core.on_session_closed(generation, now);
                     self.close_generation_driver(generation);
                 }
-                self.environment_retry_at = Some(now + Duration::from_millis(5));
+                self.environment_retry_at =
+                    Some(crate::storage::scheduler::retry::next_wake(now, deadline));
                 None
             }
             Err(_) => {

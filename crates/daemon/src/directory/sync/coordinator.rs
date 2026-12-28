@@ -5,7 +5,8 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::storage::scheduler::{Database, Role, Scheduler};
+use rusqlite::{OptionalExtension, params};
 
 use crate::storage::{
     FileIdentity, TempPolicy, open_component_database, open_database, verify_write_preconditions,
@@ -39,7 +40,10 @@ impl DirectorySyncCoordinator {
     /// Opens the database and prepares the coordinator for `local_node_id`.
     pub fn open(path: &Path, local_node_id: impl Into<String>) -> Result<Self, DirectorySyncError> {
         let (connection, _) = open_database(path)?;
-        Ok(Self::from_connection(connection, local_node_id))
+        Ok(Self::from_database(
+            Database::isolated(connection, Role::Sync),
+            local_node_id,
+        ))
     }
 
     /// Opens the database as an attached component connection that verifies
@@ -48,12 +52,16 @@ impl DirectorySyncCoordinator {
         path: &Path,
         local_node_id: impl Into<String>,
         expected: &FileIdentity,
+        scheduler: &std::sync::Arc<Scheduler>,
     ) -> Result<Self, DirectorySyncError> {
         let (connection, _) = open_component_database(path, Some(expected))?;
-        Ok(Self::from_connection(connection, local_node_id))
+        Ok(Self::from_database(
+            Database::new(connection, scheduler, Role::Sync),
+            local_node_id,
+        ))
     }
 
-    fn from_connection(connection: Connection, local_node_id: impl Into<String>) -> Self {
+    fn from_database(connection: Database, local_node_id: impl Into<String>) -> Self {
         Self {
             local_node_id: local_node_id.into(),
             state: Mutex::new(CoordinatorState {
@@ -117,7 +125,7 @@ impl DirectorySyncCoordinator {
             .lock()
             .expect("directory sync state")
             .connection
-            .busy_timeout(std::time::Duration::ZERO)?;
+            .use_nonblocking_busy_policy()?;
         *self.tcp.lock().expect("directory tcp") = Some(std::sync::Arc::downgrade(tcp));
         Ok(())
     }
@@ -136,10 +144,10 @@ impl DirectorySyncCoordinator {
         let mut state = self.state.lock().expect("directory sync state");
         state.peers.clear();
         state.sync.clear();
-        let placeholder = Connection::open_in_memory()?;
-        let old = std::mem::replace(&mut state.connection, placeholder);
-        old.close()
-            .map_err(|(_, error)| DirectorySyncError::Sqlite(error))
+        state
+            .connection
+            .release()
+            .map_err(DirectorySyncError::Sqlite)
     }
 
     /// Returns the local node id.
@@ -174,6 +182,7 @@ impl DirectorySyncCoordinator {
         let state = self.state.lock().expect("directory sync state");
         let row: Option<(String, i64)> = state
             .connection
+            .read()?
             .query_row(
                 "SELECT grant_id, epoch FROM relations \
                  WHERE peer = ?1 AND direction = 'inbound' AND state = 'active'",
@@ -188,7 +197,8 @@ impl DirectorySyncCoordinator {
     /// remote directory projections.
     pub fn resolve_display_name(&self, name: &str) -> Result<Option<String>, DirectorySyncError> {
         let state = self.state.lock().expect("directory sync state");
-        let mut statement = state.connection.prepare(
+        let connection = state.connection.read()?;
+        let mut statement = connection.prepare(
             "SELECT source_node_id FROM remote_directory_projections WHERE node_name = ?1",
         )?;
         let rows = statement.query_map(params![name], |row| row.get::<_, String>(0))?;
@@ -211,6 +221,7 @@ impl DirectorySyncCoordinator {
         let state = self.state.lock().expect("directory sync state");
         let grant: Option<String> = state
             .connection
+            .read()?
             .query_row(
                 "SELECT grant_id FROM relations \
                  WHERE peer = ?1 AND direction = ?2 AND state = 'active'",
@@ -230,16 +241,17 @@ impl DirectorySyncCoordinator {
         state
             .peers
             .insert(peer.to_owned(), PeerFence { generation });
-        let watermark: Option<i64> = state
-            .connection
-            .query_row(
-                "SELECT version FROM remote_directory_watermarks WHERE source_node_id = ?1",
-                params![peer],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
+        let watermark: Option<i64> = state.connection.read().ok().and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT version FROM remote_directory_watermarks WHERE source_node_id = ?1",
+                    params![peer],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+        });
         let ready_watermark = watermark
             .and_then(|version| u64::try_from(version).ok())
             .unwrap_or(0);
@@ -305,15 +317,16 @@ impl DirectorySyncCoordinator {
     fn revoke_outbound_inner(&self, peer: &str) -> Result<bool, DirectorySyncError> {
         let mut state = self.state.lock().expect("directory sync state");
         state.sync.entry(peer.to_owned()).or_default().synced = false;
-        verify_write_preconditions(&state.connection, TempPolicy::Empty)?;
-        let tx = state
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut connection = state.connection.write()?;
+        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        connection.check()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let deleted = tx.execute(
             "DELETE FROM remote_directory_projections WHERE source_node_id = ?1",
             params![peer],
         )?;
         tx.commit()?;
+        drop(connection);
         state.sync.entry(peer.to_owned()).or_default().synced = false;
         drop(state);
         self.projection_changes

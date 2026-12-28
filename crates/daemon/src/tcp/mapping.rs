@@ -26,7 +26,8 @@ use std::fmt;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::runtime::config::TcpPool;
-use crate::storage::{TempPolicy, verify_write_preconditions};
+use crate::storage::scheduler::{self, Database, Refusal};
+use crate::storage::{StorageError, TempPolicy, verify_write_preconditions};
 
 /// Diagnostic code written to `last_error` when the pool cannot satisfy a
 /// mapping: every candidate port is already assigned or cannot be bound.
@@ -297,6 +298,78 @@ pub enum RowOutcome<H> {
     },
 }
 
+pub(super) enum MappingDb<'a> {
+    Raw(&'a mut Connection),
+    Scheduled {
+        database: &'a mut Database,
+        closed: bool,
+    },
+}
+
+impl<'a> MappingDb<'a> {
+    pub(super) fn scheduled(database: &'a mut Database) -> Self {
+        Self::Scheduled {
+            database,
+            closed: false,
+        }
+    }
+
+    pub(super) fn refused_closed(&self) -> bool {
+        matches!(self, Self::Scheduled { closed: true, .. })
+    }
+
+    fn read<T>(
+        &mut self,
+        operation: impl FnOnce(&Connection) -> Result<T, TcpMappingError>,
+    ) -> Result<T, TcpMappingError> {
+        match self {
+            Self::Raw(connection) => operation(connection),
+            Self::Scheduled { database, closed } => {
+                let access = database
+                    .read()
+                    .map_err(|error| scheduling_error(error, None, closed))?;
+                operation(&access)
+            }
+        }
+    }
+
+    fn write<T, E: From<TcpMappingError>>(
+        &mut self,
+        operation: impl FnOnce(Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let (database, closed) = match self {
+            Self::Raw(connection) => {
+                check_write_preconditions(connection)?;
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(TcpMappingError::from)?;
+                return operation(transaction);
+            }
+            Self::Scheduled { database, closed } => (database, closed),
+        };
+        scheduler::retry::mapping_write(
+            database,
+            |error, previous| scheduling_error(error, previous, closed),
+            operation,
+        )
+    }
+}
+
+fn scheduling_error(
+    error: StorageError,
+    last_busy: Option<rusqlite::Error>,
+    closed: &mut bool,
+) -> TcpMappingError {
+    let refusal = scheduler::refusal(&error);
+    *closed |= refusal == Some(Refusal::Closed);
+    match (refusal, last_busy) {
+        (Some(Refusal::Closed | Refusal::Timeout | Refusal::Expired), Some(busy)) => {
+            TcpMappingError::Sqlite(busy)
+        }
+        _ => TcpMappingError::Preconditions(error.to_string()),
+    }
+}
+
 fn check_write_preconditions(connection: &Connection) -> Result<(), TcpMappingError> {
     verify_write_preconditions(connection, TempPolicy::TcpFence)
         .map_err(|error| TcpMappingError::Preconditions(error.to_string()))
@@ -335,14 +408,22 @@ pub fn remove_mapping(
     source_node_id: &str,
     entry_id: &str,
 ) -> Result<bool, TcpMappingError> {
-    check_write_preconditions(connection)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let removed = transaction.execute(
-        "DELETE FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
-        params![source_node_id, entry_id],
-    )?;
-    transaction.commit()?;
-    Ok(removed > 0)
+    remove_mapping_with(&mut MappingDb::Raw(connection), source_node_id, entry_id)
+}
+
+pub(super) fn remove_mapping_with(
+    database: &mut MappingDb<'_>,
+    source_node_id: &str,
+    entry_id: &str,
+) -> Result<bool, TcpMappingError> {
+    database.write(|transaction| {
+        let removed = transaction.execute(
+            "DELETE FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
+            params![source_node_id, entry_id],
+        )?;
+        transaction.commit()?;
+        Ok(removed > 0)
+    })
 }
 
 /// Writes one mapping row as-is inside its own `BEGIN IMMEDIATE` transaction.
@@ -355,11 +436,11 @@ pub fn upsert_mapping(
     connection: &mut Connection,
     mapping: &TcpMapping,
 ) -> Result<(), TcpMappingError> {
-    check_write_preconditions(connection)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    write_mapping_row(&transaction, mapping)?;
-    transaction.commit()?;
-    Ok(())
+    MappingDb::Raw(connection).write(|transaction| {
+        write_mapping_row(&transaction, mapping)?;
+        transaction.commit()?;
+        Ok(())
+    })
 }
 
 /// Auto-allocates the port for a newly discovered `(source_node_id, entry_id)`.
@@ -376,12 +457,32 @@ pub fn allocate_auto<B: PortBinder>(
     entry_id: &str,
     now: i64,
 ) -> Result<AutoAllocation<B::Handle>, TcpMappingError> {
-    if let Some(existing) = load_mapping(connection, source_node_id, entry_id)? {
+    allocate_auto_with(
+        &mut MappingDb::Raw(connection),
+        binder,
+        pool,
+        source_node_id,
+        entry_id,
+        now,
+    )
+}
+
+pub(super) fn allocate_auto_with<B: PortBinder>(
+    database: &mut MappingDb<'_>,
+    binder: &mut B,
+    pool: TcpPool,
+    source_node_id: &str,
+    entry_id: &str,
+    now: i64,
+) -> Result<AutoAllocation<B::Handle>, TcpMappingError> {
+    if let Some(existing) =
+        database.read(|connection| load_mapping(connection, source_node_id, entry_id))?
+    {
         if existing.assigned_port.is_some() || existing.mode == MappingMode::Manual {
             return Ok(AutoAllocation::Unchanged { mapping: existing });
         }
         return allocate_candidates(
-            connection,
+            database,
             binder,
             pool,
             source_node_id,
@@ -391,7 +492,7 @@ pub fn allocate_auto<B: PortBinder>(
         );
     }
     allocate_candidates(
-        connection,
+        database,
         binder,
         pool,
         source_node_id,
@@ -417,9 +518,29 @@ pub fn rebind_mapping<B: PortBinder>(
     entry_id: &str,
     now: i64,
 ) -> Result<AutoAllocation<B::Handle>, TcpMappingError> {
-    let Some(existing) = load_mapping(connection, source_node_id, entry_id)? else {
+    rebind_mapping_with(
+        &mut MappingDb::Raw(connection),
+        binder,
+        pool,
+        source_node_id,
+        entry_id,
+        now,
+    )
+}
+
+pub(super) fn rebind_mapping_with<B: PortBinder>(
+    database: &mut MappingDb<'_>,
+    binder: &mut B,
+    pool: TcpPool,
+    source_node_id: &str,
+    entry_id: &str,
+    now: i64,
+) -> Result<AutoAllocation<B::Handle>, TcpMappingError> {
+    let Some(existing) =
+        database.read(|connection| load_mapping(connection, source_node_id, entry_id))?
+    else {
         return allocate_candidates(
-            connection,
+            database,
             binder,
             pool,
             source_node_id,
@@ -428,7 +549,7 @@ pub fn rebind_mapping<B: PortBinder>(
             CandidateMode::Create,
         );
     };
-    rebind_existing_mapping(connection, binder, pool, existing, now)
+    rebind_existing_mapping(database, binder, pool, existing, now)
 }
 
 /// Re-binds or retries one row that is already known to exist.
@@ -438,7 +559,7 @@ pub fn rebind_mapping<B: PortBinder>(
 /// candidate pass in [`CandidateMode::Retry`] (update-only; a row deleted
 /// during the pass yields [`AutoAllocation::Removed`]).
 fn rebind_existing_mapping<B: PortBinder>(
-    connection: &mut Connection,
+    database: &mut MappingDb<'_>,
     binder: &mut B,
     pool: TcpPool,
     existing: TcpMapping,
@@ -446,7 +567,7 @@ fn rebind_existing_mapping<B: PortBinder>(
 ) -> Result<AutoAllocation<B::Handle>, TcpMappingError> {
     let Some(port) = existing.assigned_port else {
         return allocate_candidates(
-            connection,
+            database,
             binder,
             pool,
             &existing.source_node_id,
@@ -461,7 +582,7 @@ fn rebind_existing_mapping<B: PortBinder>(
             mapping.state = MappingState::Active;
             mapping.last_error = None;
             mapping.updated_at = now;
-            match persist_rebind_state(connection, &mapping) {
+            match persist_rebind_state(database, &mapping) {
                 Ok(PersistRebind::Updated) => Ok(AutoAllocation::Bound { mapping, handle }),
                 Ok(PersistRebind::Renumbered(existing)) => {
                     drop(handle);
@@ -484,7 +605,7 @@ fn rebind_existing_mapping<B: PortBinder>(
             mapping.state = MappingState::Conflict;
             mapping.last_error = Some(failure.diagnostic_code().to_owned());
             mapping.updated_at = now;
-            match persist_rebind_state(connection, &mapping)? {
+            match persist_rebind_state(database, &mapping)? {
                 PersistRebind::Updated => Ok(AutoAllocation::Unbound { mapping }),
                 PersistRebind::Renumbered(existing) => {
                     Ok(AutoAllocation::Unchanged { mapping: existing })
@@ -516,10 +637,21 @@ pub fn restore_all<B: PortBinder>(
     pool: TcpPool,
     now: i64,
 ) -> Result<Vec<RowOutcome<B::Handle>>, TcpMappingError> {
-    let keys = load_keys(connection)?;
+    restore_all_with(&mut MappingDb::Raw(connection), binder, pool, now)
+}
+
+pub(super) fn restore_all_with<B: PortBinder>(
+    database: &mut MappingDb<'_>,
+    binder: &mut B,
+    pool: TcpPool,
+    now: i64,
+) -> Result<Vec<RowOutcome<B::Handle>>, TcpMappingError> {
+    let keys = database.read(load_keys)?;
     let mut outcomes = Vec::with_capacity(keys.len());
     for (source_node_id, entry_id) in keys {
-        let existing = match load_mapping(connection, &source_node_id, &entry_id) {
+        let existing = match database
+            .read(|connection| load_mapping(connection, &source_node_id, &entry_id))
+        {
             Ok(Some(existing)) => existing,
             // The row is gone by the time its turn comes: restore-only means
             // skipping it without attempting any bind.
@@ -533,7 +665,7 @@ pub fn restore_all<B: PortBinder>(
                 continue;
             }
         };
-        match rebind_existing_mapping(connection, binder, pool, existing, now) {
+        match rebind_existing_mapping(database, binder, pool, existing, now) {
             Ok(AutoAllocation::Bound { mapping, handle }) => {
                 outcomes.push(RowOutcome::Bound { mapping, handle });
             }
@@ -566,12 +698,23 @@ pub fn retry_unallocated<B: PortBinder>(
     pool: TcpPool,
     now: i64,
 ) -> Result<Vec<RowOutcome<B::Handle>>, TcpMappingError> {
-    let keys = load_keys(connection)?;
+    retry_unallocated_with(&mut MappingDb::Raw(connection), binder, pool, now)
+}
+
+pub(super) fn retry_unallocated_with<B: PortBinder>(
+    database: &mut MappingDb<'_>,
+    binder: &mut B,
+    pool: TcpPool,
+    now: i64,
+) -> Result<Vec<RowOutcome<B::Handle>>, TcpMappingError> {
+    let keys = database.read(load_keys)?;
     let mut outcomes = Vec::new();
     for (source_node_id, entry_id) in keys {
         // An unreadable row is reported per row (like any other failure) so
         // the sweep never discards handles of rows already bound and committed.
-        let row = match load_mapping(connection, &source_node_id, &entry_id) {
+        let row = match database
+            .read(|connection| load_mapping(connection, &source_node_id, &entry_id))
+        {
             Ok(Some(row)) => row,
             Ok(None) => continue,
             Err(error) => {
@@ -587,7 +730,7 @@ pub fn retry_unallocated<B: PortBinder>(
             continue;
         }
         match allocate_candidates(
-            connection,
+            database,
             binder,
             pool,
             &source_node_id,
@@ -625,7 +768,7 @@ enum CandidateMode {
 /// One bounded candidate pass: walk the pool in ascending order, skipping
 /// ports assigned in the table and ports rejected by the binder.
 fn allocate_candidates<B: PortBinder>(
-    connection: &mut Connection,
+    database: &mut MappingDb<'_>,
     binder: &mut B,
     pool: TcpPool,
     source_node_id: &str,
@@ -633,7 +776,7 @@ fn allocate_candidates<B: PortBinder>(
     now: i64,
     mode: CandidateMode,
 ) -> Result<AutoAllocation<B::Handle>, TcpMappingError> {
-    let occupied = assigned_ports(connection)?;
+    let occupied = database.read(assigned_ports)?;
     for port in pool.start..=pool.end {
         if occupied.contains(&port) {
             continue;
@@ -651,7 +794,7 @@ fn allocate_candidates<B: PortBinder>(
             updated_at: now,
         };
         match mode {
-            CandidateMode::Create => match persist_new_active(connection, &mapping) {
+            CandidateMode::Create => match persist_new_active(database, &mapping) {
                 Ok(PersistNewActive::Written) => {
                     return Ok(AutoAllocation::Bound { mapping, handle });
                 }
@@ -668,7 +811,7 @@ fn allocate_candidates<B: PortBinder>(
                     return Err(error);
                 }
             },
-            CandidateMode::Retry => match persist_retry_active(connection, &mapping) {
+            CandidateMode::Retry => match persist_retry_active(database, &mapping) {
                 Ok(PersistRetry::Updated) => {
                     return Ok(AutoAllocation::Bound { mapping, handle });
                 }
@@ -704,11 +847,11 @@ fn allocate_candidates<B: PortBinder>(
         updated_at: now,
     };
     match mode {
-        CandidateMode::Create => match persist_unallocated(connection, &mapping)? {
+        CandidateMode::Create => match persist_unallocated(database, &mapping)? {
             None => Ok(AutoAllocation::Unbound { mapping }),
             Some(existing) => Ok(AutoAllocation::Unchanged { mapping: existing }),
         },
-        CandidateMode::Retry => match persist_retry_unallocated(connection, &mapping)? {
+        CandidateMode::Retry => match persist_retry_unallocated(database, &mapping)? {
             PersistRetry::Updated => Ok(AutoAllocation::Unbound { mapping }),
             PersistRetry::Current(existing) => Ok(AutoAllocation::Unchanged { mapping: existing }),
             PersistRetry::Missing => Ok(AutoAllocation::Removed {
@@ -729,51 +872,55 @@ enum PersistNewActiveError {
     Mapping(TcpMappingError),
 }
 
-fn persist_new_active(
-    connection: &mut Connection,
-    mapping: &TcpMapping,
-) -> Result<PersistNewActive, PersistNewActiveError> {
-    check_write_preconditions(connection).map_err(PersistNewActiveError::Mapping)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| PersistNewActiveError::Mapping(error.into()))?;
-    let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)
-        .map_err(PersistNewActiveError::Mapping)?;
-    if let Some(existing) = existing {
-        // Never renumber or overwrite an existing assigned row.
-        if existing.assigned_port.is_some() {
-            return Ok(PersistNewActive::Existing(existing));
-        }
-    }
-    match write_mapping_row(&transaction, mapping) {
-        Ok(()) => {
-            transaction
-                .commit()
-                .map_err(|error| PersistNewActiveError::Mapping(error.into()))?;
-            Ok(PersistNewActive::Written)
-        }
-        Err(error) if is_port_unique_violation(&error) => Err(PersistNewActiveError::PortTaken),
-        Err(error) => Err(PersistNewActiveError::Mapping(error.into())),
+impl From<TcpMappingError> for PersistNewActiveError {
+    fn from(error: TcpMappingError) -> Self {
+        Self::Mapping(error)
     }
 }
 
+fn persist_new_active(
+    database: &mut MappingDb<'_>,
+    mapping: &TcpMapping,
+) -> Result<PersistNewActive, PersistNewActiveError> {
+    database.write(|transaction| {
+        let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)
+            .map_err(PersistNewActiveError::Mapping)?;
+        if let Some(existing) = existing {
+            // Never renumber or overwrite an existing assigned row.
+            if existing.assigned_port.is_some() {
+                return Ok(PersistNewActive::Existing(existing));
+            }
+        }
+        match write_mapping_row(&transaction, mapping) {
+            Ok(()) => {
+                transaction
+                    .commit()
+                    .map_err(|error| PersistNewActiveError::Mapping(error.into()))?;
+                Ok(PersistNewActive::Written)
+            }
+            Err(error) if is_port_unique_violation(&error) => Err(PersistNewActiveError::PortTaken),
+            Err(error) => Err(PersistNewActiveError::Mapping(error.into())),
+        }
+    })
+}
+
 fn persist_unallocated(
-    connection: &mut Connection,
+    database: &mut MappingDb<'_>,
     mapping: &TcpMapping,
 ) -> Result<Option<TcpMapping>, TcpMappingError> {
-    check_write_preconditions(connection)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(existing) =
-        load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?
-    {
-        // A concurrent committed row with a port wins over the retry.
-        if existing.assigned_port.is_some() {
-            return Ok(Some(existing));
+    database.write(|transaction| {
+        if let Some(existing) =
+            load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?
+        {
+            // A concurrent committed row with a port wins over the retry.
+            if existing.assigned_port.is_some() {
+                return Ok(Some(existing));
+            }
         }
-    }
-    write_mapping_row(&transaction, mapping)?;
-    transaction.commit()?;
-    Ok(None)
+        write_mapping_row(&transaction, mapping)?;
+        transaction.commit()?;
+        Ok(None)
+    })
 }
 
 /// Outcome of an update-only write for an existing `unallocated` row.
@@ -789,83 +936,81 @@ enum PersistRetry {
 /// Retry write for an existing `unallocated` row: conditionally updates it to
 /// `active` on the freshly bound port. A deleted row is never re-inserted.
 fn persist_retry_active(
-    connection: &mut Connection,
+    database: &mut MappingDb<'_>,
     mapping: &TcpMapping,
 ) -> Result<PersistRetry, PersistNewActiveError> {
-    check_write_preconditions(connection).map_err(PersistNewActiveError::Mapping)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| PersistNewActiveError::Mapping(error.into()))?;
-    let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)
-        .map_err(PersistNewActiveError::Mapping)?;
-    let Some(existing) = existing else {
-        return Ok(PersistRetry::Missing);
-    };
-    if existing.assigned_port.is_some() || existing.mode == MappingMode::Manual {
-        return Ok(PersistRetry::Current(existing));
-    }
-    let Some(port) = mapping.assigned_port else {
-        return Ok(PersistRetry::Current(existing));
-    };
-    let changed = match transaction.execute(
-        "UPDATE tcp_mappings \
+    database.write(|transaction| {
+        let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)
+            .map_err(PersistNewActiveError::Mapping)?;
+        let Some(existing) = existing else {
+            return Ok(PersistRetry::Missing);
+        };
+        if existing.assigned_port.is_some() || existing.mode == MappingMode::Manual {
+            return Ok(PersistRetry::Current(existing));
+        }
+        let Some(port) = mapping.assigned_port else {
+            return Ok(PersistRetry::Current(existing));
+        };
+        let changed = match transaction.execute(
+            "UPDATE tcp_mappings \
          SET assigned_port = ?3, state = 'active', last_error = NULL, updated_at = ?4 \
          WHERE source_node_id = ?1 AND entry_id = ?2 \
            AND assigned_port IS NULL AND mode = 'auto'",
-        params![
-            mapping.source_node_id,
-            mapping.entry_id,
-            i64::from(port),
-            mapping.updated_at,
-        ],
-    ) {
-        Ok(changed) => changed,
-        Err(error) if is_port_unique_violation(&error) => {
-            return Err(PersistNewActiveError::PortTaken);
+            params![
+                mapping.source_node_id,
+                mapping.entry_id,
+                i64::from(port),
+                mapping.updated_at,
+            ],
+        ) {
+            Ok(changed) => changed,
+            Err(error) if is_port_unique_violation(&error) => {
+                return Err(PersistNewActiveError::PortTaken);
+            }
+            Err(error) => return Err(PersistNewActiveError::Mapping(error.into())),
+        };
+        if changed == 0 {
+            return Ok(reload_retry_current(&transaction, mapping));
         }
-        Err(error) => return Err(PersistNewActiveError::Mapping(error.into())),
-    };
-    if changed == 0 {
-        return Ok(reload_retry_current(&transaction, mapping));
-    }
-    transaction
-        .commit()
-        .map_err(|error| PersistNewActiveError::Mapping(error.into()))?;
-    Ok(PersistRetry::Updated)
+        transaction
+            .commit()
+            .map_err(|error| PersistNewActiveError::Mapping(error.into()))?;
+        Ok(PersistRetry::Updated)
+    })
 }
 
 /// Retry write for an existing `unallocated` row that exhausted the pool: only
 /// refreshes the diagnostic columns and never re-inserts a deleted row.
 fn persist_retry_unallocated(
-    connection: &mut Connection,
+    database: &mut MappingDb<'_>,
     mapping: &TcpMapping,
 ) -> Result<PersistRetry, TcpMappingError> {
-    check_write_preconditions(connection)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
-    let Some(existing) = existing else {
-        return Ok(PersistRetry::Missing);
-    };
-    if existing.assigned_port.is_some() || existing.mode == MappingMode::Manual {
-        return Ok(PersistRetry::Current(existing));
-    }
-    let changed = transaction.execute(
-        "UPDATE tcp_mappings \
+    database.write(|transaction| {
+        let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
+        let Some(existing) = existing else {
+            return Ok(PersistRetry::Missing);
+        };
+        if existing.assigned_port.is_some() || existing.mode == MappingMode::Manual {
+            return Ok(PersistRetry::Current(existing));
+        }
+        let changed = transaction.execute(
+            "UPDATE tcp_mappings \
          SET state = 'unallocated', last_error = ?3, updated_at = ?4 \
          WHERE source_node_id = ?1 AND entry_id = ?2 \
            AND assigned_port IS NULL AND mode = 'auto'",
-        params![
-            mapping.source_node_id,
-            mapping.entry_id,
-            mapping.last_error,
-            mapping.updated_at,
-        ],
-    )?;
-    if changed == 0 {
-        return Ok(reload_retry_current(&transaction, mapping));
-    }
-    transaction.commit()?;
-    Ok(PersistRetry::Updated)
+            params![
+                mapping.source_node_id,
+                mapping.entry_id,
+                mapping.last_error,
+                mapping.updated_at,
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(reload_retry_current(&transaction, mapping));
+        }
+        transaction.commit()?;
+        Ok(PersistRetry::Updated)
+    })
 }
 
 /// Conservative fallback when a conditional retry update matched no row inside
@@ -889,32 +1034,32 @@ enum PersistRebind {
 /// Updates only the state, diagnostic and timestamp of the same historical
 /// port; the port and mode are never rewritten by a rebind.
 fn persist_rebind_state(
-    connection: &mut Connection,
+    database: &mut MappingDb<'_>,
     mapping: &TcpMapping,
 ) -> Result<PersistRebind, TcpMappingError> {
-    check_write_preconditions(connection)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
-    let Some(existing) = existing else {
-        return Ok(PersistRebind::Missing);
-    };
-    if existing.assigned_port != mapping.assigned_port {
-        return Ok(PersistRebind::Renumbered(existing));
-    }
-    transaction.execute(
-        "UPDATE tcp_mappings SET state = ?3, last_error = ?4, updated_at = ?5 \
+    database.write(|transaction| {
+        let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
+        let Some(existing) = existing else {
+            return Ok(PersistRebind::Missing);
+        };
+        if existing.assigned_port != mapping.assigned_port {
+            return Ok(PersistRebind::Renumbered(existing));
+        }
+        transaction.execute(
+            "UPDATE tcp_mappings SET state = ?3, last_error = ?4, updated_at = ?5 \
          WHERE source_node_id = ?1 AND entry_id = ?2 AND assigned_port = ?6",
-        params![
-            mapping.source_node_id,
-            mapping.entry_id,
-            mapping.state.as_str(),
-            mapping.last_error,
-            mapping.updated_at,
-            mapping.assigned_port.map(i64::from),
-        ],
-    )?;
-    transaction.commit()?;
-    Ok(PersistRebind::Updated)
+            params![
+                mapping.source_node_id,
+                mapping.entry_id,
+                mapping.state.as_str(),
+                mapping.last_error,
+                mapping.updated_at,
+                mapping.assigned_port.map(i64::from),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(PersistRebind::Updated)
+    })
 }
 
 fn load_keys(connection: &Connection) -> Result<Vec<(String, String)>, TcpMappingError> {
@@ -1145,11 +1290,34 @@ pub fn set_manual_port<B: PortBinder>(
     now: i64,
     listener_bound: bool,
 ) -> Result<MappingCommandOutcome<B::Handle>, MappingCommandError> {
-    let existing = load_mapping(connection, source_node_id, entry_id)
+    set_manual_port_with(
+        &mut MappingDb::Raw(connection),
+        binder,
+        source_node_id,
+        entry_id,
+        port,
+        now,
+        listener_bound,
+    )
+}
+
+pub(super) fn set_manual_port_with<B: PortBinder>(
+    database: &mut MappingDb<'_>,
+    binder: &mut B,
+    source_node_id: &str,
+    entry_id: &str,
+    port: u16,
+    now: i64,
+    listener_bound: bool,
+) -> Result<MappingCommandOutcome<B::Handle>, MappingCommandError> {
+    let existing = database
+        .read(|connection| load_mapping(connection, source_node_id, entry_id))
         .map_err(MappingCommandError::Storage)?
         .ok_or(MappingCommandError::Missing)?;
     // The row's own port is never a conflict; another row's port is.
-    let occupied = assigned_ports(connection).map_err(MappingCommandError::Storage)?;
+    let occupied = database
+        .read(assigned_ports)
+        .map_err(MappingCommandError::Storage)?;
     if occupied.contains(&port) && existing.assigned_port != Some(port) {
         return Err(MappingCommandError::PortConflict);
     }
@@ -1162,13 +1330,7 @@ pub fn set_manual_port<B: PortBinder>(
             return Ok(MappingCommandOutcome::Unchanged { mapping: existing });
         }
         // auto -> manual: update only the mode, never rebind.
-        update_mode_in_place(
-            connection,
-            source_node_id,
-            entry_id,
-            MappingMode::Manual,
-            now,
-        )?;
+        update_mode_in_place(database, source_node_id, entry_id, MappingMode::Manual, now)?;
         let mut mapping = existing;
         mapping.mode = MappingMode::Manual;
         mapping.state = MappingState::Active;
@@ -1190,7 +1352,7 @@ pub fn set_manual_port<B: PortBinder>(
         last_error: None,
         updated_at: now,
     };
-    match commit_active_row(connection, &mapping) {
+    match commit_active_row(database, &mapping) {
         Ok(CommitActive::Written) => Ok(MappingCommandOutcome::Rebound { mapping, handle }),
         Ok(CommitActive::PortTaken) => {
             drop(handle);
@@ -1227,7 +1389,28 @@ pub fn restore_auto<B: PortBinder>(
     now: i64,
     listener_bound: bool,
 ) -> Result<MappingCommandOutcome<B::Handle>, MappingCommandError> {
-    let existing = load_mapping(connection, source_node_id, entry_id)
+    restore_auto_with(
+        &mut MappingDb::Raw(connection),
+        binder,
+        pool,
+        source_node_id,
+        entry_id,
+        now,
+        listener_bound,
+    )
+}
+
+pub(super) fn restore_auto_with<B: PortBinder>(
+    database: &mut MappingDb<'_>,
+    binder: &mut B,
+    pool: TcpPool,
+    source_node_id: &str,
+    entry_id: &str,
+    now: i64,
+    listener_bound: bool,
+) -> Result<MappingCommandOutcome<B::Handle>, MappingCommandError> {
+    let existing = database
+        .read(|connection| load_mapping(connection, source_node_id, entry_id))
         .map_err(MappingCommandError::Storage)?
         .ok_or(MappingCommandError::Missing)?;
     let in_pool_and_bound = existing
@@ -1235,7 +1418,7 @@ pub fn restore_auto<B: PortBinder>(
         .is_some_and(|port| port >= pool.start && port <= pool.end)
         && listener_bound;
     if in_pool_and_bound {
-        update_mode_in_place(connection, source_node_id, entry_id, MappingMode::Auto, now)?;
+        update_mode_in_place(database, source_node_id, entry_id, MappingMode::Auto, now)?;
         let mut mapping = existing;
         mapping.mode = MappingMode::Auto;
         mapping.state = MappingState::Active;
@@ -1245,7 +1428,8 @@ pub fn restore_auto<B: PortBinder>(
     }
     // Scan the pool ascending for ports no other row owns; the row's own
     // historical port is excluded from occupancy and therefore retryable.
-    let occupied: BTreeSet<u16> = assigned_ports(connection)
+    let occupied: BTreeSet<u16> = database
+        .read(assigned_ports)
         .map_err(MappingCommandError::Storage)?
         .into_iter()
         .filter(|port| Some(*port) != existing.assigned_port)
@@ -1266,7 +1450,7 @@ pub fn restore_auto<B: PortBinder>(
             last_error: None,
             updated_at: now,
         };
-        match commit_active_row(connection, &mapping) {
+        match commit_active_row(database, &mapping) {
             Ok(CommitActive::Written) => {
                 return Ok(MappingCommandOutcome::Rebound { mapping, handle });
             }
@@ -1302,25 +1486,36 @@ pub fn retry_unallocated_keys<B: PortBinder>(
     keys: &[(String, String)],
     now: i64,
 ) -> Result<Vec<RowOutcome<B::Handle>>, TcpMappingError> {
+    retry_unallocated_keys_with(&mut MappingDb::Raw(connection), binder, pool, keys, now)
+}
+
+pub(super) fn retry_unallocated_keys_with<B: PortBinder>(
+    database: &mut MappingDb<'_>,
+    binder: &mut B,
+    pool: TcpPool,
+    keys: &[(String, String)],
+    now: i64,
+) -> Result<Vec<RowOutcome<B::Handle>>, TcpMappingError> {
     let mut outcomes = Vec::new();
     for (source_node_id, entry_id) in keys {
-        let row = match load_mapping(connection, source_node_id, entry_id) {
-            Ok(Some(row)) => row,
-            Ok(None) => continue,
-            Err(error) => {
-                outcomes.push(RowOutcome::Failed {
-                    source_node_id: source_node_id.clone(),
-                    entry_id: entry_id.clone(),
-                    error,
-                });
-                continue;
-            }
-        };
+        let row =
+            match database.read(|connection| load_mapping(connection, source_node_id, entry_id)) {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
+                    outcomes.push(RowOutcome::Failed {
+                        source_node_id: source_node_id.clone(),
+                        entry_id: entry_id.clone(),
+                        error,
+                    });
+                    continue;
+                }
+            };
         if row.state != MappingState::Unallocated {
             continue;
         }
         match allocate_candidates(
-            connection,
+            database,
             binder,
             pool,
             source_node_id,
@@ -1360,68 +1555,274 @@ enum CommitActive {
 /// [`CommitActive::PortTaken`]; any other failure rolls the transaction back
 /// (the transaction is dropped without commit) and propagates the error.
 fn commit_active_row(
-    connection: &mut Connection,
+    database: &mut MappingDb<'_>,
     mapping: &TcpMapping,
 ) -> Result<CommitActive, TcpMappingError> {
-    check_write_preconditions(connection)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
-    if existing.is_none() {
-        return Ok(CommitActive::Missing);
-    }
-    let changed = match transaction.execute(
-        "UPDATE tcp_mappings \
+    database.write(|transaction| {
+        let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
+        if existing.is_none() {
+            return Ok(CommitActive::Missing);
+        }
+        let changed = match transaction.execute(
+            "UPDATE tcp_mappings \
          SET assigned_port = ?3, mode = ?4, state = ?5, last_error = NULL, updated_at = ?6 \
          WHERE source_node_id = ?1 AND entry_id = ?2",
-        params![
-            mapping.source_node_id,
-            mapping.entry_id,
-            mapping.assigned_port.map(i64::from),
-            mapping.mode.as_str(),
-            mapping.state.as_str(),
-            mapping.updated_at,
-        ],
-    ) {
-        Ok(changed) => changed,
-        Err(error) if is_port_unique_violation(&error) => {
-            // The transaction rolls back by being dropped without commit.
-            return Ok(CommitActive::PortTaken);
+            params![
+                mapping.source_node_id,
+                mapping.entry_id,
+                mapping.assigned_port.map(i64::from),
+                mapping.mode.as_str(),
+                mapping.state.as_str(),
+                mapping.updated_at,
+            ],
+        ) {
+            Ok(changed) => changed,
+            Err(error) if is_port_unique_violation(&error) => {
+                // The transaction rolls back by being dropped without commit.
+                return Ok(CommitActive::PortTaken);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if changed == 0 {
+            return Ok(CommitActive::Missing);
         }
-        Err(error) => return Err(error.into()),
-    };
-    if changed == 0 {
-        return Ok(CommitActive::Missing);
-    }
-    transaction.commit()?;
-    Ok(CommitActive::Written)
+        transaction.commit()?;
+        Ok(CommitActive::Written)
+    })
 }
 
 /// Normalizes the allocation mode, state and diagnostic columns of an
 /// existing row in place; the port is never rewritten by this path.
 fn update_mode_in_place(
-    connection: &mut Connection,
+    database: &mut MappingDb<'_>,
     source_node_id: &str,
     entry_id: &str,
     mode: MappingMode,
     now: i64,
 ) -> Result<(), MappingCommandError> {
-    check_write_preconditions(connection).map_err(MappingCommandError::Storage)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| MappingCommandError::Storage(error.into()))?;
-    let changed = transaction
-        .execute(
-            "UPDATE tcp_mappings \
+    database.write(|transaction| {
+        let changed = transaction
+            .execute(
+                "UPDATE tcp_mappings \
              SET mode = ?3, state = 'active', last_error = NULL, updated_at = ?4 \
              WHERE source_node_id = ?1 AND entry_id = ?2",
-            params![source_node_id, entry_id, mode.as_str(), now],
-        )
-        .map_err(|error| MappingCommandError::Storage(error.into()))?;
-    if changed == 0 {
-        return Err(MappingCommandError::Missing);
+                params![source_node_id, entry_id, mode.as_str(), now],
+            )
+            .map_err(|error| MappingCommandError::Storage(error.into()))?;
+        if changed == 0 {
+            return Err(MappingCommandError::Missing);
+        }
+        transaction
+            .commit()
+            .map_err(|error| MappingCommandError::Storage(error.into()))?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::scheduler::{Role, Scheduler};
+    use rusqlite::TransactionState;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn open_mapping(path: &std::path::Path) -> Connection {
+        crate::storage::create_database(path, &"a".repeat(64)).unwrap();
+        crate::storage::open_tcp_mapping_database(path).unwrap().0
     }
-    transaction
-        .commit()
-        .map_err(|error| MappingCommandError::Storage(error.into()))?;
-    Ok(())
+
+    #[test]
+    fn scheduled_begin_busy_yields_to_reads_and_runs_the_body_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mapping.sqlite");
+        let mapping = open_mapping(&path);
+        let outside = Connection::open(&path).unwrap();
+        let scheduler = Arc::new(Scheduler::default());
+        let other = Database::new(Connection::open(&path).unwrap(), &scheduler, Role::Sync);
+        let holder = other.read().unwrap();
+        outside.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let mut database = Database::new(mapping, &scheduler, Role::Mapping);
+        let worker = std::thread::spawn(move || {
+            let mut adapter = MappingDb::scheduled(&mut database);
+            adapter.write(|tx| -> Result<u32, TcpMappingError> {
+                let timeout = tx.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+                tx.execute(
+                    "INSERT INTO tcp_mappings VALUES (?1, 'test', NULL, 'auto', 'unallocated', NULL, 0)",
+                    ["b".repeat(64)],
+                )?;
+                tx.commit()?;
+                Ok(timeout)
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while scheduler.waiting() != 1 {
+            assert!(Instant::now() < deadline, "mapping writer queued");
+            std::thread::yield_now();
+        }
+        drop(holder);
+
+        // The FIFO hands the first turn to the queued mapping writer. This
+        // read can only acquire after that writer has yielded on BEGIN BUSY.
+        let access = other
+            .read()
+            .expect("read admits while outside RESERVED is held");
+        assert!(load_all_mappings(&access).unwrap().is_empty());
+        assert!(!worker.is_finished());
+        drop(access);
+        outside.execute_batch("ROLLBACK").unwrap();
+
+        assert_eq!(
+            worker.join().unwrap().unwrap(),
+            5_000,
+            "timeout restored for transaction body"
+        );
+        assert_eq!(load_all_mappings(&other.read().unwrap()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scheduled_commit_busy_does_not_replay_the_transaction_body() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("commit.sqlite");
+        let connection = open_mapping(&path);
+        connection.busy_timeout(Duration::from_millis(15)).unwrap();
+        let mut database = Database::isolated(connection, Role::Mapping);
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM tcp_mappings")
+            .unwrap();
+        assert!(matches!(
+            reader.transaction_state(rusqlite::DEFAULT_NAME),
+            Ok(TransactionState::Read)
+        ));
+
+        // Capture the actual transaction body boundary. The outside reader
+        // allows BEGIN IMMEDIATE and the write, then stalls COMMIT.
+        let mut calls = 0;
+        let result = MappingDb::scheduled(&mut database).write(|tx| -> Result<(), TcpMappingError> {
+            calls += 1;
+            tx.execute(
+                "INSERT INTO tcp_mappings VALUES (?1, 'test', NULL, 'auto', 'unallocated', NULL, 0)",
+                ["b".repeat(64)],
+            )?;
+            tx.commit()?;
+            Ok(())
+        });
+        assert_eq!(calls, 1);
+        let Err(TcpMappingError::Sqlite(rusqlite::Error::SqliteFailure(code, _))) = result else {
+            panic!("expected COMMIT BUSY, got {result:?}");
+        };
+        assert_eq!(code.extended_code.get(), rusqlite::ffi::SQLITE_BUSY);
+        reader.execute_batch("ROLLBACK").unwrap();
+        let access = database.read().unwrap();
+        assert!(access.is_autocommit());
+        assert!(load_all_mappings(&access).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scheduled_candidate_bind_can_run_another_role_and_stale_fence_releases_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Handle(Arc<AtomicUsize>);
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        struct Publisher {
+            database: Database,
+            releases: Arc<AtomicUsize>,
+        }
+
+        impl PortBinder for Publisher {
+            type Handle = Handle;
+
+            fn bind_loopback(&mut self, _port: u16) -> Result<Self::Handle, PortBindFailure> {
+                let access = self
+                    .database
+                    .write()
+                    .expect("bind must run outside the SQL turn");
+                assert_eq!(
+                    access
+                        .execute(
+                            "UPDATE remote_directory_projections SET snapshot = X'0203'",
+                            []
+                        )
+                        .unwrap(),
+                    1
+                );
+                Ok(Handle(Arc::clone(&self.releases)))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fence.sqlite");
+        let mut mapping = open_mapping(&path);
+        let source = "b".repeat(64);
+        let grant = "c".repeat(64);
+        mapping.execute(
+            "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES (?1, 'outbound', 'active', 1, ?2, 'test')",
+            params![source, grant],
+        ).unwrap();
+        mapping.execute(
+            "INSERT INTO remote_directory_projections (source_node_id, node_name, version, grant_id, snapshot) VALUES (?1, 'peer', 1, ?2, X'01')",
+            params![source, grant],
+        ).unwrap();
+        let old = TcpMapping {
+            source_node_id: source.clone(),
+            entry_id: "old".to_owned(),
+            assigned_port: Some(44_999),
+            mode: MappingMode::Manual,
+            state: MappingState::Active,
+            last_error: None,
+            updated_at: 0,
+        };
+        upsert_mapping(&mut mapping, &old).unwrap();
+        mapping
+            .execute_batch("INSERT INTO temp.tcp_fence_enabled VALUES (1)")
+            .unwrap();
+        mapping
+            .execute(
+                "INSERT INTO temp.tcp_expected_sources VALUES (?1, X'01', ?2)",
+                params![source, grant],
+            )
+            .unwrap();
+        mapping
+            .execute(
+                "INSERT INTO temp.tcp_expected_keys VALUES (?1, 'new')",
+                [&source],
+            )
+            .unwrap();
+
+        let scheduler = Arc::new(Scheduler::default());
+        let mut mapping = Database::new(mapping, &scheduler, Role::Mapping);
+        let mut publisher = Publisher {
+            database: Database::new(Connection::open(&path).unwrap(), &scheduler, Role::Sync),
+            releases: Arc::default(),
+        };
+        let pool = TcpPool {
+            start: 45_000,
+            end: 45_000,
+        };
+        let result = allocate_auto_with(
+            &mut MappingDb::scheduled(&mut mapping),
+            &mut publisher,
+            pool,
+            &source,
+            "new",
+            0,
+        );
+        assert!(matches!(
+            result,
+            Err(TcpMappingError::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
+                if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+        ));
+        assert_eq!(publisher.releases.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            load_all_mappings(&mapping.read().unwrap()).unwrap(),
+            vec![old]
+        );
+    }
 }

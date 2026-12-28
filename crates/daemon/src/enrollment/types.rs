@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use crate::storage::StorageError;
+use crate::storage::{
+    StorageError,
+    scheduler::{Refusal, refusal, retry},
+};
 
 /// Invite mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +178,20 @@ pub enum EnrollmentError {
 
 impl EnrollmentError {
     pub(crate) fn is_sqlite_contention(&self) -> bool {
-        matches!(self, Self::Sqlite(error) if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+        matches!(self, Self::Sqlite(error) if retry::busy(error))
+    }
+}
+
+impl retry::Failure for EnrollmentError {
+    fn contended(&self) -> bool {
+        self.is_sqlite_contention()
+    }
+
+    fn refusal(&self) -> Option<Refusal> {
+        match self {
+            Self::Storage(error) => refusal(error),
+            _ => None,
+        }
     }
 }
 

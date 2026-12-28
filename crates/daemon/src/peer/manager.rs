@@ -15,6 +15,7 @@ use crate::directory_sync::DirectorySyncCoordinator;
 use crate::health::HealthCoordinator;
 use crate::invoke::InvocationCoordinator;
 use crate::session::SessionDispatcher;
+use crate::storage::scheduler::retry::{self, Limit};
 use crate::tcp::forward::TcpCoordinator;
 
 use super::config::{PeerLogSink, PeerRuntimeConfig};
@@ -207,31 +208,28 @@ impl PeerManager {
         let weak = Arc::downgrade(&self.inner);
         let deadline = tokio::time::Instant::now() + super::config::DIRECTORY_SYNC_TIMEOUT;
         state.discovery = Some(self.inner.handle.spawn(async move {
-            loop {
-                let Some(inner) = weak.upgrade() else {
-                    return;
-                };
+            let result =
+                retry::asynchronous(
+                    Limit::Until(deadline.into_std()),
+                    || weak.strong_count() == 0,
+                    |_| {
+                        std::future::ready(weak.upgrade().map_or_else(
+                            || Ok(Vec::new()),
+                            |inner| inner.directory.checked_peers(),
+                        ))
+                    },
+                )
+                .await;
+            if let Some(inner) = weak.upgrade() {
                 let manager = PeerManager { inner };
-                match manager.inner.directory.checked_peers() {
-                    Ok(peers) => {
+                match result {
+                    Ok(peers) if tokio::time::Instant::now() < deadline => {
                         for peer in peers {
                             manager.ensure_worker(&peer);
                         }
-                        return;
                     }
-                    Err(error)
-                        if error.is_sqlite_contention()
-                            && tokio::time::Instant::now() < deadline => {}
-                    Err(_) => {
-                        manager.log_discovery_failure();
-                        return;
-                    }
+                    _ => manager.log_discovery_failure(),
                 }
-                drop(manager);
-                tokio::time::sleep_until(
-                    (tokio::time::Instant::now() + Duration::from_millis(5)).min(deadline),
-                )
-                .await;
             }
         }));
     }

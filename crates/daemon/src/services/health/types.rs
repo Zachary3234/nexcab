@@ -5,8 +5,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::storage::scheduler::Database;
 use nexcab_protocol::message::{MessageError, ServiceStatus};
-use rusqlite::Connection;
 
 use crate::storage::StorageError;
 
@@ -240,7 +240,7 @@ pub(super) enum ReadAuthorization {
 
 #[derive(Debug)]
 pub(super) struct HealthState {
-    pub(super) connection: Connection,
+    pub(super) connection: Database,
     pub(super) peers: BTreeMap<String, PeerHealth>,
 }
 

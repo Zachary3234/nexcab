@@ -203,6 +203,17 @@ shutdown: closing storage and log
 | 配置常量 | `NodeMode::{Passive, Active}`、`MAX_PEER_ADDRESSES = 8`、`MAX_CONFIGURED_PEERS = 64` |
 | 对端日志 | 每次状态迁移、拨号尝试、失败原因/重试间隔与恢复都会向 `logs/nexcabd.log` 追加一行 `peer <node_id> state=<connecting|offline:<reason>|ready generation=N initiated_by_local=bool> attempt=N dial_attempts=N retry_ms=<ms|-> address=<ip:port|-> last_heartbeat_seq=N`；纯心跳刷新不重复记行，日志经统一 PEM 脱敏且不含私钥或指纹 pin |
 
+### SQLite 连接与调度
+
+每个 `DaemonRuntime` 为经过预检的数据库建立一条有界队列。目录快照、入网、目录同步、健康查询和 TCP 映射各自持有一个连接。TCP 的连接在绑定监听前完成文件身份和私有 TEMP 对象校验，随后移交映射线程。库文件仍使用 `DELETE` 日志和 `FULL` 同步。单独打开的维护连接及其他进程由 SQLite 自身协调。
+
+- 每次执行一个短查询、一次事务或一组私有 TEMP 更新。执行者、排队者和等待空闲通知的请求合计最多五项。其中一项留给 TCP 映射线程，防止并发请求挤掉后台刷新。进程首次发布目录成功前，另外四项中有一项留给启动发布，发布成功后该名额立即归还普通请求。名额只保证能排队，不改变队列顺序。多次查询不保证共享同一个快照。
+- 先取业务锁，再申请数据库许可。同步单次操作在队列中按先后顺序获准执行，普通连接最多排队 60 毫秒，TCP 专用线程最多 5 秒，调用期限更早时取较早者。可重新校验的限时操作遇到内部占用时先退出本次尝试，释放存储锁和相关准入锁，在锁外等空闲通知。已入队的同步操作先行。收到通知后要重新校验并竞争许可，等通知不预留执行权，也可能耗尽原期限。异步调用等待时让出执行线程。
+- [数据库等待策略](src/storage/scheduler/retry.rs)统一处理截止、停止和外部争用。排队和允许的重试共用调用期限，普通连接的 60 毫秒上限不会提前截断这些限时重试。只有原本可重试的读取或尚未开始事务的操作遇到明确的 `SQLITE_BUSY` 或 `SQLITE_LOCKED` 时才按约 5 毫秒间隔等待。等待前释放许可。写入在预检后、开始事务前复核停止和适用期限。事务开始后按实际提交或回滚结果结算，事务体和提交失败均不自动重做。业务锁等待和已发起的 SQLite 调用可能超出等待期限。
+- 申请端首读与三次写入共用 5 秒，各步骤保留一次即时尝试。接收端绑定仅从首次 `BEGIN IMMEDIATE` 遇到外部争用起计 50 毫秒，上层更早的截止仍然有效。TCP 映射只在普通 `SQLITE_BUSY` 且确认没有事务时才在原 5 秒内重新预检和尝试开启事务。TCP 事务体和提交沿用连接原有的忙等待设置。诊断读取 `node show` 和 `node list` 不自动重试，外部排他锁或队列超时仍可能返回 `internal`。
+- TCP 启动清理、恢复和首次刷新共用节点启动的绝对截止。收到停止信号、超时或启动交接失败时，调度器阻止后续事务。监听地址和对端管理器交接成功后才解除启动期限。尚未关闭的数据库连接保留文件身份登记和实例锁。
+- 关停时拒绝新准入并唤醒等待者。管理线程正在等答时，排队者也会定期检查进程停止状态。归还许可时若发现遗留事务或执行者正在因异常退出，该实例停止接纳数据库操作。调度拒绝和 SQLite 实际锁争用分别处理。
+
 ### 关闭与退出码
 
 - 启动失败（home/配置/日志/身份/存储/服务加载/管理端点/网关绑定/握手/启动目录发布（含竞争重试超时）/日志刷新失败，以及 Windows 无控制台/控制台处理器注册失败）统一清理本次自有资源、保留既有数据并退出 1；参数错误退出 2；`--version`/`--help` 退出 0。
@@ -236,6 +247,9 @@ shutdown: closing storage and log
 | [`src/runtime/logging.rs`](src/runtime/logging.rs) | 追加日志、PEM 块脱敏、单行化清洗 |
 | [`src/runtime/atomic.rs`](src/runtime/atomic.rs) | 同目录短临时文件 + `sync_all` + 硬链接（新建）/rename（替换）原子写入；Unix 目录同步尽力而为 |
 | [`src/storage.rs`](src/storage.rs) | SQLite 识别、预检与 schema 契约模块入口（`storage/` 子模块：识别预检、完整 v1 建库、结构契约、TEMP 围栏、目录快照与模板） |
+| [`src/storage/scheduler.rs`](src/storage/scheduler.rs) | 专属连接、读写许可、原调用期限与事务结束状态校验 |
+| [`src/storage/scheduler/queue.rs`](src/storage/scheduler/queue.rs) | 同库读写的有界排队、停止检查与唤醒 |
+| [`src/storage/scheduler/retry.rs`](src/storage/scheduler/retry.rs) | 管理单次操作和跨步骤的期限、外部争用退避、事务开始后的禁止重试条件及 TCP 映射写入准入 |
 | [`src/directory/store.rs`](src/directory/store.rs) | `directory_snapshots` 表的目录快照读写与消息/元数据一致性校验 |
 | [`src/services/mod.rs`](src/services/mod.rs) | 服务模块导出与 `ServiceError` |
 | [`src/services/config.rs`](src/services/config.rs) | TOML 严格解析、`render_enabled_update` |
@@ -246,12 +260,12 @@ shutdown: closing storage and log
 | [`src/admin/stream.rs`](src/admin/stream.rs) | 中断感知管理流包装 |
 | [`src/node.rs`](src/node.rs) | 节点模块声明与公开重导出；`session` 子模块入口 |
 | [`src/node/types.rs`](src/node/types.rs) | `NodeError`、协议/daemon 模式与状态转换、管理视图转换和时间辅助 |
-| [`src/node/manager.rs`](src/node/manager.rs) | `NodeManager` 构造、身份/存储/对端挂接、邀请签发与 `unlink` 及撤销宽限期刷新；签发和撤销仅对 SQLite 写锁竞争限时重试（5s 截止、约 5ms 间隔，等待前释放协调锁与存储锁，收到停止请求即中止等待，成功仅提交一次）。重试签发时沿用本次随机值，按本次尝试的时间计算有效期，确保返回值与落库一致 |
+| [`src/node/manager.rs`](src/node/manager.rs) | `NodeManager` 构造、身份/存储/对端挂接、邀请签发与 `unlink` 及撤销宽限期刷新；签发和撤销各有 5 秒期限，由调度器在事务开始前处理排队和写锁竞争，等待前释放协调锁与存储锁，停止时中止等待。重试签发时沿用本次随机值，按本次尝试的时间计算有效期，确保返回值与落库一致 |
 | [`src/node/status.rs`](src/node/status.rs) | 只读节点诊断：按有效（`active`）入网关系列出/查询节点，合并 `PeerManager` 已发布连接状态为安全视图（`online`/`connecting`/`offline`+归类原因/`unavailable`，无 worker 时 `unavailable`，在线不残留离线原因）；不返回关系方向、地址/pin/密钥/令牌/原始错误（诊断错误按错误类别返回固定安全消息），不修改连接生命周期 |
-| [`src/node/link.rs`](src/node/link.rs) | 申请端邀请绑定、恢复与确认链路、并发重复加入单飞门（`link_gate`）、协议结果转换和错误映射。正常加入时，首次按邀请摘要查找申请记录及后续创建、准备、最终落库共享从首读开始的 5 秒重试期限，各步骤均先尝试一次。仅对本地 SQLite `SQLITE_BUSY` 或 `SQLITE_LOCKED` 重试，等待前释放存储锁并保留单飞门，收到停止请求或期限耗尽时返回原争用错误。首读成功后按当前时间判断邀请有效期，本地重试不会重发网络请求 |
+| [`src/node/link.rs`](src/node/link.rs) | 申请端邀请绑定、恢复与确认链路、并发重复加入单飞门（`link_gate`）、协议结果转换和错误映射。正常加入时，首次按邀请摘要查找申请记录及后续创建、准备、最终落库共享从首读开始的 5 秒重试期限，各步骤均先尝试一次。在事务开始前由调度器处理本地排队和明确的 SQLite 争用，等待前释放存储锁并保留单飞门，收到停止请求或期限耗尽时返回原争用错误。首读成功后按当前时间判断邀请有效期，本地重试不会重发网络请求 |
 | [`src/node/revocation.rs`](src/node/revocation.rs) | `RemoteRevocationApplier` 远端撤销应用与目录/健康缓存失效协调 |
-| [`src/node/authority.rs`](src/node/authority.rs) | `DaemonAuthority` 入网授权、准备、确认、恢复与关系查询实现。接收端首次绑定沿用校验时刻。只有本地 `BEGIN IMMEDIATE` 明确返回 `SQLITE_BUSY` 或 `SQLITE_LOCKED` 时，才在释放存储锁后按约 5 毫秒间隔异步等待，首次争用后共用 50 毫秒上限。再次开启事务前复核停机、截止和邀请有效期。前置检查、事务体和提交失败均不重试，等待随调用取消，不重发请求 |
-| [`src/node/listener.rs`](src/node/listener.rs) | `EnrollmentService` 受限 SSH 监听、`PeerManager` 启动、Ready 会话移交、停机 join 与 `local_fingerprint`；`spawn_with_coordinators` 携带 TCP 协调器/映射库路径/命令通道 receiver，映射 worker 随服务启动并在停止时关闭通道 |
+| [`src/node/authority.rs`](src/node/authority.rs) | `DaemonAuthority` 入网授权、准备、确认、恢复与关系查询实现。接收端首次即时绑定沿用校验时刻，排队后的尝试重新检查邀请有效期。只有本地 `BEGIN IMMEDIATE` 明确返回 `SQLITE_BUSY` 或 `SQLITE_LOCKED` 时，才在释放存储锁后按约 5 毫秒间隔异步等待，首次争用后共用 50 毫秒上限。再次开启事务前复核停机、截止和邀请有效期。前置检查、事务体和提交失败均不重试，等待随调用取消，不重发请求 |
+| [`src/node/listener.rs`](src/node/listener.rs) | `EnrollmentService` 受限 SSH 监听、`PeerManager` 启动、Ready 会话移交、停机 join 与 `local_fingerprint`；`spawn_with_coordinators` 携带 TCP 协调器、持有预检连接的映射分配器和命令通道接收端，映射 worker 随服务启动并在停止时关闭通道 |
 | [`src/peer.rs`](src/peer.rs) | CAB-011 `PeerManager`/`PeerCore`/`StorePeerDirectory`/`PeerRuntimeConfig`/`PeerDirectory`：每 peer 单 worker 状态机（active/passive、地址重读与轮换、换址失效旧会话、退避与抖动、双 active 收敛、同向重复保留已 Ready、旧代际/旧驱动事件隔离、心跳定时收发与 TTL 过期、撤销与停止取消及迟到连接关闭）、状态快照与迁移记录 |
 | [`src/node/session.rs`](src/node/session.rs) | 会话模块声明与公开重导出 |
 | [`src/node/session/types.rs`](src/node/session/types.rs) | 握手配置、协商/Ready 上下文、关闭原因、会话事件/错误与超时常量 |

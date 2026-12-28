@@ -1,7 +1,7 @@
 //! Applicant-side invitation link flow and recovery.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 
 use nexcab_protocol::admin::NodeOperationView;
 use nexcab_protocol::enrollment::{
@@ -25,6 +25,7 @@ use super::types::{
     NodeError, daemon_grant_ref, daemon_mode, daemon_state, now_secs, operation_admin_view,
     protocol_mode,
 };
+use crate::storage::scheduler::retry;
 
 impl NodeManager {
     /// Consumes an invite and commits local directed relations. Operations
@@ -480,28 +481,10 @@ fn retry_applicant_store<T>(
     retry: &WriteRetry,
     mut attempt: impl FnMut(&mut EnrollmentStore) -> Result<T, EnrollmentError>,
 ) -> Result<T, EnrollmentError> {
-    let mut store_guard = store.lock().expect("enrollment store");
-    loop {
-        let result = attempt(&mut store_guard);
-        drop(store_guard);
-        let error = match result {
-            Err(error) if error.is_sqlite_contention() => error,
-            result => return result,
-        };
-
-        store_guard = loop {
-            if !retry.wait() {
-                return Err(error);
-            }
-            match store.try_lock() {
-                Err(TryLockError::WouldBlock) => continue,
-                result => break result.expect("enrollment store"),
-            }
-        };
-        if retry.is_expired() {
-            return Err(error);
-        }
-    }
+    retry.run(true, |repeated| {
+        let mut guard = retry::lock(store, repeated)?;
+        attempt(&mut guard)
+    })
 }
 
 struct ApplicantRecorder {
@@ -517,7 +500,7 @@ struct ApplicantRecorder {
 }
 
 impl ApplicantRecorder {
-    // Retry only the rolled-back local transaction, keeping the operation ID.
+    // Keep the operation ID while waiting to start the local transaction.
     fn persist<T>(
         &self,
         write: impl FnMut(&mut EnrollmentStore) -> Result<T, EnrollmentError>,
@@ -891,6 +874,69 @@ mod tests {
         assert_eq!(count, 1);
         assert!(metadata.lines().any(|line| line == "phase=unbound"));
         assert_eq!(relations, 0);
+    }
+
+    #[test]
+    fn sqlite_applicant_expired_budget_keeps_only_the_first_attempt_per_step() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("enrollment.sqlite");
+        let (mut recorder, released) = contended_applicant(&path);
+        recorder.retry.expire_for_test();
+        let read = || {
+            super::retry_applicant_store(&recorder.store, &recorder.retry, |store| {
+                store.applicant_operation_by_token_digest(LOCAL, &recorder.token_digest)
+            })
+            .unwrap()
+        };
+        assert!(read().is_none());
+
+        let write = || recorder.on_unbound("operation", ISSUER, "", InviteMode::Outbound, &[]);
+        assert_eq!(write(), Err(super::EnrollmentErrorCode::Internal));
+        assert!(
+            released.load(Ordering::Relaxed),
+            "the first write reached SQLite"
+        );
+        assert!(
+            read().is_none(),
+            "the released writer did not trigger a retry"
+        );
+
+        write().unwrap();
+        assert_eq!(read().unwrap().operation_id, "operation");
+    }
+
+    #[test]
+    fn sqlite_applicant_closed_retry_returns_the_actual_contention() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("enrollment.sqlite");
+        crate::storage::create_database(&path, LOCAL).unwrap();
+        let file_identity = crate::storage::preflight_database(&path)
+            .unwrap()
+            .file_identity();
+        let scheduler = Arc::default();
+        let store = EnrollmentStore::open_attached(&path, &file_identity, &scheduler).unwrap();
+        store.use_nonblocking_busy_policy().unwrap();
+        let store = Mutex::new(store);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let retry = super::WriteRetry::new(Some(Arc::new(move || {
+            scheduler.close();
+            false
+        })));
+        let mut attempts = 0;
+        let error = super::retry_applicant_store(&store, &retry, |store| {
+            attempts += 1;
+            assert!(attempts <= 2, "closed scheduling must end the retry");
+            store.insert_invite("nonce", crate::enrollment::InviteMode::Outbound, 2, 1)
+        })
+        .unwrap_err();
+        assert!(error.is_sqlite_contention());
+        assert_eq!(attempts, 2);
+        writer.execute_batch("ROLLBACK").unwrap();
+        let invites: i64 = writer
+            .query_row("SELECT count(*) FROM invites", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(invites, 0);
     }
 
     #[test]

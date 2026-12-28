@@ -16,7 +16,8 @@ impl EnrollmentStore {
         direction: Option<Direction>,
         now: u64,
     ) -> Result<Vec<RelationRecord>, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let mut removed = Vec::new();
         let rows: Vec<(String, String, String, i64, String, String)> = {
             let mut statement = tx.prepare(
@@ -153,7 +154,8 @@ impl EnrollmentStore {
         grants: &[(String, String, String)],
         now: u64,
     ) -> Result<Vec<RelationRecord>, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let mut removed = Vec::new();
         for (caller, owner, grant_id) in grants {
             let dir = if owner == local_node && caller == sender {
@@ -199,7 +201,8 @@ impl EnrollmentStore {
 
     /// Returns relations for one peer.
     pub fn relations_for(&mut self, peer: &str) -> Result<Vec<RelationRecord>, EnrollmentError> {
-        let mut statement = self.connection.prepare(
+        let connection = self.database.read()?;
+        let mut statement = connection.prepare(
             "SELECT peer, direction, state, epoch, grant_id, operation_id FROM relations \
              WHERE peer = ?1 ORDER BY direction",
         )?;
@@ -232,7 +235,8 @@ impl EnrollmentStore {
     ) -> Result<PeerDialHints, EnrollmentError> {
         let mut hints = PeerDialHints::default();
         let peer_row: Option<(String, String)> = self
-            .connection
+            .database
+            .read()?
             .query_row(
                 "SELECT key, addresses FROM peers WHERE node_id = ?1",
                 params![peer],
@@ -246,7 +250,8 @@ impl EnrollmentStore {
             push_address_hints(&mut hints.addresses, &addresses);
         }
         let results: Vec<String> = {
-            let mut statement = self.connection.prepare(
+            let connection = self.database.read()?;
+            let mut statement = connection.prepare(
                 "SELECT result FROM enrollment_operations WHERE applicant = ?1 AND state = 'committed' ORDER BY updated_at DESC",
             )?;
             let rows = statement.query_map(params![local_node], |row| row.get::<_, String>(0))?;
@@ -280,8 +285,8 @@ impl EnrollmentStore {
 
     /// Returns peers that currently have at least one active relation.
     pub fn active_relation_peers(&mut self) -> Result<Vec<String>, EnrollmentError> {
-        let mut statement = self
-            .connection
+        let connection = self.database.read()?;
+        let mut statement = connection
             .prepare("SELECT DISTINCT peer FROM relations WHERE state = 'active' ORDER BY peer")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         let mut peers = Vec::new();
@@ -297,7 +302,8 @@ impl EnrollmentStore {
     /// The stored name is empty when the peer has no `peers` row (for example
     /// on the applicant side) or no name was recorded.
     pub fn active_relation_nodes(&mut self) -> Result<Vec<(String, String)>, EnrollmentError> {
-        let mut statement = self.connection.prepare(
+        let connection = self.database.read()?;
+        let mut statement = connection.prepare(
             "SELECT r.peer, COALESCE(p.name, '') FROM \
              (SELECT DISTINCT peer FROM relations WHERE state = 'active') r \
              LEFT JOIN peers p ON p.node_id = r.peer ORDER BY r.peer",
@@ -313,7 +319,8 @@ impl EnrollmentStore {
     /// Returns the stored display name for `peer`, if a `peers` row exists.
     pub fn peer_name(&mut self, peer: &str) -> Result<Option<String>, EnrollmentError> {
         let row: Option<(String,)> = self
-            .connection
+            .database
+            .read()?
             .query_row(
                 "SELECT name FROM peers WHERE node_id = ?1",
                 params![peer],
@@ -328,7 +335,8 @@ impl EnrollmentStore {
     /// Returns the stored peer public key for `node_id`, if any.
     pub fn peer_key(&mut self, node_id: &str) -> Result<Option<String>, EnrollmentError> {
         Ok(self
-            .connection
+            .database
+            .read()?
             .query_row(
                 "SELECT key FROM peers WHERE node_id = ?1",
                 params![node_id],

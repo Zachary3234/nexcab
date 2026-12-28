@@ -26,7 +26,8 @@ impl EnrollmentStore {
         offered: &[GrantRef],
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -176,7 +177,8 @@ impl EnrollmentStore {
         applicant_addresses: &str,
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -429,11 +431,11 @@ impl EnrollmentStore {
     /// Returns the operation view stored under `operation_id` (issuer or
     /// applicant side) for diagnostics and restart tests.
     pub fn operation_view(&mut self, operation_id: &str) -> Result<OperationView, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut connection = self.database.write()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let op = Self::load_op(&tx, operation_id)?.ok_or(EnrollmentError::NotFound)?;
         tx.commit()?;
+        drop(connection);
         Ok(view_for(&op))
     }
 }

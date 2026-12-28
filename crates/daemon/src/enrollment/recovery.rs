@@ -23,7 +23,8 @@ impl EnrollmentStore {
         operation_id: &str,
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -40,7 +41,8 @@ impl EnrollmentStore {
     pub fn pending_applicant_operations(
         &mut self,
     ) -> Result<Vec<PendingApplicantOperation>, EnrollmentError> {
-        let mut statement = self.connection.prepare(
+        let connection = self.database.read()?;
+        let mut statement = connection.prepare(
             "SELECT id, applicant, applicant_key, mode, grants, result FROM enrollment_operations WHERE state = 'pending' AND result LIKE 'issuer=%' ORDER BY updated_at ASC",
         )?;
         let rows = statement
@@ -55,6 +57,8 @@ impl EnrollmentStore {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        drop(connection);
         let mut out = Vec::new();
         for (id, applicant, applicant_key, mode, grants_text, result) in rows {
             let (metadata, phase, expired_unsettled) = parse_operation_metadata(&result)?;
@@ -164,7 +168,8 @@ impl EnrollmentStore {
             })
             .into_iter()
             .collect();
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT state FROM enrollment_operations WHERE id = ?1",
@@ -228,7 +233,8 @@ impl EnrollmentStore {
                 state: GrantState::Pending,
             })
             .collect();
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT state, result FROM enrollment_operations WHERE id = ?1",
@@ -339,7 +345,8 @@ impl EnrollmentStore {
         operation_id: &str,
         local_node: &str,
     ) -> Result<bool, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let existing: Option<(String, String, String)> = tx
             .query_row(
                 "SELECT applicant, state, result FROM enrollment_operations WHERE id = ?1",
@@ -381,7 +388,8 @@ impl EnrollmentStore {
         local_node: &str,
         token_digest: &str,
     ) -> Result<Option<ApplicantOperationRecord>, EnrollmentError> {
-        let mut statement = self.connection.prepare(
+        let connection = self.database.read()?;
+        let mut statement = connection.prepare(
             "SELECT id, applicant, applicant_key, state, mode, grants, result \
              FROM enrollment_operations WHERE applicant = ?1 AND result LIKE '%token_digest=%' \
              ORDER BY updated_at DESC",
@@ -399,6 +407,8 @@ impl EnrollmentStore {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        drop(connection);
         for (id, applicant, applicant_key, state, mode, grants_text, result) in rows {
             let (metadata, phase, expired_unsettled) = parse_operation_metadata(&result)?;
             if metadata.get("token_digest").map(String::as_str) != Some(token_digest) {
@@ -456,7 +466,8 @@ impl EnrollmentStore {
         status_grants: &[GrantResult],
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -672,7 +683,8 @@ impl EnrollmentStore {
         operation_id: &str,
         local_node: &str,
     ) -> Result<(), EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -710,7 +722,8 @@ impl EnrollmentStore {
         local_node: &str,
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -789,7 +802,8 @@ impl EnrollmentStore {
         issuer_node: &str,
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self.begin_write()?;
+        let mut connection = self.checked_writer()?;
+        let tx = Self::begin_write(&mut connection)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };

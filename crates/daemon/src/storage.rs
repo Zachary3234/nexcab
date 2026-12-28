@@ -18,6 +18,7 @@ mod connection;
 mod contract;
 mod fence;
 mod migration;
+pub(crate) mod scheduler;
 mod snapshot;
 mod template;
 
