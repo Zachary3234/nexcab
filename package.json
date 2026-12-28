@@ -2,6 +2,7 @@
   "name": "nexcab-scripts",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Local Node.js tooling for repository checks",
   "engines": {
     "node": ">=20"

@@ -4,6 +4,7 @@ description = "Platform adaptation: platform IPC and paths"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

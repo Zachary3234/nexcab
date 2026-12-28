@@ -4,6 +4,7 @@ description = "Node and management protocols: messages, versions, and error type
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 rmp = "0.8.15"

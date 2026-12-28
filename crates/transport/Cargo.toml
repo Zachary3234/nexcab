@@ -4,6 +4,7 @@ description = "Transport layer: SSH sessions, control channel, and on-demand bid
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 nexcab-protocol = { path = "../protocol" }

@@ -4,3 +4,4 @@ description = "Core domain model: nodes, relations, services, visibility and mat
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true

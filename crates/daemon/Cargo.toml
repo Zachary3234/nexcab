@@ -4,6 +4,7 @@ description = "nexcabd daemon: module assembly and local administration, the onl
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "nexcabd"

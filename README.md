@@ -29,3 +29,7 @@ curl http://127.0.0.1:5080/api/directory
 [命令行用法](crates/cli/README.md) · [网关路由](docs/api/2026-12-14-本机HTTP网关协议.md) · [工程文档](docs/README.md)
 
 准备 russh 必须在 Cargo 构建或测试开始前完成，不可与 Cargo 并行执行。
+
+## 许可证
+
+NexCab 源码采用 [MIT 许可证](LICENSE)。第三方依赖适用各自的许可证。
