@@ -62,7 +62,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 绑定前不覆盖已有非 socket 文件（`EndpointOccupied`）；已有活动端点返回 `EndpointInUse`；崩溃遗留的旧 socket 在确认非活动后替换。
 - 客户端拒绝连接非当前有效用户拥有的 socket，并在 Linux 上通过 `SO_PEERCRED` 校验对端有效用户；权限拒绝与属主不符均映射为 `AccessDenied`。
 - 监听器 Drop 时按绑定时记录的 device/inode 守卫删除自己创建的 socket，避免误删替换后的端点。
-- Unix socket 路径受 `sun_path` 长度限制（典型约 107 字节），极短 `TMPDIR`/`XDG_RUNTIME_DIR` 可能返回 `EndpointPathTooLong`。
+- Linux 的管理套接字完整路径最多 107 字节（不含末尾 NUL）；过长时返回 `EndpointPathTooLong`。
 
 ### Windows
 
@@ -72,6 +72,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - 服务端实例统一以 `FILE_FLAG_OVERLAPPED` 创建，监听器在取出待接受实例后立即准备下一个监听实例，避免连续重连短暂看到管道名不存在。同步 `accept`/`serve_one` 路径用内部阻塞等待保持兼容，客户端同步接口不变。
 - `CancelableServerStream` 的 ConnectNamedPipe/ReadFile/WriteFile 每次使用独立事件与 `OVERLAPPED`；停止谓词在发起操作前、等待超时后及完成后检查；`CancelIoEx` 遇到 `ERROR_NOT_FOUND`（完成抢先）仍通过 `GetOverlappedResult` 核实最终结果，取消完成结果既不是 `Interrupted` 也不被 `read_exact`/`write_all` 重试；只有停止触发的取消按正常收尾处理。`WaitForSingleObject`/`CancelIoEx`/`GetOverlappedResult` 的意外错误标记为 fatal IPC 错误。
 - 所有 pending 操作由 `PendingOperation` 守卫持有：正常完成在 `GetOverlappedResult` 返回后解除；停止谓词 panic/栈展开、等待失败或取消的 Drop 路径先取消指定操作（或核实已完成结果），并阻塞确认内核完成，之后才释放事件、`OVERLAPPED` 与调用方缓冲借用；旧同步 `accept`/`blocking_overlapped_io` 路径复用同一确认流程。原生单测覆盖谓词展开、注入等待失败（含旧路径）及取消完成抢先的回收顺序（`cancel_requested` → `completion_confirmed` → `operation_released`）。
+- Windows 客户端可用 `IpcStream::server_process_id()` 查询当前已连接管道的服务端 PID，期间保持原连接。
 - 客户端在 `ConnectNamedPipe` 前连接又断开导致的 `ERROR_NO_DATA` 视为该连接结束，丢弃本次实例并继续服务，不影响监听器；普通客户端断连只影响当前连接。
 - 命名管道对象在最后句柄关闭后自动消失，重启无残留端点文件。
 
@@ -114,7 +115,7 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 
 ## 已知限制
 
-- Unix 端点路径长度受 `sun_path` 限制；短 `TMPDIR`/非默认 `XDG_RUNTIME_DIR` 下建端点可能失败（`EndpointPathTooLong`）。
+- Linux 的 `XDG_RUNTIME_DIR` 过长时，默认管理端点可能超出路径长度限制。升级和隔离恢复的临时实例从 `TMPDIR` 派生运行目录，也受同一限制。
 - 默认端点解析（`AdminEndpoint::default_for_user`）依赖 `XDG_RUNTIME_DIR`；显式测试端点可通过 `AdminEndpoint::from_path` 指定。
 - Windows 上端点名基于 `USERNAME` 环境变量，空值回退为 `default`；同名管道冲突返回 `EndpointInUse`，不共享实例。
 - Windows 祖先链拒绝非可信方删除、改权或接管，目录属主限当前用户、SYSTEM、Administrators、TrustedInstaller。普通目录允许只读共享。身份对象的更严格策略见上文。遇不可信对象拒绝，不修复。

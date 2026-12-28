@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nexcab_protocol::enrollment::{
-    ENROLLMENT_PROTOCOL_VERSION, EnrollError, EnrollRecover, EnrollmentErrorCode,
-    EnrollmentMessage, EnrollmentState, GrantRef, GrantResult, InviteMode,
-    decode_enrollment_message, encode_enrollment_message,
+    ENROLLMENT_PROTOCOL_VERSION, EnrollRecover, EnrollmentErrorCode, EnrollmentMessage,
+    EnrollmentState, GrantRef, GrantResult, InviteMode, decode_enrollment_message,
+    encode_enrollment_message,
 };
 use nexcab_protocol::framing::encode_frame;
 use nexcab_protocol::message::{DirectorySync, NodeMessage, encode_message};
+use nexcab_protocol::version::ProtocolVersion;
 use russh::Channel;
 use russh::client::{
     Config as ClientSshConfig, Handler as ClientHandlerTrait, KeyboardInteractiveAuthResponse,
@@ -33,7 +34,7 @@ use nexcab_transport::{
 
 const ENROLL_USER: &str = "nexcab-enroll";
 const RECOVERY_USER: &str = "nexcab-recovery";
-const CHALLENGE_PREFIX: &str = "enrollment-challenge:";
+const CHALLENGE_PREFIX: &str = "nexcab.enroll.v1:enrollment-challenge:";
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -261,7 +262,7 @@ async fn production_enrollment_channel_isolation_and_pin_check() {
     };
     let proof =
         sign_enrollment_proof(&applicant, &challenge, &token, "op-isolation").expect("proof");
-    let response = format!("enroll|{token}|op-isolation|{applicant_key}|{proof}");
+    let response = format!("nexcab.enroll.v1|enroll|{token}|op-isolation|{applicant_key}|{proof}");
     let auth = handle
         .authenticate_keyboard_interactive_respond(vec![response])
         .await
@@ -269,7 +270,8 @@ async fn production_enrollment_channel_isolation_and_pin_check() {
     assert!(matches!(auth, KeyboardInteractiveAuthResponse::Success));
     assert_eq!(authority.bind_calls.load(Ordering::SeqCst), 1);
 
-    // Enrollment control channel rejects a Ready directory message and closes.
+    // Enrollment control channel rejects a Ready node message at the outer
+    // envelope stage and closes the restricted channel without any response.
     let channel = handle
         .channel_open_session()
         .await
@@ -281,15 +283,14 @@ async fn production_enrollment_channel_isolation_and_pin_check() {
     // Send raw node frame bytes (includes 4-byte length).
     stream.write_all(&ready_frame).await.expect("write raw");
     stream.flush().await.expect("flush");
-    let reply = read_frame(&mut stream).await;
-    let message = decode_enrollment_message(&reply).expect("enrollment error frame");
-    assert!(matches!(
-        message,
-        EnrollmentMessage::Error(EnrollError {
-            code: EnrollmentErrorCode::InvalidGrants,
-            ..
-        })
-    ));
+    let mut header = [0u8; 4];
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut header))
+        .await
+        .expect("close bounded");
+    assert!(
+        matches!(read, Ok(0)),
+        "outer envelope failure must close without a response: {read:?}"
+    );
     // Second channel on enrollment session is rejected (no business stream).
     let second = handle.channel_open_session().await;
     assert!(
@@ -620,7 +621,7 @@ async fn ready_role_handoff_is_isolated_from_enrollment_and_recovery() {
         start,
         KeyboardInteractiveAuthResponse::InfoRequest { .. }
     ));
-    let bogus = format!("enroll|bogus|op-ready|{ready_openssh}|00");
+    let bogus = format!("nexcab.enroll.v1|enroll|bogus|op-ready|{ready_openssh}|00");
     let auth = handle
         .authenticate_keyboard_interactive_respond(vec![bogus])
         .await
@@ -633,6 +634,504 @@ async fn ready_role_handoff_is_isolated_from_enrollment_and_recovery() {
         session_rx.try_recv().is_err(),
         "enrollment session must never yield a Ready session"
     );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyboard_interactive_rejects_injected_legacy_response_before_binding() {
+    let issuer = NodeKeypair::generate().expect("issuer");
+    let applicant = NodeKeypair::generate().expect("applicant");
+    let applicant_node = applicant.node_id();
+    let applicant_key = public_key_openssh(applicant.public_key()).expect("applicant key");
+    let authority = Arc::new(MockAuthority {
+        bound_key: applicant_key.clone(),
+        second_bound_key: None,
+        bound_node: applicant_node.clone(),
+        issuer_node: issuer.node_id(),
+        bind_calls: AtomicUsize::new(0),
+        bound_checks: AtomicUsize::new(0),
+        prepare_calls: AtomicUsize::new(0),
+        confirm_calls: AtomicUsize::new(0),
+    });
+    let server = EnrollmentServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        EnrollmentServerConfig::new(issuer.clone(), authority.clone()),
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(server.serve_until(shutdown_rx));
+
+    let nonce = "2".repeat(32);
+    let token = sign_invite_token(&issuer, &nonce, "outbound", now_secs() + 60).expect("token");
+
+    let mut handle = connect_raw(addr, issuer.public_key().clone()).await;
+    let start = handle
+        .authenticate_keyboard_interactive_start(ENROLL_USER, None::<String>)
+        .await
+        .expect("kbi start");
+    let challenge = match start {
+        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+            let prompt = prompts[0].prompt.clone();
+            assert!(
+                prompt.starts_with(nexcab_transport::enrollment::ENROLLMENT_CHALLENGE_PREFIX),
+                "new challenge prefix required: {prompt}"
+            );
+            prompt
+                .strip_prefix(nexcab_transport::enrollment::ENROLLMENT_CHALLENGE_PREFIX)
+                .expect("new prefix")
+                .to_owned()
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    let proof = sign_enrollment_proof(&applicant, &challenge, &token, "op-legacy").expect("proof");
+    // Injected legacy flat response without the new transport prefix.
+    let legacy = format!("enroll|{token}|op-legacy|{applicant_key}|{proof}");
+    let auth = handle
+        .authenticate_keyboard_interactive_respond(vec![legacy])
+        .await
+        .expect("kbi respond");
+    assert!(
+        !matches!(auth, KeyboardInteractiveAuthResponse::Success),
+        "legacy response must be rejected before token verification: {auth:?}"
+    );
+    assert_eq!(
+        authority.bind_calls.load(Ordering::SeqCst),
+        0,
+        "prefix rejection must not call bind or consume the invite"
+    );
+    drop(handle);
+
+    // A new-prefix response still reaches binding on a fresh connection.
+    let mut handle = connect_raw(addr, issuer.public_key().clone()).await;
+    let start = handle
+        .authenticate_keyboard_interactive_start(ENROLL_USER, None::<String>)
+        .await
+        .expect("kbi start");
+    let challenge = match start {
+        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => prompts[0]
+            .prompt
+            .strip_prefix(nexcab_transport::enrollment::ENROLLMENT_CHALLENGE_PREFIX)
+            .expect("new prefix")
+            .to_owned(),
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    let proof = sign_enrollment_proof(&applicant, &challenge, &token, "op-new").expect("proof");
+    let response = format!("nexcab.enroll.v1|enroll|{token}|op-new|{applicant_key}|{proof}");
+    let auth = handle
+        .authenticate_keyboard_interactive_respond(vec![response])
+        .await
+        .expect("kbi respond");
+    assert!(
+        matches!(auth, KeyboardInteractiveAuthResponse::Success),
+        "new prefix response must authenticate: {auth:?}"
+    );
+    assert_eq!(authority.bind_calls.load(Ordering::SeqCst), 1);
+    drop(handle);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+struct CountingRecorder {
+    unbound: AtomicUsize,
+    prepared: AtomicUsize,
+}
+
+impl nexcab_transport::enrollment::EnrollmentClientRecorder for CountingRecorder {
+    fn on_unbound(
+        &self,
+        _operation_id: &str,
+        _issuer_node: &str,
+        _issuer_key_openssh: &str,
+        _mode: InviteMode,
+        _offered: &[GrantRef],
+    ) -> Result<(), EnrollmentErrorCode> {
+        self.unbound.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn on_prepared(
+        &self,
+        _operation_id: &str,
+        _issuer_node: &str,
+        _issuer_key_openssh: &str,
+        _mode: InviteMode,
+        _grants: &[GrantRef],
+    ) -> Result<(), EnrollmentErrorCode> {
+        self.prepared.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct LegacyChallengeServer {
+    responded: Arc<AtomicUsize>,
+}
+
+impl russh::server::Handler for LegacyChallengeServer {
+    type Error = russh::Error;
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        match response {
+            None => Ok(russh::server::Auth::Partial {
+                name: "legacy".into(),
+                instructions: "legacy challenge".into(),
+                prompts: vec![("enrollment-challenge:legacy".into(), false)].into(),
+            }),
+            Some(_) => {
+                self.responded.fetch_add(1, Ordering::SeqCst);
+                Ok(russh::server::Auth::reject())
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_client_rejects_legacy_challenge_prefix_before_recording_or_responding() {
+    let server_key = NodeKeypair::generate().expect("server key");
+    let applicant = NodeKeypair::generate().expect("applicant");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind legacy server");
+    let addr = listener.local_addr().expect("addr");
+    let responded = Arc::new(AtomicUsize::new(0));
+    let task_responded = Arc::clone(&responded);
+    let key = server_key.private_key().clone();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut methods = russh::MethodSet::empty();
+        methods.push(russh::MethodKind::KeyboardInteractive);
+        let config = Arc::new(russh::server::Config {
+            keys: vec![key],
+            methods,
+            ..Default::default()
+        });
+        if let Ok(running) = russh::server::run_stream(
+            config,
+            stream,
+            LegacyChallengeServer {
+                responded: task_responded,
+            },
+        )
+        .await
+        {
+            let _ = running.await;
+        }
+    });
+
+    let config = EnrollmentClientConfig::new(applicant.clone(), server_key.public_key().clone());
+    let recorder = CountingRecorder {
+        unbound: AtomicUsize::new(0),
+        prepared: AtomicUsize::new(0),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        enroll_link(
+            addr,
+            &config,
+            "v1:unused",
+            "op-old-prefix",
+            InviteMode::Outbound,
+            None,
+            Some(&recorder),
+        ),
+    )
+    .await
+    .expect("bounded");
+    match outcome {
+        Err(EnrollmentClientError::UnexpectedResponse(message)) => {
+            assert!(
+                message.contains("bad challenge prompt"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("legacy prefix must fail before auth response: {other:?}"),
+    }
+    assert_eq!(
+        recorder.unbound.load(Ordering::SeqCst),
+        0,
+        "new client must not persist unbound before prefix validation"
+    );
+    assert_eq!(recorder.prepared.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        responded.load(Ordering::SeqCst),
+        0,
+        "new client must not send any authentication response"
+    );
+    server_task.abort();
+    let _ = server_task.await;
+}
+
+async fn authenticate_new_enrollment(
+    addr: std::net::SocketAddr,
+    issuer: &NodeKeypair,
+    applicant: &NodeKeypair,
+    token: &str,
+    operation_id: &str,
+) -> russh::client::Handle<PinnedHandler> {
+    let applicant_key = public_key_openssh(applicant.public_key()).expect("applicant key");
+    let mut handle = connect_raw(addr, issuer.public_key().clone()).await;
+    let start = handle
+        .authenticate_keyboard_interactive_start(ENROLL_USER, None::<String>)
+        .await
+        .expect("kbi start");
+    let challenge = match start {
+        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => prompts[0]
+            .prompt
+            .strip_prefix(nexcab_transport::enrollment::ENROLLMENT_CHALLENGE_PREFIX)
+            .expect("new challenge prefix")
+            .to_owned(),
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    let proof = sign_enrollment_proof(applicant, &challenge, token, operation_id).expect("proof");
+    let response =
+        format!("nexcab.enroll.v1|enroll|{token}|{operation_id}|{applicant_key}|{proof}");
+    let auth = handle
+        .authenticate_keyboard_interactive_respond(vec![response])
+        .await
+        .expect("kbi respond");
+    assert!(
+        matches!(auth, KeyboardInteractiveAuthResponse::Success),
+        "new response must authenticate: {auth:?}"
+    );
+    handle
+}
+
+async fn expect_channel_eof(stream: &mut russh::ChannelStream<ClientMsg>) {
+    let mut header = [0u8; 4];
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut header))
+        .await
+        .expect("channel close bounded");
+    assert!(
+        matches!(read, Ok(0)),
+        "outer envelope failure must close the restricted channel without a response: {read:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_channel_rejects_legacy_flat_frame_and_clamps_future_minor_request() {
+    let issuer = NodeKeypair::generate().expect("issuer");
+    let applicant = NodeKeypair::generate().expect("applicant");
+    let applicant_key = public_key_openssh(applicant.public_key()).expect("applicant key");
+    let authority = Arc::new(MockAuthority {
+        bound_key: applicant_key,
+        second_bound_key: None,
+        bound_node: applicant.node_id(),
+        issuer_node: issuer.node_id(),
+        bind_calls: AtomicUsize::new(0),
+        bound_checks: AtomicUsize::new(0),
+        prepare_calls: AtomicUsize::new(0),
+        confirm_calls: AtomicUsize::new(0),
+    });
+    let server = EnrollmentServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        EnrollmentServerConfig::new(issuer.clone(), authority.clone()),
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(server.serve_until(shutdown_rx));
+    let nonce = "3".repeat(32);
+    let token = sign_invite_token(&issuer, &nonce, "outbound", now_secs() + 60).expect("token");
+
+    // Legacy flat enrollment frame injected after a new-new authentication:
+    // the outer envelope is rejected and the restricted channel closes with
+    // no enroll.error and no request handling.
+    let handle = authenticate_new_enrollment(addr, &issuer, &applicant, &token, "op-flat").await;
+    let mut stream = handle
+        .channel_open_session()
+        .await
+        .expect("control channel")
+        .into_stream();
+    let legacy_frame = {
+        let frame_hex =
+            include_str!("../../../docs/protocols/samples/legacy_enroll_request.frame.hex");
+        let digits: Vec<u8> = frame_hex
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        digits
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                    .expect("hex digit")
+            })
+            .collect::<Vec<u8>>()
+    };
+    stream
+        .write_all(&legacy_frame)
+        .await
+        .expect("write legacy frame");
+    stream.flush().await.expect("flush legacy frame");
+    expect_channel_eof(&mut stream).await;
+    assert_eq!(
+        authority.prepare_calls.load(Ordering::SeqCst),
+        0,
+        "legacy flat frame must not enter the enrollment state machine"
+    );
+    drop(stream);
+    drop(handle);
+
+    // A same-major future-minor request with only known 1.0 fields is clamped
+    // and answered with protocol 1.0.
+    let handle =
+        authenticate_new_enrollment(addr, &issuer, &applicant, &token, "op-known-11").await;
+    let mut stream = handle
+        .channel_open_session()
+        .await
+        .expect("control channel")
+        .into_stream();
+    let request = EnrollmentMessage::Request(nexcab_protocol::enrollment::EnrollRequest {
+        protocol: ProtocolVersion::new(1, 1),
+        operation_id: "op-known-11".to_owned(),
+        mode: InviteMode::Outbound,
+        applicant: applicant.node_id(),
+        issuer: issuer.node_id(),
+        grants: vec![],
+    });
+    let payload = encode_enrollment_message(&request).expect("encode future minor request");
+    write_frame(&mut stream, &payload).await;
+    let reply = read_frame(&mut stream).await;
+    let response = decode_enrollment_message(&reply).expect("decode enroll.response");
+    assert_eq!(
+        response.protocol(),
+        ProtocolVersion::new(1, 0),
+        "server responses always carry the 1.0 baseline"
+    );
+    assert!(matches!(response, EnrollmentMessage::Response(_)));
+    assert_eq!(authority.prepare_calls.load(Ordering::SeqCst), 1);
+    drop(stream);
+    drop(handle);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+fn hex_frame(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    assert_eq!(digits.len() % 2, 0);
+    digits
+        .chunks(2)
+        .map(|pair| {
+            u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex digit")
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_channel_classifies_unknown_type_and_field_by_version() {
+    let issuer = NodeKeypair::generate().expect("issuer");
+    let applicant = NodeKeypair::generate().expect("applicant");
+    let applicant_key = public_key_openssh(applicant.public_key()).expect("applicant key");
+    let authority = Arc::new(MockAuthority {
+        bound_key: applicant_key,
+        second_bound_key: None,
+        bound_node: applicant.node_id(),
+        issuer_node: issuer.node_id(),
+        bind_calls: AtomicUsize::new(0),
+        bound_checks: AtomicUsize::new(0),
+        prepare_calls: AtomicUsize::new(0),
+        confirm_calls: AtomicUsize::new(0),
+    });
+    let server = EnrollmentServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        EnrollmentServerConfig::new(issuer.clone(), authority.clone()),
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(server.serve_until(shutdown_rx));
+    let nonce = "4".repeat(32);
+    let token = sign_invite_token(&issuer, &nonce, "outbound", now_secs() + 60).expect("token");
+
+    let unknown_field_v1_0 = "0000020682a8656e76656c6f7065b06e65786361622e656e726f6c6c2e7631a76d65737361676582a474797065ae656e726f6c6c2e72657175657374a4626f647987a870726f746f636f6c82a56d616a6f7201a56d696e6f7200ac6f7065726174696f6e5f6964ae6f702d6d757475616c2d30303031a46d6f6465a66d757475616ca96170706c6963616e74d94062626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262a6697373756572d94061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161a66772616e74739183a663616c6c6572d94061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161a56f776e6572d94062626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262a86772616e745f6964d94031313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131ac6675747572655f6669656c6401";
+    let unknown_type_v1_1 = "0000005582a8656e76656c6f7065b06e65786361622e656e726f6c6c2e7631a76d65737361676582a474797065ad656e726f6c6c2e667574757265a4626f647981a870726f746f636f6c82a56d616a6f7201a56d696e6f7201";
+    let unknown_type_negative_minor = "0000005582a8656e76656c6f7065b06e65786361622e656e726f6c6c2e7631a76d65737361676582a474797065ad656e726f6c6c2e667574757265a4626f647981a870726f746f636f6c82a56d616a6f7201a56d696e6f72ff";
+    let unknown_field_negative_minor = "0000020682a8656e76656c6f7065b06e65786361622e656e726f6c6c2e7631a76d65737361676582a474797065ae656e726f6c6c2e72657175657374a4626f647987a870726f746f636f6c82a56d616a6f7201a56d696e6f72ffac6f7065726174696f6e5f6964ae6f702d6d757475616c2d30303031a46d6f6465a66d757475616ca96170706c6963616e74d94062626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262a6697373756572d94061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161a66772616e74739183a663616c6c6572d94061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161a56f776e6572d94062626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262a86772616e745f6964d94031313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131ac6675747572655f6669656c6401";
+    let cases = [
+        (
+            "unknown-type-1.0",
+            hex_frame(include_str!(
+                "../../../docs/protocols/samples/reject_enroll_unknown_type.frame.hex"
+            )),
+            EnrollmentErrorCode::InvalidGrants,
+        ),
+        (
+            "unknown-field-1.0",
+            hex_frame(unknown_field_v1_0),
+            EnrollmentErrorCode::InvalidGrants,
+        ),
+        (
+            "unknown-field-1.1",
+            hex_frame(include_str!(
+                "../../../docs/protocols/samples/reject_enroll_unknown_field.frame.hex"
+            )),
+            EnrollmentErrorCode::VersionUnsupported,
+        ),
+        (
+            "unknown-type-1.1",
+            hex_frame(unknown_type_v1_1),
+            EnrollmentErrorCode::VersionUnsupported,
+        ),
+        (
+            "unknown-type-negative-minor",
+            hex_frame(unknown_type_negative_minor),
+            EnrollmentErrorCode::InvalidGrants,
+        ),
+        (
+            "unknown-field-negative-minor",
+            hex_frame(unknown_field_negative_minor),
+            EnrollmentErrorCode::InvalidGrants,
+        ),
+    ];
+    for (index, (label, frame, expected_code)) in cases.into_iter().enumerate() {
+        let operation_id = format!("op-classify-{index}");
+        let handle =
+            authenticate_new_enrollment(addr, &issuer, &applicant, &token, &operation_id).await;
+        let mut stream = handle
+            .channel_open_session()
+            .await
+            .expect("control channel")
+            .into_stream();
+        stream
+            .write_all(&frame)
+            .await
+            .unwrap_or_else(|error| panic!("{label} write: {error}"));
+        stream
+            .flush()
+            .await
+            .unwrap_or_else(|error| panic!("{label} flush: {error}"));
+        let reply = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+            .await
+            .unwrap_or_else(|_| panic!("{label} reply timeout"));
+        let message = decode_enrollment_message(&reply).expect("decode enroll.error");
+        match message {
+            EnrollmentMessage::Error(error) => {
+                assert_eq!(error.protocol, ProtocolVersion::new(1, 0), "{label}");
+                assert_eq!(error.code, expected_code, "{label}");
+            }
+            other => panic!("{label}: expected enroll.error, got {other:?}"),
+        }
+        expect_channel_eof(&mut stream).await;
+        drop(stream);
+        drop(handle);
+        assert_eq!(authority.prepare_calls.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(authority.confirm_calls.load(Ordering::SeqCst), 0, "{label}");
+    }
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;

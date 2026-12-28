@@ -12,12 +12,14 @@ use nexcab_protocol::message::{
 use nexcab_protocol::version::websocket_enabled;
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 
+use crate::directory_sync::retry_sqlite_until_async;
 use crate::session::{NegotiatedSession, write_node_message};
 
 use super::budget::{AdmitError, InvocationPermit};
@@ -162,14 +164,11 @@ impl InvocationCoordinator {
         generation: u64,
         grant_id: &str,
         service_path: &str,
+        active: Option<(String, u64)>,
     ) -> Result<(String, u64, Arc<RouteSnapshot>), AdmitError> {
         if !self.generation_is_current(peer, generation) {
             return Err(AdmitError::Unavailable);
         }
-        let active = self
-            .directory_sync
-            .active_inbound_relation(peer)
-            .map_err(|_| AdmitError::Unavailable)?;
         let Some((active_grant, epoch)) = active else {
             return Err(AdmitError::Unauthorized);
         };
@@ -201,6 +200,35 @@ impl InvocationCoordinator {
         Ok((matched.entry.entry_id.clone(), epoch, snapshot))
     }
 
+    async fn verify_under_gate<'a>(
+        &self,
+        gate: &'a Mutex<()>,
+        deadline: Instant,
+        peer: &str,
+        invocation: (u64, &str, &str),
+    ) -> Result<(MutexGuard<'a, ()>, (String, u64, Arc<RouteSnapshot>)), AdmitError> {
+        let (generation, grant, path) = invocation;
+        let result = retry_sqlite_until_async(deadline, || async move {
+            let Ok(guard) = timeout_at(deadline, Self::acquire_gate(gate)).await else {
+                return Ok(Err(AdmitError::Deadline));
+            };
+            if !self.generation_is_current(peer, generation) {
+                return Ok(Err(AdmitError::Unavailable));
+            }
+            // Drop the gate before the retry sleeps. A successful read and
+            // its verification remain under the same guard through admission.
+            let active = self.directory_sync.active_inbound_relation(peer)?;
+            Ok(self
+                .verify_admission(peer, generation, grant, path, active)
+                .map(|verified| (guard, verified)))
+        })
+        .await;
+        if Instant::now() >= deadline {
+            return Err(AdmitError::Deadline);
+        }
+        result.map_err(|_| AdmitError::Unavailable)?
+    }
+
     /// Owner-side admission: re-verifies grant, generation, shared visibility
     /// and the registered HTTP entry against the current registry snapshot.
     ///
@@ -223,12 +251,20 @@ impl InvocationCoordinator {
         let Some(grant_id) = grant_id else {
             return Err(AdmitError::Unauthorized);
         };
-        let (requested_entry_id, _, _) =
-            self.verify_admission(peer, generation, grant_id, service_path)?;
-        let Some(permit) = self
-            .budget
-            .acquire(&requested_entry_id, self.limits.queue_timeout)
-            .await
+        let deadline = Instant::now() + self.limits.accept_timeout;
+        let gate = self.peer_gate(peer);
+        let invocation = (generation, grant_id, service_path);
+        let (preflight, (requested_entry_id, _, _)) = self
+            .verify_under_gate(&gate, deadline, peer, invocation)
+            .await?;
+        drop(preflight);
+        let Some(permit) = timeout_at(
+            deadline,
+            self.budget
+                .acquire(&requested_entry_id, self.limits.queue_timeout),
+        )
+        .await
+        .map_err(|_| AdmitError::Deadline)?
         else {
             return Err(AdmitError::Overloaded);
         };
@@ -241,16 +277,9 @@ impl InvocationCoordinator {
         // blocking the async worker thread; once acquired, this peer's
         // revocation state and lease capture are serialized with this
         // admission section. Other peers are unaffected.
-        let gate = self.peer_gate(peer);
-        let _admission = Self::acquire_gate(&gate).await;
-        let (entry_id, epoch, snapshot) =
-            match self.verify_admission(peer, generation, grant_id, service_path) {
-                Ok(verified) => verified,
-                Err(error) => {
-                    drop(permit);
-                    return Err(error);
-                }
-            };
+        let (_admission, (entry_id, epoch, snapshot)) = self
+            .verify_under_gate(&gate, deadline, peer, invocation)
+            .await?;
         if entry_id != requested_entry_id {
             drop(permit);
             return Err(AdmitError::NotFound);
@@ -631,3 +660,7 @@ async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
 fn owner_error_response(status: u16, body: &'static [u8]) -> hyper::Response<BoxBody> {
     plain_error_response(status, body)
 }
+
+#[cfg(test)]
+#[path = "admission_tests.rs"]
+mod tests;

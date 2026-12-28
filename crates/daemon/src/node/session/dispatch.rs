@@ -54,10 +54,11 @@ pub struct DispatchedSession {
     transport: TransportSession,
     classifiers: JoinSet<Result<ClassifiedStream, ()>>,
     classify_timeout: Duration,
-    /// Whether negotiated protocol minor >= 1.2 and `tcp` capability == 3.
+    /// Whether the negotiated session enables TCP (`major 1`, `tcp:1`,
+    /// `tcp.complete:1`).
     tcp_enabled: bool,
-    /// Whether the session negotiated `websocket:1` on protocol 1.x (minor
-    /// >= 1): only such sessions may carry WebSocket-form `service.invoke`.
+    /// Whether the session negotiated `websocket:1` on protocol major 1:
+    /// only such sessions may carry WebSocket-form `service.invoke`.
     ws_enabled: bool,
     last_heartbeat_seq: u64,
     closed: Option<CloseReason>,
@@ -146,8 +147,7 @@ impl DispatchedSession {
         write_node_message(&mut self.control_write, &message).await
     }
 
-    /// Sends one protocol 1.1 `relation.revoke` notification on the control
-    /// stream.
+    /// Sends one `relation.revoke` notification on the control stream.
     pub async fn send_relation_revoke(
         &mut self,
         revoke: &RelationRevoke,
@@ -158,8 +158,8 @@ impl DispatchedSession {
 
     /// Opens an empty business stream on this session without writing a frame.
     ///
-    /// Protocol 1.2 TCP forwarding writes its own `tcp.open` frame inside a
-    /// bounded establishment deadline; callers must bound this call.
+    /// TCP forwarding writes its own `tcp.open` frame inside a bounded
+    /// establishment deadline; callers must bound this call.
     pub async fn open_stream(&self) -> Result<TransportStream, SessionError> {
         if self.closed.is_some() {
             return Err(SessionError::StreamClosed);
@@ -447,30 +447,30 @@ async fn classify_business_stream(
             }
         }
         Ok(NodeMessage::ServiceInvoke(invoke)) => Ok(ClassifiedStream::Invoke { invoke, stream }),
-        // P2 Ready sessions require the 1.1 grant binding on directory sync
-        // requests; a missing grant closes the violating stream.
+        // Ready sessions require the grant binding on directory sync requests;
+        // a missing grant closes the violating stream.
         Ok(NodeMessage::DirectorySync(DirectorySync {
             grant_id: Some(grant_id),
         })) if is_valid_grant_id(&grant_id) => {
             Ok(ClassifiedStream::DirectorySync { grant_id, stream })
         }
-        // Pushed owner snapshots must carry the bound 1.1 grant id.
+        // Pushed owner snapshots must carry the bound grant id.
         Ok(NodeMessage::DirectoryUpdate(update))
             if update.grant_id.as_deref().is_some_and(is_valid_grant_id) =>
         {
             Ok(ClassifiedStream::DirectoryUpdate { update, stream })
         }
-        // Protocol 1.1 health reports must carry both the strictly increasing
-        // report sequence and the grant binding on Ready sessions.
+        // Health reports must carry both the strictly increasing report
+        // sequence and the grant binding on Ready sessions.
         Ok(NodeMessage::HealthReport(report))
             if report.report_seq.is_some()
                 && report.grant_id.as_deref().is_some_and(is_valid_grant_id) =>
         {
             Ok(ClassifiedStream::HealthReport { report, stream })
         }
-        // Protocol 1.2 `tcp.open` is accepted only when the session negotiated
-        // minor >= 1.2 and `tcp` capability exactly 3. Any `tcp.*` message on
-        // an incompatible session closes the channel without any reply frame
+        // `tcp.open` is accepted only when the session negotiated `tcp:1` and
+        // `tcp.complete:1` on protocol major 1. Any `tcp.*` message on an
+        // incompatible session closes the channel without any reply frame
         // (no `tcp.reject`); `tcp.accept`/`tcp.reject` from a peer on a
         // business stream are protocol errors and also close the channel.
         Ok(NodeMessage::TcpOpen(open)) if tcp_enabled => {

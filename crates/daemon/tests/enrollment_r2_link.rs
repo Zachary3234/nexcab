@@ -167,6 +167,12 @@ fn open_store(db: &Path) -> Arc<Mutex<EnrollmentStore>> {
     if let Some(parent) = db.parent() {
         std::fs::create_dir_all(parent).expect("db parent");
     }
+    // The store requires an existing complete v1 database; create the fixture
+    // before the first open of each path.
+    if !db.exists() {
+        nexcab_daemon::storage::create_database(db, &"a".repeat(64))
+            .expect("create complete v1 database");
+    }
     Arc::new(Mutex::new(EnrollmentStore::open(db).expect("store")))
 }
 
@@ -689,21 +695,75 @@ fn r2_issue1_bound_and_unbound_operations_expire_without_activation() {
             let mut store = EnrollmentStore::open(&b_db).expect("b store");
             store.pending_applicant_operations().expect("pending")
         };
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].phase, "unbound");
-        let op_id = pending[0].operation_id.clone();
+        // A1 (connection dropped before any challenge/pin verification):
+        // the applicant must not have written any local operation yet.
+        assert!(pending.is_empty(), "A1 failure must not persist unbound");
         proxy.set_immediate(false);
+        // Seed the A2 state directly: the applicant verified the challenge
+        // prefix and persisted its unbound operation, then the auth response
+        // never reached an issuer that could bind it.
+        let op_id = "op-unbound-expired".to_owned();
+        let token_digest = nexcab_transport::sha256_hex(invite.token.as_bytes());
+        {
+            let mut store = EnrollmentStore::open(&b_db).expect("b store");
+            store
+                .applicant_create_unbound(
+                    &op_id,
+                    _b_identity.node_id(),
+                    &nexcab_transport::public_key_openssh(_b_identity.keypair().public_key())
+                        .expect("b key"),
+                    issuer._identity.node_id(),
+                    &address,
+                    &pin,
+                    &token_digest,
+                    nexcab_daemon::enrollment::InviteMode::Mutual,
+                    None,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("clock")
+                        .as_secs(),
+                )
+                .expect("seed A2 unbound");
+        }
         drop(b_manager);
         thread::sleep(Duration::from_millis(2400));
         let (_b_identity, b_manager, _) = applicant_manager(&b_home);
         let retry = b_manager.link(&address, &invite.token, &pin);
+        // The issuer never bound the operation, so recovery returns the
+        // uniform identity_mismatch and the local record stays pending with
+        // the durable expired-unsettled marker instead of a guessed terminal.
         assert!(
-            matches!(retry, Err(NodeError::Expired)),
-            "unbound expired invitation must terminate expired: {retry:?}"
+            matches!(retry, Err(NodeError::IdentityMismatch(_))),
+            "unbound recovery must stay retryable: {retry:?}"
         );
         let mut store = EnrollmentStore::open(&b_db).expect("b store");
         let view = store.operation_view(&op_id).expect("local op");
-        assert_eq!(view.state, nexcab_daemon::enrollment::GrantState::Expired);
+        assert_eq!(
+            view.state,
+            nexcab_daemon::enrollment::GrantState::Pending,
+            "unsettled pending state must not become a local terminal"
+        );
+        let pending = store.pending_applicant_operations().expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].phase, "unbound");
+        assert!(pending[0].expired_unsettled);
+        let op_result: String = Connection::open(&b_db)
+            .expect("b db")
+            .query_row(
+                "SELECT result FROM enrollment_operations WHERE id = ?1",
+                rusqlite::params![op_id],
+                |row| row.get(0),
+            )
+            .expect("local result metadata");
+        assert!(op_result.contains("phase=unbound"), "{op_result}");
+        assert!(
+            op_result.contains("settlement=expired-unsettled"),
+            "{op_result}"
+        );
+        assert!(
+            !op_result.contains("phase=expired-unsettled"),
+            "{op_result}"
+        );
         let relations = store
             .relations_for(issuer._identity.node_id())
             .expect("relations");
@@ -717,4 +777,575 @@ fn r2_issue1_bound_and_unbound_operations_expire_without_activation() {
         assert_eq!(a_ops, 0, "issuer never bound the unbound operation");
         issuer.service.stop_and_join().expect("stop issuer");
     }
+}
+
+#[test]
+fn r2_stage_b_expired_empty_status_terminates_without_relations_or_tombstones() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let a_home = temp.path().join("a");
+    let b_home = temp.path().join("b");
+    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
+    let invite = issuer.manager.invite("mutual", 2).expect("invite");
+    let (b_identity, b_manager, b_db) = applicant_manager(&b_home);
+    let address = issuer.listen.to_string();
+    let b_key =
+        nexcab_transport::public_key_openssh(b_identity.keypair().public_key()).expect("b key");
+    let claims = nexcab_transport::parse_invite_token_claims(&invite.token).expect("claims");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let op_id = "op-stage-b-expired";
+    {
+        let mut store = EnrollmentStore::open(&issuer.db).expect("a store");
+        store
+            .bind_invite(&claims, &b_key, op_id, now)
+            .expect("bind without prepare");
+    }
+    let token_digest = nexcab_transport::sha256_hex(invite.token.as_bytes());
+    {
+        let mut store = EnrollmentStore::open(&b_db).expect("b store");
+        store
+            .applicant_create_unbound(
+                op_id,
+                b_identity.node_id(),
+                &b_key,
+                issuer._identity.node_id(),
+                &address,
+                &pin,
+                &token_digest,
+                nexcab_daemon::enrollment::InviteMode::Mutual,
+                None,
+                now,
+            )
+            .expect("seed local unbound");
+    }
+    drop(b_manager);
+    thread::sleep(Duration::from_millis(2500));
+    let (_b_identity, b_manager, _) = applicant_manager(&b_home);
+    let result = b_manager.link(&address, &invite.token, &pin);
+    assert!(
+        matches!(result, Err(NodeError::Expired)),
+        "stage B expired must map to expired: {result:?}"
+    );
+    let mut store = EnrollmentStore::open(&b_db).expect("b store");
+    let view = store.operation_view(op_id).expect("local op");
+    assert_eq!(view.state, nexcab_daemon::enrollment::GrantState::Expired);
+    let b_conn = Connection::open(&b_db).expect("b db");
+    let result_text: String = b_conn
+        .query_row(
+            "SELECT result FROM enrollment_operations WHERE id = ?1",
+            rusqlite::params![op_id],
+            |row| row.get(0),
+        )
+        .expect("result metadata");
+    assert!(!result_text.contains("settlement="), "{result_text}");
+    let tombstones: i64 = b_conn
+        .query_row("SELECT COUNT(*) FROM grant_tombstones", [], |row| {
+            row.get(0)
+        })
+        .expect("tombstones");
+    assert_eq!(tombstones, 0, "stage B expired must not write tombstones");
+    let relations = store
+        .relations_for(issuer._identity.node_id())
+        .expect("relations");
+    assert!(
+        relations.is_empty(),
+        "stage B expired must not create relations"
+    );
+    let a_conn = Connection::open(&issuer.db).expect("a db");
+    let state: String = a_conn
+        .query_row(
+            "SELECT state FROM enrollment_operations WHERE id = ?1",
+            rusqlite::params![op_id],
+            |row| row.get(0),
+        )
+        .expect("issuer state");
+    assert_eq!(state, "expired");
+    issuer.service.stop_and_join().expect("stop issuer");
+}
+
+#[test]
+fn malformed_settlement_phase_blocks_link_entry_before_recovery_or_confirmation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let a_home = temp.path().join("a");
+    let b_home = temp.path().join("b");
+    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
+    let invite = issuer.manager.invite("outbound", 600).expect("invite");
+    let (_b_identity, b_manager, b_db) = applicant_manager(&b_home);
+    let address = issuer.listen.to_string();
+    let token_digest = nexcab_transport::sha256_hex(invite.token.as_bytes());
+    let local = b_manager.node_id().to_owned();
+    {
+        let mut store = EnrollmentStore::open(&b_db).expect("b store");
+        store
+            .applicant_create_unbound(
+                "op-malformed",
+                &local,
+                "key",
+                issuer._identity.node_id(),
+                &address,
+                &pin,
+                &token_digest,
+                nexcab_daemon::enrollment::InviteMode::Outbound,
+                None,
+                1,
+            )
+            .expect("seed unbound");
+    }
+    let original: String = Connection::open(&b_db)
+        .expect("b db")
+        .query_row(
+            "SELECT result FROM enrollment_operations WHERE id = 'op-malformed'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("original metadata");
+    let malformed = original
+        .lines()
+        .filter(|line| !line.starts_with("phase="))
+        .chain(["settlement=expired-unsettled"])
+        .collect::<Vec<_>>()
+        .join("\n");
+    Connection::open(&b_db)
+        .expect("b db")
+        .execute(
+            "UPDATE enrollment_operations SET result = ?1 WHERE id = 'op-malformed'",
+            rusqlite::params![malformed],
+        )
+        .expect("seed malformed metadata");
+    let before_relations: i64 = Connection::open(&b_db)
+        .expect("b db")
+        .query_row("SELECT COUNT(*) FROM relations", [], |row| row.get(0))
+        .expect("relations");
+    let before_tombstones: i64 = Connection::open(&b_db)
+        .expect("b db")
+        .query_row("SELECT COUNT(*) FROM grant_tombstones", [], |row| {
+            row.get(0)
+        })
+        .expect("tombstones");
+
+    let outcome = b_manager.link(&address, &invite.token, &pin);
+    assert!(
+        matches!(
+            outcome,
+            Err(NodeError::Conflict(_) | NodeError::Internal(_))
+        ),
+        "malformed marked metadata must fail closed before network recovery: {outcome:?}"
+    );
+    let stored: String = Connection::open(&b_db)
+        .expect("b db")
+        .query_row(
+            "SELECT result FROM enrollment_operations WHERE id = 'op-malformed'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("stored metadata");
+    assert_eq!(stored, malformed);
+    let after_relations: i64 = Connection::open(&b_db)
+        .expect("b db")
+        .query_row("SELECT COUNT(*) FROM relations", [], |row| row.get(0))
+        .expect("relations");
+    let after_tombstones: i64 = Connection::open(&b_db)
+        .expect("b db")
+        .query_row("SELECT COUNT(*) FROM grant_tombstones", [], |row| {
+            row.get(0)
+        })
+        .expect("tombstones");
+    assert_eq!(after_relations, before_relations);
+    assert_eq!(after_tombstones, before_tombstones);
+    let issuer_ops: i64 = Connection::open(&issuer.db)
+        .expect("a db")
+        .query_row("SELECT COUNT(*) FROM enrollment_operations", [], |row| {
+            row.get(0)
+        })
+        .expect("issuer ops");
+    assert_eq!(
+        issuer_ops, 0,
+        "issuer must not be contacted or bind anything"
+    );
+    issuer.service.stop_and_join().expect("stop issuer");
+}
+
+#[test]
+fn recovery_after_expiry_applies_issuer_only_revoked_edge_and_never_activates() {
+    use nexcab_daemon::enrollment::{Direction, GrantRef, GrantState, InviteMode};
+    use nexcab_transport::public_key_openssh;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let a_home = temp.path().join("a");
+    let b_home = temp.path().join("b");
+    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
+    let invite = issuer.manager.invite("mutual", 2).expect("short invite");
+    let (b_identity, b_manager, b_db) = applicant_manager(&b_home);
+    let b_node = b_identity.node_id().to_owned();
+    let a_node = issuer._identity.node_id().to_owned();
+    let b_key = public_key_openssh(b_identity.keypair().public_key()).expect("b key");
+    let a_key = public_key_openssh(issuer._identity.keypair().public_key()).expect("a key");
+    let address = issuer.listen.to_string();
+    let token_digest = nexcab_transport::sha256_hex(invite.token.as_bytes());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let offered = GrantRef {
+        caller: a_node.clone(),
+        owner: b_node.clone(),
+        grant_id: "ab".repeat(32),
+    };
+    let refs = {
+        let mut store = EnrollmentStore::open(&issuer.db).expect("issuer store");
+        store
+            .bind_token_for_test(&issuer._identity, &invite.token, &b_key, "op-cross", now)
+            .expect("bind");
+        let prepared = store
+            .prepare_operation(
+                &b_node,
+                &a_node,
+                "op-cross",
+                InviteMode::Mutual,
+                std::slice::from_ref(&offered),
+                now,
+            )
+            .expect("prepare");
+        let refs: Vec<GrantRef> = prepared.grants.iter().map(|g| g.grant.clone()).collect();
+        // Only the issuer knows this edge was revoked before expiry.
+        store
+            .unlink(&b_node, Some(Direction::Outbound), now + 1)
+            .expect("issuer-only revoke");
+        refs
+    };
+    {
+        let mut store = EnrollmentStore::open(&b_db).expect("b store");
+        store
+            .applicant_create_unbound(
+                "op-cross",
+                &b_node,
+                &b_key,
+                &a_node,
+                &address,
+                &pin,
+                &token_digest,
+                InviteMode::Mutual,
+                Some(&offered),
+                now,
+            )
+            .expect("create unbound");
+        store
+            .applicant_prepare_pending_associated(
+                "op-cross",
+                &b_node,
+                &b_key,
+                &a_node,
+                &a_key,
+                &address,
+                &pin,
+                &token_digest,
+                InviteMode::Mutual,
+                &refs,
+                now + 1,
+            )
+            .expect("prepare local");
+    }
+    std::thread::sleep(Duration::from_millis(2400));
+    let outcome = b_manager.link(&address, &invite.token, &pin);
+    assert!(
+        matches!(outcome, Err(NodeError::Conflict(_))),
+        "mixed revoked+expired recovery must map to node_conflict: {outcome:?}"
+    );
+    let offered_id = offered.grant_id.clone();
+    let assert_side = |db: &Path, local: bool| {
+        let mut store = EnrollmentStore::open(db).expect("store");
+        let view = store.operation_view("op-cross").expect("view");
+        assert_eq!(view.state, GrantState::Revoked);
+        assert!(
+            view.grants
+                .iter()
+                .find(|g| g.grant.grant_id == offered_id)
+                .expect("offered edge")
+                .state
+                == GrantState::Revoked
+        );
+        assert!(view.grants.iter().any(|g| g.state == GrantState::Expired));
+        let mut relation_state = |direction: Direction| {
+            store
+                .relations_for(if local { &b_node } else { &a_node })
+                .expect("relations")
+                .into_iter()
+                .find(|r| r.direction == direction)
+                .map(|r| r.state)
+                .unwrap_or_default()
+        };
+        if local {
+            assert_eq!(relation_state(Direction::Outbound), "revoked");
+            assert_eq!(relation_state(Direction::Inbound), "expired");
+        } else {
+            assert_eq!(relation_state(Direction::Inbound), "revoked");
+            assert_eq!(relation_state(Direction::Outbound), "expired");
+        }
+        let connection = Connection::open(db).expect("read");
+        let tombstone: String = connection
+            .query_row(
+                "SELECT state FROM grant_tombstones WHERE grant_id = ?1",
+                rusqlite::params![offered_id],
+                |row| row.get(0),
+            )
+            .expect("tombstone");
+        assert_eq!(tombstone, "revoked");
+    };
+    assert_side(&issuer.db, true);
+    assert_side(&b_db, false);
+    drop(b_manager);
+    let (_b_identity, b_manager, _) = applicant_manager(&b_home);
+    let retry = b_manager.link(&address, &invite.token, &pin);
+    assert!(
+        matches!(retry, Err(NodeError::Conflict(_))),
+        "same-invite retry after restart must stay revoked conflict: {retry:?}"
+    );
+    assert_side(&b_db, false);
+    issuer.service.stop_and_join().expect("stop issuer");
+}
+
+#[test]
+fn recovery_after_expiry_applies_issuer_only_superseded_edge_and_preserves_expired() {
+    use nexcab_daemon::enrollment::{GrantRef, GrantState, InviteMode};
+    use nexcab_transport::public_key_openssh;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let a_home = temp.path().join("a");
+    let b_home = temp.path().join("b");
+    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
+    let invite = issuer
+        .manager
+        .invite("mutual", 2)
+        .expect("short mutual invite");
+    let (b_identity, b_manager, b_db) = applicant_manager(&b_home);
+    let b_node = b_identity.node_id().to_owned();
+    let a_node = issuer._identity.node_id().to_owned();
+    let b_key = public_key_openssh(b_identity.keypair().public_key()).expect("b key");
+    let a_key = public_key_openssh(issuer._identity.keypair().public_key()).expect("a key");
+    let address = issuer.listen.to_string();
+    let token_digest = nexcab_transport::sha256_hex(invite.token.as_bytes());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let offered = GrantRef {
+        caller: a_node.clone(),
+        owner: b_node.clone(),
+        grant_id: "ac".repeat(32),
+    };
+    let (refs, superseded_grant) = {
+        let mut store = EnrollmentStore::open(&issuer.db).expect("issuer store");
+        store
+            .bind_token_for_test(&issuer._identity, &invite.token, &b_key, "op-mutual", now)
+            .expect("bind mutual");
+        let prepared = store
+            .prepare_operation(
+                &b_node,
+                &a_node,
+                "op-mutual",
+                InviteMode::Mutual,
+                std::slice::from_ref(&offered),
+                now,
+            )
+            .expect("prepare mutual");
+        let refs: Vec<GrantRef> = prepared.grants.iter().map(|g| g.grant.clone()).collect();
+        let superseded_grant = prepared
+            .grants
+            .iter()
+            .find(|g| g.grant.caller == b_node && g.grant.owner == a_node)
+            .expect("issuer-owned old edge")
+            .grant
+            .grant_id
+            .clone();
+        // Confirm a new outbound operation on the issuer only, replacing one
+        // old mutual direction and writing a superseded tombstone for it.
+        let invite2 = issuer
+            .manager
+            .invite("outbound", 2)
+            .expect("outbound invite");
+        store
+            .bind_token_for_test(&issuer._identity, &invite2.token, &b_key, "op-new", now + 1)
+            .expect("bind new");
+        let prepared2 = store
+            .prepare_operation(
+                &b_node,
+                &a_node,
+                "op-new",
+                InviteMode::Outbound,
+                &[],
+                now + 1,
+            )
+            .expect("prepare new");
+        let refs2: Vec<GrantRef> = prepared2.grants.iter().map(|g| g.grant.clone()).collect();
+        store
+            .confirm_operation(&b_node, &a_node, "op-new", &refs2, &address, now + 1)
+            .expect("confirm replacement");
+        (refs, superseded_grant)
+    };
+    {
+        let mut store = EnrollmentStore::open(&b_db).expect("b store");
+        store
+            .applicant_create_unbound(
+                "op-mutual",
+                &b_node,
+                &b_key,
+                &a_node,
+                &address,
+                &pin,
+                &token_digest,
+                InviteMode::Mutual,
+                Some(&offered),
+                now,
+            )
+            .expect("create unbound");
+        store
+            .applicant_prepare_pending_associated(
+                "op-mutual",
+                &b_node,
+                &b_key,
+                &a_node,
+                &a_key,
+                &address,
+                &pin,
+                &token_digest,
+                InviteMode::Mutual,
+                &refs,
+                now + 1,
+            )
+            .expect("prepare local");
+    }
+    std::thread::sleep(Duration::from_millis(2400));
+    let outcome = b_manager.link(&address, &invite.token, &pin);
+    assert!(
+        matches!(outcome, Err(NodeError::Expired)),
+        "superseded+expired recovery must map to node_expired: {outcome:?}"
+    );
+    let offered_id = offered.grant_id.clone();
+    let assert_side = |db: &Path, issuer_side: bool| {
+        let mut store = EnrollmentStore::open(db).expect("store");
+        let view = store.operation_view("op-mutual").expect("view");
+        assert_eq!(view.state, GrantState::Expired);
+        assert_eq!(
+            view.grants
+                .iter()
+                .find(|g| g.grant.grant_id == superseded_grant)
+                .expect("superseded edge")
+                .state,
+            GrantState::Superseded
+        );
+        assert_eq!(
+            view.grants
+                .iter()
+                .find(|g| g.grant.grant_id == offered_id)
+                .expect("expired edge")
+                .state,
+            GrantState::Expired
+        );
+        let peer = if issuer_side { &b_node } else { &a_node };
+        let relations = store.relations_for(peer).expect("relations");
+        assert!(
+            relations
+                .iter()
+                .filter(|r| r.operation_id == "op-mutual")
+                .all(|r| r.state != "active"),
+            "old mutual operation must not activate either side"
+        );
+        let connection = Connection::open(db).expect("read");
+        for (grant_id, expected) in [(&superseded_grant, "superseded"), (&offered_id, "expired")] {
+            let state: String = connection
+                .query_row(
+                    "SELECT state FROM grant_tombstones WHERE grant_id = ?1",
+                    rusqlite::params![grant_id],
+                    |row| row.get(0),
+                )
+                .expect("tombstone");
+            assert_eq!(state, expected);
+        }
+    };
+    assert_side(&issuer.db, true);
+    assert_side(&b_db, false);
+    drop(b_manager);
+    let (_b_identity, b_manager, _) = applicant_manager(&b_home);
+    let retry = b_manager.link(&address, &invite.token, &pin);
+    assert!(
+        matches!(retry, Err(NodeError::Expired)),
+        "same-invite retry after restart must remain node_expired: {retry:?}"
+    );
+    assert_side(&b_db, false);
+    issuer.service.stop_and_join().expect("stop issuer");
+}
+
+#[test]
+fn revoked_applicant_operation_retains_token_metadata_across_restart_and_expiry_retry() {
+    use nexcab_daemon::enrollment::Direction;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let a_home = temp.path().join("a");
+    let b_home = temp.path().join("b");
+    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
+    let invite = issuer
+        .manager
+        .invite("outbound", 2)
+        .expect("short outbound");
+    let (_b_identity, b_manager, b_db) = applicant_manager(&b_home);
+    let address = issuer.listen.to_string();
+    let linked = b_manager
+        .link(&address, &invite.token, &pin)
+        .expect("initial outbound link");
+    let op_id = linked.operation_id.clone();
+    let grant_id = linked.grants[0].grant_id.clone();
+    {
+        let mut store = EnrollmentStore::open(&b_db).expect("b store");
+        let revoked = store
+            .unlink(issuer._identity.node_id(), Some(Direction::Outbound), 1)
+            .expect("local revoke");
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].grant_id, grant_id);
+    }
+    drop(b_manager);
+    let (_b_identity, b_manager, _) = applicant_manager(&b_home);
+    // Token still valid: same-token entry must match terminal record and
+    // return conflict without creating a new local operation.
+    let valid_retry = b_manager.link(&address, &invite.token, &pin);
+    assert!(
+        matches!(valid_retry, Err(NodeError::Conflict(_))),
+        "valid-token retry of revoked operation must conflict: {valid_retry:?}"
+    );
+    std::thread::sleep(Duration::from_millis(2400));
+    let expired_retry = b_manager.link(&address, &invite.token, &pin);
+    assert!(
+        matches!(expired_retry, Err(NodeError::Conflict(_))),
+        "expired-token retry of revoked operation must still conflict: {expired_retry:?}"
+    );
+    let connection = Connection::open(&b_db).expect("read");
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM enrollment_operations", [], |row| {
+            row.get(0)
+        })
+        .expect("count");
+    assert_eq!(count, 1, "retries must not create new local operations");
+    let (state, result): (String, String) = connection
+        .query_row(
+            "SELECT state, result FROM enrollment_operations WHERE id = ?1",
+            rusqlite::params![op_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("operation");
+    assert_eq!(state, "revoked");
+    assert!(
+        result.contains(&format!(
+            "token_digest={}",
+            nexcab_transport::sha256_hex(invite.token.as_bytes())
+        )),
+        "{result}"
+    );
+    assert!(!result.contains("settlement="), "{result}");
+    issuer.service.stop_and_join().expect("stop issuer");
 }

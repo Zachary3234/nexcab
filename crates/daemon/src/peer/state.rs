@@ -17,7 +17,8 @@ pub enum DialFailure {
     Transport,
     /// Bad peer pin, rejected authentication or invalid credential material.
     Rejected,
-    /// Permanent protocol incompatibility (major version or below 1.1).
+    /// Permanent observed protocol incompatibility (outer envelope, framing,
+    /// version, identity, capability or ready disagreement).
     Protocol,
     /// Handshake framing, identity or timeout failure.
     Handshake,
@@ -140,8 +141,9 @@ struct ReadyRecord {
     initiated_by_local: bool,
     last_seq: u64,
     ttl_deadline: Instant,
-    /// Effective dial address list of the peer when this session became Ready.
+    /// Last effective dial list and its explicit policy.
     dial_addresses: Vec<SocketAddr>,
+    address_policy: Option<Vec<SocketAddr>>,
 }
 
 /// Pure per-peer state machine: duplicate convergence, generation fence, TTL,
@@ -215,6 +217,15 @@ impl PeerCore {
 
     /// Evaluates the environment and returns the next action for the worker.
     pub fn plan(&mut self, env: &PeerEnvironment, now: Instant) -> CoreDirective {
+        self.plan_with_address_policy(env, Some(&env.addresses), now)
+    }
+
+    pub(super) fn plan_with_address_policy(
+        &mut self,
+        env: &PeerEnvironment,
+        address_policy: Option<&[SocketAddr]>,
+        now: Instant,
+    ) -> CoreDirective {
         let mut directive = CoreDirective::default();
         if self.stopped {
             return directive;
@@ -230,14 +241,16 @@ impl PeerCore {
             self.offline = OfflineReason::NoActiveGrant;
             return directive;
         }
-        if let Some(ready) = &self.ready {
-            if ready.dial_addresses == env.addresses {
+        if let Some(ready) = &mut self.ready {
+            if ready.dial_addresses == env.addresses
+                || ready.address_policy.as_deref() == address_policy
+            {
+                // Enrollment hints affect future dials, not this authenticated session.
+                ready.dial_addresses.clone_from(&env.addresses);
+                ready.address_policy = address_policy.map(<[SocketAddr]>::to_vec);
                 return directive;
             }
-            // The effective dial address list changed while a session was
-            // Ready. A session established against the previous address set
-            // must not stay usable: close it and evaluate a fresh dial against
-            // the new addresses below.
+            // An explicit policy changed the effective targets.
             let generation = ready.generation;
             self.ready = None;
             self.connecting = false;
@@ -382,6 +395,22 @@ impl PeerCore {
         dial_addresses: Vec<SocketAddr>,
         now: Instant,
     ) -> ReadyOutcome {
+        let address_policy = Some(dial_addresses.clone());
+        self.on_ready_with_address_policy(
+            generation,
+            initiated_by_local,
+            (dial_addresses, address_policy),
+            now,
+        )
+    }
+
+    pub(super) fn on_ready_with_address_policy(
+        &mut self,
+        generation: u64,
+        initiated_by_local: bool,
+        (dial_addresses, address_policy): (Vec<SocketAddr>, Option<Vec<SocketAddr>>),
+        now: Instant,
+    ) -> ReadyOutcome {
         if self.stopped {
             return ReadyOutcome::Stopped;
         }
@@ -391,6 +420,7 @@ impl PeerCore {
             last_seq: 0,
             ttl_deadline: now + self.cfg.heartbeat_ttl,
             dial_addresses,
+            address_policy,
         };
         match self.ready.as_ref() {
             None => {
@@ -658,8 +688,9 @@ mod tests {
     fn store_directory_reads_enrollment_hints_and_gates_dialing_on_active_relation() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("nexcab.sqlite");
-        let store = EnrollmentStore::open(&path).expect("open store");
         let local = "a".repeat(64);
+        crate::storage::create_database(&path, &local).expect("create database");
+        let store = EnrollmentStore::open(&path).expect("open store");
         let peer = "b".repeat(64);
         {
             let connection = rusqlite::Connection::open(&path).expect("sqlite");
@@ -1146,6 +1177,44 @@ mod tests {
         assert!(directive.dial);
         assert_eq!(directive.close_generation, None);
         assert_eq!(core.status().dial_attempts, 2);
+    }
+
+    #[test]
+    fn enrollment_hints_update_baseline_without_retiring_ready_session() {
+        let now = Instant::now();
+        let mut core = make_core("local", "peer", fast_config());
+        let mut env = env(NodeMode::Active, true, 1, true);
+        core.on_ready_with_address_policy(1, true, (env.addresses.clone(), None), now);
+        env.addresses.push("127.0.0.1:39300".parse().unwrap());
+        assert_eq!(
+            core.plan_with_address_policy(&env, None, now)
+                .close_generation,
+            None
+        );
+
+        // Setting an override with an unchanged list records the explicit
+        // policy, allowing a later explicit reorder or clear to take effect.
+        assert_eq!(
+            core.plan_with_address_policy(&env, Some(&env.addresses), now)
+                .close_generation,
+            None,
+        );
+        env.addresses.reverse();
+        assert_eq!(
+            core.plan_with_address_policy(&env, Some(&env.addresses), now)
+                .close_generation,
+            Some(1),
+        );
+        core.on_ready_with_address_policy(
+            2,
+            true,
+            (env.addresses.clone(), Some(env.addresses.clone())),
+            now,
+        );
+        env.addresses.pop();
+        let clear = core.plan_with_address_policy(&env, None, now);
+        assert_eq!(clear.close_generation, Some(2));
+        assert!(clear.dial);
     }
 
     #[test]

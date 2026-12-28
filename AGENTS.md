@@ -6,6 +6,7 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 
 - 按任务范围工作，保留他人未提交的改动。缺少必要协议或需要架构裁决时，说明阻塞点与所需输入，不自行猜测契约。
 - 修改模块前阅读对应 `crates/*/README.md`；涉及接口或协议时，先核对相关契约。
+- 修改产品、协议、能力、格式版本或发布相关清单前，先读[版本与发布规则](docs/development/2026-12-24-版本与发布规则.md)与[首次部署版本契约](docs/architecture/2026-12-24-首次部署版本契约.md)；普通变更默认不动版本，版本仅在发布准备时由发布负责人变更。
 - 工程文档入口为 [docs/README.md](docs/README.md)，长期决策与知识入口为 [.agents/notes/README.md](.agents/notes/README.md)。按任务需要读取，避免无关材料占用上下文。
 - 接手任务时，若 `.agents/work/` 已有记录，先读其 README 与指定任务书；新克隆不会有现成记录，属正常情况。需要创建或维护本机计划、任务、实施、评审与交接记录时，先读 [nexcab-work 技能](.agents/skills/nexcab-work/SKILL.md)，按需初始化并遵循其目录、忽略与记录规则；计划放 `plans/`，新会话交接放 `handoffs/`，均位于 `.agents/work/` 下。
 

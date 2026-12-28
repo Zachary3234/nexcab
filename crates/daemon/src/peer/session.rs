@@ -12,7 +12,9 @@ use tokio::task::JoinSet;
 use crate::directory_sync::{DirectorySyncCoordinator, DirectorySyncError};
 
 const MAX_DIRECTORY_APPLIES: usize = 8;
-use crate::health::{HealthCoordinator, ReportOutcome, monotonic_now_ms, wall_clock_ms};
+use crate::health::{
+    HealthCoordinator, HealthError, ReportOutcome, monotonic_now_ms, wall_clock_ms,
+};
 use crate::invoke::InvocationCoordinator;
 use crate::session::{DispatchedSession, SessionEvent, write_node_message};
 use crate::tcp::forward::TcpCoordinator;
@@ -336,12 +338,15 @@ pub(super) async fn run_ready_session(
                                     monotonic_now_ms(),
                                     wall_clock_ms(),
                                 );
-                                if matches!(outcome, Ok(ReportOutcome::FutureVersion { .. })) {
-                                    // A future directory version triggers an
-                                    // authorised full pull and never overwrites
-                                    // health.
-                                    pulls.abort_all();
-                                    while pulls.join_next().await.is_some() {}
+                                // Revocation drops the projection but a reverse grant can
+                                // keep this session alive. Only a report validated against
+                                // the current grant can request a missing snapshot.
+                                if matches!(
+                                    outcome,
+                                    Ok(ReportOutcome::FutureVersion { .. })
+                                        | Err(HealthError::NoDirectory { .. })
+                                ) && pulls.is_empty()
+                                {
                                     spawn_directory_pull(
                                         &dispatched,
                                         directory,

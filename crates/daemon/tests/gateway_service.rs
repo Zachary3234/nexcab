@@ -24,12 +24,8 @@ struct Upstream {
 /// Writes an isolated new-schema config so the test never binds the default
 /// fixed node or gateway ports.
 fn write_isolated_daemon_config(home: &std::path::Path) {
-    std::fs::create_dir_all(home).expect("create home");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).expect("home perms");
-    }
+    nexcab_platform::ensure_directory(home, nexcab_platform::DirectoryPolicy::OwnerOnly)
+        .expect("private directory");
     let path = home.join("config.toml");
     std::fs::write(
         &path,

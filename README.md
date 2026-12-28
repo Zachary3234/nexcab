@@ -2,7 +2,7 @@
 
 NexCab 让你用一个本机 HTTP 地址访问多个服务。它面向可信局域网，目标是在不同设备之间发现和调用服务。
 
-目前可以注册本机服务、按路径转发 HTTP 请求，并通过邀请建立节点授权与跨节点调用。TCP 后端已接入目录同步、回环端口自动映射、SSH 转发与映射管理（管理协议 1.5）：CLI 提供 `service show`/`service port` 远端映射命令与 `service list` 映射行，网关提供 `/tcp/` 跳转入口。P5 网关增强包含局域网监听与可选入站 token 认证、OS CA HTTPS 上游、隔离连接池核心以及本机/跨节点 WebSocket；连接池尚未接入生产代理路径，按阶段计划独立启用。Linux、Windows 与跨机实机验收结果及未验证项以阶段报告为准，不代表 Windows 全工作区通过；完整目标见[核心系统设计书](docs/architecture/2026-12-11-nexcab-核心系统设计书.md)。
+目前可以注册本机服务、按路径转发 HTTP 请求，并通过邀请建立节点授权与跨节点调用。TCP 后端已接入目录同步、回环端口自动映射、SSH 转发与映射管理（管理协议 1.0）：CLI 提供 `service show`/`service port` 远端映射命令与 `service list` 映射行，网关提供 `/tcp/` 跳转入口。P5 网关增强包含局域网监听与可选入站 token 认证、OS CA HTTPS 上游、隔离连接池核心以及本机/跨节点 WebSocket；连接池尚未接入生产代理路径，按阶段计划独立启用。Linux、Windows 与跨机实机验收结果及未验证项以阶段报告为准，不代表 Windows 全工作区通过；完整目标见[核心系统设计书](docs/architecture/2026-12-11-nexcab-核心系统设计书.md)。
 
 ## 快速开始
 

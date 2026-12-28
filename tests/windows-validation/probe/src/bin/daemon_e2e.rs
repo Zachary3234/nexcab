@@ -435,10 +435,12 @@ fn main() {
 
             let status = run(&nexcab, &["status"]);
             let lines: Vec<&str> = status.stdout.lines().collect();
+            let expected_software =
+                format!("software_version: {}", nexcab_platform::SOFTWARE_VERSION);
             let status_ok = status.code == 0
                 && lines.len() == 4
                 && lines[0] == "daemon: running"
-                && lines[1] == "software_version: 0.1.0"
+                && lines[1] == expected_software.as_str()
                 && lines[2].starts_with("node_id: ")
                 && lines[3] == "schema_version: 1";
             report.case(
@@ -460,7 +462,8 @@ fn main() {
             let version = run(&nexcab, &["--version"]);
             report.case(
                 "cli_version_exit_0",
-                version.code == 0 && version.stdout.trim() == "nexcab 0.1.0",
+                version.code == 0
+                    && version.stdout.trim() == nexcab_platform::version_line("nexcab").as_str(),
                 &format!("exit={} out={:?}", version.code, version.stdout.trim()),
             );
             let help = run(&nexcab, &["--help"]);
@@ -970,6 +973,7 @@ fn main() {
                     node_name: "merck31-marker".to_owned(),
                     version: 987_654_321,
                     entries: Vec::new(),
+                    grant_id: None,
                 };
                 store.replace_snapshot(&marker).expect("write marker snapshot");
                 store.close().expect("close marker store");

@@ -18,8 +18,8 @@ use std::sync::Arc;
 use nexcab_platform::IpcStream;
 use nexcab_platform::{AdminEndpoint, IpcError, IpcListener};
 use nexcab_protocol::admin::{
-    ADMIN_PROTOCOL_VERSION, AdminEncodeError, AdminErrorCode, AdminRequestBody, AdminResponse,
-    AdminResponseBody, DaemonStatus, MappingMode, MappingState, NodeAddressView,
+    ADMIN_PROTOCOL_VERSION, AdminDecodeError, AdminEncodeError, AdminErrorCode, AdminRequestBody,
+    AdminResponse, AdminResponseBody, DaemonStatus, MappingMode, MappingState, NodeAddressView,
     NotificationStatus, TcpMappingView, decode_request, encode_response,
 };
 use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, write_frame};
@@ -38,6 +38,38 @@ use crate::tcp::mapping::{MappingCommandError, TcpMapping};
 /// preserved; the original message is dropped rather than truncated.
 pub const OVERSIZED_ERROR_FALLBACK_MESSAGE: &str =
     "message omitted: exceeds management frame limit";
+
+/// Fixed safe message for a management request without the explicit outer
+/// envelope. The server writes `incompatible_version` in a new outer envelope
+/// and closes that connection without any business dispatch.
+pub const INCOMPATIBLE_ENVELOPE_MESSAGE: &str = "incompatible management protocol envelope";
+
+/// Which response kind a test measurement override applies to.
+///
+/// Valid node address inputs cannot reach the 64 KiB boundary, so tests inject
+/// an oversized measurement for these response kinds to verify pre-commit
+/// rejection and read-only overflow handling without fabricating invalid user
+/// input.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminMeasuredResponse {
+    /// `node_address_list` response.
+    NodeAddressList,
+    /// `node_address_set` response.
+    NodeAddressSet,
+    /// `node_address_clear` response.
+    NodeAddressClear,
+}
+
+/// Test-only measurement override for one management response kind.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminMeasurementOverride {
+    /// Response kind whose measured byte length is replaced.
+    pub response: AdminMeasuredResponse,
+    /// Injected byte length used for the frame-limit decision.
+    pub bytes: usize,
+}
 
 /// Fixed safe messages for the management protocol 1.5 TCP mapping paths.
 ///
@@ -146,6 +178,7 @@ pub struct AdminServer {
     directory_sync: Option<Arc<DirectorySyncCoordinator>>,
     health: Option<Arc<HealthCoordinator>>,
     tcp_mappings: Option<DebugTcpMappingHandle>,
+    measurement_override: Option<AdminMeasurementOverride>,
 }
 
 impl AdminServer {
@@ -164,6 +197,7 @@ impl AdminServer {
             directory_sync: None,
             health: None,
             tcp_mappings: None,
+            measurement_override: None,
         })
     }
 
@@ -182,6 +216,7 @@ impl AdminServer {
             directory_sync: None,
             health: None,
             tcp_mappings: None,
+            measurement_override: None,
         })
     }
 
@@ -214,6 +249,13 @@ impl AdminServer {
     /// type is crate-private, so this builder is crate-internal as well.
     pub(crate) fn with_tcp_mappings(mut self, tcp_mappings: TcpMappingHandle) -> Self {
         self.tcp_mappings = Some(DebugTcpMappingHandle(tcp_mappings));
+        self
+    }
+
+    /// Replaces the measured length of one response kind for tests.
+    #[doc(hidden)]
+    pub fn with_measurement_override(mut self, measurement: AdminMeasurementOverride) -> Self {
+        self.measurement_override = Some(measurement);
         self
     }
 
@@ -292,18 +334,22 @@ impl AdminServer {
             match read_frame(stream).map_err(ServeError::Frame)? {
                 None => return Ok(answered),
                 Some(payload) => {
-                    let response = respond_to_with_nodes(
+                    let (response, close) = respond_to_with_nodes(
                         &self.status,
                         self.services.as_deref(),
                         self.nodes.as_deref(),
                         self.directory_sync.as_deref(),
                         self.health.as_deref(),
                         self.tcp_mappings.as_ref().map(|wrapper| &wrapper.0),
+                        self.measurement_override,
                         &payload,
                     );
                     let encoded = encode_bounded_response(&response)?;
                     write_frame(stream, &encoded).map_err(ServeError::Frame)?;
                     answered += 1;
+                    if close {
+                        return Ok(answered);
+                    }
                 }
             }
         }
@@ -317,9 +363,10 @@ fn respond_to(
     services: Option<&ServiceRegistry>,
     payload: &[u8],
 ) -> AdminResponse {
-    respond_to_with_nodes(status, services, None, None, None, None, payload)
+    respond_to_with_nodes(status, services, None, None, None, None, None, payload).0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn respond_to_with_nodes(
     status: &DaemonStatus,
     services: Option<&ServiceRegistry>,
@@ -327,50 +374,86 @@ fn respond_to_with_nodes(
     directory_sync: Option<&DirectorySyncCoordinator>,
     health: Option<&HealthCoordinator>,
     tcp_mappings: Option<&TcpMappingHandle>,
+    measurement: Option<AdminMeasurementOverride>,
     payload: &[u8],
-) -> AdminResponse {
+) -> (AdminResponse, bool) {
     let server_version = ADMIN_PROTOCOL_VERSION;
     let request = match decode_request(payload) {
         Ok(request) => request,
+        Err(AdminDecodeError::UnsupportedEnvelope) => {
+            return (
+                AdminResponse::error(
+                    server_version,
+                    AdminErrorCode::IncompatibleVersion,
+                    INCOMPATIBLE_ENVELOPE_MESSAGE,
+                ),
+                true,
+            );
+        }
         Err(error) => {
-            return AdminResponse::error(
-                server_version,
-                AdminErrorCode::UnsupportedRequest,
-                format!("invalid management request: {error}"),
+            return (
+                AdminResponse::error(
+                    server_version,
+                    AdminErrorCode::UnsupportedRequest,
+                    format!("invalid management request: {error}"),
+                ),
+                false,
             );
         }
     };
     let client_version = request.protocol;
     if client_version.validate().is_err() || client_version.major != server_version.major {
-        return AdminResponse::error(
-            server_version,
-            AdminErrorCode::IncompatibleVersion,
-            format!(
-                "incompatible management protocol version: daemon {server_version}, client {client_version}"
+        return (
+            AdminResponse::error(
+                server_version,
+                AdminErrorCode::IncompatibleVersion,
+                format!(
+                    "incompatible management protocol version: daemon {server_version}, client {client_version}"
+                ),
             ),
+            false,
         );
     }
     let negotiated = match client_version.negotiate(server_version) {
         Ok(version) => version,
         Err(error) => {
-            return AdminResponse::error(
-                server_version,
-                AdminErrorCode::IncompatibleVersion,
-                format!("{error}"),
+            return (
+                AdminResponse::error(
+                    server_version,
+                    AdminErrorCode::IncompatibleVersion,
+                    format!("{error}"),
+                ),
+                false,
             );
         }
     };
-    let minimum_minor = request.body.min_minor();
-    if minimum_minor > negotiated.minor {
-        return AdminResponse::error(
-            negotiated,
-            AdminErrorCode::UnsupportedRequest,
-            format!(
-                "management request requires protocol minor {minimum_minor}, negotiated {negotiated}"
-            ),
-        );
-    }
-    match request.body {
+    let response = dispatch_request(
+        status,
+        services,
+        nodes,
+        directory_sync,
+        health,
+        tcp_mappings,
+        measurement,
+        negotiated,
+        request.body,
+    );
+    (response, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_request(
+    status: &DaemonStatus,
+    services: Option<&ServiceRegistry>,
+    nodes: Option<&NodeManager>,
+    directory_sync: Option<&DirectorySyncCoordinator>,
+    health: Option<&HealthCoordinator>,
+    tcp_mappings: Option<&TcpMappingHandle>,
+    measurement: Option<AdminMeasurementOverride>,
+    negotiated: nexcab_protocol::admin::AdminProtocolVersion,
+    body: AdminRequestBody,
+) -> AdminResponse {
+    match body {
         AdminRequestBody::Ping => AdminResponse {
             protocol: negotiated,
             body: AdminResponseBody::Pong,
@@ -513,31 +596,57 @@ fn respond_to_with_nodes(
                     negotiated,
                     |node| AdminResponseBody::NodeAddressList { node },
                     node,
+                    measurement,
+                    AdminMeasuredResponse::NodeAddressList,
                 ),
                 Err(error) => node_address_error_response(negotiated, error),
             },
             None => missing_nodes(negotiated),
         },
         AdminRequestBody::NodeAddressSet { peer, addresses } => match nodes {
-            Some(nodes) => match nodes.node_address_set(&peer, &addresses) {
-                Ok(node) => node_address_response(
-                    negotiated,
-                    |node| AdminResponseBody::NodeAddressSet { node },
-                    node,
-                ),
-                Err(error) => node_address_error_response(negotiated, error),
-            },
+            Some(nodes) => {
+                let result = nodes.node_address_set_checked(&peer, &addresses, |node| {
+                    let response = AdminResponse {
+                        protocol: negotiated,
+                        body: AdminResponseBody::NodeAddressSet { node: node.clone() },
+                    };
+                    check_measured(
+                        &response,
+                        measurement,
+                        AdminMeasuredResponse::NodeAddressSet,
+                    )
+                });
+                match result {
+                    Ok(node) => AdminResponse {
+                        protocol: negotiated,
+                        body: AdminResponseBody::NodeAddressSet { node },
+                    },
+                    Err(error) => node_address_error_response(negotiated, error),
+                }
+            }
             None => missing_nodes(negotiated),
         },
         AdminRequestBody::NodeAddressClear { peer } => match nodes {
-            Some(nodes) => match nodes.node_address_clear(&peer) {
-                Ok(node) => node_address_response(
-                    negotiated,
-                    |node| AdminResponseBody::NodeAddressClear { node },
-                    node,
-                ),
-                Err(error) => node_address_error_response(negotiated, error),
-            },
+            Some(nodes) => {
+                let result = nodes.node_address_clear_checked(&peer, |node| {
+                    let response = AdminResponse {
+                        protocol: negotiated,
+                        body: AdminResponseBody::NodeAddressClear { node: node.clone() },
+                    };
+                    check_measured(
+                        &response,
+                        measurement,
+                        AdminMeasuredResponse::NodeAddressClear,
+                    )
+                });
+                match result {
+                    Ok(node) => AdminResponse {
+                        protocol: negotiated,
+                        body: AdminResponseBody::NodeAddressClear { node },
+                    },
+                    Err(error) => node_address_error_response(negotiated, error),
+                }
+            }
             None => missing_nodes(negotiated),
         },
         AdminRequestBody::TcpMappingList => tcp_mapping_list_response(negotiated, tcp_mappings),
@@ -1047,13 +1156,15 @@ fn node_address_response(
     protocol: nexcab_protocol::admin::AdminProtocolVersion,
     body: fn(NodeAddressView) -> AdminResponseBody,
     node: NodeAddressView,
+    measurement: Option<AdminMeasurementOverride>,
+    kind: AdminMeasuredResponse,
 ) -> AdminResponse {
     let response = AdminResponse {
         protocol,
         body: body(node),
     };
-    match encode_response(&response) {
-        Ok(encoded) if encoded.len() <= MAX_ADMIN_FRAME_BYTES => response,
+    match measured_len(&response, measurement, kind) {
+        Ok(length) if length <= MAX_ADMIN_FRAME_BYTES => response,
         Ok(_) => AdminResponse::error(
             protocol,
             AdminErrorCode::ResponseTooLarge,
@@ -1064,6 +1175,36 @@ fn node_address_response(
             AdminErrorCode::Internal,
             "node address response could not be encoded",
         ),
+    }
+}
+
+/// Measures one response, applying any test measurement override for `kind`.
+fn measured_len(
+    response: &AdminResponse,
+    measurement: Option<AdminMeasurementOverride>,
+    kind: AdminMeasuredResponse,
+) -> Result<usize, AdminEncodeError> {
+    let encoded = encode_response(response)?;
+    if let Some(override_) = measurement
+        && override_.response == kind
+    {
+        return Ok(override_.bytes);
+    }
+    Ok(encoded.len())
+}
+
+/// Rejects a candidate response whose measured length exceeds the frame limit.
+fn check_measured(
+    response: &AdminResponse,
+    measurement: Option<AdminMeasurementOverride>,
+    kind: AdminMeasuredResponse,
+) -> Result<(), NodeError> {
+    match measured_len(response, measurement, kind) {
+        Ok(length) if length <= MAX_ADMIN_FRAME_BYTES => Ok(()),
+        Ok(_) => Err(NodeError::ResponseTooLarge),
+        Err(_) => Err(NodeError::Internal(
+            "node address response could not be encoded".to_owned(),
+        )),
     }
 }
 
@@ -1082,6 +1223,10 @@ fn node_address_error_response(
             (AdminErrorCode::InvalidNodeRequest, "invalid node request")
         }
         NodeError::NotFound(_) => (AdminErrorCode::NodeNotFound, "no active relation for peer"),
+        NodeError::ResponseTooLarge => (
+            AdminErrorCode::ResponseTooLarge,
+            "node address response exceeds management frame limit",
+        ),
         _ => (
             AdminErrorCode::Internal,
             "node address maintenance is unavailable",
@@ -1107,6 +1252,10 @@ fn node_diagnostic_error_response(
             "peer must be 64 lowercase hex characters",
         ),
         NodeError::NotFound(_) => (AdminErrorCode::NodeNotFound, "no active relation for peer"),
+        NodeError::ResponseTooLarge => (
+            AdminErrorCode::ResponseTooLarge,
+            "node list response exceeds management frame limit",
+        ),
         _ => (AdminErrorCode::Internal, "node diagnostics are unavailable"),
     };
     AdminResponse::error(protocol, code, message)
@@ -1132,6 +1281,7 @@ fn node_error_response(
         NodeError::IdentityMismatch(_) => AdminErrorCode::NodeIdentityMismatch,
         NodeError::NotFound(_) => AdminErrorCode::NodeNotFound,
         NodeError::Network(_) => AdminErrorCode::NodeNetwork,
+        NodeError::ResponseTooLarge => AdminErrorCode::ResponseTooLarge,
         NodeError::Internal(_) => AdminErrorCode::Internal,
     };
     AdminResponse::error(protocol, code, error.to_string())
@@ -1298,30 +1448,30 @@ mod tests {
     }
 
     #[test]
-    fn compatible_minor_negotiates_the_lower_minor() {
+    fn future_minor_known_request_clamps_to_baseline_response() {
         let payload = encode_request(&AdminRequest {
             protocol: AdminProtocolVersion::new(1, 2),
             body: AdminRequestBody::Status,
         })
         .expect("encode status");
         let response = respond_to(&sample_status(), None, &payload);
-        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 2));
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
         assert!(matches!(response.body, AdminResponseBody::Status { .. }));
     }
 
     #[test]
-    fn old_client_minor_cannot_send_service_requests() {
+    fn baseline_client_has_no_per_request_minor_gates() {
         let payload = encode_request(&AdminRequest {
-            protocol: AdminProtocolVersion::new(1, 0),
+            protocol: ADMIN_PROTOCOL_VERSION,
             body: AdminRequestBody::ServiceList,
         })
         .expect("encode service list");
         let response = respond_to(&sample_status(), None, &payload);
-        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 0));
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
         match response.body {
             AdminResponseBody::Error { code, message } => {
-                assert_eq!(code, AdminErrorCode::UnsupportedRequest);
-                assert!(message.contains("protocol minor 1"));
+                assert_eq!(code, AdminErrorCode::Internal);
+                assert!(message.contains("service registry is unavailable"));
             }
             other => panic!("unexpected response body: {other:?}"),
         }
@@ -1386,7 +1536,7 @@ mod tests {
         use super::service_error_response;
         use crate::services::ServiceError;
 
-        let protocol = AdminProtocolVersion::new(1, 1);
+        let protocol = AdminProtocolVersion::new(1, 0);
         let cases = [
             (
                 ServiceError::InvalidGroupId {
@@ -1676,6 +1826,7 @@ mod tests {
         async fn new() -> Self {
             let temp = tempfile::tempdir().expect("temp dir");
             let path = temp.path().join("tcp.sqlite");
+            crate::storage::create_database(&path, LOCAL_NODE).expect("create database");
             let directory = Arc::new(
                 DirectorySyncCoordinator::open(&path, LOCAL_NODE).expect("directory sync open"),
             );
@@ -1807,7 +1958,7 @@ mod tests {
         let status = DaemonStatus {
             software_version: "0.1.0".to_owned(),
             node_id: LOCAL_NODE.to_owned(),
-            schema_version: 5,
+            schema_version: 1,
         };
         respond_to_with_nodes(
             &status,
@@ -1816,8 +1967,10 @@ mod tests {
             Some(fixture.directory.as_ref()),
             None,
             Some(&fixture.handle),
+            None,
             payload,
         )
+        .0
     }
 
     fn error_code_and_message(response: &AdminResponse) -> (AdminErrorCode, &str) {
@@ -1828,21 +1981,17 @@ mod tests {
     }
 
     #[test]
-    fn tcp_mapping_requests_are_gated_at_minor_five() {
-        // A 1.4 client cannot use the new request bodies; the daemon keeps
-        // serving the same connection afterwards.
-        let payload = mapping_request(
-            AdminProtocolVersion::new(1, 4),
-            AdminRequestBody::TcpMappingList,
-        );
+    fn tcp_mapping_requests_are_served_at_baseline_without_minor_gates() {
+        let payload = mapping_request(ADMIN_PROTOCOL_VERSION, AdminRequestBody::TcpMappingList);
         let response = respond_to(&sample_status(), None, &payload);
-        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 4));
-        let (code, message) = error_code_and_message(&response);
-        assert_eq!(code, AdminErrorCode::UnsupportedRequest);
-        assert!(message.contains("protocol minor 5"), "{message}");
-        let ping = mapping_request(AdminProtocolVersion::new(1, 4), AdminRequestBody::Ping);
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        match response.body {
+            AdminResponseBody::TcpMappingList { mappings } => assert!(mappings.is_empty()),
+            other => panic!("unexpected response body: {other:?}"),
+        }
+        let ping = mapping_request(ADMIN_PROTOCOL_VERSION, AdminRequestBody::Ping);
         let response = respond_to(&sample_status(), None, &ping);
-        assert_eq!(response.protocol, AdminProtocolVersion::new(1, 4));
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
         assert_eq!(response.body, AdminResponseBody::Pong);
     }
 
@@ -2190,5 +2339,112 @@ mod tests {
         assert_eq!(row.state, tcp_mapping::MappingState::Active);
         assert_eq!(row.assigned_port, Some(fixture.pool_port));
         fixture.shutdown().await;
+    }
+
+    fn flat_ping_payload() -> Vec<u8> {
+        // Legacy flat `{protocol: {major: 1, minor: 0}, body: {type: "ping"}}`
+        // payload without the management outer envelope.
+        let mut payload = vec![0x82];
+        payload.push(0xa8);
+        payload.extend_from_slice(b"protocol");
+        payload.extend_from_slice(&[0x82, 0xa5]);
+        payload.extend_from_slice(b"major");
+        payload.push(0x01);
+        payload.push(0xa5);
+        payload.extend_from_slice(b"minor");
+        payload.push(0x00);
+        payload.push(0xa4);
+        payload.extend_from_slice(b"body");
+        payload.extend_from_slice(&[0x81, 0xa4]);
+        payload.extend_from_slice(b"type");
+        payload.push(0xa4);
+        payload.extend_from_slice(b"ping");
+        payload
+    }
+
+    #[test]
+    fn legacy_flat_request_gets_new_envelope_incompatible_version_and_requests_close() {
+        let payload = flat_ping_payload();
+        let (response, close) = super::respond_to_with_nodes(
+            &sample_status(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &payload,
+        );
+        assert!(close, "outer envelope failure must close the connection");
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        match response.body {
+            AdminResponseBody::Error { code, message } => {
+                assert_eq!(code, AdminErrorCode::IncompatibleVersion);
+                assert_eq!(message, super::INCOMPATIBLE_ENVELOPE_MESSAGE);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_request_precedes_wrong_major_and_both_keep_connection_open() {
+        let unknown = encode_request(&AdminRequest {
+            protocol: AdminProtocolVersion::new(2, 0),
+            body: AdminRequestBody::Ping,
+        })
+        .expect("encode future request");
+        // Corrupt the inner body type so inner decoding fails before the
+        // protocol version check.
+        let unknown_bytes = {
+            let mut bytes = unknown;
+            let position = bytes
+                .windows(4)
+                .position(|window| window == b"ping")
+                .expect("type bytes present");
+            bytes[position..position + 4].copy_from_slice(b"nope");
+            bytes
+        };
+        let (response, close) = super::respond_to_with_nodes(
+            &sample_status(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &unknown_bytes,
+        );
+        assert!(!close);
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        match response.body {
+            AdminResponseBody::Error { code, .. } => {
+                assert_eq!(code, AdminErrorCode::UnsupportedRequest);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let wrong_major = encode_request(&AdminRequest {
+            protocol: AdminProtocolVersion::new(2, 0),
+            body: AdminRequestBody::Ping,
+        })
+        .expect("encode wrong major");
+        let (response, close) = super::respond_to_with_nodes(
+            &sample_status(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &wrong_major,
+        );
+        assert!(!close);
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        match response.body {
+            AdminResponseBody::Error { code, .. } => {
+                assert_eq!(code, AdminErrorCode::IncompatibleVersion);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 }

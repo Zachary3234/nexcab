@@ -1,9 +1,9 @@
 //! Pure directory snapshot content helpers: shared entries, normalization and digest.
 
+use crate::storage::encode_snapshot;
 use nexcab_core::{EndpointType as CoreEndpointType, RouteSnapshot, Visibility};
 use nexcab_protocol::message::{
-    DirectoryEntry, DirectoryUpdate, EndpointType, NodeMessage, ServiceStatus, ServiceSummary,
-    encode_message,
+    DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
 };
 use sha2::{Digest, Sha256};
 
@@ -65,8 +65,8 @@ pub fn content_digest(update: &DirectoryUpdate) -> String {
         entries: normalized.entries,
         grant_id: None,
     };
-    let bytes = encode_message(&NodeMessage::DirectoryUpdate(canonical))
-        .expect("canonical directory update is always encodable");
+    let bytes =
+        encode_snapshot(&canonical).expect("canonical directory update is always encodable");
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();

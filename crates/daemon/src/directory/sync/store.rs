@@ -1,6 +1,8 @@
 //! Generation fencing and SQLite persistence helpers for directory snapshots.
 
-use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message};
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage};
+
+use crate::storage::decode_snapshot;
 use rusqlite::params;
 
 use super::types::{CoordinatorState, DirectorySyncError, PublishedDirectory};
@@ -87,7 +89,7 @@ pub(super) fn decode_publication(
     let version = u64::try_from(version).map_err(|_| DirectorySyncError::InvalidVersion {
         version: version as u64,
     })?;
-    let message = decode_message(&snapshot)?;
+    let message = decode_snapshot(&snapshot)?;
     let NodeMessage::DirectoryUpdate(update) = message else {
         return Err(DirectorySyncError::ProjectionCorrupt {
             source: node_id.to_owned(),

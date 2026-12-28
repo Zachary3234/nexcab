@@ -16,6 +16,7 @@ use crate::identity::Identity;
 use crate::invoke::InvocationCoordinator;
 use crate::logging::Logger;
 use crate::peer::{PeerDirectory, PeerLogSink, PeerManager, PeerRuntimeConfig, StorePeerDirectory};
+use crate::runtime::wait_for_thread;
 use crate::session::{HandshakeConfig, SessionDispatcher};
 
 use super::authority::DaemonAuthority;
@@ -126,9 +127,10 @@ impl EnrollmentService {
     ) -> Result<Self, String> {
         let store = manager.store();
         let peers_slot = manager.peer_manager_slot();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let authority = DaemonAuthority::new(Arc::clone(&store), identity, Arc::clone(&peers_slot))
             .map_err(|error| format!("node authority initialization failed: {error}"))?
-            .into_trait();
+            .into_trait(shutdown_rx.clone());
         let host_key = manager.host_key().clone();
         let node_id = manager.node_id().to_owned();
         let thread_node_id = node_id.clone();
@@ -140,7 +142,6 @@ impl EnrollmentService {
         let configured_peers = config.node_peers.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel(1);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let failure = Arc::new(AtomicBool::new(false));
         let thread_failure = Arc::clone(&failure);
         let join = std::thread::Builder::new()
@@ -152,15 +153,14 @@ impl EnrollmentService {
                     .build()
                     .map_err(|error| format!("node listener runtime: {error}"))?;
                 let mut handshake = HandshakeConfig::new(thread_node_id.clone());
-                // P5 WebSocket contract: a node supporting WebSocket declares
-                // `websocket:[1]` unconditionally (frozen contract #7); the
-                // per-entry service policy decides admission invocation by
-                // invocation, so directory or configuration changes never
-                // require a renegotiated handshake.
+                // A node supporting WebSocket declares `websocket:[1]`
+                // unconditionally; the per-entry service policy decides
+                // admission invocation by invocation, so directory or
+                // configuration changes never require a renegotiated
+                // handshake. TCP forwarding declares `tcp:[1]` and
+                // `tcp.complete:[1]` when the TCP coordinator is present.
                 let mut capabilities = nexcab_protocol::version::websocket_capability_map();
                 if tcp.is_some() {
-                    handshake = handshake
-                        .with_protocol(nexcab_protocol::version::ProtocolVersion::new(1, 2));
                     for (name, versions) in nexcab_protocol::version::tcp_capability_map() {
                         capabilities.insert(name, versions);
                     }
@@ -459,23 +459,20 @@ impl EnrollmentService {
 
     /// Signals shutdown and joins the listener thread until `deadline`.
     ///
-    /// Returns `(result, unjoined)`; when the deadline expires the join handle
-    /// is dropped and the unjoined listener thread is reported so callers can
-    /// include it in bounded shutdown diagnostics.
+    /// Returns `(result, unjoined)`. If the thread is still running at the
+    /// deadline, the join handle is dropped and the caller can report it
+    /// as unjoined in shutdown diagnostics.
     pub fn join_before(mut self, deadline: Instant) -> (Result<(), String>, bool) {
         self.request_stop();
         let Some(join) = self.join.take() else {
             return (Ok(()), false);
         };
-        while !join.is_finished() {
-            if Instant::now() >= deadline {
-                drop(join);
-                return (
-                    Err("node listener thread did not stop within budget".to_owned()),
-                    true,
-                );
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        if !wait_for_thread(deadline, || join.is_finished()) {
+            drop(join);
+            return (
+                Err("node listener thread did not stop within budget".to_owned()),
+                true,
+            );
         }
         match join.join() {
             Ok(result) => (result, false),
@@ -532,6 +529,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let identity = Identity::load_or_create(&temp.path().join("identity")).unwrap();
         let path = temp.path().join("state.sqlite");
+        crate::storage::create_database(&path, identity.node_id()).expect("create database");
         let store = Arc::new(Mutex::new(EnrollmentStore::open(&path).unwrap()));
         let manager = NodeManager::new(store, &identity).unwrap();
         let directory =

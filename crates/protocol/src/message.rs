@@ -1,18 +1,24 @@
 //! Node protocol messages encoded as MessagePack named maps.
 //!
-//! Every message is a two-key MessagePack map with a string `type` discriminator
-//! and a `body` map, for example:
+//! Every wire payload is wrapped in the explicit outer envelope
+//! `nexcab.node.v1`: a two-key map with `envelope` and `message`, for example:
 //!
 //! ```text
-//! {"type": "hello", "body": {"node_id": "...", "addresses": ["..."],
-//!  "protocol": {"major": 1, "minor": 0}, "capabilities": {}}}
+//! {"envelope": "nexcab.node.v1",
+//!  "message": {"type": "hello", "body": {"node_id": "...",
+//!  "addresses": ["..."], "protocol": {"major": 1, "minor": 0},
+//!  "capabilities": {}}}}
 //! ```
 //!
-//! Struct-like values are encoded as named maps (`rmp_serde::to_vec_named`).
-//! Unknown fields in known message bodies are ignored so additive optional
-//! fields can be introduced within one major version; unknown message types and
-//! invalid field values are rejected. Trailing bytes after the MessagePack
-//! value are rejected as malformed.
+//! The outer map must be a named map with exactly the keys `envelope` and
+//! `message` (no duplicate or unknown fields), the exact envelope string, and a
+//! named map for `message`; any outer failure is rejected before inner
+//! decoding. The inner message keeps the existing two-key `{type, body}`
+//! envelope. Struct-like values are encoded as named maps
+//! (`rmp_serde::to_vec_named`). Unknown fields in known inner message bodies
+//! are ignored so additive optional fields can be introduced within one major
+//! version; unknown message types and invalid field values are rejected.
+//! Trailing bytes after the MessagePack value are rejected as malformed.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -29,7 +35,25 @@ use crate::version::{
 /// Canonical length of a node public-key fingerprint in hex characters.
 pub const NODE_ID_HEX_LEN: usize = 64;
 
-/// Node protocol message envelope.
+/// Exact outer envelope identifier for all node protocol messages.
+pub const NODE_ENVELOPE: &str = "nexcab.node.v1";
+
+/// Outer node wire envelope with the exact protocol identifier.
+#[derive(Debug, Serialize)]
+struct NodeOuterRef<'a> {
+    envelope: &'a str,
+    message: &'a NodeMessage,
+}
+
+/// Outer node wire envelope decoded after raw shape validation.
+#[derive(Debug, Deserialize)]
+struct NodeOuter {
+    #[allow(dead_code)]
+    envelope: String,
+    message: NodeMessage,
+}
+
+/// Inner node message envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "body")]
 pub enum NodeMessage {
@@ -51,28 +75,28 @@ pub enum NodeMessage {
     /// Best-effort notification that a relation was removed.
     #[serde(rename = "unlink.notify")]
     UnlinkNotify(UnlinkNotify),
-    /// Protocol 1.1 handshake confirmation of the negotiated protocol and capabilities.
+    /// Handshake confirmation of the negotiated protocol and capabilities.
     #[serde(rename = "session.ready")]
     SessionReady(SessionReady),
-    /// Protocol 1.1 authenticated session liveness heartbeat.
+    /// Authenticated session liveness heartbeat.
     #[serde(rename = "session.heartbeat")]
     SessionHeartbeat(SessionHeartbeat),
-    /// Protocol 1.1 owner admission success for one service invocation.
+    /// Owner admission success for one service invocation.
     #[serde(rename = "service.accept")]
     ServiceAccept(ServiceAccept),
-    /// Protocol 1.1 owner admission rejection for one service invocation.
+    /// Owner admission rejection for one service invocation.
     #[serde(rename = "service.reject")]
     ServiceReject(ServiceReject),
-    /// Protocol 1.2 request to open one TCP forwarding channel to a service.
+    /// Request to open one TCP forwarding channel to a service.
     #[serde(rename = "tcp.open")]
     TcpOpen(TcpOpen),
-    /// Protocol 1.2 owner acceptance of one TCP forwarding channel.
+    /// Owner acceptance of one TCP forwarding channel.
     #[serde(rename = "tcp.accept")]
     TcpAccept(TcpAccept),
-    /// Protocol 1.2 owner rejection of one TCP forwarding channel.
+    /// Owner rejection of one TCP forwarding channel.
     #[serde(rename = "tcp.reject")]
     TcpReject(TcpReject),
-    /// Protocol 1.1 directed relation revocation notification.
+    /// Directed relation revocation notification.
     #[serde(rename = "relation.revoke")]
     RelationRevoke(RelationRevoke),
 }
@@ -149,8 +173,8 @@ impl Hello {
 
 /// Request for a full shared directory snapshot.
 ///
-/// Protocol 1.1 adds the optional `grant_id` binding the request to one
-/// directed authorization edge; P2 Ready sessions require it.
+/// The optional `grant_id` binds the request to one directed authorization
+/// edge; Ready sessions require it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DirectorySync {
     /// Authorization grant id bound to this request (64 lowercase hex).
@@ -332,11 +356,10 @@ pub const SERVICE_PATH_MAX_BYTES: usize = 4096;
 
 /// Service invocation metadata carried inside a business channel.
 ///
-/// Protocol 1.1 adds the optional `grant_id` binding the invocation to one
-/// directed authorization edge; P2 Ready sessions require it. The P5
-/// WebSocket contract adds the optional `upgrade` intent: a plain call has
-/// neither a `ws:` path prefix nor the field, a WebSocket call carries both
-/// and the two must agree.
+/// The optional `grant_id` binds the invocation to one directed authorization
+/// edge; Ready sessions require it. The optional `upgrade` intent carries the
+/// WebSocket form: a plain call has neither a `ws:` path prefix nor the field,
+/// a WebSocket call carries both and the two must agree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInvoke {
     /// Registered service path requested by the entry node; plain form
@@ -401,7 +424,7 @@ impl ServiceInvoke {
     }
 }
 
-/// Protocol 1.1 one-time admission success reply from the owner node.
+/// One-time admission success reply from the owner node.
 ///
 /// The optional `upgrade` field confirms a WebSocket-form invocation; a
 /// plain admission keeps the field absent so the existing empty-body wire
@@ -420,7 +443,7 @@ impl ServiceAccept {
     }
 }
 
-/// Protocol 1.1 rejection code mapped to a gateway HTTP status by the caller.
+/// Rejection code mapped to a gateway HTTP status by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceRejectCode {
@@ -462,7 +485,7 @@ impl ServiceRejectCode {
     }
 }
 
-/// Protocol 1.1 one-time admission rejection reply from the owner node.
+/// One-time admission rejection reply from the owner node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceReject {
     /// Machine-readable rejection code.
@@ -475,7 +498,7 @@ impl ServiceReject {
     }
 }
 
-/// Protocol 1.2 request to open one TCP forwarding channel.
+/// Request to open one TCP forwarding channel.
 ///
 /// Carried as the first and only frame of a new business channel. The target
 /// is the owner-local service entry id; identity comes from the authenticated
@@ -496,7 +519,7 @@ impl TcpOpen {
     }
 }
 
-/// Protocol 1.2 one-time owner acceptance of one TCP forwarding channel.
+/// One-time owner acceptance of one TCP forwarding channel.
 ///
 /// After this frame the same channel carries raw TCP bytes in both directions
 /// and no further control frame is parsed.
@@ -509,12 +532,12 @@ impl TcpAccept {
     }
 }
 
-/// Protocol 1.2 rejection code for one TCP forwarding channel.
+/// Rejection code for one TCP forwarding channel.
 ///
 /// Uses the same enumeration and wire names as `service.reject`.
 pub type TcpRejectCode = ServiceRejectCode;
 
-/// Protocol 1.2 one-time owner rejection of one TCP forwarding channel.
+/// One-time owner rejection of one TCP forwarding channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TcpReject {
     /// Machine-readable rejection code.
@@ -527,7 +550,7 @@ impl TcpReject {
     }
 }
 
-/// Protocol 1.1 directed relation revocation notification.
+/// Directed relation revocation notification.
 ///
 /// Each item in `grants` identifies one directed edge by `(caller, owner,
 /// grant_id)`. The sender never asks for a peer-wide deletion: matching edges
@@ -558,10 +581,9 @@ impl RelationRevoke {
 
 /// Health report for a node's own services at one directory version.
 ///
-/// Protocol 1.1 adds `report_seq`, which must strictly increase within one
-/// session generation and directory version, and `grant_id`, which binds the
-/// report to one directed edge. Both are optional at the codec layer so the
-/// 1.0 sample remains decodable; protocol 1.1 consumers require them.
+/// `report_seq` must strictly increase within one session generation and
+/// directory version, and `grant_id` binds the report to one directed edge.
+/// Both remain optional at the codec layer; Ready consumers require them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
     /// Reporting node public-key fingerprint in 64 hex characters.
@@ -570,10 +592,10 @@ pub struct HealthReport {
     pub directory_version: u64,
     /// Health statuses for services owned by the reporting node.
     pub services: Vec<ServiceHealth>,
-    /// Protocol 1.1 strictly increasing report sequence.
+    /// Strictly increasing report sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_seq: Option<u64>,
-    /// Protocol 1.1 grant binding the report to one directed edge.
+    /// Grant binding the report to one directed edge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_id: Option<String>,
 }
@@ -624,13 +646,14 @@ impl UnlinkNotify {
     }
 }
 
-/// Protocol 1.1 handshake confirmation sent by both sides after negotiating.
+/// Handshake confirmation sent by both sides after negotiating.
 ///
-/// Both sides must send the negotiated protocol version (at least 1.1) and the
-/// negotiated single-version capability map; the two messages must be equal.
+/// Both sides must send the negotiated protocol version (major version 1) and
+/// the negotiated single-version capability map; the two messages must be
+/// equal. Protocol 1.0 is the baseline and is accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionReady {
-    /// Negotiated protocol version for this session; must be at least 1.1.
+    /// Negotiated protocol version for this session; major version must be 1.
     pub protocol: ProtocolVersion,
     /// Negotiated capability name to single selected version.
     pub capabilities: NegotiatedCapabilities,
@@ -639,7 +662,7 @@ pub struct SessionReady {
 impl SessionReady {
     fn validate(&self) -> Result<(), ValidationError> {
         self.protocol.validate().map_err(ValidationError::Version)?;
-        if self.protocol.major != 1 || self.protocol.minor < 1 {
+        if self.protocol.major != 1 {
             return Err(ValidationError::UnsupportedProtocolVersion {
                 version: self.protocol,
             });
@@ -650,7 +673,7 @@ impl SessionReady {
     }
 }
 
-/// Protocol 1.1 authenticated session heartbeat.
+/// Authenticated session heartbeat.
 ///
 /// `seq` is a positive integer that strictly increases per sender within one
 /// session generation; duplicates and out-of-order values never refresh TTL.
@@ -697,6 +720,11 @@ pub enum MessageError {
     },
     /// The `type` discriminator is not part of this protocol version.
     UnknownMessageType(String),
+    /// The explicit outer node envelope is missing, malformed, or unsupported.
+    UnsupportedEnvelope {
+        /// Short reason describing the outer envelope violation.
+        reason: &'static str,
+    },
     /// Bytes remained after the single MessagePack message value.
     TrailingBytes { remaining: usize },
 }
@@ -717,6 +745,9 @@ impl fmt::Display for MessageError {
             Self::UnknownMessageType(kind) => {
                 write!(formatter, "unknown node message type: {kind:?}")
             }
+            Self::UnsupportedEnvelope { reason } => {
+                write!(formatter, "unsupported node message envelope: {reason}")
+            }
             Self::TrailingBytes { remaining } => write!(
                 formatter,
                 "{remaining} trailing bytes after node message payload"
@@ -735,6 +766,7 @@ impl std::error::Error for MessageError {
             | Self::InvalidShape { .. }
             | Self::DuplicateKey { .. }
             | Self::UnknownMessageType(_)
+            | Self::UnsupportedEnvelope { .. }
             | Self::TrailingBytes { .. } => None,
         }
     }
@@ -781,7 +813,7 @@ pub enum ValidationError {
     InvalidHttpEndpoint { entry_id: String },
     /// Service entry id appears more than once.
     DuplicateEntryId { entry_id: String },
-    /// Protocol 1.1 handshake message selected a version below 1.1.
+    /// Handshake message selected a protocol major version other than 1.
     UnsupportedProtocolVersion { version: ProtocolVersion },
     /// Session heartbeat sequence number must be positive.
     NonPositiveHeartbeatSeq,
@@ -840,7 +872,7 @@ impl fmt::Display for ValidationError {
             }
             Self::UnsupportedProtocolVersion { version } => write!(
                 formatter,
-                "session.ready protocol version {version} must be at least 1.1"
+                "session.ready protocol version {version} must have major version 1"
             ),
             Self::NonPositiveHeartbeatSeq => {
                 write!(
@@ -877,30 +909,71 @@ impl From<CapabilityError> for ValidationError {
     }
 }
 
-/// Encodes one node message after validating its invariants.
+/// Encodes one node message inside the explicit node outer envelope after
+/// validating its invariants.
 pub fn encode_message(message: &NodeMessage) -> Result<Vec<u8>, MessageError> {
+    message.validate().map_err(MessageError::Validate)?;
+    let wire = NodeOuterRef {
+        envelope: NODE_ENVELOPE,
+        message,
+    };
+    rmp_serde::to_vec_named(&wire).map_err(MessageError::Encode)
+}
+
+/// Encodes one node message as the inner `{type, body}` map without the wire
+/// outer envelope.
+///
+/// Persisted directory snapshots and their content digests use this inner
+/// encoding; only online frames carry the explicit outer envelope.
+pub fn encode_inner_message(message: &NodeMessage) -> Result<Vec<u8>, MessageError> {
     message.validate().map_err(MessageError::Validate)?;
     rmp_serde::to_vec_named(message).map_err(MessageError::Encode)
 }
 
 /// Decodes exactly one node message and validates its invariants.
 ///
-/// The raw MessagePack value is parsed first so every schema-required map,
-/// including the envelope, bodies, nested structures, and service summaries,
-/// must be an actual MessagePack map rather than a positional sequence. Raw
-/// shape validation rejects arrays used as maps, malformed payloads, and
-/// trailing bytes. Unknown fields in known maps are ignored and remain
+/// The raw MessagePack value is parsed first. The outer envelope must be a
+/// named map with exactly the two keys `envelope` and `message`, no duplicate
+/// keys, the exact [`NODE_ENVELOPE`] value, and a named map for `message`; any
+/// outer failure returns [`MessageError::UnsupportedEnvelope`] before the
+/// inner message is interpreted. The inner message keeps the existing
+/// `{type, body}` rules: its map, bodies, nested structures, and service
+/// summaries must be actual MessagePack maps rather than positional sequences.
+/// Raw shape validation rejects arrays used as maps, malformed payloads, and
+/// trailing bytes. Unknown fields in known inner maps are ignored and remain
 /// compatible; explicit `endpoint: nil` is distinguished from an absent key
 /// (TCP services reject any `endpoint` key, HTTP services require a path).
 /// After shape validation the message is decoded with serde and validated
 /// again with [`NodeMessage::validate`].
-///
 pub fn decode_message(bytes: &[u8]) -> Result<NodeMessage, MessageError> {
-    let raw = parse_exact(bytes).map_err(|error| match error {
+    let raw = parse_exact(bytes).map_err(map_raw_error)?;
+    let message = validate_outer(&raw)?;
+    validate_inner_message(message)?;
+    let wire: NodeOuter = decode_exact(bytes)?;
+    wire.message.validate().map_err(MessageError::Validate)?;
+    Ok(wire.message)
+}
+
+/// Decodes one persisted inner `{type, body}` node message without the wire
+/// outer envelope and validates its invariants.
+pub fn decode_inner_message(bytes: &[u8]) -> Result<NodeMessage, MessageError> {
+    let raw = parse_exact(bytes).map_err(map_raw_error)?;
+    validate_inner_message(&raw)?;
+    let message: NodeMessage = rmp_serde::from_slice(bytes).map_err(MessageError::Decode)?;
+    message.validate().map_err(MessageError::Validate)?;
+    Ok(message)
+}
+
+fn map_raw_error(error: RawParseError) -> MessageError {
+    match error {
         RawParseError::Malformed(reason) => MessageError::Malformed(reason),
         RawParseError::TrailingBytes { remaining } => MessageError::TrailingBytes { remaining },
-    })?;
-    let envelope = expect_string_map(&raw, "envelope")?;
+    }
+}
+
+/// Validates the inner `{type, body}` message map shape.
+fn validate_inner_message(message: &RawValue) -> Result<(), MessageError> {
+    let envelope = expect_string_map(message, "envelope")?;
     let kind = envelope
         .iter()
         .find_map(|(key, value)| {
@@ -947,10 +1020,64 @@ pub fn decode_message(bytes: &[u8]) -> Result<NodeMessage, MessageError> {
             path: "envelope.body",
             expected: "map",
         })?;
-    validate_message_shape(kind, body)?;
-    let message: NodeMessage = decode_exact(bytes)?;
-    message.validate().map_err(MessageError::Validate)?;
-    Ok(message)
+    validate_message_shape(kind, body)
+}
+
+/// Validates the explicit outer node envelope and returns its `message` map.
+fn validate_outer(raw: &RawValue) -> Result<&RawValue, MessageError> {
+    let RawValue::Map(entries) = raw else {
+        return Err(MessageError::UnsupportedEnvelope {
+            reason: "outer envelope must be a named map",
+        });
+    };
+    let mut envelope_seen = false;
+    let mut message = None;
+    for (key, value) in entries {
+        let RawValue::Str(key) = key else {
+            return Err(MessageError::UnsupportedEnvelope {
+                reason: "outer envelope keys must be strings",
+            });
+        };
+        match key.as_str() {
+            "envelope" => {
+                if envelope_seen {
+                    return Err(MessageError::UnsupportedEnvelope {
+                        reason: "duplicate outer envelope key",
+                    });
+                }
+                envelope_seen = true;
+                if !matches!(value, RawValue::Str(text) if text == NODE_ENVELOPE) {
+                    return Err(MessageError::UnsupportedEnvelope {
+                        reason: "unsupported outer envelope identifier",
+                    });
+                }
+            }
+            "message" => {
+                if message.is_some() {
+                    return Err(MessageError::UnsupportedEnvelope {
+                        reason: "duplicate outer envelope key",
+                    });
+                }
+                if !matches!(value, RawValue::Map(_)) {
+                    return Err(MessageError::UnsupportedEnvelope {
+                        reason: "outer message must be a named map",
+                    });
+                }
+                message = Some(value);
+            }
+            _ => {
+                return Err(MessageError::UnsupportedEnvelope {
+                    reason: "unknown outer envelope field",
+                });
+            }
+        }
+    }
+    match (envelope_seen, message) {
+        (true, Some(message)) => Ok(message),
+        _ => Err(MessageError::UnsupportedEnvelope {
+            reason: "outer envelope must contain exactly envelope and message",
+        }),
+    }
 }
 
 fn expect_string_map<'a>(
@@ -1028,7 +1155,7 @@ fn expect_array<'a>(
 
 fn expect_integer(value: &RawValue, path: &'static str) -> Result<(), MessageError> {
     match value {
-        RawValue::Integer => Ok(()),
+        RawValue::Integer(_) => Ok(()),
         _ => Err(MessageError::InvalidShape {
             path,
             expected: "integer",
@@ -1530,16 +1657,51 @@ mod tests {
 
     #[test]
     fn rejects_unknown_message_type() {
-        let mut bytes = vec![0x82, 0xa4];
-        bytes.extend_from_slice(b"type");
-        bytes.push(0xae);
-        bytes.extend_from_slice(b"future.message");
-        bytes.push(0xa4);
-        bytes.extend_from_slice(b"body");
-        bytes.push(0x80);
+        #[derive(serde::Serialize)]
+        struct Inner {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            body: std::collections::BTreeMap<String, u8>,
+        }
+        #[derive(serde::Serialize)]
+        struct Outer {
+            envelope: &'static str,
+            message: Inner,
+        }
+        let bytes = rmp_serde::to_vec_named(&Outer {
+            envelope: super::NODE_ENVELOPE,
+            message: Inner {
+                kind: "future.message",
+                body: Default::default(),
+            },
+        })
+        .expect("encode outer");
         assert!(matches!(
             decode_message(&bytes),
             Err(super::MessageError::UnknownMessageType(kind)) if kind == "future.message"
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_outer_envelope() {
+        #[derive(serde::Serialize)]
+        struct WrongOuter<'a> {
+            envelope: &'static str,
+            message: &'a NodeMessage,
+        }
+        let message = sample_message();
+        let wrong = rmp_serde::to_vec_named(&WrongOuter {
+            envelope: "nexcab.node.v2",
+            message: &message,
+        })
+        .expect("encode wrong outer");
+        assert!(matches!(
+            decode_message(&wrong),
+            Err(super::MessageError::UnsupportedEnvelope { .. })
+        ));
+        assert!(matches!(
+            decode_message(b"\x81\xa7message\x80"),
+            Err(super::MessageError::UnsupportedEnvelope { .. })
         ));
     }
 }

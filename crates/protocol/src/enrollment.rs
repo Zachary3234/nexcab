@@ -1,18 +1,42 @@
 //! Enrollment control messages exchanged on the restricted enrollment SSH
 //! channel (never on a Ready session control/business stream).
 //!
-//! Every enrollment message carries its own protocol version (1.1) and is
-//! carried inside the bounded node frame format. Invalid shapes, version
-//! downgrades, unknown error codes and malformed grant lists are rejected.
+//! Every enrollment wire payload is wrapped in the explicit outer envelope
+//! `nexcab.enroll.v1` and its inner message carries `{type, body}`, where the
+//! body contains its own `protocol` field. The baseline version is 1.0. The
+//! outer envelope is validated before any inner message shape, field, or
+//! version check. Enrollment messages are isolated from Ready `NodeMessage`
+//! values and never share a codec. Invalid outer envelopes, unknown message
+//! types, unknown fields, unsupported versions, unknown error codes, and
+//! malformed grant lists are rejected.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::version::{ProtocolVersion, VersionError};
+use crate::raw::RawValue;
+use crate::version::ProtocolVersion;
 
-/// Enrollment control protocol version.
-pub const ENROLLMENT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 1 };
+/// Exact outer envelope identifier for all enrollment protocol messages.
+pub const ENROLLMENT_ENVELOPE: &str = "nexcab.enroll.v1";
+
+/// Enrollment control protocol baseline version.
+pub const ENROLLMENT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+
+/// Outer enrollment wire envelope with the exact protocol identifier.
+#[derive(Debug, Serialize)]
+struct EnrollmentOuterRef<'a> {
+    envelope: &'a str,
+    message: &'a EnrollmentMessage,
+}
+
+/// Outer enrollment wire envelope decoded after raw shape validation.
+#[derive(Debug, Deserialize)]
+struct EnrollmentOuter {
+    #[allow(dead_code)]
+    envelope: String,
+    message: EnrollmentMessage,
+}
 
 /// Encoding used for node ids, grant ids and nonces.
 pub const HEX_ID_LEN: usize = 64;
@@ -265,10 +289,34 @@ pub enum EnrollmentMessage {
 pub enum EnrollmentCodecError {
     /// Malformed MessagePack or missing/wrong-typed field.
     Decode(String),
-    /// Envelope/body shape is not a named map.
+    /// A known envelope/body structure is not a named map.
     InvalidShape,
-    /// Unknown message type name.
-    UnknownMessageType(String),
+    /// Unknown message type name; `future_minor` is true when the carried
+    /// protocol shape indicates a future minor version that requires the
+    /// server's version_unsupported response.
+    UnknownMessageType {
+        /// Unknown wire message type name.
+        kind: String,
+        /// Whether the payload carries a non-1.0/future-minor protocol value.
+        future_minor: bool,
+    },
+    /// A field outside the known 1.0 message schema appeared on the wire.
+    UnknownField {
+        /// Schema path of the map containing the unknown field.
+        path: &'static str,
+        /// Unknown field key.
+        key: String,
+        /// Whether the payload carries a non-1.0/future-minor protocol value.
+        future_minor: bool,
+    },
+    /// The explicit outer enrollment envelope is missing, malformed, or
+    /// unsupported. Transport closes the restricted channel without replying.
+    UnsupportedEnvelope,
+    /// The carried protocol version has a major version other than 1.
+    UnsupportedVersion {
+        /// Version value observed on the wire.
+        version: ProtocolVersion,
+    },
     /// Version or field invariant violation.
     Validation(String),
     /// Trailing bytes after the message value.
@@ -280,7 +328,16 @@ impl fmt::Display for EnrollmentCodecError {
         match self {
             Self::Decode(message) => write!(f, "enrollment message decode error: {message}"),
             Self::InvalidShape => write!(f, "invalid enrollment message shape"),
-            Self::UnknownMessageType(kind) => write!(f, "unknown enrollment message type {kind:?}"),
+            Self::UnknownMessageType { kind, .. } => {
+                write!(f, "unknown enrollment message type {kind:?}")
+            }
+            Self::UnknownField { path, key, .. } => {
+                write!(f, "unknown field {key:?} in {path}")
+            }
+            Self::UnsupportedEnvelope => write!(f, "unsupported enrollment outer envelope"),
+            Self::UnsupportedVersion { version } => {
+                write!(f, "unsupported enrollment protocol version {version}")
+            }
             Self::Validation(message) => write!(f, "invalid enrollment message: {message}"),
             Self::TrailingBytes => write!(f, "trailing bytes after enrollment message"),
         }
@@ -360,7 +417,11 @@ impl EnrollmentMessage {
                 if msg.state == EnrollmentState::Pending {
                     return Err(validation("enroll.committed must not be pending"));
                 }
+                if msg.grants.is_empty() {
+                    return Err(validation("enroll.committed grants must not be empty"));
+                }
                 validate_grant_results(&msg.grants, msg.mode)?;
+                validate_aggregate_state(msg.state, &msg.grants, "enroll.committed")?;
             }
             Self::Recover(msg) => {
                 validate_protocol(msg.protocol)?;
@@ -369,7 +430,19 @@ impl EnrollmentMessage {
             Self::Status(msg) => {
                 validate_protocol(msg.protocol)?;
                 validate_operation_id(&msg.operation_id)?;
-                validate_grant_results(&msg.grants, msg.mode)?;
+                if msg.grants.is_empty() {
+                    if !matches!(
+                        msg.state,
+                        EnrollmentState::Pending | EnrollmentState::Expired
+                    ) {
+                        return Err(validation(
+                            "empty enroll.status grants require pending or expired state",
+                        ));
+                    }
+                } else {
+                    validate_grant_results(&msg.grants, msg.mode)?;
+                    validate_aggregate_state(msg.state, &msg.grants, "enroll.status")?;
+                }
             }
             Self::Error(msg) => {
                 validate_protocol(msg.protocol)?;
@@ -396,14 +469,90 @@ fn validation(message: impl Into<String>) -> EnrollmentCodecError {
     EnrollmentCodecError::Validation(message.into())
 }
 
-fn validate_protocol(protocol: ProtocolVersion) -> Result<(), EnrollmentCodecError> {
-    protocol
-        .validate()
-        .map_err(|error: VersionError| validation(error.to_string()))?;
-    if protocol.major != 1 || protocol.minor < 1 {
+/// Computes the single overall state implied by per-edge grant states.
+///
+/// Empty lists, mixed pending/terminal lists, and combinations without a
+/// defined aggregate are rejected. Priority order is fixed: any committed edge
+/// yields committed; all pending yields pending; without committed, any
+/// revoked yields revoked; without committed or revoked, any expired yields
+/// expired; otherwise all superseded yields superseded.
+pub fn aggregate_enrollment_state(
+    grants: &[GrantResult],
+) -> Result<EnrollmentState, EnrollmentCodecError> {
+    if grants.is_empty() {
+        return Err(validation("grant result list must not be empty"));
+    }
+    let has_pending = grants
+        .iter()
+        .any(|grant| grant.state == EnrollmentState::Pending);
+    let has_terminal = grants
+        .iter()
+        .any(|grant| grant.state != EnrollmentState::Pending);
+    if has_pending && has_terminal {
         return Err(validation(
-            "enrollment messages require protocol 1.1 or newer within major 1",
+            "pending grants must not be mixed with terminal grant states",
         ));
+    }
+    if grants
+        .iter()
+        .any(|grant| grant.state == EnrollmentState::Committed)
+    {
+        return Ok(EnrollmentState::Committed);
+    }
+    if grants
+        .iter()
+        .all(|grant| grant.state == EnrollmentState::Pending)
+    {
+        return Ok(EnrollmentState::Pending);
+    }
+    if grants
+        .iter()
+        .any(|grant| grant.state == EnrollmentState::Revoked)
+    {
+        return Ok(EnrollmentState::Revoked);
+    }
+    if grants
+        .iter()
+        .any(|grant| grant.state == EnrollmentState::Expired)
+    {
+        return Ok(EnrollmentState::Expired);
+    }
+    if grants
+        .iter()
+        .all(|grant| grant.state == EnrollmentState::Superseded)
+    {
+        return Ok(EnrollmentState::Superseded);
+    }
+    Err(validation(
+        "grant states cannot be aggregated into one overall state",
+    ))
+}
+
+fn validate_aggregate_state(
+    state: EnrollmentState,
+    grants: &[GrantResult],
+    message: &str,
+) -> Result<(), EnrollmentCodecError> {
+    let aggregate = aggregate_enrollment_state(grants)?;
+    if state != aggregate {
+        return Err(validation(format!(
+            "{message} overall state {} does not match per-edge aggregate {}",
+            state.as_str(),
+            aggregate.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates the protocol version carried by an enrollment message.
+///
+/// Same-major future minors are accepted by the codec so a server can clamp a
+/// request with fully known 1.0 fields to 1.0; clients independently require
+/// exact 1.0 on every response. Major 0 and any major other than 1 are
+/// reported distinctly so transport can return `version_unsupported`.
+fn validate_protocol(protocol: ProtocolVersion) -> Result<(), EnrollmentCodecError> {
+    if protocol.major != 1 {
+        return Err(EnrollmentCodecError::UnsupportedVersion { version: protocol });
     }
     Ok(())
 }
@@ -483,6 +632,16 @@ fn validate_grants_for_mode(
             mode.as_str()
         )));
     }
+    if mode == InviteMode::Mutual {
+        let reciprocal = grants.len() == 2
+            && grants[0].caller == grants[1].owner
+            && grants[0].owner == grants[1].caller;
+        if !reciprocal {
+            return Err(validation(
+                "mutual grants must contain one edge in each direction",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -505,67 +664,151 @@ fn validate_grant_results(
     Ok(())
 }
 
-/// Encodes one enrollment message as deterministic named MessagePack.
+/// Encodes one enrollment message as deterministic named MessagePack wrapped
+/// in the explicit enrollment outer envelope.
 pub fn encode_enrollment_message(
     message: &EnrollmentMessage,
 ) -> Result<Vec<u8>, EnrollmentCodecError> {
     message.validate()?;
-    rmp_serde::to_vec_named(message)
-        .map_err(|error| EnrollmentCodecError::Decode(error.to_string()))
+    let wire = EnrollmentOuterRef {
+        envelope: ENROLLMENT_ENVELOPE,
+        message,
+    };
+    rmp_serde::to_vec_named(&wire).map_err(|error| EnrollmentCodecError::Decode(error.to_string()))
 }
 
 /// Decodes and validates one enrollment message payload.
+///
+/// The raw outer envelope is validated first: a named map with exactly the
+/// keys `envelope` and `message`, no duplicate keys, the exact
+/// [`ENROLLMENT_ENVELOPE`] value, and a named map for `message`. Any outer
+/// failure returns [`EnrollmentCodecError::UnsupportedEnvelope`]. The inner
+/// message must be a named map with `type` and `body`; known 1.0 fields are
+/// strict and unknown fields are rejected with
+/// [`EnrollmentCodecError::UnknownField`].
 pub fn decode_enrollment_message(
     payload: &[u8],
 ) -> Result<EnrollmentMessage, EnrollmentCodecError> {
     if payload.is_empty() {
         return Err(EnrollmentCodecError::Decode("empty payload".to_owned()));
     }
-    // Validate the outer envelope shape with the same raw MessagePack parser
-    // used by node messages: a top-level map with string `type` and map `body`.
     let raw = crate::raw::parse_exact(payload).map_err(|error| match error {
         crate::raw::RawParseError::TrailingBytes { .. } => EnrollmentCodecError::TrailingBytes,
         other => EnrollmentCodecError::Decode(format!("{other:?}")),
     })?;
-    let crate::raw::RawValue::Map(envelope) = raw else {
-        return Err(EnrollmentCodecError::InvalidShape);
+    let message_value = validate_outer(&raw)?;
+    let kind = validate_inner_shape(message_value)?;
+    validate_body_shape(&kind, message_value)?;
+    let wire: EnrollmentOuter = rmp_serde::from_slice(payload)
+        .map_err(|error| EnrollmentCodecError::Decode(error.to_string()))?;
+    if wire.message.kind() != kind {
+        return Err(EnrollmentCodecError::Decode(
+            "decoded message kind mismatch".to_owned(),
+        ));
+    }
+    wire.message.validate()?;
+    Ok(wire.message)
+}
+
+fn raw_protocol_requires_version_error(body: &RawValue) -> bool {
+    let RawValue::Map(entries) = body else {
+        return false;
     };
-    let mut kind: Option<String> = None;
-    let mut body_seen = false;
-    for (key, value) in &envelope {
-        let crate::raw::RawValue::Str(key) = key else {
-            return Err(EnrollmentCodecError::InvalidShape);
+    let Some((_, protocol)) = entries
+        .iter()
+        .find(|(key, _)| matches!(key, RawValue::Str(name) if name == "protocol"))
+    else {
+        return false;
+    };
+    let RawValue::Map(protocol_entries) = protocol else {
+        return false;
+    };
+    let value = |name: &str| {
+        protocol_entries.iter().find_map(|(key, value)| {
+            if matches!(key, RawValue::Str(key) if key == name) {
+                if let RawValue::Integer(number) = value {
+                    Some(*number)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+    };
+    let (Some(major), Some(minor)) = (value("major"), value("minor")) else {
+        return false;
+    };
+    major != 1 || minor > 0
+}
+
+fn annotate_future_minor(error: EnrollmentCodecError, future_minor: bool) -> EnrollmentCodecError {
+    match error {
+        EnrollmentCodecError::UnknownField { path, key, .. } => {
+            EnrollmentCodecError::UnknownField {
+                path,
+                key,
+                future_minor,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Validates the explicit outer enrollment envelope and returns its `message`.
+fn validate_outer(raw: &RawValue) -> Result<&RawValue, EnrollmentCodecError> {
+    let RawValue::Map(entries) = raw else {
+        return Err(EnrollmentCodecError::UnsupportedEnvelope);
+    };
+    let mut envelope_seen = false;
+    let mut message = None;
+    for (key, value) in entries {
+        let RawValue::Str(key) = key else {
+            return Err(EnrollmentCodecError::UnsupportedEnvelope);
         };
         match key.as_str() {
-            "type" => {
-                if kind.is_some() {
-                    return Err(EnrollmentCodecError::Validation(
-                        "duplicate envelope type key".to_owned(),
-                    ));
+            "envelope" => {
+                if envelope_seen {
+                    return Err(EnrollmentCodecError::UnsupportedEnvelope);
                 }
-                let crate::raw::RawValue::Str(value) = value else {
-                    return Err(EnrollmentCodecError::InvalidShape);
-                };
-                kind = Some(value.clone());
+                envelope_seen = true;
+                if !matches!(value, RawValue::Str(text) if text == ENROLLMENT_ENVELOPE) {
+                    return Err(EnrollmentCodecError::UnsupportedEnvelope);
+                }
             }
-            "body" => {
-                if body_seen {
-                    return Err(EnrollmentCodecError::Validation(
-                        "duplicate envelope body key".to_owned(),
-                    ));
+            "message" => {
+                if message.is_some() {
+                    return Err(EnrollmentCodecError::UnsupportedEnvelope);
                 }
-                if !matches!(value, crate::raw::RawValue::Map(_)) {
-                    return Err(EnrollmentCodecError::InvalidShape);
+                if !matches!(value, RawValue::Map(_)) {
+                    return Err(EnrollmentCodecError::UnsupportedEnvelope);
                 }
-                body_seen = true;
+                message = Some(value);
             }
-            _ => {}
+            _ => return Err(EnrollmentCodecError::UnsupportedEnvelope),
         }
     }
-    let Some(kind) = kind else {
+    match (envelope_seen, message) {
+        (true, Some(message)) => Ok(message),
+        _ => Err(EnrollmentCodecError::UnsupportedEnvelope),
+    }
+}
+
+/// Validates the inner `{type, body}` envelope and returns its message kind.
+fn validate_inner_shape(message: &RawValue) -> Result<String, EnrollmentCodecError> {
+    let fields = check_map_keys(message, "envelope", &["type", "body"])?;
+    let kind = fields
+        .iter()
+        .find_map(|(key, value)| if *key == "type" { Some(*value) } else { None })
+        .ok_or(EnrollmentCodecError::InvalidShape)?;
+    let RawValue::Str(kind) = kind else {
         return Err(EnrollmentCodecError::InvalidShape);
     };
-    if !body_seen {
+    let body = fields
+        .iter()
+        .find_map(|(key, value)| if *key == "body" { Some(*value) } else { None })
+        .ok_or(EnrollmentCodecError::InvalidShape)?;
+    if !matches!(body, RawValue::Map(_)) {
         return Err(EnrollmentCodecError::InvalidShape);
     }
     const KINDS: [&str; 7] = [
@@ -578,17 +821,111 @@ pub fn decode_enrollment_message(
         "enroll.error",
     ];
     if !KINDS.contains(&kind.as_str()) {
-        return Err(EnrollmentCodecError::UnknownMessageType(kind));
+        return Err(EnrollmentCodecError::UnknownMessageType {
+            kind: kind.clone(),
+            future_minor: raw_protocol_requires_version_error(body),
+        });
     }
-    let message: EnrollmentMessage = rmp_serde::from_slice(payload)
-        .map_err(|error| EnrollmentCodecError::Decode(error.to_string()))?;
-    if message.kind() != kind {
-        return Err(EnrollmentCodecError::Decode(
-            "decoded message kind mismatch".to_owned(),
-        ));
+    Ok(kind.clone())
+}
+
+/// Checks that a raw map has string keys, no duplicate keys, and only allowed
+/// field names; an unknown field is rejected rather than ignored.
+fn check_map_keys<'a>(
+    value: &'a RawValue,
+    path: &'static str,
+    allowed: &[&str],
+) -> Result<Vec<(&'a str, &'a RawValue)>, EnrollmentCodecError> {
+    let RawValue::Map(entries) = value else {
+        return Err(EnrollmentCodecError::InvalidShape);
+    };
+    let mut fields = Vec::with_capacity(entries.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, field_value) in entries {
+        let RawValue::Str(key) = key else {
+            return Err(EnrollmentCodecError::InvalidShape);
+        };
+        if !seen.insert(key.as_str()) {
+            return Err(EnrollmentCodecError::InvalidShape);
+        }
+        if !allowed.contains(&key.as_str()) {
+            return Err(EnrollmentCodecError::UnknownField {
+                path,
+                key: key.clone(),
+                future_minor: false,
+            });
+        }
+        fields.push((key.as_str(), field_value));
     }
-    message.validate()?;
-    Ok(message)
+    Ok(fields)
+}
+
+fn find_field<'a>(fields: &[(&'a str, &'a RawValue)], name: &str) -> Option<&'a RawValue> {
+    fields
+        .iter()
+        .find_map(|(key, value)| if *key == name { Some(*value) } else { None })
+}
+
+/// Validates every known message body and nested structure against the strict
+/// 1.0 field set.
+fn validate_body_shape(kind: &str, message: &RawValue) -> Result<(), EnrollmentCodecError> {
+    let fields = check_map_keys(message, "envelope", &["type", "body"])?;
+    let body = find_field(&fields, "body").ok_or(EnrollmentCodecError::InvalidShape)?;
+    let (path, allowed, grant_fields): (&'static str, &[&str], Option<&[&str]>) = match kind {
+        "enroll.request" => (
+            "enroll.request.body",
+            &[
+                "protocol",
+                "operation_id",
+                "mode",
+                "applicant",
+                "issuer",
+                "grants",
+            ],
+            Some(&["caller", "owner", "grant_id"]),
+        ),
+        "enroll.response" => (
+            "enroll.response.body",
+            &["protocol", "operation_id", "mode", "state", "grants"],
+            Some(&["caller", "owner", "grant_id"]),
+        ),
+        "enroll.confirm" => (
+            "enroll.confirm.body",
+            &["protocol", "operation_id", "grants"],
+            Some(&["caller", "owner", "grant_id"]),
+        ),
+        "enroll.committed" => (
+            "enroll.committed.body",
+            &["protocol", "operation_id", "mode", "state", "grants"],
+            Some(&["caller", "owner", "grant_id", "state"]),
+        ),
+        "enroll.recover" => ("enroll.recover.body", &["protocol", "operation_id"], None),
+        "enroll.status" => (
+            "enroll.status.body",
+            &["protocol", "operation_id", "mode", "state", "grants"],
+            Some(&["caller", "owner", "grant_id", "state"]),
+        ),
+        "enroll.error" => ("enroll.error.body", &["protocol", "code"], None),
+        _ => return Err(EnrollmentCodecError::InvalidShape),
+    };
+    let future_minor = raw_protocol_requires_version_error(body);
+    let body_fields = check_map_keys(body, path, allowed)
+        .map_err(|error| annotate_future_minor(error, future_minor))?;
+    if let Some(protocol) = find_field(&body_fields, "protocol") {
+        check_map_keys(protocol, "enroll.message.protocol", &["major", "minor"])
+            .map_err(|error| annotate_future_minor(error, future_minor))?;
+    }
+    if let Some(grants) = find_field(&body_fields, "grants") {
+        let RawValue::Array(items) = grants else {
+            return Err(EnrollmentCodecError::InvalidShape);
+        };
+        let grant_allowed = grant_fields.expect("grant field set is defined for this message");
+        for item in items {
+            check_map_keys(item, "enroll.message.grants[]", grant_allowed)
+                .map_err(|error| annotate_future_minor(error, future_minor))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -627,14 +964,141 @@ mod tests {
             message
         );
 
+        let mut clamped = message.clone();
+        if let EnrollmentMessage::Request(request) = &mut clamped {
+            request.protocol = ProtocolVersion { major: 1, minor: 1 };
+        }
+        let encoded = encode_enrollment_message(&clamped).expect("same-major minor is accepted");
+        assert_eq!(
+            decode_enrollment_message(&encoded).expect("decode clamped"),
+            clamped
+        );
+
         let mut bad = message.clone();
         if let EnrollmentMessage::Request(request) = &mut bad {
-            request.protocol = ProtocolVersion { major: 1, minor: 0 };
+            request.protocol = ProtocolVersion { major: 2, minor: 0 };
         }
         assert!(matches!(
             encode_enrollment_message(&bad),
-            Err(EnrollmentCodecError::Validation(_))
+            Err(EnrollmentCodecError::UnsupportedVersion { version })
+                if version == ProtocolVersion { major: 2, minor: 0 }
         ));
+    }
+
+    #[test]
+    fn status_and_committed_aggregate_consistency() {
+        let results = |states: &[EnrollmentState]| -> Vec<GrantResult> {
+            states
+                .iter()
+                .enumerate()
+                .map(|(index, state)| {
+                    let (caller, owner, id) = if index == 0 {
+                        (node_a(), node_b(), '1')
+                    } else {
+                        (node_b(), node_a(), '2')
+                    };
+                    GrantResult {
+                        caller,
+                        owner,
+                        grant_id: id.to_string().repeat(64),
+                        state: *state,
+                    }
+                })
+                .collect()
+        };
+        let status = |state: EnrollmentState, grants: Vec<GrantResult>| {
+            EnrollmentMessage::Status(EnrollStatus {
+                protocol: ENROLLMENT_PROTOCOL_VERSION,
+                operation_id: "op-1".to_owned(),
+                mode: InviteMode::Mutual,
+                state,
+                grants,
+            })
+        };
+        // Empty status list only allows pending or expired (stage B).
+        encode_enrollment_message(&status(EnrollmentState::Pending, vec![]))
+            .expect("pending empty status");
+        encode_enrollment_message(&status(EnrollmentState::Expired, vec![]))
+            .expect("expired empty status");
+        assert!(encode_enrollment_message(&status(EnrollmentState::Committed, vec![])).is_err());
+
+        // Mixed pending and terminal states are rejected before aggregation.
+        assert!(
+            encode_enrollment_message(&status(
+                EnrollmentState::Pending,
+                results(&[EnrollmentState::Pending, EnrollmentState::Committed])
+            ))
+            .is_err()
+        );
+
+        // Aggregate consistency: any committed > all pending > revoked > expired > all superseded.
+        let valid = [
+            (
+                EnrollmentState::Committed,
+                vec![EnrollmentState::Committed, EnrollmentState::Revoked],
+            ),
+            (
+                EnrollmentState::Committed,
+                vec![EnrollmentState::Expired, EnrollmentState::Committed],
+            ),
+            (
+                EnrollmentState::Pending,
+                vec![EnrollmentState::Pending, EnrollmentState::Pending],
+            ),
+            (
+                EnrollmentState::Revoked,
+                vec![EnrollmentState::Revoked, EnrollmentState::Superseded],
+            ),
+            (
+                EnrollmentState::Expired,
+                vec![EnrollmentState::Expired, EnrollmentState::Superseded],
+            ),
+            (
+                EnrollmentState::Superseded,
+                vec![EnrollmentState::Superseded, EnrollmentState::Superseded],
+            ),
+        ];
+        for (state, edges) in valid {
+            encode_enrollment_message(&status(state, results(&edges)))
+                .unwrap_or_else(|error| panic!("{state:?}/{edges:?}: {error}"));
+        }
+        assert!(
+            encode_enrollment_message(&status(
+                EnrollmentState::Pending,
+                results(&[EnrollmentState::Committed, EnrollmentState::Committed])
+            ))
+            .is_err()
+        );
+
+        let committed = |state: EnrollmentState, edges: &[EnrollmentState]| {
+            EnrollmentMessage::Committed(EnrollCommitted {
+                protocol: ENROLLMENT_PROTOCOL_VERSION,
+                operation_id: "op-1".to_owned(),
+                mode: InviteMode::Mutual,
+                state,
+                grants: results(edges),
+            })
+        };
+        encode_enrollment_message(&committed(
+            EnrollmentState::Committed,
+            &[EnrollmentState::Committed, EnrollmentState::Revoked],
+        ))
+        .expect("mixed terminal with committed aggregate");
+        assert!(
+            encode_enrollment_message(&committed(
+                EnrollmentState::Pending,
+                &[EnrollmentState::Pending, EnrollmentState::Pending]
+            ))
+            .is_err()
+        );
+        assert!(
+            encode_enrollment_message(&committed(
+                EnrollmentState::Revoked,
+                &[EnrollmentState::Committed, EnrollmentState::Committed]
+            ))
+            .is_err()
+        );
+        assert!(encode_enrollment_message(&committed(EnrollmentState::Expired, &[])).is_err());
     }
 
     #[test]

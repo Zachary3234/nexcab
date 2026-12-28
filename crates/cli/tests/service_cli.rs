@@ -449,3 +449,66 @@ fn cli_surfaces_oversized_error_fallback_and_recovers_without_side_effects() {
         .collect();
     assert_eq!(names, vec!["g1.toml".to_owned()]);
 }
+
+#[test]
+fn write_response_loss_exits_five_without_retrying_or_second_request() {
+    use nexcab_protocol::admin::{AdminRequest, AdminRequestBody, decode_request};
+    use nexcab_protocol::frame::read_frame;
+    use std::os::unix::net::UnixListener;
+
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let work = tempfile::tempdir().expect("work temp dir");
+    let web_path = work.path().join("web.toml");
+    fs::write(&web_path, WEB).expect("write web file");
+    let endpoint = runtime.path().join("nexcab").join("admin.sock");
+    fs::create_dir_all(endpoint.parent().expect("parent")).expect("endpoint parent");
+    let listener = UnixListener::bind(&endpoint).expect("bind fake server");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handler_accepted = Arc::clone(&accepted);
+    let handler_stop = Arc::clone(&stop);
+    let handler = thread::spawn(move || {
+        while !handler_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let sequence =
+                        handler_accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    stream
+                        .set_nonblocking(false)
+                        .expect("blocking accepted stream");
+                    let payload = read_frame(&mut stream)
+                        .expect("read request frame")
+                        .expect("request present");
+                    let request: AdminRequest = decode_request(&payload).expect("decode request");
+                    assert_eq!(sequence, 0, "the CLI must not retry on a second connection");
+                    assert!(matches!(request.body, AdminRequestBody::ServiceAdd { .. }));
+                    // Drop the connection without writing any response.
+                    drop(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_nexcab"))
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .args(["service", "add", web_path.to_str().expect("path")])
+        .output()
+        .expect("run nexcab");
+    thread::sleep(std::time::Duration::from_millis(50));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    handler.join().expect("fake server thread");
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(output.status.code(), Some(5));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        stderr.contains("admin request failed") && stderr.contains("closed the connection"),
+        "unexpected stderr: {stderr}"
+    );
+}

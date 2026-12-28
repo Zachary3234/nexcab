@@ -210,8 +210,8 @@ fn real_daemon_serves_status_reproducibly_and_shuts_down_cleanly() {
     let first = client.status().expect("query daemon status");
     let second = client.status().expect("query daemon status again");
     assert_eq!(first, second, "status queries must be reproducible");
-    assert_eq!(first.software_version, "0.1.0");
-    assert_eq!(first.schema_version, 5);
+    assert_eq!(first.software_version, nexcab_platform::SOFTWARE_VERSION);
+    assert_eq!(first.schema_version, 1);
     assert_eq!(first.node_id.len(), 64);
     assert!(
         first
@@ -325,7 +325,7 @@ fn real_daemon_returns_protocol_errors_and_keeps_serving() {
     // The daemon must still serve valid requests after both protocol errors.
     let mut client = AdminClient::connect(&endpoint).expect("connect after protocol errors");
     let status = client.status().expect("status after protocol errors");
-    assert_eq!(status.software_version, "0.1.0");
+    assert_eq!(status.software_version, nexcab_platform::SOFTWARE_VERSION);
     drop(client);
 
     let exit = daemon.shutdown();
@@ -369,7 +369,7 @@ fn daemon_reports_version_and_usage_exit_codes() {
     assert_eq!(version.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(version.stdout).expect("utf8 stdout"),
-        "nexcabd 0.1.0\n"
+        format!("nexcabd {}\n", nexcab_platform::SOFTWARE_VERSION)
     );
 
     let help = Command::new(env!("CARGO_BIN_EXE_nexcabd"))
@@ -472,7 +472,7 @@ fn real_daemon_stops_within_budget_with_incomplete_frame_on_sigint() {
             .status()
             .expect("status after restart")
             .schema_version,
-        5
+        1
     );
     drop(client);
     let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
@@ -567,8 +567,8 @@ fn real_daemon_serves_slow_request_without_poll_truncation() {
     let response = decode_response(&response).expect("decode slow response");
     match response.body {
         AdminResponseBody::Status { status } => {
-            assert_eq!(status.software_version, "0.1.0");
-            assert_eq!(status.schema_version, 5);
+            assert_eq!(status.software_version, nexcab_platform::SOFTWARE_VERSION);
+            assert_eq!(status.schema_version, 1);
         }
         other => panic!("unexpected slow response body: {other:?}"),
     }
@@ -589,7 +589,7 @@ fn real_daemon_serves_slow_request_without_poll_truncation() {
             .status()
             .expect("status after slow client")
             .schema_version,
-        5
+        1
     );
     drop(client);
     let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
@@ -632,8 +632,8 @@ fn real_daemon_recovers_after_unknown_request_on_same_connection() {
     let response = decode_response(&payload).expect("decode status response");
     match response.body {
         AdminResponseBody::Status { status } => {
-            assert_eq!(status.software_version, "0.1.0");
-            assert_eq!(status.schema_version, 5);
+            assert_eq!(status.software_version, nexcab_platform::SOFTWARE_VERSION);
+            assert_eq!(status.schema_version, 1);
         }
         other => panic!("unexpected recovered response body: {other:?}"),
     }
@@ -645,7 +645,7 @@ fn real_daemon_recovers_after_unknown_request_on_same_connection() {
             .status()
             .expect("status after recovery")
             .schema_version,
-        5
+        1
     );
     drop(client);
     let (status, elapsed) = daemon.shutdown_with_signal(libc::SIGTERM);
@@ -672,7 +672,7 @@ fn real_daemon_survives_truncated_frame_eof_and_keeps_serving() {
         match AdminClient::connect(&endpoint) {
             Ok(mut client) => match client.status() {
                 Ok(status) => {
-                    assert_eq!(status.schema_version, 5);
+                    assert_eq!(status.schema_version, 1);
                     break;
                 }
                 Err(error) if Instant::now() < deadline => {
@@ -731,7 +731,7 @@ fn daemon_occupied_endpoint_failure_preserves_file_and_restart_succeeds() {
             .status()
             .expect("status restarted daemon")
             .schema_version,
-        5
+        1
     );
     drop(client);
     let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
@@ -777,7 +777,7 @@ fn daemon_insecure_endpoint_directory_failure_and_restart_succeeds() {
             .status()
             .expect("status restarted daemon")
             .schema_version,
-        5
+        1
     );
     drop(client);
     let (status, elapsed) = restarted.shutdown_with_signal(libc::SIGTERM);
@@ -1021,7 +1021,7 @@ fn real_daemon_same_connection_recovers_from_oversized_error_diagnostics() {
     let status = client
         .status()
         .expect("status on same connection after error responses");
-    assert_eq!(status.schema_version, 5);
+    assert_eq!(status.schema_version, 1);
     drop(client);
 
     assert_eq!(
@@ -1043,4 +1043,191 @@ fn real_daemon_same_connection_recovers_from_oversized_error_diagnostics() {
 
     let exit = daemon.shutdown();
     assert_eq!(exit.code(), Some(0));
+}
+
+fn flat_ping_payload() -> Vec<u8> {
+    let mut payload = vec![0x82];
+    payload.push(0xa8);
+    payload.extend_from_slice(b"protocol");
+    payload.extend_from_slice(&[0x82, 0xa5]);
+    payload.extend_from_slice(b"major");
+    payload.push(0x01);
+    payload.push(0xa5);
+    payload.extend_from_slice(b"minor");
+    payload.push(0x00);
+    payload.push(0xa4);
+    payload.extend_from_slice(b"body");
+    payload.extend_from_slice(&[0x81, 0xa4]);
+    payload.extend_from_slice(b"type");
+    payload.push(0xa4);
+    payload.extend_from_slice(b"ping");
+    payload
+}
+
+#[test]
+fn legacy_flat_admin_request_gets_new_envelope_incompatible_version_and_closes() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let mut stream = IpcStream::connect(&endpoint).expect("connect raw stream");
+    let payload = flat_ping_payload();
+    write_frame(&mut stream, &payload).expect("write legacy flat request");
+    let response_payload = read_frame(&mut stream)
+        .expect("read response frame")
+        .expect("error response present");
+    let response = decode_response(&response_payload).expect("decode new-envelope error");
+    assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+    match response.body {
+        AdminResponseBody::Error { code, message } => {
+            assert_eq!(code, AdminErrorCode::IncompatibleVersion);
+            assert_eq!(message, nexcab_daemon::admin::INCOMPATIBLE_ENVELOPE_MESSAGE);
+        }
+        other => panic!("unexpected response body: {other:?}"),
+    }
+    // The server closes the connection after the outer-envelope rejection.
+    drop(stream);
+
+    let mut client = AdminClient::connect(&endpoint).expect("connect next client");
+    assert_eq!(
+        client
+            .status()
+            .expect("status after rejection")
+            .software_version,
+        nexcab_platform::SOFTWARE_VERSION
+    );
+    drop(client);
+    let exit = daemon.shutdown();
+    assert_eq!(exit.code(), Some(0));
+}
+
+#[test]
+fn wrong_major_unknown_request_order_and_connection_reuse_over_raw_admin_socket() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    let mut daemon = DaemonProcess::spawn(runtime.path(), &home_path);
+    daemon.wait_for_socket(&endpoint);
+
+    let mut stream = IpcStream::connect(&endpoint).expect("connect raw stream");
+
+    // Unknown request + wrong major: inner decoding precedes the version
+    // check, so the daemon answers unsupported_request and keeps the
+    // connection reusable.
+    let mut unknown = encode_request(&AdminRequest {
+        protocol: AdminProtocolVersion::new(2, 0),
+        body: AdminRequestBody::Ping,
+    })
+    .expect("encode wrong-major request");
+    let position = unknown
+        .windows(4)
+        .position(|window| window == b"ping")
+        .expect("type bytes");
+    unknown[position..position + 4].copy_from_slice(b"nope");
+    write_frame(&mut stream, &unknown).expect("write unknown request");
+    let payload = read_frame(&mut stream)
+        .expect("read unknown response")
+        .expect("response present");
+    let response = decode_response(&payload).expect("decode unknown response");
+    assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+    assert!(matches!(
+        response.body,
+        AdminResponseBody::Error {
+            code: AdminErrorCode::UnsupportedRequest,
+            ..
+        }
+    ));
+
+    // Valid request with wrong major: incompatible_version with the daemon
+    // baseline version, connection stays reusable.
+    let wrong_major = encode_request(&AdminRequest {
+        protocol: AdminProtocolVersion::new(2, 0),
+        body: AdminRequestBody::Ping,
+    })
+    .expect("encode wrong-major ping");
+    write_frame(&mut stream, &wrong_major).expect("write wrong major");
+    let payload = read_frame(&mut stream)
+        .expect("read wrong major response")
+        .expect("response present");
+    let response = decode_response(&payload).expect("decode wrong major response");
+    assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+    assert!(matches!(
+        response.body,
+        AdminResponseBody::Error {
+            code: AdminErrorCode::IncompatibleVersion,
+            ..
+        }
+    ));
+
+    // Same connection still serves a valid baseline ping.
+    let ping = encode_request(&AdminRequest {
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminRequestBody::Ping,
+    })
+    .expect("encode ping");
+    write_frame(&mut stream, &ping).expect("write ping");
+    let payload = read_frame(&mut stream)
+        .expect("read pong")
+        .expect("response present");
+    let response = decode_response(&payload).expect("decode pong");
+    assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+    assert_eq!(response.body, AdminResponseBody::Pong);
+    drop(stream);
+
+    let exit = daemon.shutdown();
+    assert_eq!(exit.code(), Some(0));
+}
+
+#[test]
+fn startup_fails_exit_one_before_binding_admin_when_service_responses_exceed_limit() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home_temp = tempfile::tempdir().expect("home temp dir");
+    let home_path = home_temp.path().join("home");
+    let endpoint = endpoint_for(runtime.path());
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(home_path.join("services"))
+            .expect("create services dir");
+    }
+    let mut content = "name = \"Huge\"\nvisibility = \"shared\"\n".to_owned();
+    for index in 0..180 {
+        let id = format!("{}{index}", "a".repeat(200));
+        content.push_str(&format!(
+            "[[entries]]\nid = \"{id}\"\nendpoint_type = \"http_path\"\nendpoint = \"/0/{index}\"\nupstream = \"http://127.0.0.1:8080/\"\n"
+        ));
+    }
+    let service_path = home_path.join("services").join("huge.toml");
+    std::fs::write(&service_path, content).expect("write huge service");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&service_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod service");
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nexcabd"))
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .arg("--home")
+        .arg(&home_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nexcabd");
+    let status = wait_with_timeout(&mut child, STARTUP_TIMEOUT);
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "oversized startup responses must fail"
+    );
+    assert!(
+        !endpoint.as_path().exists(),
+        "startup failure must happen before binding the admin endpoint"
+    );
 }

@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use nexcab_platform::paths::verify_private_file;
 use nexcab_platform::paths::{DirectoryPolicy, HomeError, ensure_directory};
+#[cfg(not(windows))]
+use nexcab_platform::paths::{DirectoryState, inspect_directory};
 use nexcab_transport::{NodeKeypair, TransportError};
 
 #[cfg(not(windows))]
@@ -47,6 +49,8 @@ pub enum IdentityError {
     InsecurePermissions(PathBuf),
     /// The key path exists but is not a regular file (for example a symlink or directory).
     NotAFile(PathBuf),
+    /// An existing identity was required but the directory or key file is missing.
+    Missing(PathBuf),
 }
 
 impl fmt::Display for IdentityError {
@@ -63,6 +67,11 @@ impl fmt::Display for IdentityError {
             Self::NotAFile(path) => write!(
                 formatter,
                 "identity key path is not a regular file: {}",
+                path.display()
+            ),
+            Self::Missing(path) => write!(
+                formatter,
+                "existing identity is missing (restore the identity or use a new isolated home): {}",
                 path.display()
             ),
         }
@@ -137,6 +146,36 @@ impl Identity {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::create_new(&key_path),
             Err(error) => Err(IdentityError::Io(error)),
+        }
+    }
+
+    /// Loads an existing persisted identity without creating directories or a
+    /// key file. Missing, insecure, non-regular, or malformed identities are
+    /// reported as errors and never regenerated.
+    pub fn load_existing(identity_dir: &Path) -> Result<Self, IdentityError> {
+        #[cfg(windows)]
+        {
+            let key_path = identity_dir.join(NODE_KEY_FILE_NAME);
+            windows::load_existing(identity_dir, &key_path)
+        }
+        #[cfg(not(windows))]
+        {
+            if inspect_directory(identity_dir, DirectoryPolicy::OwnerOnly)?
+                == DirectoryState::Missing
+            {
+                return Err(IdentityError::Missing(identity_dir.to_path_buf()));
+            }
+            let key_path = identity_dir.join(NODE_KEY_FILE_NAME);
+            match fs::symlink_metadata(&key_path) {
+                Ok(metadata) => {
+                    let keypair = read_key_file(&key_path, &metadata)?;
+                    Ok(Self::from_existing(keypair))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Err(IdentityError::Missing(key_path))
+                }
+                Err(error) => Err(IdentityError::Io(error)),
+            }
         }
     }
 
@@ -251,6 +290,24 @@ mod windows {
             if Instant::now() >= end {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "IdentityBusy").into());
             }
+        }
+    }
+
+    pub(super) fn load_existing(dir: &Path, key: &Path) -> Result<Identity, IdentityError> {
+        let _chain = acl::ancestors(dir)?;
+        let _pin = acl::pin(dir, DirectoryPolicy::OwnerOnly)?;
+        match acl::existing(key) {
+            Ok(mut file) => {
+                acl::verify_key(&file, false)
+                    .map_err(|_| IdentityError::InsecurePermissions(key.to_owned()))?;
+                let mut pem = Vec::new();
+                file.read_to_end(&mut pem)?;
+                Ok(Identity::from_existing(NodeKeypair::from_openssh(&pem)?))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(IdentityError::Missing(key.to_path_buf()))
+            }
+            Err(error) => Err(error.into()),
         }
     }
 

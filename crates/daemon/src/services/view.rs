@@ -45,6 +45,8 @@ pub(crate) fn groups_views(snapshot: &RouteSnapshot) -> Vec<ServiceGroupView> {
 ///
 /// This runs on the complete candidate snapshot before any file persistence, so
 /// an accepted commit is always queryable with the current protocol encoding.
+/// Startup loading checks only these query responses; commits additionally
+/// measure every closed notification variant before persisting.
 pub(crate) fn validate_snapshot_query_responses(
     snapshot: &RouteSnapshot,
 ) -> Result<(), ServiceError> {
@@ -67,6 +69,35 @@ pub(crate) fn validate_snapshot_query_responses(
         },
     };
     check_encoded_response("service_list", None, &list)?;
+    Ok(())
+}
+
+/// Validates the joint response set for a mutating service commit.
+///
+/// Before any file persistence the candidate snapshot must keep the list and
+/// every show response within the frame limit, and every closed
+/// `service_changed` notification variant (`enqueued`, `queue_full`,
+/// `receiver_closed`) must also fit. The worst variant is measured from the
+/// same candidate snapshot; only `enqueued` asserts a queued notification,
+/// while the other variants still retain the committed snapshot.
+pub(crate) fn validate_snapshot_commit_responses(
+    snapshot: &RouteSnapshot,
+) -> Result<(), ServiceError> {
+    validate_snapshot_query_responses(snapshot)?;
+    for notification in [
+        nexcab_protocol::admin::NotificationStatus::Enqueued,
+        nexcab_protocol::admin::NotificationStatus::QueueFull,
+        nexcab_protocol::admin::NotificationStatus::ReceiverClosed,
+    ] {
+        let changed = AdminResponse {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminResponseBody::ServiceChanged {
+                snapshot_version: snapshot.version(),
+                notification,
+            },
+        };
+        check_encoded_response("service_changed", None, &changed)?;
+    }
     Ok(())
 }
 
@@ -290,5 +321,36 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn commit_measurement_covers_every_closed_notification_variant() {
+        use nexcab_protocol::admin::NotificationStatus;
+
+        let snapshot =
+            RouteSnapshot::build(1, vec![group_with_entries("g", 1, 0)]).expect("valid snapshot");
+        super::validate_snapshot_commit_responses(&snapshot)
+            .expect("small snapshot fits list, shows and all notification variants");
+        let mut sizes = Vec::new();
+        for notification in [
+            NotificationStatus::Enqueued,
+            NotificationStatus::QueueFull,
+            NotificationStatus::ReceiverClosed,
+        ] {
+            let response = AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::ServiceChanged {
+                    snapshot_version: snapshot.version(),
+                    notification,
+                },
+            };
+            sizes.push(encode_response(&response).expect("encode changed").len());
+        }
+        assert_eq!(sizes.len(), 3);
+        assert!(sizes.iter().all(|&size| size <= MAX_ADMIN_FRAME_BYTES));
+        assert!(
+            sizes[2] > sizes[0] && sizes[2] > sizes[1],
+            "receiver_closed is the longest closed variant: {sizes:?}"
+        );
     }
 }

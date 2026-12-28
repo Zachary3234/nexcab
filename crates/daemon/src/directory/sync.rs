@@ -37,6 +37,17 @@ pub(crate) async fn retry_sqlite_until<T>(
     deadline: tokio::time::Instant,
     mut operation: impl FnMut() -> Result<T, DirectorySyncError>,
 ) -> Result<T, DirectorySyncError> {
+    retry_sqlite_until_async(deadline, || std::future::ready(operation())).await
+}
+
+/// Retries a directory operation that first acquires an asynchronous gate.
+pub(crate) async fn retry_sqlite_until_async<T, Fut>(
+    deadline: tokio::time::Instant,
+    mut operation: impl FnMut() -> Fut,
+) -> Result<T, DirectorySyncError>
+where
+    Fut: std::future::Future<Output = Result<T, DirectorySyncError>>,
+{
     if tokio::time::Instant::now() >= deadline {
         return Err(DirectorySyncError::Sqlite(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
@@ -44,7 +55,7 @@ pub(crate) async fn retry_sqlite_until<T>(
         )));
     }
     loop {
-        let error = match operation() {
+        let error = match operation().await {
             Ok(value) => return Ok(value),
             Err(DirectorySyncError::Sqlite(error))
                 if matches!(

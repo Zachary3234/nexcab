@@ -1,5 +1,5 @@
 //! CAB-010 end-to-end check: a real `nexcabd` node listener authenticates a
-//! linked peer as Ready, runs the protocol 1.1 handshake with the dispatcher
+//! linked peer as Ready, runs the protocol 1.0 handshake with the dispatcher
 //! and stops authorizing revoked peers.
 
 #![cfg(unix)]
@@ -208,10 +208,10 @@ async fn daemon_node_listener_accepts_ready_handshake_and_rejects_revoked_peer()
     let mut client = dispatcher
         .dial(session)
         .await
-        .expect("daemon A must complete the 1.1 handshake");
+        .expect("daemon A must complete the 1.0 handshake");
     assert_eq!(
         client.ready().negotiated.protocol,
-        ProtocolVersion::new(1, 1)
+        ProtocolVersion::new(1, 0)
     );
     assert_eq!(client.ready().peer.node_id(), identity_a.node_id());
     assert_eq!(client.ready().generation, 1);

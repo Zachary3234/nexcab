@@ -46,9 +46,10 @@ use windows_sys::Win32::System::Threading::{
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
 const PIPE_BUFFER_BYTES: u32 = 4_096;
-// Schema version `nexcab-daemon` migrates every database to
-// (`SCHEMA_VERSION` in `crates/daemon/src/storage/migration.rs`).
-const EXPECTED_SQLITE_USER_VERSION: i64 = 5;
+// Schema version of the first-release database (`SCHEMA_VERSION` in
+// `crates/daemon/src/storage/migration.rs`); the baseline reset creates the
+// complete v1 schema in one step with no per-version migration path.
+const EXPECTED_SQLITE_USER_VERSION: i64 = 1;
 
 type ProbeResult<T> = Result<T, String>;
 

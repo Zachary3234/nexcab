@@ -30,6 +30,12 @@ fn open_store(db: &Path) -> Arc<Mutex<EnrollmentStore>> {
     if let Some(parent) = db.parent() {
         std::fs::create_dir_all(parent).expect("db parent");
     }
+    // The store requires an existing complete v1 database; create the fixture
+    // before the first open of each path.
+    if !db.exists() {
+        nexcab_daemon::storage::create_database(db, &"a".repeat(64))
+            .expect("create complete v1 database");
+    }
     Arc::new(Mutex::new(EnrollmentStore::open(db).expect("store")))
 }
 
@@ -267,7 +273,7 @@ fn sample_status() -> DaemonStatus {
     DaemonStatus {
         software_version: "0.1.0".to_owned(),
         node_id: "a".repeat(64),
-        schema_version: 5,
+        schema_version: 1,
     }
 }
 

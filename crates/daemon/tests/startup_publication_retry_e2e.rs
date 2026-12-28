@@ -362,7 +362,7 @@ fn run_attempt(attempt: usize, window_guard: Duration) -> AttemptOutcome {
     // Seed run: the first startup publishes version 1 and stops cleanly.
     let mut seed = Daemon::spawn(runtime_dir.clone(), home.clone());
     let seed_status = wait_ready(&mut seed, &home);
-    assert_eq!(seed_status.schema_version, 5);
+    assert_eq!(seed_status.schema_version, 1);
     let seed_version = VersionReader::open(&home).version();
     assert_eq!(
         seed_version, 1,
@@ -443,7 +443,7 @@ fn run_attempt(attempt: usize, window_guard: Duration) -> AttemptOutcome {
     // version and the daemon completes its readiness handshake.
     lock.execute_batch("ROLLBACK").expect("release write lock");
     let status = wait_ready(&mut daemon, &home);
-    assert_eq!(status.schema_version, 5);
+    assert_eq!(status.schema_version, 1);
     assert_eq!(
         status.node_id, seed_status.node_id,
         "node identity must stay stable across the retry"

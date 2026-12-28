@@ -125,6 +125,18 @@ fn flush_startup_log(
         .map_err(|error| format!("{error_prefix}: {error}"))
 }
 
+// The synchronous admin loop cannot perform its own stop checks while an
+// enrollment write waits for SQLite. Observe the same failure sources here.
+fn enrollment_write_stop_check(
+    coordinator: Arc<StopCoordinator>,
+    node_failure: Option<Arc<AtomicBool>>,
+) -> SignalCheck {
+    Arc::new(move || {
+        observe_node_failure(&coordinator, node_failure.as_deref())
+            || coordinator.observe_stop(StopCause::GatewayFailed)
+    })
+}
+
 pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
     #[cfg(unix)]
     install_shutdown_handlers();
@@ -150,19 +162,12 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
             return finalize_daemon(coordinator, None, None, None, Some(error.to_string()));
         }
     };
-    // Wire the administration unlink bounded retry to the shared stop
-    // observation before any request can arrive: the administration loop
-    // serves requests synchronously on this thread, so a persistent
-    // enrollment-store write lock would otherwise keep this thread inside
-    // the retry for its whole deadline after a stop request and delay the
-    // shutdown path. The predicate observes the signal flag and the shared
-    // stop record without blocking.
-    {
-        let coordinator = Arc::clone(&coordinator);
-        runtime.nodes().attach_unlink_stop_check(Arc::new(move || {
-            coordinator.observe_stop(StopCause::GatewayFailed)
-        }));
-    }
+    runtime
+        .nodes()
+        .attach_unlink_stop_check(enrollment_write_stop_check(
+            Arc::clone(&coordinator),
+            runtime.node_failure_flag(),
+        ));
     if startup_stop_observed(&coordinator, Some(&runtime)) {
         return startup_abort(coordinator, Some(runtime), None, None, "initialize", None);
     }
@@ -482,4 +487,21 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         Some(gateway),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_retry_observes_node_failure_without_returning_to_the_admin_loop() {
+        let coordinator = Arc::new(StopCoordinator::new());
+        let failed = Arc::new(AtomicBool::new(false));
+        let check =
+            enrollment_write_stop_check(Arc::clone(&coordinator), Some(Arc::clone(&failed)));
+        assert!(!check());
+        failed.store(true, std::sync::atomic::Ordering::Release);
+        assert!(check());
+        assert_eq!(coordinator.first_cause(), Some(StopCause::NodeFailure));
+    }
 }

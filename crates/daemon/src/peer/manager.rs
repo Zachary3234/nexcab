@@ -620,6 +620,7 @@ mod deferred_tests {
     async fn busy_peer_discovery_is_owned_recovers_and_stops() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("discovery.sqlite");
+        crate::storage::create_database(&path, &"a".repeat(64)).expect("create database");
         let store = crate::enrollment::EnrollmentStore::open(&path).unwrap();
         store.use_nonblocking_busy_policy().unwrap();
         let connection = rusqlite::Connection::open(&path).unwrap();

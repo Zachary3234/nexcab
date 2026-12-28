@@ -15,7 +15,7 @@ use nexcab_gateway::{
 
 use crate::admin::AdminServer;
 use crate::gateway::GatewayService;
-use crate::runtime::DaemonRuntime;
+use crate::runtime::{DaemonRuntime, wait_for_thread};
 
 use super::signals::shutdown_event_stats;
 use super::{EXIT_FAILURE, EXIT_OK};
@@ -146,11 +146,8 @@ pub(super) fn finalize_daemon(
     let total_deadline = total_deadline_for(t0);
     // Components were signalled at T0; wait for them only within the shared
     // T0 deadline while reserving tail time for admin release and storage/log
-    // close. A component that misses the deadline is detached and reported.
-    let component_deadline = total_deadline
-        .checked_sub(SHUTDOWN_CLEANUP_RESERVE)
-        .filter(|deadline| *deadline > Instant::now())
-        .unwrap_or_else(Instant::now);
+    // close. A component still running at the deadline is detached and reported.
+    let component_deadline = total_deadline - SHUTDOWN_CLEANUP_RESERVE;
     let stop_report = runtime
         .as_mut()
         .map(|runtime| runtime.stop_components_before(component_deadline))
@@ -218,7 +215,7 @@ pub(super) fn finalize_daemon(
                 coordinator.mark_failure(FAILURE_LOG_FLUSH);
             }
         }
-        let _ = diagnostics.log_info_flush(&format!(
+        let sequence = format!(
             "gateway shutdown sequence: {failure_summary} listener_closed={:?} tasks_collected={:?} gateway_observed_at={:?}",
             gateway_outcome
                 .as_ref()
@@ -229,7 +226,10 @@ pub(super) fn finalize_daemon(
             gateway_outcome
                 .as_ref()
                 .and_then(|outcome| outcome.gateway_observed_at),
-        ));
+        );
+        if diagnostics.log_info_flush(&sequence).is_err() {
+            coordinator.mark_failure(FAILURE_LOG_FLUSH);
+        }
     }
 
     // Release only this process's admin listener/endpoint, then storage and log.
@@ -237,19 +237,19 @@ pub(super) fn finalize_daemon(
     drop(server.take());
     let admin_released_at = Instant::now();
     if had_admin_server && let Some(diagnostics) = runtime.as_mut() {
-        let _ = diagnostics.log_info_flush(&format!(
+        let release = format!(
             "shutdown: admin endpoint released admin_released_at_t0={:?}",
             elapsed_since(t0, admin_released_at)
-        ));
+        );
+        if diagnostics.log_info_flush(&release).is_err() {
+            coordinator.mark_failure(FAILURE_LOG_FLUSH);
+        }
     }
     // Close storage/log on a dedicated worker so the blocking close can
     // overlap the tail of the shared budget. Normal closes finish in a few
-    // milliseconds; when the worker misses the deadline it is detached and
-    // reported as an unjoined `storage-close` thread (never claimed closed).
-    let storage_deadline = total_deadline
-        .checked_sub(SHUTDOWN_EXIT_RESERVE)
-        .filter(|deadline| *deadline > Instant::now())
-        .unwrap_or_else(Instant::now);
+    // milliseconds. If the worker is still running at the deadline, it is
+    // detached and reported as an unjoined `storage-close` thread.
+    let storage_deadline = total_deadline - SHUTDOWN_EXIT_RESERVE;
     let mut storage_close_error: Option<String> = None;
     let mut storage_unjoined = false;
     if let Some(mut runtime) = runtime.take() {
@@ -259,14 +259,8 @@ pub(super) fn finalize_daemon(
             .spawn(move || closables.close_storage_and_log())
         {
             Ok(handle) => {
-                while !handle.is_finished() {
-                    if Instant::now() >= storage_deadline {
-                        storage_unjoined = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                if storage_unjoined {
+                if !wait_for_thread(storage_deadline, || handle.is_finished()) {
+                    storage_unjoined = true;
                     drop(handle);
                     storage_close_error = Some(
                         "storage/log close did not complete within budget; logger sync_all incomplete"
@@ -341,7 +335,9 @@ pub(super) fn finalize_daemon(
     for message in failure_messages {
         eprintln!("nexcabd: {message}");
     }
-    if coordinator.has_failure() && startup_failure.is_none() {
+    if coordinator.has_failure()
+        && (startup_failure.is_none() || coordinator.failures() & FAILURE_LOG_FLUSH != 0)
+    {
         eprintln!(
             "nexcabd: gateway shutdown budget: {final_failure_summary} admin_released_at_t0={:?} released_at_t0={:?}",
             elapsed_since(t0, admin_released_at),

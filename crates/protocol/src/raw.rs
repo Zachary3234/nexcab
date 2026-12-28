@@ -22,7 +22,7 @@ pub(crate) enum RawValue {
     /// MessagePack boolean.
     Bool,
     /// Signed or unsigned MessagePack integer.
-    Integer,
+    Integer(i128),
     /// MessagePack 32-bit or 64-bit float.
     Float,
     /// MessagePack UTF-8 string.
@@ -113,30 +113,43 @@ impl<'a> Reader<'a> {
         match marker {
             Marker::Null => Ok(RawValue::Nil),
             Marker::True | Marker::False => Ok(RawValue::Bool),
-            Marker::FixPos(_) | Marker::FixNeg(_) => Ok(RawValue::Integer),
-            Marker::U8 | Marker::I8 => {
-                self.read_exact(1)?;
-                Ok(RawValue::Integer)
+            Marker::FixPos(value) => Ok(RawValue::Integer(i128::from(value))),
+            Marker::FixNeg(value) => Ok(RawValue::Integer(i128::from(value))),
+            Marker::U8 => Ok(RawValue::Integer(i128::from(self.read_u8()?))),
+            Marker::I8 => Ok(RawValue::Integer(i128::from(self.read_exact(1)?[0] as i8))),
+            Marker::U16 => Ok(RawValue::Integer(i128::from(self.read_u16()?))),
+            Marker::I16 => {
+                let bytes = self.read_exact(2)?;
+                Ok(RawValue::Integer(i128::from(i16::from_be_bytes([
+                    bytes[0], bytes[1],
+                ]))))
             }
-            Marker::U16 | Marker::I16 => {
-                self.read_exact(2)?;
-                Ok(RawValue::Integer)
+            Marker::U32 => Ok(RawValue::Integer(i128::from(self.read_u32()?))),
+            Marker::I32 => {
+                let bytes = self.read_exact(4)?;
+                Ok(RawValue::Integer(i128::from(i32::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                ]))))
             }
-            Marker::U32 | Marker::I32 | Marker::F32 => {
+            Marker::F32 => {
                 self.read_exact(4)?;
-                Ok(if marker == Marker::F32 {
-                    RawValue::Float
-                } else {
-                    RawValue::Integer
-                })
+                Ok(RawValue::Float)
             }
-            Marker::U64 | Marker::I64 | Marker::F64 => {
+            Marker::U64 => {
+                let bytes = self.read_exact(8)?;
+                Ok(RawValue::Integer(i128::from(u64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]))))
+            }
+            Marker::I64 => {
+                let bytes = self.read_exact(8)?;
+                Ok(RawValue::Integer(i128::from(i64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]))))
+            }
+            Marker::F64 => {
                 self.read_exact(8)?;
-                Ok(if marker == Marker::F64 {
-                    RawValue::Float
-                } else {
-                    RawValue::Integer
-                })
+                Ok(RawValue::Float)
             }
             Marker::Reserved => Err(RawParseError::Malformed("reserved MessagePack marker")),
             Marker::FixStr(length) => self.read_string(u32::from(length)),
@@ -274,5 +287,18 @@ impl<'a> Reader<'a> {
         }
         self.read_exact(total)?;
         Ok(RawValue::Ext)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RawValue, parse_exact};
+
+    #[test]
+    fn raw_integer_preserves_negative_fixint_sign() {
+        for (byte, expected) in [(0xffu8, -1i128), (0xe0, -32), (0x00, 0), (0x7f, 127)] {
+            let value = parse_exact(&[byte]).expect("parse integer");
+            assert_eq!(value, RawValue::Integer(expected));
+        }
     }
 }

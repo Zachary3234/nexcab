@@ -132,7 +132,7 @@ fn negotiated_without_completion(protocol: ProtocolVersion, tcp_version: u32) ->
 }
 
 fn ready_tcp() -> NegotiatedSession {
-    negotiated(ProtocolVersion::new(1, 2), Some(3))
+    negotiated(ProtocolVersion::new(1, 0), Some(1))
 }
 
 struct OwnerFixture {
@@ -154,6 +154,7 @@ impl OwnerFixture {
         fs::create_dir(&services).expect("services dir");
         let (registry, _changes) = ServiceRegistry::open(&services, 8).expect("registry");
         let registry = Arc::new(registry);
+        crate::storage::create_database(&db, OWNER_ID).expect("create database");
         let directory = Arc::new(DirectorySyncCoordinator::open(&db, OWNER_ID).expect("directory"));
         let coord = match dialer {
             Some(dialer) => Arc::new(TcpCoordinator::with_dialer(
@@ -427,8 +428,8 @@ async fn owner_protocol_gate_closes_without_any_frame() {
     fixture.set_inbound_grant(PEER_ID, GRANT);
     fixture.add_tcp_group("g", "webui-tcp", upstream.addr.port());
     fixture.coord.on_session_ready(PEER_ID, 7, &ready_tcp());
-    // Negotiated 1.1 session: the protocol gate rejects 5.0 with no frame.
-    let session11 = negotiated(ProtocolVersion::new(1, 1), Some(3));
+    // Protocol major 2: the protocol gate rejects 5.0 with no frame.
+    let session11 = negotiated(ProtocolVersion::new(2, 0), Some(1));
     let (mut peer, join) = spawn_owner(&fixture.coord, 7, session11, "webui-tcp", GRANT);
     assert_closed_without_frame(&mut peer).await;
     join.await.expect("join");
@@ -439,9 +440,9 @@ async fn owner_protocol_gate_closes_without_any_frame() {
     );
     assert_resources_released(&fixture.coord);
 
-    // Negotiated 1.2 with tcp:3 but missing tcp.complete:1 disables TCP before
+    // Negotiated tcp:1 but missing tcp.complete:1 disables TCP before
     // any channel can be used; the owner still closes without any reply frame.
-    let session_missing_completion = negotiated_without_completion(ProtocolVersion::new(1, 2), 3);
+    let session_missing_completion = negotiated_without_completion(ProtocolVersion::new(1, 0), 1);
     let (mut peer, join) = spawn_owner(
         &fixture.coord,
         7,
@@ -458,8 +459,8 @@ async fn owner_protocol_gate_closes_without_any_frame() {
     );
     assert_resources_released(&fixture.coord);
 
-    // Negotiated tcp:2 at 1.2 is equally disabled.
-    let tcp2 = negotiated(ProtocolVersion::new(1, 2), Some(2));
+    // Negotiated tcp:2 is equally disabled.
+    let tcp2 = negotiated(ProtocolVersion::new(1, 0), Some(2));
     let (mut peer, join) = spawn_owner(&fixture.coord, 7, tcp2, "webui-tcp", GRANT);
     assert_closed_without_frame(&mut peer).await;
     join.await.expect("join");
@@ -1016,29 +1017,28 @@ async fn entry_denies_before_opening_a_channel() {
         .serve_local_connection(PEER_ID.to_owned(), "webui-tcp".to_owned(), true, client)
         .await;
     assert_eq!(outcome, EntryOutcome::Denied(EntryDenial::SessionNotReady));
-    // Protocol 1.1 session -> protocol not ready.
+    // Session without tcp capabilities -> protocol not ready.
     fixture
         .coord
-        .on_session_ready(PEER_ID, 12, &negotiated(ProtocolVersion::new(1, 1), None));
+        .on_session_ready(PEER_ID, 12, &negotiated(ProtocolVersion::new(1, 0), None));
     let (client, _server) = tokio::io::duplex(1024);
     let outcome = Arc::clone(&fixture.coord)
         .serve_local_connection(PEER_ID.to_owned(), "webui-tcp".to_owned(), true, client)
         .await;
     assert_eq!(outcome, EntryOutcome::Denied(EntryDenial::ProtocolNotReady));
-    // 1.2 with tcp:3 but missing tcp.complete:1 -> protocol not ready before
-    // any channel is opened.
+    // tcp:1 but missing tcp.complete:1 -> protocol not ready before any
+    // channel is opened.
     fixture.coord.on_session_ready(
         PEER_ID,
         12,
-        &negotiated_without_completion(ProtocolVersion::new(1, 2), 3),
+        &negotiated_without_completion(ProtocolVersion::new(1, 0), 1),
     );
     let (client, _server) = tokio::io::duplex(1024);
     let outcome = Arc::clone(&fixture.coord)
         .serve_local_connection(PEER_ID.to_owned(), "webui-tcp".to_owned(), true, client)
         .await;
     assert_eq!(outcome, EntryOutcome::Denied(EntryDenial::ProtocolNotReady));
-    // 1.2 with tcp:3 and tcp.complete:1 but no active outbound grant ->
-    // unauthorized.
+    // tcp:1 with tcp.complete:1 but no active outbound grant -> unauthorized.
     fixture.coord.on_session_ready(PEER_ID, 12, &ready_tcp());
     let (client, _server) = tokio::io::duplex(1024);
     let outcome = Arc::clone(&fixture.coord)

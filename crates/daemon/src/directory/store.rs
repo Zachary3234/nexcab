@@ -2,21 +2,22 @@
 //!
 //! The baseline table stores one full shared-directory snapshot per source node
 //! as the encoded `directory.update` MessagePack message, together with the
-//! source identity and snapshot version for queries. Opening the store applies
-//! the versioned SQLite migrations from [`crate::storage`]; the durable
-//! roundtrip behavior is shared with the restart sample.
+//! source identity and snapshot version for queries. Snapshot BLOBs use the
+//! persisted inner `{type, body}` encoding without the wire outer envelope.
+//! Opening the store requires an existing complete v1 database validated by
+//! [`crate::storage`]; fresh databases are created through the runtime staging
+//! path.
 
 use std::fmt;
 use std::path::Path;
 
-use nexcab_protocol::message::{
-    DirectoryUpdate, MessageError, NodeMessage, decode_message, encode_message,
-};
+use nexcab_protocol::message::{DirectoryUpdate, MessageError, NodeMessage};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::storage::{
-    DELETE_SNAPSHOT_SQL, SELECT_ALL_SNAPSHOTS_SQL, SELECT_SNAPSHOT_SQL, StorageError,
-    UPSERT_SNAPSHOT_SQL, open_database,
+    DELETE_SNAPSHOT_SQL, SELECT_ALL_SNAPSHOTS_SQL, SELECT_SNAPSHOT_SQL, StorageError, TempPolicy,
+    UPSERT_SNAPSHOT_SQL, decode_snapshot, encode_snapshot, open_database,
+    verify_write_preconditions,
 };
 
 /// Failures while storing or loading directory snapshots.
@@ -97,13 +98,22 @@ pub struct DirectoryStore {
 }
 
 impl DirectoryStore {
-    /// Opens or creates the SQLite database and applies pending schema migrations.
+    /// Opens an existing complete v1 database after full preflight validation.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let (connection, schema_version) = open_database(path)?;
         Ok(Self {
             connection,
             schema_version,
         })
+    }
+
+    /// Wraps an already validated connection (used by the daemon startup path
+    /// that owns the main preflight connection).
+    pub fn from_connection(connection: Connection, schema_version: u32) -> Self {
+        Self {
+            connection,
+            schema_version,
+        }
     }
 
     /// Returns the schema version applied when the store was opened.
@@ -123,10 +133,11 @@ impl DirectoryStore {
     /// Encoding and validation happen before the transaction, so invalid
     /// updates never change stored rows. The replacement is atomic.
     pub fn replace_snapshot(&mut self, update: &DirectoryUpdate) -> Result<(), StoreError> {
-        let encoded = encode_message(&NodeMessage::DirectoryUpdate(update.clone()))?;
+        let encoded = encode_snapshot(update)?;
         let version = i64::try_from(update.version).map_err(|_| StoreError::VersionOutOfRange {
             version: update.version,
         })?;
+        verify_write_preconditions(&self.connection, TempPolicy::Empty)?;
         let transaction = self.connection.transaction()?;
         transaction.execute(
             UPSERT_SNAPSHOT_SQL,
@@ -172,6 +183,7 @@ impl DirectoryStore {
 
     /// Removes one source node's stored snapshot; returns whether a row existed.
     pub fn remove_snapshot(&mut self, node_id: &str) -> Result<bool, StoreError> {
+        verify_write_preconditions(&self.connection, TempPolicy::Empty)?;
         let deleted = self
             .connection
             .execute(DELETE_SNAPSHOT_SQL, params![node_id])?;
@@ -188,7 +200,7 @@ struct SnapshotRow {
 }
 
 fn decode_row(row: SnapshotRow) -> Result<DirectoryUpdate, StoreError> {
-    let message = decode_message(&row.snapshot)?;
+    let message = decode_snapshot(&row.snapshot)?;
     let NodeMessage::DirectoryUpdate(update) = message else {
         return Err(StoreError::UnexpectedMessage {
             kind: message.kind(),

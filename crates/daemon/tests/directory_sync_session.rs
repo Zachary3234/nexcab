@@ -21,7 +21,7 @@ use nexcab_daemon::peer::{
 use nexcab_daemon::session::{HandshakeConfig, SessionDispatcher};
 use nexcab_protocol::message::{
     DirectoryEntry, DirectoryUpdate, EndpointType, NodeMessage, ServiceStatus, ServiceSummary,
-    encode_message,
+    encode_inner_message,
 };
 use nexcab_protocol::version::CapabilityMap;
 use nexcab_transport::{NodeKeypair, PublicKey, ServerConfig, TransportListener};
@@ -30,6 +30,15 @@ use tokio::task::JoinHandle;
 
 const BOUND: Duration = Duration::from_secs(15);
 const GRANT: &str = "c7d8e9f00123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+/// Ensures a complete v1 database exists at `path` before a coordinator opens
+/// it; the store requires an existing database and never creates one.
+fn ensure_database(path: &Path, node_id: &str) {
+    if !path.exists() {
+        nexcab_daemon::storage::create_database(path, node_id)
+            .expect("create complete v1 database fixture");
+    }
+}
 
 struct TestDirectory {
     entries: Mutex<BTreeMap<String, PeerEnvironment>>,
@@ -246,6 +255,7 @@ async fn ready_session_pulls_full_snapshot_and_reconnect_resyncs() {
     let id_b = key_b.node_id();
 
     // A is the owner (publishes shared services, has inbound B).
+    ensure_database(&db_a, &id_a);
     let coord_a = Arc::new(DirectorySyncCoordinator::open(&db_a, &id_a).expect("coord a"));
     set_relation(&db_a, &id_b, "inbound", GRANT);
     let (_, published) = coord_a
@@ -254,6 +264,7 @@ async fn ready_session_pulls_full_snapshot_and_reconnect_resyncs() {
     assert_eq!(published.version, 1);
 
     // B is the consumer (has outbound A).
+    ensure_database(&db_b, &id_b);
     let coord_b = Arc::new(DirectorySyncCoordinator::open(&db_b, &id_b).expect("coord b"));
     set_relation(&db_b, &id_a, "outbound", GRANT);
 
@@ -391,6 +402,7 @@ async fn owner_pushes_online_changes_until_empty_snapshot_on_same_generation() {
     let id_a = key_a.node_id();
     let id_b = key_b.node_id();
 
+    ensure_database(&db_a, &id_a);
     let coord_a = Arc::new(DirectorySyncCoordinator::open(&db_a, &id_a).expect("coord a"));
     set_relation(&db_a, &id_b, "inbound", GRANT);
     let (_, published) = coord_a
@@ -398,6 +410,7 @@ async fn owner_pushes_online_changes_until_empty_snapshot_on_same_generation() {
         .expect("publish v1");
     assert_eq!(published.version, 1);
 
+    ensure_database(&db_b, &id_b);
     let coord_b = Arc::new(DirectorySyncCoordinator::open(&db_b, &id_b).expect("coord b"));
     set_relation(&db_b, &id_a, "outbound", GRANT);
 
@@ -547,7 +560,8 @@ fn write_local_publication(path: &Path, node_id: &str, version: u64, entries: Ve
         grant_id: None,
     };
     let digest = content_digest(&update);
-    let encoded = encode_message(&NodeMessage::DirectoryUpdate(update)).expect("encode snapshot");
+    let encoded =
+        encode_inner_message(&NodeMessage::DirectoryUpdate(update)).expect("encode snapshot");
     let connection = Connection::open(path).expect("open owner db");
     connection
         .execute(
@@ -568,12 +582,14 @@ async fn reconnect_after_owner_version_rollback_logs_sanitized_diagnostic() {
     let id_a = key_a.node_id();
     let id_b = key_b.node_id();
 
+    ensure_database(&db_a, &id_a);
     let coord_a = Arc::new(DirectorySyncCoordinator::open(&db_a, &id_a).expect("coord a"));
     set_relation(&db_a, &id_b, "inbound", GRANT);
     coord_a
         .publish_shared("node-a", &snapshot("api", "API v1"))
         .expect("publish v1");
 
+    ensure_database(&db_b, &id_b);
     let coord_b = Arc::new(DirectorySyncCoordinator::open(&db_b, &id_b).expect("coord b"));
     set_relation(&db_b, &id_a, "outbound", GRANT);
 
@@ -740,6 +756,7 @@ async fn mutual_outbound_grants_sync_both_sides_within_pull_deadline() {
     // Mutual authorization with one distinct grant per direction.
     // B -> A edge: B outbound(A)=GRANT_BA, A inbound(B)=GRANT_BA.
     // A -> B edge: A outbound(B)=GRANT_AB, B inbound(A)=GRANT_AB.
+    ensure_database(&db_a, &id_a);
     let coord_a = Arc::new(DirectorySyncCoordinator::open(&db_a, &id_a).expect("coord a"));
     set_relation(&db_a, &id_b, "inbound", GRANT_BA);
     set_relation(&db_a, &id_b, "outbound", GRANT_AB);
@@ -747,6 +764,7 @@ async fn mutual_outbound_grants_sync_both_sides_within_pull_deadline() {
         .publish_shared("node-a", &snapshot("a_api", "A API"))
         .expect("publish A");
 
+    ensure_database(&db_b, &id_b);
     let coord_b = Arc::new(DirectorySyncCoordinator::open(&db_b, &id_b).expect("coord b"));
     set_relation(&db_b, &id_a, "outbound", GRANT_BA);
     set_relation(&db_b, &id_a, "inbound", GRANT_AB);

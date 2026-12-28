@@ -3,11 +3,11 @@
 use nexcab_transport::{
     InviteTokenClaims, invite_nonce_hash, parse_public_key, public_key_openssh, verify_invite_token,
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 
-use super::EnrollmentStore;
-use super::codec::{INVITE_COLUMNS, StoredOp, encode_grants};
+use super::codec::{INVITE_COLUMNS, StoredOp, aggregate_grant_states, encode_grants};
 use super::types::{EnrollmentError, GrantResult, GrantState, InviteMode};
+use super::{BindAttempt, EnrollmentStore};
 use crate::identity::Identity;
 
 impl EnrollmentStore {
@@ -19,9 +19,7 @@ impl EnrollmentStore {
         expires_at: u64,
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         // Reconcile stale unbound invites first so a re-issued nonce is not
         // blocked by an expired record (nonce collision is still rejected for
         // pending/consumed records).
@@ -79,6 +77,21 @@ impl EnrollmentStore {
         operation_id: &str,
         now: u64,
     ) -> Result<(), EnrollmentError> {
+        match self.try_bind_invite(claims, applicant_key, operation_id, || Ok(now))? {
+            BindAttempt::Bound => Ok(()),
+            BindAttempt::Contended(error) => Err(error),
+        }
+    }
+
+    /// Admit a retry only after preflight, immediately before BEGIN.
+    /// Neither a failed preflight nor a failed commit is retryable.
+    pub(crate) fn try_bind_invite(
+        &mut self,
+        claims: &InviteTokenClaims,
+        applicant_key: &str,
+        operation_id: &str,
+        admit: impl FnOnce() -> Result<u64, EnrollmentError>,
+    ) -> Result<BindAttempt, EnrollmentError> {
         let applicant = parse_public_key(applicant_key)
             .map_err(|e| EnrollmentError::InvalidToken(e.to_string()))?;
         let applicant_node = nexcab_transport::node_id_for_public_key(&applicant);
@@ -88,9 +101,19 @@ impl EnrollmentStore {
             ));
         }
         let nonce_hash = invite_nonce_hash(&claims.nonce);
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let connection = self.checked_writer()?;
+        let now = admit()?;
+        let tx =
+            match connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(error) => {
+                    let error = EnrollmentError::from(error);
+                    if error.is_sqlite_contention() {
+                        return Ok(BindAttempt::Contended(error));
+                    }
+                    return Err(error);
+                }
+            };
 
         let invite = tx
             .query_row(
@@ -131,7 +154,7 @@ impl EnrollmentStore {
                 && bound_op.as_deref() == Some(operation_id)
             {
                 tx.commit()?;
-                return Ok(());
+                return Ok(BindAttempt::Bound);
             }
             return Err(EnrollmentError::Conflict(format!(
                 "invite is already {state}"
@@ -152,7 +175,7 @@ impl EnrollmentStore {
                 ));
             }
             tx.commit()?;
-            return Ok(());
+            return Ok(BindAttempt::Bound);
         }
         let changed = tx.execute(
             "UPDATE invites SET state = 'consumed', applicant = ?1, operation_id = ?2 \
@@ -177,7 +200,7 @@ impl EnrollmentStore {
             ],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(BindAttempt::Bound)
     }
 
     pub(super) fn reconcile_expiry(
@@ -209,36 +232,71 @@ impl EnrollmentStore {
                 "UPDATE invites SET state = 'expired' WHERE nonce_hash = ?1 AND state = 'pending'",
                 params![nonce_hash],
             )?;
-            let grants: Vec<GrantResult> = op
-                .grants
-                .iter()
-                .map(|grant| GrantResult {
+            let mut grants = Vec::new();
+            for grant in &op.grants {
+                let state = if grant.state != GrantState::Pending {
+                    grant.state
+                } else {
+                    let existing_tombstone: Option<String> = tx
+                        .query_row(
+                            "SELECT state FROM grant_tombstones WHERE grant_id = ?1",
+                            params![grant.grant.grant_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(tombstone) = existing_tombstone {
+                        match tombstone.as_str() {
+                            "revoked" => GrantState::Revoked,
+                            "expired" => GrantState::Expired,
+                            _ => GrantState::Superseded,
+                        }
+                    } else {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
+                             VALUES (?1, ?2, ?3, ?4, 'expired')",
+                            params![
+                                grant.grant.grant_id,
+                                grant.grant.caller,
+                                grant.grant.owner,
+                                op.id
+                            ],
+                        )?;
+                        GrantState::Expired
+                    }
+                };
+                if state != GrantState::Pending {
+                    tx.execute(
+                        "UPDATE relations SET state = ?1 WHERE operation_id = ?2 AND grant_id = ?3 AND state IN ('pending', 'active', 'offline')",
+                        params![state.as_str(), op.id, grant.grant.grant_id],
+                    )?;
+                }
+                grants.push(GrantResult {
                     grant: grant.grant.clone(),
-                    state: GrantState::Expired,
-                })
-                .collect();
+                    state,
+                });
+            }
+            let new_state = if grants.is_empty() {
+                GrantState::Expired
+            } else {
+                aggregate_grant_states(&grants)?
+            };
             tx.execute(
-                "UPDATE enrollment_operations SET state = 'expired', grants = ?1, result = 'expired', updated_at = ?2 WHERE id = ?3",
-                params![encode_grants(&grants), now as i64, op.id],
+                "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
+                params![
+                    new_state.as_str(),
+                    encode_grants(&grants),
+                    new_state.as_str(),
+                    now as i64,
+                    op.id
+                ],
             )?;
             let peers = Self::operation_relation_peers(tx, &op.id)?;
-            tx.execute(
-                "UPDATE relations SET state = 'expired' WHERE operation_id = ?1 AND state IN ('pending', 'active')",
-                params![op.id],
-            )?;
             for peer in &peers {
                 Self::clear_override_if_no_active_relation(tx, peer)?;
             }
-            for grant in &op.grants {
-                tx.execute(
-                    "INSERT OR REPLACE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
-                     VALUES (?1, ?2, ?3, ?4, 'expired')",
-                    params![grant.grant.grant_id, grant.grant.caller, grant.grant.owner, op.id],
-                )?;
-            }
-            op.state = GrantState::Expired;
+            op.state = new_state;
             op.grants = grants;
-            op.result = "expired".to_owned();
+            op.result = new_state.as_str().to_owned();
             Ok(())
         }
     }

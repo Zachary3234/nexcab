@@ -26,6 +26,8 @@ pub enum NodeError {
     NotFound(String),
     /// Network/dial failure.
     Network(String),
+    /// A response would exceed the bounded management frame.
+    ResponseTooLarge,
     /// Persistence/internal failure.
     Internal(String),
 }
@@ -41,6 +43,7 @@ impl std::fmt::Display for NodeError {
             | Self::Network(m)
             | Self::Internal(m) => f.write_str(m),
             Self::Expired => f.write_str("invitation or operation expired"),
+            Self::ResponseTooLarge => f.write_str("response exceeds management frame limit"),
         }
     }
 }

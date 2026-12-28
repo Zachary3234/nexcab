@@ -43,6 +43,7 @@ fn grant(caller: &str, owner: &str, grant_id: &str) -> (String, String, String) 
 fn remote_revoke_matches_sender_edges_and_current_grant_idempotently() {
     let temp = tempfile::tempdir().expect("temp");
     let db = temp.path().join("revoke.sqlite");
+    nexcab_daemon::storage::create_database(&db, LOCAL).expect("create complete v1 database");
     let mut store = EnrollmentStore::open(&db).expect("store");
     set_relation(&db, SENDER, "inbound", "active", 1, GRANT_INBOUND);
     set_relation(&db, SENDER, "outbound", "active", 1, GRANT_OUTBOUND);

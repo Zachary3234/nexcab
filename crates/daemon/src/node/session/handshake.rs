@@ -8,9 +8,7 @@ use nexcab_transport::{AuthenticatedPeer, TransportSession, TransportStream};
 
 use super::dispatch::DispatchedSession;
 use super::io::{read_node_message, write_node_message};
-use super::types::{
-    HandshakeConfig, MINIMUM_P2_PROTOCOL_MINOR, NegotiatedSession, ReadySession, SessionError,
-};
+use super::types::{HandshakeConfig, NegotiatedSession, ReadySession, SessionError};
 
 /// Assigns generations and dispatches sessions for one local node endpoint.
 #[derive(Debug)]
@@ -151,12 +149,6 @@ async fn perform_handshake(
         .protocol
         .negotiate(peer_hello.protocol)
         .map_err(SessionError::Version)?;
-    if negotiated_protocol.minor < MINIMUM_P2_PROTOCOL_MINOR {
-        // 1.0 sessions are rejected without sending any 1.1 message.
-        return Err(SessionError::UnsupportedProtocol {
-            negotiated: negotiated_protocol,
-        });
-    }
     let negotiated_capabilities =
         negotiate_capabilities(&config.capabilities, &peer_hello.capabilities)
             .map_err(SessionError::Capability)?;

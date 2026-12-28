@@ -50,7 +50,6 @@ fn decode_hex(text: &str) -> Vec<u8> {
 fn sample_bytes(name: &str) -> Vec<u8> {
     match name {
         "hello_v1_0.frame.hex" => decode_hex(sample!("hello_v1_0.frame.hex")),
-        "hello_v1_1.frame.hex" => decode_hex(sample!("hello_v1_1.frame.hex")),
         "hello_v2_0.frame.hex" => decode_hex(sample!("hello_v2_0.frame.hex")),
         "directory_sync.frame.hex" => decode_hex(sample!("directory_sync.frame.hex")),
         "directory_update.frame.hex" => decode_hex(sample!("directory_update.frame.hex")),
@@ -127,6 +126,25 @@ fn sample_bytes(name: &str) -> Vec<u8> {
         "reject_duplicate_envelope_key.frame.hex" => {
             decode_hex(sample!("reject_duplicate_envelope_key.frame.hex"))
         }
+        "reject_outer_missing_envelope.frame.hex" => {
+            decode_hex(sample!("reject_outer_missing_envelope.frame.hex"))
+        }
+        "reject_outer_wrong_envelope.frame.hex" => {
+            decode_hex(sample!("reject_outer_wrong_envelope.frame.hex"))
+        }
+        "reject_outer_extra_key.frame.hex" => {
+            decode_hex(sample!("reject_outer_extra_key.frame.hex"))
+        }
+        "reject_outer_duplicate_key.frame.hex" => {
+            decode_hex(sample!("reject_outer_duplicate_key.frame.hex"))
+        }
+        "reject_outer_array.frame.hex" => decode_hex(sample!("reject_outer_array.frame.hex")),
+        "legacy_hello_v1_0.frame.hex" => decode_hex(sample!("legacy_hello_v1_0.frame.hex")),
+        "legacy_hello_v1_1.frame.hex" => decode_hex(sample!("legacy_hello_v1_1.frame.hex")),
+        "legacy_hello_v1_2_tcp3.frame.hex" => {
+            decode_hex(sample!("legacy_hello_v1_2_tcp3.frame.hex"))
+        }
+        "legacy_hello_v2_0.frame.hex" => decode_hex(sample!("legacy_hello_v2_0.frame.hex")),
         other => panic!("unknown sample fixture: {other}"),
     }
 }
@@ -148,16 +166,7 @@ fn expected_hello_v1_0() -> Hello {
         node_id: SAMPLE_NODE_ID.to_string(),
         addresses: vec!["192.168.1.10:7040".to_string()],
         protocol: ProtocolVersion::new(1, 0),
-        capabilities: capabilities(&[("file.transfer", &[1, 2]), ("tcp", &[1, 2])]),
-    }
-}
-
-fn expected_hello_v1_1() -> Hello {
-    Hello {
-        node_id: PEER_NODE_ID.to_string(),
-        addresses: vec!["192.168.1.20:7040".to_string()],
-        protocol: ProtocolVersion::new(1, 1),
-        capabilities: capabilities(&[("file.transfer", &[2]), ("tcp", &[2, 3])]),
+        capabilities: capabilities(&[("tcp", &[1]), ("tcp.complete", &[1]), ("websocket", &[1])]),
     }
 }
 
@@ -488,10 +497,6 @@ fn all_positive_samples_decode_and_reencode_canonically() {
             NodeMessage::Hello(expected_hello_v1_0()),
         ),
         (
-            "hello_v1_1.frame.hex",
-            NodeMessage::Hello(expected_hello_v1_1()),
-        ),
-        (
             "hello_v2_0.frame.hex",
             NodeMessage::Hello(Hello {
                 node_id: PEER_NODE_ID.to_string(),
@@ -645,20 +650,28 @@ fn hello_samples_negotiate_protocol_and_capabilities() {
         NodeMessage::Hello(hello) => hello,
         other => panic!("unexpected message: {other:?}"),
     };
-    let peer = match decode_fixture_message("hello_v1_1.frame.hex") {
-        NodeMessage::Hello(hello) => hello,
-        other => panic!("unexpected message: {other:?}"),
+    assert_eq!(local.protocol, ProtocolVersion::new(1, 0));
+    assert_eq!(
+        local.capabilities,
+        capabilities(&[("tcp", &[1]), ("tcp.complete", &[1]), ("websocket", &[1])])
+    );
+    let future_minor = Hello {
+        node_id: PEER_NODE_ID.to_string(),
+        addresses: vec!["192.168.1.20:7040".to_string()],
+        protocol: ProtocolVersion::new(1, 1),
+        capabilities: capabilities(&[("tcp", &[1]), ("websocket", &[1])]),
     };
     let negotiated_version = local
         .protocol
-        .negotiate(peer.protocol)
+        .negotiate(future_minor.protocol)
         .expect("same-major minor versions are compatible");
     assert_eq!(negotiated_version, ProtocolVersion::new(1, 0));
-    let negotiated_capabilities = negotiate_capabilities(&local.capabilities, &peer.capabilities)
-        .expect("valid capability maps");
+    let negotiated_capabilities =
+        negotiate_capabilities(&local.capabilities, &future_minor.capabilities)
+            .expect("valid capability maps");
     assert_eq!(
         negotiated_capabilities,
-        BTreeMap::from([("file.transfer".to_string(), 2), ("tcp".to_string(), 2),])
+        BTreeMap::from([("tcp".to_string(), 1), ("websocket".to_string(), 1),])
     );
 
     let incompatible = match decode_fixture_message("hello_v2_0.frame.hex") {
@@ -917,8 +930,12 @@ fn unknown_optional_fields_are_ignored_across_layers() {
 
 #[test]
 fn map_shaped_structures_reject_positional_arrays() {
+    let outer_array = decode_single_frame(&sample_bytes("reject_envelope_array.frame.hex"));
+    assert!(matches!(
+        decode_message(&outer_array),
+        Err(MessageError::UnsupportedEnvelope { .. })
+    ));
     let cases = [
-        ("reject_envelope_array.frame.hex", "envelope"),
         ("reject_array_body.frame.hex", "directory.sync.body"),
         ("reject_positional_protocol.frame.hex", "hello.protocol"),
         (
@@ -994,7 +1011,11 @@ fn address_validation_enforces_ip_port_boundaries() {
                 "127.0.0.1:7040".to_string(),
             ],
             protocol: ProtocolVersion::new(1, 0),
-            capabilities: capabilities(&[("tcp", &[1, 2])]),
+            capabilities: capabilities(&[
+                ("tcp", &[1]),
+                ("tcp.complete", &[1]),
+                ("websocket", &[1]),
+            ]),
         })
     );
     assert_eq!(
@@ -1122,5 +1143,52 @@ fn duplicate_known_map_keys_are_rejected_before_conversion() {
             }
             other => panic!("sample {name} must fail with DuplicateKey, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn legacy_flat_frames_are_rejected_before_inner_decode() {
+    for name in [
+        "legacy_hello_v1_0.frame.hex",
+        "legacy_hello_v1_1.frame.hex",
+        "legacy_hello_v1_2_tcp3.frame.hex",
+        "legacy_hello_v2_0.frame.hex",
+    ] {
+        let payload = decode_single_frame(&sample_bytes(name));
+        assert!(
+            matches!(
+                decode_message(&payload),
+                Err(MessageError::UnsupportedEnvelope { .. })
+            ),
+            "legacy sample {name} must be rejected at the outer envelope"
+        );
+    }
+
+    // A legacy flat frame never reaches inner version or capability logic.
+    let legacy_v2 = decode_single_frame(&sample_bytes("legacy_hello_v2_0.frame.hex"));
+    assert!(matches!(
+        decode_message(&legacy_v2),
+        Err(MessageError::UnsupportedEnvelope { .. })
+    ));
+}
+
+#[test]
+fn outer_envelope_rejections_are_reported_as_unsupported_envelope() {
+    for name in [
+        "reject_outer_missing_envelope.frame.hex",
+        "reject_outer_wrong_envelope.frame.hex",
+        "reject_outer_extra_key.frame.hex",
+        "reject_outer_duplicate_key.frame.hex",
+        "reject_outer_array.frame.hex",
+        "reject_envelope_array.frame.hex",
+    ] {
+        let payload = decode_single_frame(&sample_bytes(name));
+        assert!(
+            matches!(
+                decode_message(&payload),
+                Err(MessageError::UnsupportedEnvelope { .. })
+            ),
+            "sample {name} must fail with UnsupportedEnvelope"
+        );
     }
 }

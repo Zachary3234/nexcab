@@ -7,7 +7,9 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::storage::open_database;
+use crate::storage::{
+    FileIdentity, TempPolicy, open_component_database, open_database, verify_write_preconditions,
+};
 
 use super::types::{
     CoordinatorState, DirectorySyncError, DirectorySyncLogSink, PeerFence, PublicationListener,
@@ -37,7 +39,22 @@ impl DirectorySyncCoordinator {
     /// Opens the database and prepares the coordinator for `local_node_id`.
     pub fn open(path: &Path, local_node_id: impl Into<String>) -> Result<Self, DirectorySyncError> {
         let (connection, _) = open_database(path)?;
-        Ok(Self {
+        Ok(Self::from_connection(connection, local_node_id))
+    }
+
+    /// Opens the database as an attached component connection that verifies
+    /// the main preflight file object identity and full contract.
+    pub(crate) fn open_attached(
+        path: &Path,
+        local_node_id: impl Into<String>,
+        expected: &FileIdentity,
+    ) -> Result<Self, DirectorySyncError> {
+        let (connection, _) = open_component_database(path, Some(expected))?;
+        Ok(Self::from_connection(connection, local_node_id))
+    }
+
+    fn from_connection(connection: Connection, local_node_id: impl Into<String>) -> Self {
+        Self {
             local_node_id: local_node_id.into(),
             state: Mutex::new(CoordinatorState {
                 connection,
@@ -53,7 +70,7 @@ impl DirectorySyncCoordinator {
             projection_cleanup_failures: Mutex::new(std::collections::BTreeSet::new()),
             projection_changes: tokio::sync::watch::channel(0).0,
             log_sink: Mutex::new(None),
-        })
+        }
     }
 
     /// Attaches a diagnostics sink for startup publication contention.
@@ -288,6 +305,7 @@ impl DirectorySyncCoordinator {
     fn revoke_outbound_inner(&self, peer: &str) -> Result<bool, DirectorySyncError> {
         let mut state = self.state.lock().expect("directory sync state");
         state.sync.entry(peer.to_owned()).or_default().synced = false;
+        verify_write_preconditions(&state.connection, TempPolicy::Empty)?;
         let tx = state
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

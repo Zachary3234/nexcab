@@ -1,42 +1,42 @@
-//! Versioned SQLite schema migrations for the NexCab dedicated daemon database.
+//! Dedicated SQLite format recognition, preflight, and schema contracts.
 //!
-//! The schema version is stored in SQLite's `PRAGMA user_version` header field.
-//! Every pending migration runs in its own immediate transaction together with
-//! the version bump. Each production migration carries its own schema contract
-//! validator, which runs inside the transaction after the migration SQL and
-//! before `PRAGMA user_version` is updated; the contract is also re-checked for
-//! already-versioned databases without creating or rewriting any object.
+//! The dedicated database uses the complete first-release format: the
+//! `application_id` header field is `0x4E584342` (`NXCB`) and
+//! `PRAGMA user_version` is `1`. Recognition checks path type, companion files,
+//! header bytes, journal mode, format marker, version, the complete 12-table
+//! structure (including `local_identity` data invariants), production read/write
+//! statement preparation, connection preconditions, and
+//! `PRAGMA integrity_check` before any write.
 //!
-//! v1 contract (dedicated NexCab database):
-//! - the connection must have foreign key enforcement enabled (read back as 1),
-//!   no active transaction, no attached database other than `main`, and no
-//!   temporary schema objects;
-//! - the main database catalog may contain only `directory_snapshots`, its
-//!   implicit `sqlite_autoindex_directory_snapshots_*` index, and confirmed
-//!   SQLite internal statistics tables;
-//! - `directory_snapshots` must match one of the three approved templates
-//!   derived from the legacy table (inline `PRIMARY KEY`, inline
-//!   `UNIQUE`, or trailing table-level `UNIQUE(node_id)`; the latter two may
-//!   carry a `CONSTRAINT <name>`);
-//! - column metadata (`PRAGMA table_xinfo`), foreign keys, index metadata
-//!   (`PRAGMA index_xinfo`), and preparation of the real read/write statements
-//!   must agree with the matched template;
-//! - unsupported schemas are rejected with the original catalog, data, and
-//!   `user_version` left untouched. No constraint is disabled and no database
-//!   is rebuilt automatically.
+//! Changes to the database use the transaction migration engine for successor
+//! versions and test-only rollback scenarios. Fresh databases are created in a
+//! staging file with `local_identity` populated inside the creation transaction
+//! and then published with an exclusive hard link.
 
 mod catalog;
 mod connection;
 mod contract;
+mod fence;
 mod migration;
+mod snapshot;
 mod template;
 
 use std::fmt;
+use std::path::PathBuf;
 
-pub use connection::{open_database, schema_version};
-pub use migration::{MIGRATIONS, Migration, MigrationContract, SCHEMA_VERSION, migrate};
-
-const DIRECTORY_SNAPSHOTS_TABLE: &str = "directory_snapshots";
+pub use connection::{
+    DatabasePreflight, DatabaseRegistration, FileIdentity, TargetState, create_database,
+    inspect_target, open_component_database, open_database, open_tcp_mapping_database,
+    preflight_database, register_database_identity, schema_version, verify_component_database,
+};
+pub use fence::{
+    TCP_TEMP_OBJECTS, TempPolicy, create_tcp_fence_objects, verify_tcp_fence_schema,
+    verify_temp_policy, verify_write_preconditions,
+};
+pub use migration::{
+    APPLICATION_ID, MIGRATIONS, Migration, MigrationContract, SCHEMA_VERSION, migrate,
+};
+pub use snapshot::{decode_snapshot, encode_snapshot};
 
 const MAIN_SCHEMA: &str = "main";
 
@@ -62,11 +62,60 @@ FROM directory_snapshots ORDER BY node_id";
 /// Shared snapshot deletion statement.
 pub(crate) const DELETE_SNAPSHOT_SQL: &str = "DELETE FROM directory_snapshots WHERE node_id = ?1";
 
-/// Failures while opening, migrating, or reading the schema version.
+/// Failures while identifying, opening, migrating, or validating the database.
 #[derive(Debug)]
 pub enum StorageError {
     /// SQLite operation failed.
     Sqlite(rusqlite::Error),
+    /// Filesystem operation failed.
+    Io(std::io::Error),
+    /// An existing database was required but the target path does not exist.
+    MissingDatabase {
+        /// Database path that was expected to exist.
+        path: PathBuf,
+    },
+    /// The main database path exists but is not a regular file.
+    NotRegularFile {
+        /// Path whose file type is not a regular file.
+        path: PathBuf,
+    },
+    /// A companion file exists next to an existing main database.
+    SidecarPresent {
+        /// Companion file that was found.
+        path: PathBuf,
+    },
+    /// A companion file exists without its main database.
+    OrphanSidecar {
+        /// Companion file that was found.
+        path: PathBuf,
+    },
+    /// The main database file is zero bytes.
+    EmptyDatabaseFile {
+        /// Empty database path.
+        path: PathBuf,
+    },
+    /// The main database file is shorter than a SQLite header or has an
+    /// invalid magic string.
+    TruncatedOrNotSqlite {
+        /// Database path that failed the header check.
+        path: PathBuf,
+    },
+    /// The SQLite header indicates a non-rollback-journal mode such as WAL.
+    UnsupportedJournalMode {
+        /// Database path with an unsupported journal mode.
+        path: PathBuf,
+        /// File format write version byte at header offset 18.
+        write_version: u8,
+        /// File format read version byte at header offset 19.
+        read_version: u8,
+    },
+    /// The database lacks the complete v1 format marker.
+    UnknownFormatMarker {
+        /// Database path with the missing or wrong marker.
+        path: PathBuf,
+        /// Application id read from the header (0 when absent).
+        found: u32,
+    },
     /// The migration list is not a contiguous sequence starting at version 1.
     InvalidMigrationSequence {
         /// Version that was found at the current position.
@@ -90,23 +139,33 @@ pub enum StorageError {
         /// Highest version supported by this build.
         supported: u32,
     },
-    /// The stored schema version is not a valid unsigned version number.
+    /// The stored schema version is not a valid complete version number.
     InvalidSchemaVersion {
-        /// Raw value read from `PRAGMA user_version`.
+        /// Raw value read from `PRAGMA user_version` or the header.
         value: i64,
     },
     /// The database connection does not satisfy the dedicated database
-    /// preconditions required by the migration contract.
+    /// preconditions required by the contract.
     ConnectionConfig {
         /// Specific precondition that was not met.
         reason: String,
     },
-    /// The database catalog or table does not match a supported contract.
+    /// The database catalog or table does not match the complete v1 contract.
     IncompatibleSchema {
         /// Table whose structure failed validation.
         table: &'static str,
         /// Specific structural difference that was found.
         reason: String,
+    },
+    /// `PRAGMA integrity_check` reported corruption or failed.
+    IntegrityCheckFailed {
+        /// Diagnostic result text.
+        result: String,
+    },
+    /// The file object at the path no longer matches the preflight object.
+    FileIdentityMismatch {
+        /// Database path whose object identity changed.
+        path: PathBuf,
     },
 }
 
@@ -114,6 +173,51 @@ impl fmt::Display for StorageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sqlite(error) => write!(formatter, "SQLite storage error: {error}"),
+            Self::Io(error) => write!(formatter, "storage I/O error: {error}"),
+            Self::MissingDatabase { path } => write!(
+                formatter,
+                "database file does not exist: {}",
+                path.display()
+            ),
+            Self::NotRegularFile { path } => write!(
+                formatter,
+                "database path is not a regular file: {}",
+                path.display()
+            ),
+            Self::SidecarPresent { path } => write!(
+                formatter,
+                "database companion file is present and automatic recovery is not performed: {}",
+                path.display()
+            ),
+            Self::OrphanSidecar { path } => write!(
+                formatter,
+                "orphan database companion file is present without a main database: {}",
+                path.display()
+            ),
+            Self::EmptyDatabaseFile { path } => write!(
+                formatter,
+                "database file is empty and not recognized: {}",
+                path.display()
+            ),
+            Self::TruncatedOrNotSqlite { path } => write!(
+                formatter,
+                "database file is truncated, not a SQLite database, or corrupted: {}",
+                path.display()
+            ),
+            Self::UnsupportedJournalMode {
+                path,
+                write_version,
+                read_version,
+            } => write!(
+                formatter,
+                "database is not in rollback-journal mode (write={write_version}, read={read_version}): {}",
+                path.display()
+            ),
+            Self::UnknownFormatMarker { path, found } => write!(
+                formatter,
+                "database format marker is missing or wrong (expected application_id 0x4E584342, found 0x{found:08X}); the file may be a prototype database or an unknown source: {}",
+                path.display()
+            ),
             Self::InvalidMigrationSequence { version, expected } => write!(
                 formatter,
                 "invalid migration sequence: expected version {expected}, found {version}"
@@ -143,6 +247,14 @@ impl fmt::Display for StorageError {
                 formatter,
                 "table {table} has an incompatible schema: {reason}"
             ),
+            Self::IntegrityCheckFailed { result } => {
+                write!(formatter, "database integrity check failed: {result}")
+            }
+            Self::FileIdentityMismatch { path } => write!(
+                formatter,
+                "database file object changed after preflight: {}",
+                path.display()
+            ),
         }
     }
 }
@@ -151,6 +263,7 @@ impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(error) => Some(error),
+            Self::Io(error) => Some(error),
             Self::MigrationFailed { source, .. } => Some(source),
             _ => None,
         }
@@ -160,5 +273,11 @@ impl std::error::Error for StorageError {
 impl From<rusqlite::Error> for StorageError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error)
+    }
+}
+
+impl From<std::io::Error> for StorageError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
     }
 }

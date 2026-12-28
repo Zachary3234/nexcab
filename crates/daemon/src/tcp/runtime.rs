@@ -86,9 +86,8 @@ fn rows(values: Vec<RowOutcome<BoundLoopback>>) -> Vec<(MappingKey, AllocationOu
 }
 impl Allocator {
     fn desired(&self) -> Result<Vec<MappingKey>, AllocationError> {
-        use nexcab_protocol::message::{
-            EndpointType as WireEndpointType, NodeMessage, decode_message,
-        };
+        use crate::storage::decode_snapshot;
+        use nexcab_protocol::message::{EndpointType as WireEndpointType, NodeMessage};
         let mut statement = self.connection.prepare("SELECT p.source_node_id, p.snapshot, p.grant_id FROM remote_directory_projections p JOIN relations r ON r.peer = p.source_node_id AND r.direction = 'outbound' AND r.state = 'active' AND r.grant_id = p.grant_id").map_err(error)?;
         let snapshots = statement
             .query_map([], |row| {
@@ -103,7 +102,7 @@ impl Allocator {
         let mut expected_sources = Vec::new();
         for snapshot in snapshots {
             let (source, bytes, grant) = snapshot.map_err(error)?;
-            let NodeMessage::DirectoryUpdate(update) = decode_message(&bytes).map_err(error)?
+            let NodeMessage::DirectoryUpdate(update) = decode_snapshot(&bytes).map_err(error)?
             else {
                 return Err(error("invalid directory projection"));
             };
@@ -149,19 +148,7 @@ impl Allocator {
         Ok(())
     }
     pub(crate) fn open(path: &Path, pool: TcpPool) -> Result<Self, AllocationError> {
-        let (connection, _) = crate::storage::open_database(path).map_err(error)?;
-        connection.execute_batch("CREATE TEMP TABLE tcp_fence_enabled (enabled INTEGER PRIMARY KEY);
-            CREATE TEMP TABLE tcp_expected_sources (source TEXT PRIMARY KEY, snapshot BLOB NOT NULL, grant_id TEXT NOT NULL);
-            CREATE TEMP TABLE tcp_expected_keys (source TEXT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY(source, entry));").map_err(error)?;
-        for operation in ["INSERT", "UPDATE"] {
-            connection.execute_batch(&format!("CREATE TEMP TRIGGER tcp_fence_{operation} BEFORE {operation} ON main.tcp_mappings
-                WHEN EXISTS (SELECT 1 FROM tcp_fence_enabled) AND NOT EXISTS (
-                    SELECT 1 FROM tcp_expected_keys k JOIN tcp_expected_sources s ON s.source=k.source
-                    JOIN main.remote_directory_projections p ON p.source_node_id=s.source AND p.grant_id=s.grant_id AND p.snapshot=s.snapshot
-                    JOIN main.relations r ON r.peer=s.source AND r.direction='outbound' AND r.state='active' AND r.grant_id=s.grant_id
-                    WHERE k.source=NEW.source_node_id AND k.entry=NEW.entry_id)
-                BEGIN SELECT RAISE(ABORT, 'stale TCP mapping projection'); END;")).map_err(error)?;
-        }
+        let (connection, _) = crate::storage::open_tcp_mapping_database(path).map_err(error)?;
         Ok(Self {
             connection,
             binder: LoopbackBinder,
@@ -1057,6 +1044,11 @@ mod tests {
             let path = temp.path().join("tcp.sqlite");
             let services = temp.path().join("services");
             std::fs::create_dir(&services).unwrap();
+            crate::storage::create_database(
+                &path,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+            .unwrap();
             let (registry, _) = crate::services::ServiceRegistry::open(services, 8).unwrap();
             let directory = Arc::new(
                 crate::directory_sync::DirectorySyncCoordinator::open(

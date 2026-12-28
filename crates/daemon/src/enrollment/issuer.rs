@@ -4,7 +4,10 @@ use nexcab_transport::random_hex;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::EnrollmentStore;
-use super::codec::{edge_direction_local, encode_grants, validate_grant_ref, view_for};
+use super::codec::{
+    aggregate_grant_states, edge_direction_local, encode_grants, settle_operation_result,
+    validate_grant_ref, view_for,
+};
 use super::types::{EnrollmentError, GrantRef, GrantResult, GrantState, InviteMode, OperationView};
 
 impl EnrollmentStore {
@@ -23,9 +26,7 @@ impl EnrollmentStore {
         offered: &[GrantRef],
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -175,9 +176,7 @@ impl EnrollmentStore {
         applicant_addresses: &str,
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -185,12 +184,6 @@ impl EnrollmentStore {
             return Err(EnrollmentError::IdentityMismatch);
         }
         let invite = Self::invite_for_op(&tx, operation_id)?;
-        let before_expiry = op.state == GrantState::Pending;
-        Self::reconcile_expiry(&tx, &mut op, invite.as_ref(), now)?;
-        if before_expiry && op.state == GrantState::Expired {
-            tx.commit()?;
-            return Err(EnrollmentError::Expired);
-        }
         let mut normalized = confirmed.to_vec();
         for grant in &normalized {
             validate_grant_ref(grant)?;
@@ -205,10 +198,30 @@ impl EnrollmentStore {
         let stored: Vec<GrantRef> = op.grants.iter().map(|g| g.grant.clone()).collect();
         let mut stored_sorted = stored.clone();
         stored_sorted.sort();
-        if op.state == GrantState::Pending && normalized != stored_sorted {
+        let before_expiry = op.state == GrantState::Pending;
+        if before_expiry && normalized != stored_sorted {
             return Err(EnrollmentError::InvalidGrants(
                 "confirmed grants differ from prepared grants".to_owned(),
             ));
+        }
+        Self::reconcile_expiry(&tx, &mut op, invite.as_ref(), now)?;
+        if before_expiry && op.state != GrantState::Pending {
+            let pure_expiry = op.state == GrantState::Expired
+                && op
+                    .grants
+                    .iter()
+                    .all(|edge| edge.state == GrantState::Expired);
+            if pure_expiry {
+                tx.commit()?;
+                return Err(EnrollmentError::Expired);
+            }
+            // Expiry triggered during this call produced a mixed per-edge
+            // result (for example revoked+expired or superseded+expired, whose
+            // aggregate may still be Expired). Return the authoritative
+            // per-edge terminal view so the applicant can converge without
+            // collapsing already-terminal edges into plain expiry.
+            tx.commit()?;
+            return Ok(view_for(&op));
         }
         match op.state {
             GrantState::Committed => {
@@ -221,8 +234,25 @@ impl EnrollmentStore {
                 return Ok(view_for(&op));
             }
             GrantState::Revoked | GrantState::Expired | GrantState::Superseded => {
+                if normalized != stored_sorted {
+                    return Err(EnrollmentError::InvalidGrants(
+                        "terminal operation grants differ".to_owned(),
+                    ));
+                }
+                let pure_expiry = op.state == GrantState::Expired
+                    && op
+                        .grants
+                        .iter()
+                        .all(|edge| edge.state == GrantState::Expired);
                 tx.commit()?;
-                return Err(EnrollmentError::TerminalState(op.state));
+                if pure_expiry {
+                    return Err(EnrollmentError::TerminalState(GrantState::Expired));
+                }
+                // A terminal operation settled by another request (for example
+                // recovery) can carry mixed per-edge results such as
+                // [superseded, expired]. Return the authoritative view for a
+                // matching prepared list instead of collapsing it to expiry.
+                return Ok(view_for(&op));
             }
             GrantState::Pending => {}
         }
@@ -245,9 +275,49 @@ impl EnrollmentStore {
             }
         }
 
+        // Resolve each edge against persisted terminal states, tombstones and
+        // current pending state before any activation or replacement.
+        for edge in &mut op.grants {
+            if edge.state == GrantState::Pending {
+                let tombstone: Option<String> = tx
+                    .query_row(
+                        "SELECT state FROM grant_tombstones WHERE grant_id = ?1",
+                        params![edge.grant.grant_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(tombstone) = tombstone {
+                    let terminal = match tombstone.as_str() {
+                        "revoked" => GrantState::Revoked,
+                        "expired" => GrantState::Expired,
+                        _ => GrantState::Superseded,
+                    };
+                    edge.state = terminal;
+                    let direction = edge_direction_local(issuer_node, &edge.grant)?;
+                    tx.execute(
+                        "UPDATE relations SET state = ?1 WHERE peer = ?2 AND direction = ?3 AND grant_id = ?4 AND state IN ('pending', 'active', 'offline')",
+                        params![
+                            terminal.as_str(),
+                            applicant_node,
+                            direction.as_str(),
+                            edge.grant.grant_id
+                        ],
+                    )?;
+                } else {
+                    edge.state = GrantState::Committed;
+                }
+            }
+        }
+        let overall = aggregate_grant_states(&op.grants)?;
+
         // Mark previously active operations for the same peer and directions as
-        // superseded, and tombstone their grants.
-        for edge in &op.grants {
+        // superseded, and tombstone their grants. Only edges that are actually
+        // committed in this confirmation replace previous relations.
+        for edge in op
+            .grants
+            .iter()
+            .filter(|edge| edge.state == GrantState::Committed)
+        {
             let direction = edge_direction_local(issuer_node, &edge.grant)?;
             let previous: Option<(String, String, String)> = tx
                 .query_row(
@@ -267,27 +337,22 @@ impl EnrollmentStore {
                     params![old_grant, edge.grant.caller, edge.grant.owner, old_op],
                 )?;
                 // Replace per-edge state in the old operation.
-                if let Some(mut old) = Self::load_op(&tx, &old_op)? {
+                if let Some(mut old) = Self::load_op(&tx, &old_op)?
+                    && old.state != GrantState::Pending
+                {
                     for item in &mut old.grants {
                         if item.grant.grant_id == old_grant {
                             item.state = GrantState::Superseded;
                         }
                     }
-                    let all_superseded = old
-                        .grants
-                        .iter()
-                        .all(|item| item.state == GrantState::Superseded);
-                    let new_state = if all_superseded {
-                        GrantState::Superseded
-                    } else {
-                        old.state
-                    };
+                    let new_state = aggregate_grant_states(&old.grants)?;
+                    let result = settle_operation_result(&old.result, new_state)?;
                     tx.execute(
                         "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
                         params![
                             new_state.as_str(),
                             encode_grants(&old.grants),
-                            new_state.as_str(),
+                            result,
                             now as i64,
                             old_op
                         ],
@@ -317,10 +382,11 @@ impl EnrollmentStore {
                 applicant_addresses
             ],
         )?;
-        for edge in &mut op.grants {
-            edge.state = GrantState::Committed;
-        }
-        for edge in &op.grants {
+        for edge in op
+            .grants
+            .iter()
+            .filter(|edge| edge.state == GrantState::Committed)
+        {
             let direction = edge_direction_local(issuer_node, &edge.grant)?;
             tx.execute(
                 "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
@@ -336,18 +402,28 @@ impl EnrollmentStore {
                 ],
             )?;
         }
-        op.state = GrantState::Committed;
-        op.result = "committed".to_owned();
+        op.state = overall;
+        op.result = overall.as_str().to_owned();
         tx.execute(
-            "UPDATE enrollment_operations SET state = 'committed', grants = ?1, result = 'committed', updated_at = ?2 WHERE id = ?3",
-            params![encode_grants(&op.grants), now as i64, operation_id],
+            "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
+            params![
+                overall.as_str(),
+                encode_grants(&op.grants),
+                overall.as_str(),
+                now as i64,
+                operation_id
+            ],
         )?;
         tx.execute(
             "UPDATE invites SET state = 'consumed' WHERE operation_id = ?1",
             params![operation_id],
         )?;
         tx.commit()?;
-        Ok(view_for(&op))
+        if overall == GrantState::Committed {
+            Ok(view_for(&op))
+        } else {
+            Err(EnrollmentError::TerminalState(overall))
+        }
     }
 
     /// Returns the operation view stored under `operation_id` (issuer or

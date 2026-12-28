@@ -302,7 +302,10 @@ fn version_help_and_usage_outputs_and_exit_codes() {
 
     let version = run_cli(runtime.path(), &["--version"]);
     assert_eq!(version.status.code(), Some(0));
-    assert_eq!(version.stdout, "nexcab 0.1.0\n");
+    assert_eq!(
+        version.stdout,
+        format!("nexcab {}\n", nexcab_platform::SOFTWARE_VERSION)
+    );
     assert_eq!(version.stderr, "");
 
     let help = run_cli(runtime.path(), &["--help"]);
@@ -322,4 +325,64 @@ fn version_help_and_usage_outputs_and_exit_codes() {
     let extra = run_cli(runtime.path(), &["status", "extra"]);
     assert_eq!(extra.status.code(), Some(2));
     assert!(extra.stderr.contains("unexpected extra arguments"));
+}
+
+fn flat_pong_response() -> Vec<u8> {
+    let mut payload = vec![0x82];
+    payload.push(0xa8);
+    payload.extend_from_slice(b"protocol");
+    payload.extend_from_slice(&[0x82, 0xa5]);
+    payload.extend_from_slice(b"major");
+    payload.push(0x01);
+    payload.push(0xa5);
+    payload.extend_from_slice(b"minor");
+    payload.push(0x00);
+    payload.push(0xa4);
+    payload.extend_from_slice(b"body");
+    payload.extend_from_slice(&[0x81, 0xa4]);
+    payload.extend_from_slice(b"type");
+    payload.push(0xa4);
+    payload.extend_from_slice(b"pong");
+    payload
+}
+
+#[test]
+fn status_reports_incompatible_envelope_exit_four_for_flat_response() {
+    let run = run_cli_against(
+        |stream| {
+            let _request = read_request_payload(stream);
+            write_frame(stream, &flat_pong_response()).expect("write flat response");
+        },
+        &["status"],
+    );
+    assert_eq!(run.status.code(), Some(4));
+    assert_eq!(run.stdout, "");
+    assert_eq!(
+        run.stderr,
+        "nexcab: incompatible management protocol version\n"
+    );
+}
+
+#[test]
+fn status_reports_request_failure_for_future_minor_response() {
+    let run = run_cli_against(
+        |stream| {
+            let _request = read_request_payload(stream);
+            let response = AdminResponse {
+                protocol: AdminProtocolVersion::new(1, 1),
+                body: AdminResponseBody::Status {
+                    status: sample_status(),
+                },
+            };
+            respond(stream, &response);
+        },
+        &["status"],
+    );
+    assert_eq!(run.status.code(), Some(5));
+    assert_eq!(run.stdout, "");
+    assert!(
+        run.stderr.contains("admin request failed") && run.stderr.contains("decode error"),
+        "unexpected stderr: {}",
+        run.stderr
+    );
 }

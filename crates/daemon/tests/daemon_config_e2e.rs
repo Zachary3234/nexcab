@@ -18,8 +18,9 @@ use nexcab_client::{AdminClient, AdminError};
 use nexcab_daemon::config::DAEMON_CONFIG_TEMPLATE;
 use nexcab_daemon::identity::Identity;
 use nexcab_platform::AdminEndpoint;
-use nexcab_protocol::admin::{NodeConnectionState, NodeOfflineReason};
+use nexcab_protocol::admin::{AdminErrorCode, NodeConnectionState, NodeOfflineReason};
 use nexcab_transport::public_key_fingerprint;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 /// Serializes the daemon lifecycle cases in this binary so the fixed shutdown
 /// budget assertions are not measured under concurrent process load.
@@ -300,7 +301,7 @@ fn fresh_install_writes_active_daemon_template_and_binds_default_dual_stack() {
     }
 
     let status = connect(&daemon.endpoint()).status().expect("status");
-    assert_eq!(status.schema_version, 5);
+    assert_eq!(status.schema_version, 1);
     let (code, _) = http_get("127.0.0.1:5080".parse().expect("addr"), "/api/directory");
     assert_eq!(code, 200);
 
@@ -428,7 +429,7 @@ fn explicit_bind_conflict_errors_and_releases_partial_binds() {
             .status()
             .expect("status")
             .schema_version,
-        5
+        1
     );
     let stopped = restarted.stop();
     assert_eq!(exit_code(stopped), Some(0));
@@ -552,6 +553,96 @@ fn legacy_ipv6_wildcard_node_listener_keeps_native_default_bind_semantics() {
     );
 }
 
+fn wait_peer_state(home: &Path, peer: &str, after: usize, state: &str) -> String {
+    let prefix = format!("peer {peer} state=");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let log = read_log(home);
+        let latest = log
+            .lines()
+            .skip(after)
+            .filter_map(|line| line.split_once(&prefix))
+            .last();
+        if let Some((_, fields)) = latest
+            && fields.starts_with(state)
+        {
+            return fields.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "peer {peer} never reached {state}: {latest:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_ready_peer(fields: &str, initiated: bool, address: &str) -> u64 {
+    let has_field = |value: &str| fields.split_whitespace().any(|field| field == value);
+    assert!(
+        has_field(&format!("initiated_by_local={initiated}")),
+        "{fields}"
+    );
+    assert!(has_field(&format!("address={address}")), "{fields}");
+    fields
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("generation="))
+        .expect("Ready generation")
+        .parse()
+        .expect("numeric Ready generation")
+}
+
+fn directory_version(home: &Path, sql: &str, owner: &str, timeout: Duration) -> Option<i64> {
+    let connection = Connection::open_with_flags(
+        home.join("data/nexcab.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open live directory database read-only");
+    connection
+        .busy_timeout(timeout)
+        .expect("set directory read timeout");
+    connection
+        .query_row(sql, [owner], |row| row.get(0))
+        .optional()
+        .expect("read committed directory version")
+}
+
+fn publication_version(home: &Path, owner: &str) -> i64 {
+    directory_version(
+        home,
+        "SELECT version FROM local_directory_publications WHERE node_id = ?1",
+        owner,
+        Duration::from_secs(5),
+    )
+    .expect("owner publication exists after daemon readiness")
+}
+
+fn wait_directory_watermark(home: &Path, owner: &str, version: i64) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "missing committed watermark {version} for {owner}"
+        );
+        let watermark = directory_version(
+            home,
+            "SELECT version FROM remote_directory_watermarks WHERE source_node_id = ?1",
+            owner,
+            remaining.min(Duration::from_secs(5)),
+        );
+        if let Some(observed) = watermark {
+            assert!(
+                observed <= version,
+                "unexpected watermark {observed} for {owner}, expected {version}"
+            );
+            if observed == version {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_restart() {
     let _serial = serial();
@@ -596,9 +687,13 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
             .is_empty()
     );
     assert!(
-        connect(&daemon_b.endpoint())
-            .node_show(&node_a.node_id)
-            .is_err(),
+        matches!(
+            connect(&daemon_b.endpoint()).node_show(&node_a.node_id),
+            Err(AdminError::ServerError {
+                code: AdminErrorCode::NodeNotFound,
+                ..
+            })
+        ),
         "an unenrolled node is reported as not found"
     );
     let identity_a = Identity::load_or_create(&home_a.join("identity")).expect("identity a");
@@ -611,45 +706,25 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         .expect("link");
     assert_eq!(linked.state, "committed");
 
-    let ready_line_b = format!("peer {} state=ready", node_a.node_id);
-    let log_b = wait_for_log(&home_b, &ready_line_b);
-    assert!(
-        log_b.contains(&format!("address={address_a}")),
-        "active dial must reuse the persisted enrollment address: {log_b}"
+    let generation_a = assert_ready_peer(
+        &wait_peer_state(&home_a, &node_b.node_id, 0, "ready "),
+        false,
+        "-",
     );
-    assert!(
-        log_b.contains("initiated_by_local=true"),
-        "active node must initiate the session: {log_b}"
+    assert_ready_peer(
+        &wait_peer_state(&home_b, &node_a.node_id, 0, "ready "),
+        true,
+        &address_a,
     );
-    let ready_line_a = format!("peer {} state=ready", node_b.node_id);
-    let log_a = wait_for_log(&home_a, &ready_line_a);
-    assert!(
-        log_a.contains("initiated_by_local=false"),
-        "passive node must accept the session: {log_a}"
-    );
+    let version_a = publication_version(&home_a, &node_a.node_id);
+    let version_b = publication_version(&home_b, &node_b.node_id);
+    wait_directory_watermark(&home_a, &node_b.node_id, version_b);
+    wait_directory_watermark(&home_b, &node_a.node_id, version_a);
 
-    // Node diagnostics: the passive side reports the inbound session online;
-    // the active applicant reports the passive issuer online.
-    let wait_state = |endpoint: &AdminEndpoint, peer: &str, expected: NodeConnectionState| {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Ok(detail) = connect(endpoint).node_show(peer)
-                && detail.state == expected
-            {
-                return detail;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "node {peer} never reached {expected:?}"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let detail_b_on_a = wait_state(
-        &daemon_a.endpoint(),
-        &node_b.node_id,
-        NodeConnectionState::Online,
-    );
+    let detail_b_on_a = connect(&daemon_a.endpoint())
+        .node_show(&node_b.node_id)
+        .expect("show b on a");
+    assert_eq!(detail_b_on_a.state, NodeConnectionState::Online);
     assert_eq!(detail_b_on_a.node_id, node_b.node_id);
     assert_eq!(detail_b_on_a.name, Some(node_b.node_id[..12].to_owned()));
     assert_eq!(detail_b_on_a.offline_reason, None);
@@ -659,11 +734,11 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
     assert_eq!(listed_on_a[0].state, NodeConnectionState::Online);
     assert_eq!(listed_on_a[0].offline_reason, None);
 
-    let detail_a_on_b = wait_state(
-        &daemon_b.endpoint(),
-        &node_a.node_id,
-        NodeConnectionState::Online,
-    );
+    let detail_a_on_b = connect(&daemon_b.endpoint())
+        .node_show(&node_a.node_id)
+        .expect("show a on b");
+    assert_eq!(detail_a_on_b.node_id, node_a.node_id);
+    assert_eq!(detail_a_on_b.state, NodeConnectionState::Online);
     assert_eq!(
         detail_a_on_b.name, None,
         "applicant side records no peer name"
@@ -677,25 +752,18 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
 
     // Restart the active node: it reconnects using only persisted enrollment
     // state (the new config has no node.peers entry).
+    let before_stop_a = read_log(&home_a).lines().count();
+    let old_endpoint_b = daemon_b.endpoint();
     let stopped = daemon_b.stop();
     assert_eq!(exit_code(stopped), Some(0));
-    let offline_on_a = {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let listed = connect(&daemon_a.endpoint()).node_list().expect("list a");
-            if let Some(node) = listed.first()
-                && node.state == NodeConnectionState::Offline
-                && node.offline_reason.is_some()
-            {
-                break node.clone();
-            }
-            assert!(
-                Instant::now() < deadline,
-                "stopped peer never became offline: {listed:?}"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
+    assert!(!old_endpoint_b.as_path().exists());
+    wait_peer_state(&home_a, &node_b.node_id, before_stop_a, "offline:");
+    let offline_nodes = connect(&daemon_a.endpoint())
+        .node_list()
+        .expect("list a after b stopped");
+    assert_eq!(offline_nodes.len(), 1);
+    let offline_on_a = &offline_nodes[0];
+    assert_eq!(offline_on_a.state, NodeConnectionState::Offline);
     assert_eq!(offline_on_a.node_id, node_b.node_id);
     assert!(
         matches!(
@@ -711,26 +779,46 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         "unexpected offline reason: {:?}",
         offline_on_a.offline_reason
     );
-    let before_restart = read_log(&home_b).matches(&ready_line_b).count();
+    let before_restart_a = read_log(&home_a).lines().count();
+    let log_b = read_log(&home_b);
+    let before_restart_b = log_b.lines().count();
+    let startup_marker = "admin endpoint listening: ";
+    let previous_startups = log_b.matches(startup_marker).count();
     let mut restarted_b = Daemon::spawn(temp.path().join("run-b2"), home_b.clone());
     restarted_b.wait_for_socket();
-    let _ = wait_ready(&home_b);
-    let log_after_restart = wait_for_log_count(&home_b, &ready_line_b, before_restart + 1);
-    assert!(
-        log_after_restart.contains(&format!("address={address_a}")),
-        "restarted active node must dial the persisted enrollment address: {log_after_restart}"
+    wait_for_log_count(&home_b, startup_marker, previous_startups + 1);
+    let endpoint_b = restarted_b.endpoint();
+    assert_ne!(endpoint_b.as_path(), old_endpoint_b.as_path());
+    let status_b = connect(&endpoint_b)
+        .status()
+        .expect("status b after restart");
+    assert_eq!(status_b.node_id, node_b.node_id);
+    assert_eq!(status_b.schema_version, node_b.schema_version);
+    assert_ready_peer(
+        &wait_peer_state(&home_b, &node_a.node_id, before_restart_b, "ready "),
+        true,
+        &address_a,
     );
+    let new_generation_a = assert_ready_peer(
+        &wait_peer_state(&home_a, &node_b.node_id, before_restart_a, "ready "),
+        false,
+        "-",
+    );
+    assert!(new_generation_a > generation_a);
+    let new_version_b = publication_version(&home_b, &node_b.node_id);
+    assert!(new_version_b > version_b);
+    wait_directory_watermark(&home_a, &node_b.node_id, new_version_b);
 
-    // After reconnecting, the node is online again and no stale offline reason
-    // remains visible.
-    let recovered_on_a = wait_state(
-        &daemon_a.endpoint(),
-        &node_b.node_id,
-        NodeConnectionState::Online,
-    );
+    let recovered_on_a = connect(&daemon_a.endpoint())
+        .node_show(&node_b.node_id)
+        .expect("show b after restart");
+    assert_eq!(recovered_on_a.node_id, node_b.node_id);
+    assert_eq!(recovered_on_a.name, detail_b_on_a.name);
+    assert_eq!(recovered_on_a.state, NodeConnectionState::Online);
     assert_eq!(recovered_on_a.offline_reason, None);
     let listed_after_recovery = connect(&daemon_a.endpoint()).node_list().expect("list a");
     assert_eq!(listed_after_recovery.len(), 1);
+    assert_eq!(listed_after_recovery[0].node_id, node_b.node_id);
     assert_eq!(listed_after_recovery[0].state, NodeConnectionState::Online);
     assert_eq!(listed_after_recovery[0].offline_reason, None);
 
@@ -748,7 +836,7 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
     );
     match connect(&daemon_a.endpoint()).node_show(&node_b.node_id) {
         Err(AdminError::ServerError { code, .. }) => {
-            assert_eq!(code, nexcab_protocol::admin::AdminErrorCode::NodeNotFound);
+            assert_eq!(code, AdminErrorCode::NodeNotFound);
         }
         other => panic!("revoked peer must be reported as not found: {other:?}"),
     }
@@ -818,7 +906,7 @@ fn tcp_pool_accepts_closed_interval_bounds_and_rejects_invalid_daemon_configs() 
             .status()
             .expect("status")
             .schema_version,
-        5
+        1
     );
     assert!(
         TcpStream::connect_timeout(

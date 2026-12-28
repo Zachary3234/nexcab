@@ -1,10 +1,10 @@
 //! Daemon startup and shutdown lifecycle.
 //!
-//! Startup runs one step at a time in a fixed order: resolve the home layout,
-//! prepare the private directories, ensure the static config placeholder, open
-//! the log, load or create the local identity, and finally open and migrate the
-//! SQLite database. Shutdown flushes and closes the log and closes the SQLite
-//! connection so file descriptors and locks are released before a restart.
+//! Startup follows the frozen order: read-only path safety, minimal private
+//! directories and the exclusive instance lock, main/sidecar split, existing
+//! database preflight plus identity/ownership and read-only config checks, or
+//! the new-database layout/config/identity/staging/hard-link sequence. Visible
+//! writes and component connections happen only after all prechecks succeed.
 
 pub(crate) mod atomic;
 pub mod config;
@@ -18,7 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nexcab_platform::paths::{HomeError, HomeLayout};
+use nexcab_platform::paths::{
+    DirectoryPolicy, DirectoryState, HomeError, HomeLayout, InstanceLock, LockError,
+    inspect_directory,
+};
 use nexcab_protocol::admin::DaemonStatus;
 
 use crate::atomic::write_new_file;
@@ -36,32 +39,52 @@ use crate::invoke::InvocationCoordinator;
 use crate::logging::{LogError, Logger};
 use crate::node::{EnrollmentService, NodeError, NodeManager};
 use crate::services::{ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceRegistry};
+use crate::storage::{
+    self, DatabasePreflight, DatabaseRegistration, StorageError, TargetState,
+    register_database_identity,
+};
 
 /// Initial content of a new static configuration file.
-///
-/// Fresh installs receive the English-commented `[daemon]` template with an
-/// active table header and all six fields commented out at their defaults. It
-/// is written only when `config.toml` does not exist and existing files are
-/// never overwritten.
 pub const INITIAL_CONFIG_CONTENT: &str = DAEMON_CONFIG_TEMPLATE;
 
 /// Bounded wall-clock budget for startup directory publication retries.
-///
-/// Startup publication retries transient SQLite lock contention (about every
-/// 5 ms) for at most this long before the daemon reports a startup failure.
-/// Every wait runs with the directory coordinator state lock released, so
-/// concurrent readers stay responsive.
 pub const STARTUP_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Blocks startup during cutover, even if both files exist but are mismatched.
+pub const UPGRADE_INCOMPLETE_MARKER: &str = ".nexcab-upgrade-incomplete";
 
 /// Failures while initializing or shutting down the daemon runtime.
 #[derive(Debug)]
 pub enum RuntimeError {
-    /// Home resolution or private directory preparation failed.
+    /// Home resolution, path safety, or private directory preparation failed.
     Home(HomeError),
+    /// Instance lock acquisition failed.
+    Lock(LockError),
     /// Identity loading or creation failed.
     Identity(IdentityError),
-    /// SQLite open, migration, or shutdown failed.
+    /// SQLite preflight, open, migration, or shutdown failed.
     Storage(StoreError),
+    /// Creating a new database failed; a residual temporary file may remain.
+    CreateDatabase {
+        /// Underlying storage creation failure.
+        error: StoreError,
+        /// Residual temporary file that could not be removed.
+        residual_temp: Option<PathBuf>,
+    },
+    /// Startup failed and a residual temporary file could not be removed.
+    ResidualTemp {
+        /// Residual temporary file path.
+        path: PathBuf,
+        /// Underlying startup failure.
+        source: Box<RuntimeError>,
+    },
+    /// Persisted `local_identity` does not match the current identity.
+    OwnershipMismatch {
+        /// Node id stored in `local_identity`.
+        stored: String,
+        /// Current identity node id.
+        current: String,
+    },
     /// Enrollment storage initialization failed.
     Enrollment(EnrollmentError),
     /// Node manager initialization failed.
@@ -84,6 +107,11 @@ pub enum RuntimeError {
     Io(io::Error),
     /// The config path exists but is not a regular file.
     ConfigNotAFile(PathBuf),
+    /// Cutover has not published a consistent program, database and config.
+    UpgradeIncomplete {
+        /// Persistent guard marker path.
+        marker: PathBuf,
+    },
     /// The runtime has already shut down.
     Shutdown,
 }
@@ -92,8 +120,32 @@ impl fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Home(error) => write!(formatter, "daemon home error: {error}"),
+            Self::Lock(error) => write!(formatter, "daemon instance lock error: {error}"),
             Self::Identity(error) => write!(formatter, "daemon identity error: {error}"),
             Self::Storage(error) => write!(formatter, "daemon storage error: {error}"),
+            Self::CreateDatabase {
+                error,
+                residual_temp,
+            } => {
+                write!(formatter, "daemon database creation failed: {error}")?;
+                if let Some(path) = residual_temp {
+                    write!(
+                        formatter,
+                        "; residual temporary file could not be removed: {}",
+                        path.display()
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ResidualTemp { path, source } => write!(
+                formatter,
+                "{source}; residual temporary file could not be removed: {}",
+                path.display()
+            ),
+            Self::OwnershipMismatch { stored, current } => write!(
+                formatter,
+                "database local_identity node_id does not match current identity (stored {stored}, current {current}); refusing to start without overwriting"
+            ),
             Self::Enrollment(error) => write!(formatter, "daemon enrollment error: {error}"),
             Self::Node(error) => write!(formatter, "daemon node error: {error}"),
             Self::NodeService(message) => {
@@ -115,6 +167,11 @@ impl fmt::Display for RuntimeError {
                 "config path is not a regular file: {}",
                 path.display()
             ),
+            Self::UpgradeIncomplete { marker } => write!(
+                formatter,
+                "an upgrade or switch is incomplete (guard marker {}); refusing to start and refusing to initialize a new empty database or default config; follow the manual recovery path",
+                marker.display()
+            ),
             Self::Shutdown => write!(formatter, "daemon runtime has shut down"),
         }
     }
@@ -124,8 +181,12 @@ impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Home(error) => Some(error),
+            Self::Lock(error) => Some(error),
             Self::Identity(error) => Some(error),
             Self::Storage(error) => Some(error),
+            Self::CreateDatabase { error, .. } => Some(error),
+            Self::ResidualTemp { source, .. } => Some(source.as_ref()),
+            Self::OwnershipMismatch { .. } => None,
             Self::Enrollment(error) => Some(error),
             Self::Node(error) => Some(error),
             Self::Health(error) => Some(error),
@@ -135,7 +196,7 @@ impl std::error::Error for RuntimeError {
             Self::Config(error) => Some(error),
             Self::Log(error) => Some(error),
             Self::Io(error) => Some(error),
-            Self::ConfigNotAFile(_) | Self::Shutdown => None,
+            Self::ConfigNotAFile(_) | Self::UpgradeIncomplete { .. } | Self::Shutdown => None,
         }
     }
 }
@@ -152,6 +213,12 @@ impl From<HomeError> for RuntimeError {
     }
 }
 
+impl From<LockError> for RuntimeError {
+    fn from(error: LockError) -> Self {
+        Self::Lock(error)
+    }
+}
+
 impl From<IdentityError> for RuntimeError {
     fn from(error: IdentityError) -> Self {
         Self::Identity(error)
@@ -161,6 +228,12 @@ impl From<IdentityError> for RuntimeError {
 impl From<StoreError> for RuntimeError {
     fn from(error: StoreError) -> Self {
         Self::Storage(error)
+    }
+}
+
+impl From<StorageError> for RuntimeError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(StoreError::Storage(error))
     }
 }
 
@@ -206,6 +279,27 @@ impl From<LogError> for RuntimeError {
     }
 }
 
+/// Polls for thread completion and checks again when the wait expires.
+pub(crate) fn wait_for_thread(deadline: Instant, is_finished: impl FnMut() -> bool) -> bool {
+    poll_thread_completion(deadline, is_finished, Instant::now, std::thread::sleep)
+}
+
+fn poll_thread_completion(
+    deadline: Instant,
+    mut is_finished: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    while !is_finished() {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return is_finished();
+        }
+        sleep(remaining.min(Duration::from_millis(1)));
+    }
+    true
+}
+
 /// Diagnostics from stopping the runtime's component threads before release.
 #[derive(Debug, Default)]
 pub struct RuntimeStopReport {
@@ -213,15 +307,11 @@ pub struct RuntimeStopReport {
     pub errors: Vec<String>,
     /// Whether the health probe thread stop failed (timeout or panic).
     pub health_probe_failed: bool,
-    /// Component threads that were not joined before the shared deadline.
+    /// Component threads that were still running when the wait ended.
     pub unjoined_threads: Vec<&'static str>,
 }
 
 /// Storage, coordinator and log resources handed to the bounded close worker.
-///
-/// Taking these out of [`DaemonRuntime`] lets the process stop path close them
-/// on a dedicated thread within the shared T0 deadline instead of blocking the
-/// final release synchronously.
 pub struct RuntimeClosables {
     health: Arc<HealthCoordinator>,
     nodes: Arc<NodeManager>,
@@ -232,12 +322,6 @@ pub struct RuntimeClosables {
 
 impl RuntimeClosables {
     /// Closes the health/directory coordinators, SQLite stores and log file.
-    ///
-    /// All close attempts are made even when an earlier one fails; the first
-    /// error is returned. Under test fault injection a slow close can be
-    /// modelled at the entry of this function; the process stop path waits for
-    /// this work only within the shared T0 budget and reports it unjoined when
-    /// the budget expires instead of claiming it closed.
     pub fn close_storage_and_log(mut self) -> Result<(), RuntimeError> {
         #[cfg(test)]
         crate::app::test_hooks::inject_delay("storage_close_delay");
@@ -276,10 +360,6 @@ impl RuntimeClosables {
 }
 
 /// Debug view of the bounded mapping management handle.
-///
-/// [`crate::tcp::management::TcpMappingHandle`] only derives `Clone` (its
-/// channel sender has no `Debug` implementation), so the runtime stores this
-/// wrapper to keep [`DaemonRuntime`]'s `Debug` derivation intact.
 struct DebugTcpMappingHandle(crate::tcp::management::TcpMappingHandle);
 
 impl fmt::Debug for DebugTcpMappingHandle {
@@ -290,7 +370,7 @@ impl fmt::Debug for DebugTcpMappingHandle {
     }
 }
 
-/// Initialized daemon runtime state: home layout, identity, and migrated storage.
+/// Initialized daemon runtime state.
 #[derive(Debug)]
 pub struct DaemonRuntime {
     home: HomeLayout,
@@ -309,171 +389,47 @@ pub struct DaemonRuntime {
     tcp_mappings: DebugTcpMappingHandle,
     health_probe: Option<HealthProbeService>,
     node_service: Option<EnrollmentService>,
+    _database_registration: Option<DatabaseRegistration>,
+    _instance_lock: Option<InstanceLock>,
 }
 
 impl DaemonRuntime {
-    /// Resolves the home directory (explicit path, `NEXCAB_HOME`, or platform
-    /// default) and initializes the runtime there.
+    /// Resolves the home directory and initializes the runtime there.
     pub fn initialize(explicit_home: Option<&Path>) -> Result<Self, RuntimeError> {
         let home = HomeLayout::resolve(explicit_home)?;
         Self::initialize_in(home)
     }
 
     /// Initializes the runtime inside an already resolved home layout.
-    ///
-    /// Steps run serially: layout, config, log, identity, storage.
     pub fn initialize_in(home: HomeLayout) -> Result<Self, RuntimeError> {
-        home.prepare()?;
-        ensure_config_file(&home.config_path())?;
-        let config = load_config(&home.config_path())?;
-
-        let mut logger = Logger::open(&home.log_path())?;
-        logger.info(&format!("startup: home {}", home.root().display()))?;
-        logger.info(&format!("daemon name: {}", config.name))?;
-        if let Some(hint) = config.migration_hint() {
-            logger.warn(hint)?;
+        // Step 0: read-only path safety before any write or lock.
+        let root_state = inspect_directory(home.root(), DirectoryPolicy::NotGroupOrWorldWritable)?;
+        // Windows pins every ancestor during inspection. A missing root
+        // implies missing data, and creation checks both paths again.
+        let data_state = if root_state == DirectoryState::Missing {
+            DirectoryState::Missing
+        } else {
+            inspect_directory(&home.data_dir(), DirectoryPolicy::NotGroupOrWorldWritable)?
+        };
+        let check_guard =
+            || match fs::symlink_metadata(home.data_dir().join(UPGRADE_INCOMPLETE_MARKER)) {
+                Ok(_) => Err(RuntimeError::UpgradeIncomplete {
+                    marker: home.data_dir().join(UPGRADE_INCOMPLETE_MARKER),
+                }),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(RuntimeError::Io(error)),
+            };
+        check_guard()?;
+        if root_state == DirectoryState::Missing || data_state == DirectoryState::Missing {
+            // Minimal private directories are the only pre-lock side effect.
+            home.ensure_minimal_directories()?;
         }
-        if let Some(warning) = config.gateway_exposure_warning() {
-            logger.warn(&warning)?;
+        let lock = InstanceLock::acquire(&home.lock_path())?;
+        check_guard()?;
+        match storage::inspect_target(&home.database_path())? {
+            TargetState::Existing => initialize_existing(home, lock),
+            TargetState::Missing => initialize_new(home, lock),
         }
-
-        let identity = Identity::load_or_create(&home.identity_dir())?;
-        logger.info(&format!(
-            "identity {}: node_id={}",
-            if identity.created() {
-                "created"
-            } else {
-                "loaded"
-            },
-            identity.node_id()
-        ))?;
-
-        let store = DirectoryStore::open(&home.database_path())?;
-        let schema_version = store.schema_version();
-        logger.info(&format!("storage ready: schema_version={schema_version}"))?;
-        let enrollment_store = Arc::new(std::sync::Mutex::new(EnrollmentStore::open(
-            &home.database_path(),
-        )?));
-        let nodes = Arc::new(
-            NodeManager::new(enrollment_store, &identity)?
-                .with_configured_peers(config.node_peers.clone()),
-        );
-
-        let (services, route_changes) =
-            ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
-        let snapshot = services.current_snapshot();
-        logger.info(&format!(
-            "services ready: groups={} snapshot_version={}",
-            snapshot.groups().len(),
-            snapshot.version()
-        ))?;
-        // The owner directory coordinator starts unavailable; startup
-        // publication happens after all startup bind steps succeed and always
-        // persists a strictly higher version before remote requests are served.
-        let directory_sync = Arc::new(DirectorySyncCoordinator::open(
-            &home.database_path(),
-            identity.node_id(),
-        )?);
-        let health = Arc::new(HealthCoordinator::open(
-            &home.database_path(),
-            identity.node_id(),
-        )?);
-        // The bounded startup publication retry reports its first SQLite lock
-        // contention through a dedicated log sink; the sink stays absent when
-        // the log file cannot be reopened, which never blocks startup.
-        if let Ok(sink_logger) = Logger::open(&home.log_path()) {
-            let sink_logger = Arc::new(std::sync::Mutex::new(sink_logger));
-            directory_sync.set_log_sink(Arc::new(move |line: &str| {
-                if let Ok(mut guard) = sink_logger.lock() {
-                    let _ = guard.info(line);
-                    let _ = guard.flush();
-                }
-            }));
-        }
-        if let Ok(sink_logger) = Logger::open(&home.log_path()) {
-            let sink_logger = Arc::new(std::sync::Mutex::new(sink_logger));
-            health.set_log_sink(Arc::new(move |line: &str| {
-                if let Ok(mut guard) = sink_logger.lock() {
-                    let _ = guard.info(line);
-                    let _ = guard.flush();
-                }
-            }));
-        }
-        let services = Arc::new(services);
-        let invoke = Arc::new(InvocationCoordinator::new(
-            identity.node_id(),
-            Arc::clone(&directory_sync),
-            Arc::clone(&services),
-        ));
-        nodes.attach_invoke(Arc::clone(&invoke));
-        let tcp = Arc::new(crate::tcp::forward::TcpCoordinator::new(
-            identity.node_id(),
-            Arc::clone(&directory_sync),
-            Arc::clone(&services),
-        ));
-        directory_sync.attach_tcp(&tcp)?;
-        nodes.attach_tcp(&tcp)?;
-        services.attach_tcp(&tcp);
-        // The bounded mapping command channel is created before the node
-        // service starts: the receiver side is owned by the mapping worker
-        // thread and the sender handle is kept by the runtime for the
-        // management server and the gateway redirect resolver. The node
-        // service startup handshake only completes after the mapping worker
-        // reports ready, so this function returns with the worker serving.
-        let (tcp_mappings, mapping_commands) = crate::tcp::management::command_channel();
-        let node_service = EnrollmentService::spawn_with_coordinators(
-            &config,
-            &nodes,
-            &identity,
-            std::time::Duration::from_secs(5),
-            Some(home.log_path()),
-            Some(Arc::clone(&directory_sync)),
-            Some(Arc::clone(&health)),
-            Some(Arc::clone(&invoke)),
-            Some((Arc::clone(&tcp), home.database_path(), mapping_commands)),
-        )
-        .map_err(RuntimeError::NodeService)?;
-        let health_probe = HealthProbeService::spawn(
-            Arc::clone(&health),
-            Arc::clone(&services),
-            std::time::Duration::from_millis(HEALTH_PROBE_INTERVAL_MS),
-            std::time::Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
-        )
-        .map_err(RuntimeError::HealthProbe)?;
-        let listening = node_service
-            .local_addrs()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        logger.info(&format!(
-            "node enrollment listening: {listening} node_id={}",
-            node_service.node_id()
-        ))?;
-        logger.flush()?;
-        let gateway_routes = Arc::new(RegistryRouteSource::new(
-            Arc::clone(&services),
-            Some(route_changes),
-        ));
-
-        Ok(Self {
-            home,
-            identity,
-            store: Some(store),
-            logger: Some(logger),
-            schema_version,
-            config,
-            services,
-            gateway_routes,
-            nodes,
-            directory_sync,
-            health,
-            invoke,
-            tcp,
-            tcp_mappings: DebugTcpMappingHandle(tcp_mappings),
-            health_probe: Some(health_probe),
-            node_service: Some(node_service),
-        })
     }
 
     /// Returns the resolved home layout.
@@ -512,7 +468,7 @@ impl DaemonRuntime {
     /// version, the stable local node id, and the applied schema version.
     pub fn status(&self) -> DaemonStatus {
         DaemonStatus {
-            software_version: env!("CARGO_PKG_VERSION").to_owned(),
+            software_version: nexcab_platform::SOFTWARE_VERSION.to_owned(),
             node_id: self.identity.node_id().to_owned(),
             schema_version: self.schema_version,
         }
@@ -561,6 +517,16 @@ impl DaemonRuntime {
 
     /// Appends an informational record and flushes it immediately.
     pub fn log_info_flush(&mut self, message: &str) -> Result<(), RuntimeError> {
+        #[cfg(test)]
+        if (message.starts_with("gateway shutdown sequence:")
+            && crate::app::test_hooks::fault_enabled("shutdown_sequence_log"))
+            || (message.starts_with("shutdown: admin endpoint released")
+                && crate::app::test_hooks::fault_enabled("admin_release_log"))
+        {
+            return Err(RuntimeError::Log(LogError::Io(io::Error::other(
+                "injected shutdown log failure",
+            ))));
+        }
         match self.logger.as_mut() {
             Some(logger) => logger
                 .info(message)
@@ -806,6 +772,8 @@ impl DaemonRuntime {
             && self.node_service.is_none()
             && self.health_probe.is_none()
         {
+            self._database_registration = None;
+            self._instance_lock = None;
             return Ok(());
         }
         self.request_component_stop();
@@ -822,6 +790,8 @@ impl DaemonRuntime {
             first_error = Some(RuntimeError::HealthProbe(error));
         }
         let close_result = self.take_closables().close_storage_and_log();
+        self._database_registration = None;
+        self._instance_lock = None;
         match first_error {
             Some(error) => Err(error),
             None => close_result,
@@ -833,6 +803,418 @@ impl Drop for DaemonRuntime {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+fn initialize_existing(
+    home: HomeLayout,
+    lock: InstanceLock,
+) -> Result<DaemonRuntime, RuntimeError> {
+    let database_path = home.database_path();
+    let preflight = DatabasePreflight::open(&database_path)?;
+    // Identity file must exist and be valid before ownership comparison; an
+    // existing database never generates a new identity.
+    let identity = Identity::load_existing(&home.identity_dir())?;
+    if preflight.local_node_id() != identity.node_id() {
+        return Err(RuntimeError::OwnershipMismatch {
+            stored: preflight.local_node_id().to_owned(),
+            current: identity.node_id().to_owned(),
+        });
+    }
+    validate_config_read_only(&home)?;
+    validate_read_only_layout(&home)?;
+    preflight.recheck()?;
+
+    // First visible write stage: create missing layout directories/config and
+    // open the log.
+    home.prepare()?;
+    ensure_config_file(&home.config_path())?;
+    let config = load_config(&home.config_path())?;
+    let mut logger = Logger::open(&home.log_path())?;
+    write_startup_header(&mut logger, &home, &config, &identity)?;
+    complete_runtime(home, lock, preflight, identity, config, logger, None)
+}
+
+fn initialize_new(home: HomeLayout, lock: InstanceLock) -> Result<DaemonRuntime, RuntimeError> {
+    // Full private layout, config, identity, staging database, hard-link commit.
+    home.prepare()?;
+    ensure_config_file(&home.config_path())?;
+    let config = load_config(&home.config_path())?;
+    let identity = Identity::load_or_create(&home.identity_dir())?;
+
+    let temp_path = crate::atomic::next_temp_path(&home.data_dir());
+    if let Err(error) = storage::create_database(&temp_path, identity.node_id()) {
+        let residual = cleanup_temp(&temp_path);
+        return Err(RuntimeError::CreateDatabase {
+            error: StoreError::Storage(error),
+            residual_temp: residual,
+        });
+    }
+    let database_path = home.database_path();
+    let published = publish_staged_database(&temp_path, &database_path, cleanup_temp);
+    let residual_after_commit = match published {
+        StagedPublish::Published { residual_temp } => residual_temp,
+        StagedPublish::AlreadyExists { residual_temp } => {
+            return finish_already_exists(home, lock, residual_temp);
+        }
+        StagedPublish::Failed {
+            error,
+            residual_temp,
+        } => {
+            return Err(RuntimeError::CreateDatabase {
+                error: StoreError::Storage(StorageError::Io(error)),
+                residual_temp,
+            });
+        }
+    };
+    let preflight = DatabasePreflight::open(&database_path)?;
+    if preflight.local_node_id() != identity.node_id() {
+        return Err(RuntimeError::OwnershipMismatch {
+            stored: preflight.local_node_id().to_owned(),
+            current: identity.node_id().to_owned(),
+        });
+    }
+    let mut logger = Logger::open(&home.log_path())?;
+    write_startup_header(&mut logger, &home, &config, &identity)?;
+    complete_runtime(
+        home,
+        lock,
+        preflight,
+        identity,
+        config,
+        logger,
+        residual_after_commit,
+    )
+}
+
+enum StagedPublish {
+    Published {
+        residual_temp: Option<PathBuf>,
+    },
+    AlreadyExists {
+        residual_temp: Option<PathBuf>,
+    },
+    Failed {
+        error: io::Error,
+        residual_temp: Option<PathBuf>,
+    },
+}
+
+/// Publishes a validated staging database with an exclusive hard link.
+///
+/// The hard link is the commit point. After a successful link, temp cleanup
+/// failure is reported as a residual path but does not fail startup. On
+/// `AlreadyExists` or any other link error the cleanup result is returned for
+/// the caller's controlled-failure or defense path.
+fn publish_staged_database(
+    temp_path: &Path,
+    database_path: &Path,
+    cleanup: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> StagedPublish {
+    match fs::hard_link(temp_path, database_path) {
+        Ok(()) => {
+            let residual_temp = cleanup(temp_path);
+            if let Some(parent) = database_path.parent() {
+                crate::atomic::sync_directory(parent);
+            }
+            StagedPublish::Published { residual_temp }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let residual_temp = cleanup(temp_path);
+            StagedPublish::AlreadyExists { residual_temp }
+        }
+        Err(error) => {
+            let residual_temp = cleanup(temp_path);
+            StagedPublish::Failed {
+                error,
+                residual_temp,
+            }
+        }
+    }
+}
+
+/// Defense path for an external writer that raced the exclusive hard link.
+fn finish_already_exists(
+    home: HomeLayout,
+    lock: InstanceLock,
+    residual_temp: Option<PathBuf>,
+) -> Result<DaemonRuntime, RuntimeError> {
+    let residual_for_error = residual_temp.clone();
+    let result = (move || -> Result<DaemonRuntime, RuntimeError> {
+        let preflight = DatabasePreflight::open(&home.database_path())?;
+        // Structure/validation first, then identity file availability/format,
+        // then ownership consistency.
+        let identity = Identity::load_existing(&home.identity_dir())?;
+        if preflight.local_node_id() != identity.node_id() {
+            return Err(RuntimeError::OwnershipMismatch {
+                stored: preflight.local_node_id().to_owned(),
+                current: identity.node_id().to_owned(),
+            });
+        }
+        validate_config_read_only(&home)?;
+        validate_read_only_layout(&home)?;
+        preflight.recheck()?;
+        home.prepare()?;
+        ensure_config_file(&home.config_path())?;
+        let config = load_config(&home.config_path())?;
+        let mut logger = Logger::open(&home.log_path())?;
+        write_startup_header(&mut logger, &home, &config, &identity)?;
+        complete_runtime(
+            home,
+            lock,
+            preflight,
+            identity,
+            config,
+            logger,
+            residual_temp,
+        )
+    })();
+    match result {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => match residual_for_error {
+            Some(path) if !matches!(error, RuntimeError::ResidualTemp { .. }) => {
+                Err(RuntimeError::ResidualTemp {
+                    path,
+                    source: Box::new(error),
+                })
+            }
+            _ => Err(error),
+        },
+    }
+}
+
+fn complete_runtime(
+    home: HomeLayout,
+    lock: InstanceLock,
+    preflight: DatabasePreflight,
+    identity: Identity,
+    config: DaemonConfig,
+    mut logger: Logger,
+    residual_temp: Option<PathBuf>,
+) -> Result<DaemonRuntime, RuntimeError> {
+    if let Some(path) = residual_temp {
+        logger.warn(&format!(
+            "temporary file cleanup failed: {}",
+            path.display()
+        ))?;
+    }
+    let file_identity = preflight.file_identity();
+    let stored_node_id = preflight.local_node_id().to_owned();
+    if stored_node_id != identity.node_id() {
+        return Err(RuntimeError::OwnershipMismatch {
+            stored: stored_node_id,
+            current: identity.node_id().to_owned(),
+        });
+    }
+    preflight.recheck()?;
+    let (connection, schema_version, _) = preflight.into_connection()?;
+    let registration = register_database_identity(&home.database_path(), file_identity);
+    logger.info(&format!("storage ready: schema_version={schema_version}"))?;
+
+    let store = DirectoryStore::from_connection(connection, schema_version);
+    let enrollment_store = Arc::new(std::sync::Mutex::new(EnrollmentStore::open_attached(
+        &home.database_path(),
+        &file_identity,
+    )?));
+    let nodes = Arc::new(
+        NodeManager::new(enrollment_store, &identity)?
+            .with_configured_peers(config.node_peers.clone()),
+    );
+
+    let (services, route_changes) =
+        ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
+    let snapshot = services.current_snapshot();
+    logger.info(&format!(
+        "services ready: groups={} snapshot_version={}",
+        snapshot.groups().len(),
+        snapshot.version()
+    ))?;
+    let directory_sync = Arc::new(DirectorySyncCoordinator::open_attached(
+        &home.database_path(),
+        identity.node_id(),
+        &file_identity,
+    )?);
+    let health = Arc::new(HealthCoordinator::open(
+        &home.database_path(),
+        identity.node_id(),
+    )?);
+    if let Ok(sink_logger) = Logger::open(&home.log_path()) {
+        let sink_logger = Arc::new(std::sync::Mutex::new(sink_logger));
+        directory_sync.set_log_sink(Arc::new(move |line: &str| {
+            if let Ok(mut guard) = sink_logger.lock() {
+                let _ = guard.info(line);
+                let _ = guard.flush();
+            }
+        }));
+    }
+    if let Ok(sink_logger) = Logger::open(&home.log_path()) {
+        let sink_logger = Arc::new(std::sync::Mutex::new(sink_logger));
+        health.set_log_sink(Arc::new(move |line: &str| {
+            if let Ok(mut guard) = sink_logger.lock() {
+                let _ = guard.info(line);
+                let _ = guard.flush();
+            }
+        }));
+    }
+    let services = Arc::new(services);
+    let invoke = Arc::new(InvocationCoordinator::new(
+        identity.node_id(),
+        Arc::clone(&directory_sync),
+        Arc::clone(&services),
+    ));
+    nodes.attach_invoke(Arc::clone(&invoke));
+    let tcp = Arc::new(crate::tcp::forward::TcpCoordinator::new(
+        identity.node_id(),
+        Arc::clone(&directory_sync),
+        Arc::clone(&services),
+    ));
+    directory_sync.attach_tcp(&tcp)?;
+    nodes.attach_tcp(&tcp)?;
+    services.attach_tcp(&tcp);
+
+    // Validate the TCP mapping connection's object identity and approved TEMP
+    // schema before any node listener (including candidate loopback ports) is
+    // bound by the node service startup path.
+    {
+        let (mapping_connection, _) = storage::open_tcp_mapping_database(&home.database_path())?;
+        drop(mapping_connection);
+    }
+
+    let (tcp_mappings, mapping_commands) = crate::tcp::management::command_channel();
+    let node_service = EnrollmentService::spawn_with_coordinators(
+        &config,
+        &nodes,
+        &identity,
+        std::time::Duration::from_secs(5),
+        Some(home.log_path()),
+        Some(Arc::clone(&directory_sync)),
+        Some(Arc::clone(&health)),
+        Some(Arc::clone(&invoke)),
+        Some((Arc::clone(&tcp), home.database_path(), mapping_commands)),
+    )
+    .map_err(RuntimeError::NodeService)?;
+    let health_probe = match HealthProbeService::spawn(
+        Arc::clone(&health),
+        Arc::clone(&services),
+        std::time::Duration::from_millis(HEALTH_PROBE_INTERVAL_MS),
+        std::time::Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS),
+    ) {
+        Ok(probe) => probe,
+        Err(error) => {
+            let _ = node_service.stop_and_join();
+            return Err(RuntimeError::HealthProbe(error));
+        }
+    };
+    let listening = node_service
+        .local_addrs()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    logger.info(&format!(
+        "node enrollment listening: {listening} node_id={}",
+        node_service.node_id()
+    ))?;
+    logger.flush()?;
+    let gateway_routes = Arc::new(RegistryRouteSource::new(
+        Arc::clone(&services),
+        Some(route_changes),
+    ));
+
+    Ok(DaemonRuntime {
+        home,
+        identity,
+        store: Some(store),
+        logger: Some(logger),
+        schema_version,
+        config,
+        services,
+        gateway_routes,
+        nodes,
+        directory_sync,
+        health,
+        invoke,
+        tcp,
+        tcp_mappings: DebugTcpMappingHandle(tcp_mappings),
+        health_probe: Some(health_probe),
+        node_service: Some(node_service),
+        _database_registration: Some(registration),
+        _instance_lock: Some(lock),
+    })
+}
+
+fn write_startup_header(
+    logger: &mut Logger,
+    home: &HomeLayout,
+    config: &DaemonConfig,
+    identity: &Identity,
+) -> Result<(), RuntimeError> {
+    logger.info(&format!("startup: home {}", home.root().display()))?;
+    logger.info(&format!("daemon name: {}", config.name))?;
+    if let Some(hint) = config.migration_hint() {
+        logger.warn(hint)?;
+    }
+    if let Some(warning) = config.gateway_exposure_warning() {
+        logger.warn(&warning)?;
+    }
+    logger.info(&format!(
+        "identity {}: node_id={}",
+        if identity.created() {
+            "created"
+        } else {
+            "loaded"
+        },
+        identity.node_id()
+    ))?;
+    Ok(())
+}
+
+fn cleanup_temp(path: &Path) -> Option<PathBuf> {
+    match fs::remove_file(path) {
+        Ok(()) => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(path.to_path_buf()),
+    }
+}
+
+fn validate_config_read_only(home: &HomeLayout) -> Result<(), RuntimeError> {
+    let path = home.config_path();
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(RuntimeError::ConfigNotAFile(path));
+        }
+        Ok(_) => {
+            let _ = load_config(&path)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(RuntimeError::Io(error)),
+    }
+    Ok(())
+}
+
+fn validate_read_only_layout(home: &HomeLayout) -> Result<(), RuntimeError> {
+    if inspect_directory(
+        &home.services_dir(),
+        DirectoryPolicy::NotGroupOrWorldWritable,
+    )? == DirectoryState::Present
+    {
+        // Strict service-file validation is read-only and must pass before
+        // the first visible write.
+        let _ = ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
+    }
+    if inspect_directory(&home.logs_dir(), DirectoryPolicy::NotGroupOrWorldWritable)?
+        == DirectoryState::Present
+    {
+        match fs::symlink_metadata(home.log_path()) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(RuntimeError::Log(LogError::NotAFile(home.log_path())));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(RuntimeError::Io(error)),
+        }
+    }
+    let _ = inspect_directory(&home.cache_dir(), DirectoryPolicy::NotGroupOrWorldWritable)?;
+    Ok(())
 }
 
 fn ensure_config_file(path: &Path) -> Result<(), RuntimeError> {
@@ -849,4 +1231,212 @@ fn ensure_config_file(path: &Path) -> Result<(), RuntimeError> {
         Ok(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_NODE_ID: &str = "a3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn thread_wait_collects_completion_on_deadline() {
+        let deadline = Instant::now();
+        let mut checks = [false, true].into_iter();
+
+        assert!(poll_thread_completion(
+            deadline,
+            || checks.next().expect("unexpected completion check"),
+            || deadline,
+            |_| panic!("must not sleep at the deadline"),
+        ));
+        assert_eq!(checks.next(), None);
+    }
+
+    #[test]
+    fn thread_wait_reports_incomplete_on_deadline() {
+        let deadline = Instant::now();
+        let mut checks = [false, false].into_iter();
+
+        assert!(!poll_thread_completion(
+            deadline,
+            || checks.next().expect("unexpected completion check"),
+            || deadline,
+            |_| panic!("must not sleep at the deadline"),
+        ));
+        assert_eq!(checks.next(), None);
+    }
+
+    #[test]
+    fn thread_wait_caps_sleep_by_remaining_budget() {
+        let poll_interval = Duration::from_millis(1);
+        let tail = Duration::from_micros(300);
+        let start = Instant::now();
+        let deadline = start + poll_interval + tail;
+        let mut times = [start, start + poll_interval, deadline].into_iter();
+        let mut sleeps = Vec::new();
+
+        assert!(!poll_thread_completion(
+            deadline,
+            || false,
+            || times.next().expect("unexpected time check"),
+            |duration| sleeps.push(duration),
+        ));
+        assert_eq!(sleeps, [poll_interval, tail]);
+    }
+
+    fn valid_staging(path: &Path) {
+        storage::create_database(path, TEST_NODE_ID).expect("create staging database");
+    }
+
+    #[test]
+    fn publish_commit_cleanup_failure_continues_and_reports_residual() {
+        let temp = tempfile::tempdir().expect("temp");
+        let staging = temp.path().join(".nexcab-tmp-test.tmp");
+        let target = temp.path().join("nexcab.sqlite");
+        valid_staging(&staging);
+        let outcome = publish_staged_database(&staging, &target, |path| Some(path.to_path_buf()));
+        match outcome {
+            StagedPublish::Published { residual_temp } => {
+                assert_eq!(residual_temp.as_deref(), Some(staging.as_path()));
+            }
+            _ => panic!("expected published outcome"),
+        }
+        assert!(staging.exists(), "injected cleanup failure keeps temp");
+        assert!(target.exists(), "commit point succeeded");
+        let preflight = DatabasePreflight::open(&target).expect("published database is valid");
+        assert_eq!(preflight.local_node_id(), TEST_NODE_ID);
+    }
+
+    #[test]
+    fn publish_already_exists_cleanup_failure_preserves_external_target() {
+        let temp = tempfile::tempdir().expect("temp");
+        let staging = temp.path().join(".nexcab-tmp-test.tmp");
+        let target = temp.path().join("nexcab.sqlite");
+        valid_staging(&staging);
+        storage::create_database(&target, &"b".repeat(64)).expect("external database");
+        let target_before = fs::read(&target).expect("read target");
+        let outcome = publish_staged_database(&staging, &target, |path| Some(path.to_path_buf()));
+        match outcome {
+            StagedPublish::AlreadyExists { residual_temp } => {
+                assert_eq!(residual_temp.as_deref(), Some(staging.as_path()));
+            }
+            _ => panic!("expected already-exists outcome"),
+        }
+        assert_eq!(fs::read(&target).expect("target unchanged"), target_before);
+        assert!(staging.exists());
+    }
+
+    #[test]
+    fn publish_link_failure_reports_residual_and_leaves_target_absent() {
+        let temp = tempfile::tempdir().expect("temp");
+        let staging = temp.path().join(".nexcab-tmp-test.tmp");
+        let missing_parent_target = temp.path().join("missing").join("nexcab.sqlite");
+        valid_staging(&staging);
+        let outcome = publish_staged_database(&staging, &missing_parent_target, cleanup_temp);
+        match outcome {
+            StagedPublish::Failed { residual_temp, .. } => {
+                assert!(residual_temp.is_none(), "cleanup succeeded")
+            }
+            _ => panic!("expected failed outcome"),
+        }
+        assert!(!missing_parent_target.exists());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn cleanup_temp_reports_residual_path_when_removal_fails() {
+        let temp = tempfile::tempdir().expect("temp");
+        let directory = temp.path().join("residual-dir");
+        fs::create_dir(&directory).expect("directory");
+        assert_eq!(cleanup_temp(&directory), Some(directory.clone()));
+        assert!(directory.exists());
+        assert_eq!(cleanup_temp(&temp.path().join("absent")), None);
+    }
+
+    #[test]
+    fn ensure_config_file_creates_template_once_and_preserves_existing() {
+        let temp = tempfile::tempdir().expect("temp");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let config = home.join("config.toml");
+        ensure_config_file(&config).expect("create template");
+        assert_eq!(
+            fs::read_to_string(&config).expect("config"),
+            INITIAL_CONFIG_CONTENT
+        );
+        fs::write(&config, "[daemon]\nport = 0\n").expect("custom config");
+        ensure_config_file(&config).expect("existing config accepted");
+        assert_eq!(
+            fs::read_to_string(&config).expect("config"),
+            "[daemon]\nport = 0\n"
+        );
+        fs::write(&config, b"custom").expect("custom");
+        fs::remove_file(&config).expect("remove");
+        fs::create_dir(&config).expect("bad config path");
+        assert!(matches!(
+            ensure_config_file(&config),
+            Err(RuntimeError::ConfigNotAFile(_))
+        ));
+    }
+
+    #[test]
+    fn upgrade_guard_blocks_missing_database_initialization_before_writes() {
+        let temp = tempfile::tempdir().expect("temp");
+        let home_root = temp.path().join("home");
+        let data_dir = home_root.join("data");
+        for dir in [&home_root, &data_dir] {
+            nexcab_platform::ensure_directory(dir, nexcab_platform::DirectoryPolicy::OwnerOnly)
+                .expect("private directory");
+        }
+        let guard = data_dir.join(UPGRADE_INCOMPLETE_MARKER);
+        fs::write(&guard, b"incomplete\n").expect("guard");
+        let layout = HomeLayout::from_root(home_root.clone()).expect("layout");
+        let error = match DaemonRuntime::initialize_in(layout) {
+            Ok(_) => panic!("guarded startup must not initialize a new database"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, RuntimeError::UpgradeIncomplete { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("upgrade or switch is incomplete"),
+            "error explains the guard: {error}"
+        );
+        assert!(
+            !data_dir.join("nexcab.sqlite").exists(),
+            "no empty database created"
+        );
+        assert!(
+            !data_dir.join("nexcab.lock").exists(),
+            "guard checked before instance lock"
+        );
+        assert!(guard.exists(), "guard marker is preserved");
+        assert!(
+            !home_root.join("config.toml").exists(),
+            "no default config created"
+        );
+        fs::write(data_dir.join("nexcab.sqlite"), b"old").expect("database");
+        fs::write(home_root.join("config.toml"), b"new").expect("config");
+        assert!(matches!(
+            DaemonRuntime::initialize_in(HomeLayout::from_root(home_root).expect("layout")),
+            Err(RuntimeError::UpgradeIncomplete { .. })
+        ));
+    }
+
+    #[test]
+    fn create_database_failure_display_includes_residual_path() {
+        let error = RuntimeError::CreateDatabase {
+            error: StoreError::Storage(StorageError::Io(io::Error::other("boom"))),
+            residual_temp: Some(PathBuf::from("/tmp/.nexcab-tmp-residual.tmp")),
+        };
+        let text = error.to_string();
+        assert!(text.contains("boom"));
+        assert!(text.contains(".nexcab-tmp-residual.tmp"));
+        let wrapped = RuntimeError::ResidualTemp {
+            path: PathBuf::from("/tmp/.nexcab-tmp-residual.tmp"),
+            source: Box::new(error),
+        };
+        assert!(wrapped.to_string().contains("residual temporary file"));
+    }
 }

@@ -3,7 +3,9 @@
 use std::time::{Duration, Instant};
 
 use nexcab_core::RouteSnapshot;
-use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, encode_message};
+use nexcab_protocol::message::DirectoryUpdate;
+
+use crate::storage::{TempPolicy, encode_snapshot, verify_write_preconditions};
 use rusqlite::{OptionalExtension, params};
 
 use super::content::{content_digest, normalize_update, shared_entries};
@@ -224,6 +226,7 @@ impl DirectorySyncCoordinator {
         // Startup rebuild and recovery after a failed publish must persist a
         // fresh higher version instead of taking the unchanged shortcut.
         let force_new = startup || !state.publication_available;
+        verify_write_preconditions(&state.connection, TempPolicy::Empty)?;
         let tx = state
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -275,7 +278,7 @@ impl DirectorySyncCoordinator {
         };
         let mut published = normalized.clone();
         published.version = version;
-        let encoded = encode_message(&NodeMessage::DirectoryUpdate(published.clone()))?;
+        let encoded = encode_snapshot(&published)?;
         tx.execute(
             "INSERT INTO local_directory_publications (node_id, version, digest, snapshot) \
              VALUES (?1, ?2, ?3, ?4) \
@@ -400,6 +403,9 @@ mod startup_contention_tests {
     /// Opens a coordinator and installs the production zero-wait busy policy
     /// (`attach_tcp` sets `busy_timeout = 0` during runtime assembly).
     fn coordinator_zero_wait(path: &Path) -> DirectorySyncCoordinator {
+        if !path.exists() {
+            crate::storage::create_database(path, NODE_ID).expect("create database");
+        }
         let coord = DirectorySyncCoordinator::open(path, NODE_ID).expect("open coordinator");
         coord
             .state

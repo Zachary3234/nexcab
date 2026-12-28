@@ -43,8 +43,8 @@ fn new_nodes(temp: &tempfile::TempDir) -> (Arc<NodeManager>, std::path::PathBuf)
     std::fs::create_dir_all(&home).expect("home");
     let identity = Identity::load_or_create(&home.join("identity")).expect("identity");
     let db = home.join("nexcab.sqlite");
-    let store = EnrollmentStore::open(&db).expect("enrollment store");
-    drop(store);
+    nexcab_daemon::storage::create_database(&db, identity.node_id())
+        .expect("create complete v1 database");
     let store = Arc::new(Mutex::new(
         EnrollmentStore::open(&db).expect("enrollment store"),
     ));
@@ -91,7 +91,7 @@ fn raw_request(
 }
 
 #[test]
-fn node_queries_require_minor_three_and_old_clients_keep_working() {
+fn node_queries_have_no_minor_gate_and_future_minor_clamps_to_baseline() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (nodes, _db) = new_nodes(&temp);
     let runtime = tempfile::tempdir().expect("runtime");
@@ -105,22 +105,18 @@ fn node_queries_require_minor_three_and_old_clients_keep_working() {
         let handle = scope.spawn(|| server.serve_one().expect("serve one connection"));
         let mut stream = IpcStream::connect(&endpoint).expect("connect raw stream");
 
-        // An old 1.2 client still gets its status at the negotiated minor.
+        // A same-major future minor is clamped: responses always carry 1.0.
         let (response, _) = raw_request(&mut stream, v12, AdminRequestBody::Status);
-        assert_eq!(response.protocol, v12);
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
         assert!(matches!(response.body, AdminResponseBody::Status { .. }));
 
-        // Node queries are gated on the negotiated minor (1.2 here).
-        let (response, payload) = raw_request(&mut stream, v12, AdminRequestBody::NodeList);
-        assert_eq!(response.protocol, v12);
-        match response.body {
-            AdminResponseBody::Error { code, message } => {
-                assert_eq!(code, AdminErrorCode::UnsupportedRequest);
-                assert!(message.contains("minor 3"), "{message}");
-                assert!(message.contains("negotiated 1.2"), "{message}");
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
+        let (response, _) = raw_request(&mut stream, v12, AdminRequestBody::NodeList);
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+        assert_eq!(
+            response.body,
+            AdminResponseBody::NodeList { nodes: vec![] },
+            "fresh node has no active relations"
+        );
         let (response, _) = raw_request(
             &mut stream,
             v12,
@@ -128,16 +124,15 @@ fn node_queries_require_minor_three_and_old_clients_keep_working() {
                 peer: ACTIVE_A.to_owned(),
             },
         );
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
         assert!(matches!(
             response.body,
             AdminResponseBody::Error {
-                code: AdminErrorCode::UnsupportedRequest,
+                code: AdminErrorCode::NodeNotFound,
                 ..
             }
         ));
-        assert!(!String::from_utf8_lossy(&payload).contains(ACTIVE_A));
 
-        // The same connection remains usable, and a 1.3 request succeeds.
         let (response, _) = raw_request(
             &mut stream,
             ADMIN_PROTOCOL_VERSION,

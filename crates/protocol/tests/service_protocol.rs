@@ -1,4 +1,4 @@
-//! Protocol 1.1 service invocation codec samples and validation checks.
+//! Service invocation codec samples and validation checks for protocol 1.0.
 
 use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
 use nexcab_protocol::message::{
@@ -57,13 +57,13 @@ fn service_invoke_v1_0_sample_roundtrips_without_grant_id() {
 fn service_invoke_v1_1_sample_roundtrips_canonically() {
     let frame = decode_hex(sample!("service_invoke_v1_1.frame.hex"));
     let payload = single_frame(&frame);
-    let message = decode_message(&payload).expect("decode service.invoke v1.1 sample");
+    let message = decode_message(&payload).expect("decode service.invoke grant sample");
     let NodeMessage::ServiceInvoke(invoke) = &message else {
         panic!("expected service.invoke, got {message:?}");
     };
     assert_eq!(invoke.service_path, "/v1/chat/completions");
     assert_eq!(invoke.grant_id.as_deref(), Some(GRANT_ID));
-    let reencoded = encode_message(&message).expect("encode service.invoke v1.1");
+    let reencoded = encode_message(&message).expect("encode service.invoke grant sample");
     assert_eq!(reencoded, payload);
     assert_eq!(encode_frame(&reencoded).expect("frame"), frame);
 }

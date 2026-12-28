@@ -3,30 +3,35 @@
 use nexcab_gateway::{RemoteNodeRouter, RemoteRouteError, RemoteStream};
 use nexcab_protocol::message::{NodeMessage, ServiceInvoke, ServiceRejectCode, UpgradeKind};
 
+use crate::directory_sync::{DirectorySyncError, retry_sqlite_until};
 use crate::session::read_node_message;
+use tokio::time::Instant;
 
 use super::coordinator::InvocationCoordinator;
 
 impl InvocationCoordinator {
-    fn resolve_node(&self, node_ref: &str) -> Result<String, RemoteRouteError> {
+    async fn resolve_node(
+        &self,
+        node_ref: &str,
+        deadline: Instant,
+    ) -> Result<String, RemoteRouteError> {
         if is_node_id(node_ref) {
             return Ok(node_ref.to_owned());
         }
-        match self.directory_sync.resolve_display_name(node_ref) {
-            Ok(Some(node_id)) => Ok(node_id),
-            _ => Err(RemoteRouteError::NotFound),
-        }
+        route_read(deadline, || {
+            self.directory_sync.resolve_display_name(node_ref)
+        })
+        .await?
+        .ok_or(RemoteRouteError::NotFound)
     }
 
-    fn match_remote_entry(
+    async fn match_remote_entry(
         &self,
         peer: &str,
         service_path: &str,
+        deadline: Instant,
     ) -> Result<Option<String>, RemoteRouteError> {
-        let projection = self
-            .directory_sync
-            .projection(peer)
-            .map_err(|_| RemoteRouteError::Unavailable)?;
+        let projection = route_read(deadline, || self.directory_sync.projection(peer)).await?;
         let Some(update) = projection else {
             return Ok(None);
         };
@@ -51,26 +56,26 @@ impl InvocationCoordinator {
 
     /// Resolves one cross-node invocation target: peer id, outbound grant,
     /// registered path, routability and the current Ready session generation.
-    fn resolve_invocation(
+    async fn resolve_invocation(
         &self,
-        node_ref: &str,
+        peer: String,
         service_path: &str,
+        deadline: Instant,
     ) -> Result<ResolvedInvocation, RemoteRouteError> {
-        let peer = self.resolve_node(node_ref)?;
-        let outbound = self
-            .directory_sync
-            .active_outbound_grant(&peer)
-            .map_err(|_| RemoteRouteError::Unavailable)?;
+        let outbound = route_read(deadline, || {
+            self.directory_sync.active_outbound_grant(&peer)
+        })
+        .await?;
         let Some(grant_id) = outbound else {
             return Err(RemoteRouteError::Unauthorized);
         };
-        let Some(registered_path) = self.match_remote_entry(&peer, service_path)? else {
+        let Some(registered_path) = self
+            .match_remote_entry(&peer, service_path, deadline)
+            .await?
+        else {
             return Err(RemoteRouteError::NotFound);
         };
-        let routable = self
-            .directory_sync
-            .is_routable(&peer)
-            .map_err(|_| RemoteRouteError::Unavailable)?;
+        let routable = route_read(deadline, || self.directory_sync.is_routable(&peer)).await?;
         if !routable {
             return Err(RemoteRouteError::Unavailable);
         }
@@ -87,6 +92,17 @@ impl InvocationCoordinator {
             registered_path,
         })
     }
+}
+
+async fn route_read<T>(
+    deadline: Instant,
+    read: impl FnMut() -> Result<T, DirectorySyncError>,
+) -> Result<T, RemoteRouteError> {
+    let result = retry_sqlite_until(deadline, read).await;
+    if Instant::now() >= deadline {
+        return Err(RemoteRouteError::Deadline);
+    }
+    result.map_err(|_| RemoteRouteError::Unavailable)
 }
 
 /// Resolved target of one cross-node invocation.
@@ -148,19 +164,26 @@ impl RemoteNodeRouter for InvocationCoordinator {
         service_path: &'a str,
     ) -> nexcab_gateway::remote::RemoteOpenFuture<'a> {
         Box::pin(async move {
-            let resolved = self.resolve_invocation(node_ref, service_path)?;
+            let deadline = Instant::now() + self.limits.accept_timeout;
+            let peer_id = self.resolve_node(node_ref, deadline).await?;
+            let resolved = self
+                .resolve_invocation(peer_id, service_path, deadline)
+                .await?;
             let invoke = ServiceInvoke {
                 service_path: resolved.registered_path,
                 grant_id: Some(resolved.grant_id),
                 upgrade: None,
             };
-            let deadline = tokio::time::Instant::now() + self.limits.accept_timeout;
             let peers = self
                 .peers
                 .lock()
                 .ok()
                 .and_then(|slot| slot.clone())
                 .ok_or(RemoteRouteError::Unavailable)?;
+            // The deadline includes directory reads. Open the business stream once.
+            if Instant::now() >= deadline {
+                return Err(RemoteRouteError::Deadline);
+            }
             let mut stream = match tokio::time::timeout_at(
                 deadline,
                 peers.open_invoke_stream(&resolved.peer, resolved.generation, invoke),
@@ -187,6 +210,7 @@ impl RemoteNodeRouter for InvocationCoordinator {
         service_path: &'a str,
     ) -> nexcab_gateway::remote::RemoteOpenFuture<'a> {
         Box::pin(async move {
+            let deadline = Instant::now() + self.limits.accept_timeout;
             // P5 WebSocket contract: the current Ready session generation of
             // the owner must have negotiated `websocket:1`. The check reads
             // the per-generation flag recorded at `session.ready` (never a
@@ -194,11 +218,13 @@ impl RemoteNodeRouter for InvocationCoordinator {
             // entry or HTTP header guess); without it the request is
             // rejected before any business stream opens (501) and never
             // degraded to a plain invoke or a plain GET.
-            let peer_id = self.resolve_node(node_ref)?;
+            let peer_id = self.resolve_node(node_ref, deadline).await?;
             if !self.websocket_enabled(&peer_id) {
                 return Err(RemoteRouteError::NotImplemented);
             }
-            let resolved = self.resolve_invocation(node_ref, service_path)?;
+            let resolved = self
+                .resolve_invocation(peer_id, service_path, deadline)
+                .await?;
             // Re-check the flag against the resolved current generation: the
             // session may have reconnected between the two lookups.
             if !self.websocket_enabled(&resolved.peer) {
@@ -211,13 +237,16 @@ impl RemoteNodeRouter for InvocationCoordinator {
                 grant_id: Some(resolved.grant_id),
                 upgrade: Some(UpgradeKind::WebSocket),
             };
-            let deadline = tokio::time::Instant::now() + self.limits.accept_timeout;
             let peers = self
                 .peers
                 .lock()
                 .ok()
                 .and_then(|slot| slot.clone())
                 .ok_or(RemoteRouteError::Unavailable)?;
+            // The deadline includes directory reads. Open the business stream once.
+            if Instant::now() >= deadline {
+                return Err(RemoteRouteError::Deadline);
+            }
             let mut stream = match tokio::time::timeout_at(
                 deadline,
                 peers.open_invoke_stream(&resolved.peer, resolved.generation, invoke),

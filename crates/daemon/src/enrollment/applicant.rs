@@ -1,9 +1,13 @@
 //! Applicant-side request preparation, responses, and status application.
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 
 use super::EnrollmentStore;
-use super::codec::{edge_direction_local, encode_grants, validate_grant_ref, view_for};
+use super::codec::{
+    aggregate_grant_states, edge_direction_local, encode_grants, encode_operation_metadata,
+    parse_operation_metadata, settle_operation_result, validate_grant_ref, view_for,
+    without_metadata,
+};
 use super::types::{EnrollmentError, GrantRef, GrantResult, GrantState, InviteMode, OperationView};
 
 impl EnrollmentStore {
@@ -25,9 +29,7 @@ impl EnrollmentStore {
         for grant in offered {
             validate_grant_ref(grant)?;
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT state FROM enrollment_operations WHERE id = ?1",
@@ -83,15 +85,21 @@ impl EnrollmentStore {
         response_grants: &[GrantRef],
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let Some(op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
         if op.applicant != local_node {
             return Err(EnrollmentError::IdentityMismatch);
         }
+        let (mut metadata, _, _) = parse_operation_metadata(&op.result)?;
+        let result = if metadata.is_empty() {
+            // Legacy non-metadata operations had no recovery fields to keep.
+            "pending".to_owned()
+        } else {
+            metadata.insert("phase".to_owned(), "prepared".to_owned());
+            encode_operation_metadata(&metadata)?
+        };
         let grants: Vec<GrantResult> = response_grants
             .iter()
             .map(|g| GrantResult {
@@ -106,13 +114,13 @@ impl EnrollmentStore {
             tx.execute(
                 "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
                  VALUES (?1, ?2, 'pending', 1, ?3, ?4) \
-                 ON CONFLICT(peer, direction) DO UPDATE SET state = 'pending', grant_id = excluded.grant_id, operation_id = excluded.operation_id",
+                 ON CONFLICT(peer, direction) DO NOTHING",
                 params![peer, dir.as_str(), item.grant.grant_id, operation_id],
             )?;
         }
         tx.execute(
-            "UPDATE enrollment_operations SET grants = ?1, result = 'pending', updated_at = ?2 WHERE id = ?3",
-            params![encode_grants(&grants), now as i64, operation_id],
+            "UPDATE enrollment_operations SET grants = ?1, result = ?2, updated_at = ?3 WHERE id = ?4",
+            params![encode_grants(&grants), result, now as i64, operation_id],
         )?;
         Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
         tx.commit()?;
@@ -130,15 +138,14 @@ impl EnrollmentStore {
         status_grants: &[GrantResult],
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
         if op.applicant != local_node {
             return Err(EnrollmentError::IdentityMismatch);
         }
+        parse_operation_metadata(&op.result)?;
         let mut status = status_grants.to_vec();
         status.sort_by(|a, b| a.grant.cmp(&b.grant));
         // Every returned grant must belong to the prepared list.
@@ -178,21 +185,7 @@ impl EnrollmentStore {
                 "terminal operation cannot return to committed".to_owned(),
             ));
         }
-        let all_committed = !status.is_empty()
-            && status
-                .iter()
-                .all(|item| item.state == GrantState::Committed);
-        let overall = if all_committed {
-            GrantState::Committed
-        } else if status.iter().all(|g| g.state == GrantState::Revoked) && !status.is_empty() {
-            GrantState::Revoked
-        } else if status.iter().any(|g| g.state == GrantState::Expired) {
-            GrantState::Expired
-        } else if status.iter().all(|g| g.state == GrantState::Superseded) && !status.is_empty() {
-            GrantState::Superseded
-        } else {
-            op.state
-        };
+        let overall = aggregate_grant_states(&status)?;
         for item in &status {
             validate_grant_ref(&item.grant)?;
             if item.grant.owner != local_node && item.grant.caller != local_node {
@@ -277,11 +270,13 @@ impl EnrollmentStore {
         }
         op.state = overall;
         op.grants = status;
+        op.result = without_metadata(&op.result, "settlement")?;
         tx.execute(
-            "UPDATE enrollment_operations SET state = ?1, grants = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
             params![
                 overall.as_str(),
                 encode_grants(&op.grants),
+                op.result,
                 now as i64,
                 operation_id
             ],
@@ -299,15 +294,14 @@ impl EnrollmentStore {
         state: GrantState,
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
         if op.applicant != local_node {
             return Err(EnrollmentError::IdentityMismatch);
         }
+        parse_operation_metadata(&op.result)?;
         if op.state != GrantState::Pending {
             return Ok(());
         }
@@ -334,11 +328,13 @@ impl EnrollmentStore {
         for peer in &peers {
             Self::clear_override_if_no_active_relation(&tx, peer)?;
         }
+        op.result = without_metadata(&op.result, "settlement")?;
         tx.execute(
-            "UPDATE enrollment_operations SET state = ?1, grants = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
             params![
                 state.as_str(),
                 encode_grants(&op.grants),
+                op.result,
                 now as i64,
                 operation_id
             ],
@@ -380,13 +376,12 @@ impl EnrollmentStore {
         for grant in grants {
             validate_grant_ref(grant)?;
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result_metadata = format!(
-            "issuer={issuer_node}\nissuer_key={issuer_key}\naddress={issuer_address}\nmode={}",
+        let tx = self.begin_write()?;
+        let mut result_metadata = format!(
+            "issuer={issuer_node}\nissuer_key={issuer_key}\naddress={issuer_address}\nmode={}\nphase=prepared",
             mode.as_str()
         );
+        // Rebuilt from the parsed old metadata below for existing operations.
         let grant_results: Vec<GrantResult> = grants
             .iter()
             .map(|g| GrantResult {
@@ -401,8 +396,25 @@ impl EnrollmentStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some((state, _result)) = existing {
+        if let Some((state, old_result)) = existing {
             if state == "pending" {
+                let (mut old_metadata, old_phase, _) = parse_operation_metadata(&old_result)?;
+                if old_metadata.is_empty() {
+                    return Err(EnrollmentError::Conflict(
+                        "cannot rebuild legacy operation metadata safely".to_owned(),
+                    ));
+                }
+                old_metadata.insert("issuer".to_owned(), issuer_node.to_owned());
+                if !issuer_key.is_empty() || !old_metadata.contains_key("issuer_key") {
+                    old_metadata.insert("issuer_key".to_owned(), issuer_key.to_owned());
+                }
+                old_metadata.insert("address".to_owned(), issuer_address.to_owned());
+                old_metadata.insert("mode".to_owned(), mode.as_str().to_owned());
+                if !old_metadata.contains_key("phase") {
+                    old_metadata.insert("phase".to_owned(), old_phase);
+                }
+                old_metadata.insert("phase".to_owned(), "prepared".to_owned());
+                result_metadata = encode_operation_metadata(&old_metadata)?;
                 tx.execute(
                     "UPDATE enrollment_operations SET grants = ?1, result = ?2, updated_at = ?3 WHERE id = ?4",
                     params![
@@ -438,7 +450,7 @@ impl EnrollmentStore {
             tx.execute(
                 "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
                  VALUES (?1, ?2, 'pending', 1, ?3, ?4) \
-                 ON CONFLICT(peer, direction) DO UPDATE SET state = 'pending', grant_id = excluded.grant_id, operation_id = excluded.operation_id",
+                 ON CONFLICT(peer, direction) DO NOTHING",
                 params![issuer_node, dir.as_str(), item.grant.grant_id, operation_id],
             )?;
         }
@@ -480,7 +492,9 @@ impl EnrollmentStore {
              WHERE grant_tombstones.state = 'superseded'",
             params![existing_grant, caller, owner, existing_operation],
         )?;
-        if let Some(mut old) = Self::load_op(tx, existing_operation)? {
+        if let Some(mut old) = Self::load_op(tx, existing_operation)?
+            && old.state != GrantState::Pending
+        {
             let mut changed = false;
             for item in &mut old.grants {
                 if item.grant.grant_id == existing_grant
@@ -494,20 +508,14 @@ impl EnrollmentStore {
                 }
             }
             if changed {
-                let all_superseded = old
-                    .grants
-                    .iter()
-                    .all(|item| item.state == GrantState::Superseded);
-                let new_state = if all_superseded {
-                    GrantState::Superseded
-                } else {
-                    old.state
-                };
+                let new_state = aggregate_grant_states(&old.grants)?;
+                let result = settle_operation_result(&old.result, new_state)?;
                 tx.execute(
-                    "UPDATE enrollment_operations SET state = ?1, grants = ?2, updated_at = ?3 WHERE id = ?4",
+                    "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
                     params![
                         new_state.as_str(),
                         encode_grants(&old.grants),
+                        result,
                         now as i64,
                         old.id
                     ],

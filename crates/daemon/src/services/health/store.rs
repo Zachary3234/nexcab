@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message};
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_inner_message};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::types::HealthError;
@@ -37,7 +37,7 @@ pub(super) fn current_projection_version(
     let Some((version, snapshot)) = row else {
         return Ok(None);
     };
-    match decode_message(&snapshot)? {
+    match decode_inner_message(&snapshot)? {
         NodeMessage::DirectoryUpdate(update) if update.node_id == source => {
             let version = u64::try_from(version).map_err(|_| HealthError::ProjectionCorrupt {
                 source: source.to_owned(),
@@ -69,7 +69,7 @@ pub(super) fn projection_entry_ids(
     let Some(snapshot) = snapshot else {
         return Ok(BTreeSet::new());
     };
-    let update: DirectoryUpdate = match decode_message(&snapshot)? {
+    let update: DirectoryUpdate = match decode_inner_message(&snapshot)? {
         NodeMessage::DirectoryUpdate(update) => update,
         _ => {
             return Err(HealthError::ProjectionCorrupt {

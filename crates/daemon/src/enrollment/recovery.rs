@@ -1,11 +1,12 @@
 //! Unbound applicant operations and restart recovery paths.
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 
 use super::EnrollmentStore;
 use super::codec::{
-    decode_grants, edge_direction_local, encode_grants, parse_metadata, validate_grant_ref,
-    view_for,
+    aggregate_grant_states, decode_grants, edge_direction_local, encode_grants,
+    encode_operation_metadata, parse_operation_metadata, validate_direction_for_mode,
+    validate_grant_ref, view_for, with_metadata, without_metadata,
 };
 use super::types::{
     ApplicantOperationRecord, EnrollmentError, GrantRef, GrantResult, GrantState, InviteMode,
@@ -22,9 +23,7 @@ impl EnrollmentStore {
         operation_id: &str,
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -58,7 +57,7 @@ impl EnrollmentStore {
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
         for (id, applicant, applicant_key, mode, grants_text, result) in rows {
-            let metadata = parse_metadata(&result);
+            let (metadata, phase, expired_unsettled) = parse_operation_metadata(&result)?;
             let Some(address) = metadata.get("address").cloned() else {
                 continue;
             };
@@ -82,10 +81,8 @@ impl EnrollmentStore {
                 address,
                 pin: metadata.get("pin").cloned().unwrap_or_default(),
                 token_digest: metadata.get("token_digest").cloned().unwrap_or_default(),
-                phase: metadata
-                    .get("phase")
-                    .cloned()
-                    .unwrap_or_else(|| "prepared".to_owned()),
+                phase,
+                expired_unsettled,
                 offered_grant_id: metadata
                     .get("offered_grant_id")
                     .filter(|value| !value.is_empty())
@@ -115,6 +112,38 @@ impl EnrollmentStore {
         offered: Option<&GrantRef>,
         now: u64,
     ) -> Result<(), EnrollmentError> {
+        self.applicant_create_unbound_with_key(
+            operation_id,
+            local_node,
+            local_key,
+            issuer_node,
+            "",
+            issuer_address,
+            pin,
+            token_digest,
+            mode,
+            offered,
+            now,
+        )
+    }
+
+    /// Creates a pending unbound applicant operation with the verified issuer
+    /// public key recorded in its metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn applicant_create_unbound_with_key(
+        &mut self,
+        operation_id: &str,
+        local_node: &str,
+        local_key: &str,
+        issuer_node: &str,
+        issuer_key: &str,
+        issuer_address: &str,
+        pin: &str,
+        token_digest: &str,
+        mode: InviteMode,
+        offered: Option<&GrantRef>,
+        now: u64,
+    ) -> Result<(), EnrollmentError> {
         if let Some(grant) = offered {
             validate_grant_ref(grant)?;
             if grant.caller != issuer_node || grant.owner != local_node {
@@ -125,7 +154,7 @@ impl EnrollmentStore {
         }
         let offered_id = offered.map(|g| g.grant_id.as_str()).unwrap_or("");
         let metadata = format!(
-            "issuer={issuer_node}\nissuer_key=\naddress={issuer_address}\npin={pin}\nmode={}\ntoken_digest={token_digest}\nphase=unbound\noffered_grant_id={offered_id}",
+            "issuer={issuer_node}\nissuer_key={issuer_key}\naddress={issuer_address}\npin={pin}\nmode={}\ntoken_digest={token_digest}\nphase=unbound\noffered_grant_id={offered_id}",
             mode.as_str()
         );
         let grant_results: Vec<GrantResult> = offered
@@ -135,9 +164,7 @@ impl EnrollmentStore {
             })
             .into_iter()
             .collect();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT state FROM enrollment_operations WHERE id = ?1",
@@ -189,7 +216,8 @@ impl EnrollmentStore {
         for grant in grants {
             validate_grant_ref(grant)?;
         }
-        let metadata = format!(
+        validate_direction_for_mode(grants, local_node, issuer_node, mode)?;
+        let mut metadata = format!(
             "issuer={issuer_node}\nissuer_key={issuer_key}\naddress={issuer_address}\npin={pin}\nmode={}\ntoken_digest={token_digest}\nphase=prepared",
             mode.as_str()
         );
@@ -200,22 +228,70 @@ impl EnrollmentStore {
                 state: GrantState::Pending,
             })
             .collect();
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<String> = tx
+        let tx = self.begin_write()?;
+        let existing: Option<(String, String)> = tx
             .query_row(
-                "SELECT state FROM enrollment_operations WHERE id = ?1",
+                "SELECT state, result FROM enrollment_operations WHERE id = ?1",
                 params![operation_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(state) = existing {
+        if let Some((state, old_result)) = existing {
             if state != "pending" {
                 return Err(EnrollmentError::Conflict(
                     "local operation already terminal".to_owned(),
                 ));
             }
+            // Preparing keeps every existing contract field, updates the
+            // prepared identity fields, and retains an unsettled marker so a
+            // restart after expiry still recognises this pending operation
+            // until an authoritative terminal result clears it.
+            let (mut old_metadata, old_phase, _) = parse_operation_metadata(&old_result)?;
+            if old_phase == "prepared" {
+                let old_grants_text: String = tx.query_row(
+                    "SELECT grants FROM enrollment_operations WHERE id = ?1",
+                    params![operation_id],
+                    |row| row.get(0),
+                )?;
+                let old_grants: Vec<GrantRef> = decode_grants(&old_grants_text)?
+                    .into_iter()
+                    .map(|item| item.grant)
+                    .collect();
+                let mut expected = old_grants.clone();
+                expected.sort();
+                let mut provided = grants.to_vec();
+                provided.sort();
+                if provided != expected {
+                    return Err(EnrollmentError::InvalidGrants(
+                        "prepared recovery grants differ from the persisted prepared list"
+                            .to_owned(),
+                    ));
+                }
+            }
+            if old_metadata.is_empty() {
+                return Err(EnrollmentError::Conflict(
+                    "cannot rebuild legacy operation metadata safely".to_owned(),
+                ));
+            }
+            old_metadata.insert("issuer".to_owned(), issuer_node.to_owned());
+            if !issuer_key.is_empty() || !old_metadata.contains_key("issuer_key") {
+                old_metadata.insert("issuer_key".to_owned(), issuer_key.to_owned());
+            }
+            old_metadata.insert("address".to_owned(), issuer_address.to_owned());
+            old_metadata.insert("pin".to_owned(), pin.to_owned());
+            old_metadata.insert("mode".to_owned(), mode.as_str().to_owned());
+            if !old_metadata
+                .get("token_digest")
+                .map(|value| !value.is_empty())
+                .unwrap_or(false)
+            {
+                old_metadata.insert("token_digest".to_owned(), token_digest.to_owned());
+            }
+            if !old_metadata.contains_key("phase") {
+                old_metadata.insert("phase".to_owned(), old_phase);
+            }
+            old_metadata.insert("phase".to_owned(), "prepared".to_owned());
+            metadata = encode_operation_metadata(&old_metadata)?;
             tx.execute(
                 "UPDATE enrollment_operations SET grants = ?1, result = ?2, updated_at = ?3 WHERE id = ?4",
                 params![
@@ -246,9 +322,7 @@ impl EnrollmentStore {
             tx.execute(
                 "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
                  VALUES (?1, ?2, 'pending', 1, ?3, ?4) \
-                 ON CONFLICT(peer, direction) DO UPDATE SET \
-                   state = 'pending', grant_id = excluded.grant_id, operation_id = excluded.operation_id \
-                 WHERE relations.operation_id = excluded.operation_id OR relations.state != 'active'",
+                 ON CONFLICT(peer, direction) DO NOTHING",
                 params![issuer_node, dir.as_str(), item.grant.grant_id, operation_id],
             )?;
         }
@@ -265,9 +339,7 @@ impl EnrollmentStore {
         operation_id: &str,
         local_node: &str,
     ) -> Result<bool, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let existing: Option<(String, String, String)> = tx
             .query_row(
                 "SELECT applicant, state, result FROM enrollment_operations WHERE id = ?1",
@@ -279,9 +351,8 @@ impl EnrollmentStore {
             tx.commit()?;
             return Ok(false);
         };
-        let metadata = parse_metadata(&result);
-        let phase = metadata.get("phase").cloned().unwrap_or_default();
-        if applicant != local_node || state != "pending" || phase != "unbound" {
+        let (_, phase, marked) = parse_operation_metadata(&result)?;
+        if applicant != local_node || state != "pending" || phase != "unbound" || marked {
             tx.commit()?;
             return Ok(false);
         }
@@ -329,7 +400,7 @@ impl EnrollmentStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         for (id, applicant, applicant_key, state, mode, grants_text, result) in rows {
-            let metadata = parse_metadata(&result);
+            let (metadata, phase, expired_unsettled) = parse_operation_metadata(&result)?;
             if metadata.get("token_digest").map(String::as_str) != Some(token_digest) {
                 continue;
             }
@@ -360,10 +431,8 @@ impl EnrollmentStore {
                 address,
                 pin: metadata.get("pin").cloned().unwrap_or_default(),
                 token_digest: token_digest.to_owned(),
-                phase: metadata
-                    .get("phase")
-                    .cloned()
-                    .unwrap_or_else(|| "prepared".to_owned()),
+                phase,
+                expired_unsettled,
                 offered_grant_id: metadata
                     .get("offered_grant_id")
                     .filter(|value| !value.is_empty())
@@ -387,15 +456,14 @@ impl EnrollmentStore {
         status_grants: &[GrantResult],
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
         if op.applicant != local_node {
             return Err(EnrollmentError::IdentityMismatch);
         }
+        let (_, local_phase, _) = parse_operation_metadata(&op.result)?;
         let Some(mode) = InviteMode::parse(&op.mode) else {
             return Err(EnrollmentError::Conflict("invalid stored mode".to_owned()));
         };
@@ -416,6 +484,8 @@ impl EnrollmentStore {
                 mode.as_str()
             )));
         }
+        let status_refs: Vec<GrantRef> = status.iter().map(|item| item.grant.clone()).collect();
+        validate_direction_for_mode(&status_refs, local_node, issuer_node, mode)?;
         for (index, item) in status.iter().enumerate() {
             validate_grant_ref(&item.grant)?;
             let local_pair = (item.grant.caller == local_node && item.grant.owner == issuer_node)
@@ -431,6 +501,13 @@ impl EnrollmentStore {
                         "duplicate recovered grant".to_owned(),
                     ));
                 }
+            }
+            if (item.state == GrantState::Committed || local_phase == "prepared")
+                && !op.grants.iter().any(|stored| stored.grant == item.grant)
+            {
+                return Err(EnrollmentError::InvalidGrants(
+                    "recovered status contains a grant outside the local prepared list".to_owned(),
+                ));
             }
         }
         for item in &status {
@@ -458,25 +535,12 @@ impl EnrollmentStore {
                 "terminal operation cannot return to committed".to_owned(),
             ));
         }
-        let overall = if status.iter().all(|item| item.state == GrantState::Revoked) {
-            GrantState::Revoked
-        } else if status.iter().any(|item| item.state == GrantState::Expired) {
-            GrantState::Expired
-        } else if status
-            .iter()
-            .all(|item| item.state == GrantState::Superseded)
-        {
-            GrantState::Superseded
-        } else if status
-            .iter()
-            .any(|item| item.state == GrantState::Committed)
-        {
-            GrantState::Committed
-        } else if status.iter().all(|item| item.state == GrantState::Pending) {
-            GrantState::Pending
-        } else {
-            op.state
-        };
+        let overall = aggregate_grant_states(&status)?;
+        if overall == GrantState::Pending {
+            return Err(EnrollmentError::InvalidGrants(
+                "recovered status must be terminal or committed, not pending".to_owned(),
+            ));
+        }
         for item in &status {
             let dir = edge_direction_local(local_node, &item.grant)?;
             match item.state {
@@ -545,13 +609,18 @@ impl EnrollmentStore {
                         }
                     }
                 }
+                GrantState::Pending => {
+                    tx.execute(
+                        "UPDATE relations SET state = 'pending' WHERE peer = ?1 AND direction = ?2 AND grant_id = ?3",
+                        params![issuer_node, dir.as_str(), item.grant.grant_id],
+                    )?;
+                }
                 other => {
                     let relation_state = match other {
-                        GrantState::Pending => "pending",
                         GrantState::Revoked => "revoked",
                         GrantState::Expired => "expired",
                         GrantState::Superseded => "superseded",
-                        GrantState::Committed => "active",
+                        GrantState::Pending | GrantState::Committed => unreachable!(),
                     };
                     tx.execute(
                         "UPDATE relations SET state = ?1 WHERE peer = ?2 AND direction = ?3 AND grant_id = ?4",
@@ -578,12 +647,215 @@ impl EnrollmentStore {
         }
         op.state = overall;
         op.grants = status;
-        // Preserve op.result metadata (address/pin/token digest/phase).
+        // Preserve operation metadata (address/pin/token digest/phase) while
+        // clearing the unsettled marker once an authoritative terminal or
+        // committed result is persisted in the same transaction.
+        op.result = without_metadata(&op.result, "settlement")?;
         tx.execute(
-            "UPDATE enrollment_operations SET state = ?1, grants = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
             params![
                 overall.as_str(),
                 encode_grants(&op.grants),
+                op.result,
+                now as i64,
+                operation_id
+            ],
+        )?;
+        Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
+        tx.commit()?;
+        Ok(view_for(&op))
+    }
+
+    /// Marks a local pending applicant operation as expired but unsettled.
+    pub fn applicant_mark_expired_unsettled(
+        &mut self,
+        operation_id: &str,
+        local_node: &str,
+    ) -> Result<(), EnrollmentError> {
+        let tx = self.begin_write()?;
+        let Some(mut op) = Self::load_op(&tx, operation_id)? else {
+            return Err(EnrollmentError::NotFound);
+        };
+        if op.applicant != local_node {
+            return Err(EnrollmentError::IdentityMismatch);
+        }
+        if op.state != GrantState::Pending {
+            tx.commit()?;
+            return Ok(());
+        }
+        let (metadata, phase, _) = parse_operation_metadata(&op.result)?;
+        let mut result = op.result.clone();
+        if !metadata.contains_key("phase") {
+            result = with_metadata(&result, "phase", &phase)?;
+        }
+        let result = with_metadata(&result, "settlement", "expired-unsettled")?;
+        if result != op.result {
+            tx.execute(
+                "UPDATE enrollment_operations SET result = ?1 WHERE id = ?2",
+                params![result, operation_id],
+            )?;
+        }
+        op.result = result;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Applies an authoritative `expired` status with an empty grant list
+    /// (stage B: bound but never prepared). The operation becomes terminal
+    /// expired without creating relations or tombstones; any outstanding
+    /// settlement marker is cleared in the same transaction.
+    pub fn applicant_apply_expired_unprepared(
+        &mut self,
+        operation_id: &str,
+        local_node: &str,
+        now: u64,
+    ) -> Result<OperationView, EnrollmentError> {
+        let tx = self.begin_write()?;
+        let Some(mut op) = Self::load_op(&tx, operation_id)? else {
+            return Err(EnrollmentError::NotFound);
+        };
+        if op.applicant != local_node {
+            return Err(EnrollmentError::IdentityMismatch);
+        }
+        let (_, phase, _) = parse_operation_metadata(&op.result)?;
+        if op.state != GrantState::Pending || phase != "unbound" {
+            return Err(EnrollmentError::InvalidGrants(
+                "expired empty status is only valid for an unprepared stage B operation".to_owned(),
+            ));
+        }
+        if op
+            .grants
+            .iter()
+            .any(|edge| edge.state != GrantState::Pending)
+        {
+            return Err(EnrollmentError::InvalidGrants(
+                "expired empty status cannot terminalize prepared grants".to_owned(),
+            ));
+        }
+        let operation_relations: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM relations WHERE operation_id = ?1",
+            params![operation_id],
+            |row| row.get(0),
+        )?;
+        if operation_relations != 0 {
+            return Err(EnrollmentError::InvalidGrants(
+                "expired empty status is inconsistent with existing operation relations".to_owned(),
+            ));
+        }
+        let operation_tombstones: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM grant_tombstones WHERE operation_id = ?1",
+            params![operation_id],
+            |row| row.get(0),
+        )?;
+        if operation_tombstones != 0 {
+            return Err(EnrollmentError::InvalidGrants(
+                "expired empty status is inconsistent with existing operation tombstones"
+                    .to_owned(),
+            ));
+        }
+        for edge in &mut op.grants {
+            if edge.state == GrantState::Pending {
+                edge.state = GrantState::Expired;
+            }
+        }
+        op.state = GrantState::Expired;
+        op.result = without_metadata(&op.result, "settlement")?;
+        tx.execute(
+            "UPDATE enrollment_operations SET state = 'expired', grants = ?1, result = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                encode_grants(&op.grants),
+                op.result,
+                now as i64,
+                operation_id
+            ],
+        )?;
+        let peers = Self::operation_relation_peers(&tx, operation_id)?;
+        for peer in &peers {
+            Self::clear_override_if_no_active_relation(&tx, peer)?;
+        }
+        tx.commit()?;
+        Ok(view_for(&op))
+    }
+
+    /// Converges a locally prepared pending operation to terminal expired when
+    /// a confirm reaches an expired issuer (`operation_expired`/
+    /// `token_expired`). Only pending edges become expired and receive
+    /// tombstones; pending relations become expired, active relations are not
+    /// touched, and the settlement marker is cleared in the same transaction.
+    pub fn applicant_converge_expired_pending(
+        &mut self,
+        operation_id: &str,
+        local_node: &str,
+        issuer_node: &str,
+        now: u64,
+    ) -> Result<OperationView, EnrollmentError> {
+        let tx = self.begin_write()?;
+        let Some(mut op) = Self::load_op(&tx, operation_id)? else {
+            return Err(EnrollmentError::NotFound);
+        };
+        if op.applicant != local_node {
+            return Err(EnrollmentError::IdentityMismatch);
+        }
+        if op.state != GrantState::Pending {
+            tx.commit()?;
+            return Ok(view_for(&op));
+        }
+        for edge in &mut op.grants {
+            if edge.state != GrantState::Pending {
+                continue;
+            }
+            let existing_tombstone: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM grant_tombstones WHERE grant_id = ?1",
+                    params![edge.grant.grant_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(tombstone) = existing_tombstone {
+                edge.state = match tombstone.as_str() {
+                    "revoked" => GrantState::Revoked,
+                    "expired" => GrantState::Expired,
+                    _ => GrantState::Superseded,
+                };
+                tx.execute(
+                    "UPDATE relations SET state = ?1 WHERE operation_id = ?2 AND grant_id = ?3 AND state IN ('pending', 'active', 'offline')",
+                    params![
+                        edge.state.as_str(),
+                        operation_id,
+                        edge.grant.grant_id
+                    ],
+                )?;
+            } else {
+                edge.state = GrantState::Expired;
+                tx.execute(
+                    "INSERT OR IGNORE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
+                     VALUES (?1, ?2, ?3, ?4, 'expired')",
+                    params![
+                        edge.grant.grant_id,
+                        edge.grant.caller,
+                        edge.grant.owner,
+                        operation_id
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE relations SET state = 'expired' WHERE operation_id = ?1 AND grant_id = ?2 AND state IN ('pending', 'active', 'offline')",
+                    params![operation_id, edge.grant.grant_id],
+                )?;
+            }
+        }
+        let new_state = if op.grants.is_empty() {
+            GrantState::Expired
+        } else {
+            aggregate_grant_states(&op.grants)?
+        };
+        op.state = new_state;
+        op.result = without_metadata(&op.result, "settlement")?;
+        tx.execute(
+            "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
+            params![
+                new_state.as_str(),
+                encode_grants(&op.grants),
+                op.result,
                 now as i64,
                 operation_id
             ],

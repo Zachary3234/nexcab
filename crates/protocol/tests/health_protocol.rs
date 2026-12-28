@@ -1,4 +1,4 @@
-//! Protocol 1.1 health report codec samples and validation checks.
+//! Health report codec samples and validation checks for protocol 1.0.
 
 use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
 use nexcab_protocol::message::{
@@ -41,7 +41,7 @@ const GRANT_ID: &str = "c7d8e9f00123456789abcdef0123456789abcdef0123456789abcdef
 fn health_report_v1_1_sample_roundtrips_canonically() {
     let frame = decode_hex(sample!("health_report_v1_1.frame.hex"));
     let payload = single_frame(&frame);
-    let message = decode_message(&payload).expect("decode health.report v1.1 sample");
+    let message = decode_message(&payload).expect("decode health.report target sample");
     eprintln!("decoded: {message:?}");
     let NodeMessage::HealthReport(report) = &message else {
         panic!("expected health.report, got {message:?}");

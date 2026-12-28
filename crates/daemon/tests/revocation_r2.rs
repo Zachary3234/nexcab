@@ -29,7 +29,7 @@ const GROUP: &str = "name = \"Api\"\nvisibility = \"shared\"\n\n[[entries]]\nid 
 /// is disabled, matching the plain-invocation scenarios these tests cover.
 fn plain_session() -> nexcab_daemon::session::NegotiatedSession {
     nexcab_daemon::session::NegotiatedSession {
-        protocol: nexcab_protocol::version::ProtocolVersion::new(1, 1),
+        protocol: nexcab_protocol::version::ProtocolVersion::new(1, 0),
         capabilities: nexcab_protocol::version::NegotiatedCapabilities::new(),
     }
 }
@@ -70,6 +70,7 @@ fn setup() -> Setup {
     std::fs::create_dir(&services).expect("services dir");
     let (registry, _rx) = ServiceRegistry::open(&services, 8).expect("registry");
     registry.add_group("v1", GROUP).expect("add group");
+    nexcab_daemon::storage::create_database(&db, LOCAL).expect("create complete v1 database");
     let directory = Arc::new(DirectorySyncCoordinator::open(&db, LOCAL).expect("directory"));
     let store = Arc::new(Mutex::new(EnrollmentStore::open(&db).expect("store")));
     let coordinator = Arc::new(InvocationCoordinator::with_limits(

@@ -1,4 +1,4 @@
-//! Protocol 1.1 directory sync/update codec samples and grant binding checks.
+//! Directory sync/update codec samples and grant binding checks for protocol 1.0.
 
 use nexcab_protocol::framing::{NodeFrameDecoder, encode_frame};
 use nexcab_protocol::message::{
@@ -42,7 +42,7 @@ const SOURCE_NODE_ID: &str = "a3f8c2d10123456789abcdef0123456789abcdef0123456789
 fn directory_sync_v1_1_sample_roundtrips_canonically() {
     let frame = decode_hex(sample!("directory_sync_v1_1.frame.hex"));
     let payload = single_frame(&frame);
-    let message = decode_message(&payload).expect("decode directory.sync v1.1 sample");
+    let message = decode_message(&payload).expect("decode directory.sync grant sample");
     let expected = NodeMessage::DirectorySync(DirectorySync {
         grant_id: Some(GRANT_ID.to_owned()),
     });
@@ -57,7 +57,7 @@ fn directory_sync_v1_1_sample_roundtrips_canonically() {
 fn directory_update_v1_1_sample_roundtrips_canonically() {
     let frame = decode_hex(sample!("directory_update_v1_1.frame.hex"));
     let payload = single_frame(&frame);
-    let message = decode_message(&payload).expect("decode directory.update v1.1 sample");
+    let message = decode_message(&payload).expect("decode directory.update grant sample");
     let expected = NodeMessage::DirectoryUpdate(DirectoryUpdate {
         node_id: SOURCE_NODE_ID.to_owned(),
         node_name: "gpu-01".to_owned(),
@@ -152,9 +152,10 @@ fn directory_update_rejects_invalid_grant_id_and_keeps_1_0_optional() {
 
     let mut valid = base;
     valid.grant_id = Some(GRANT_ID.to_owned());
-    let encoded = encode_message(&NodeMessage::DirectoryUpdate(valid.clone())).expect("encode 1.1");
+    let encoded =
+        encode_message(&NodeMessage::DirectoryUpdate(valid.clone())).expect("encode grant sample");
     assert_eq!(
-        decode_message(&encoded).expect("decode 1.1"),
+        decode_message(&encoded).expect("decode grant sample"),
         NodeMessage::DirectoryUpdate(valid)
     );
 }

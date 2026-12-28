@@ -21,7 +21,7 @@ use crate::session::SessionDispatcher;
 use crate::tcp::forward::TcpCoordinator;
 
 use super::config::{MAX_TRANSITION_RECORDS, PeerLogSink, PeerRuntimeConfig};
-use super::directory::{PeerDirectory, PeerEnvironment};
+use super::directory::{AddressPolicy, PeerDirectory, PeerEnvironment, PolicyEnvironment};
 use super::driver::{DriverEvent, run_accept_driver, run_dial_driver};
 use super::state::{
     PeerConnectionState, PeerCore, PeerStatus, PeerTransition, ReadyOutcome, peer_transition_line,
@@ -160,7 +160,7 @@ struct DriverSlot {
     /// Effective dial address list the dial was started under; `None` for
     /// accept drivers. A session carries the snapshot of its own dial so a
     /// later list change cannot be attributed to an older connection.
-    dial_addresses: Option<Vec<SocketAddr>>,
+    dial_addresses: Option<(Vec<SocketAddr>, AddressPolicy)>,
 }
 
 pub(super) struct Worker {
@@ -193,7 +193,7 @@ pub(super) struct Worker {
     environment_retry_at: Option<Instant>,
     next_io_id: u64,
     last_published: Option<PeerStatus>,
-    last_env: Option<PeerEnvironment>,
+    last_env: Option<PolicyEnvironment>,
     last_transition: Option<PeerTransition>,
     last_log_key: Option<PeerLogKey>,
 }
@@ -289,11 +289,16 @@ impl Worker {
                 if self.refresh.take() {
                     self.core.on_refresh(Instant::now());
                 }
-                if let Some(env) = self.read_environment(now) {
+                if let Some((env, policy)) = self.read_environment(now) {
                     let refresh = Arc::clone(&self.refresh);
                     let local_revocation = refresh.lock_local_revocation();
-                    let directive = self.plan_environment_locked(&env, now, &local_revocation);
-                    self.last_env = Some(env.clone());
+                    let directive = self.plan_environment_locked(
+                        &env,
+                        policy.as_deref(),
+                        now,
+                        &local_revocation,
+                    );
+                    self.last_env = Some((env.clone(), policy.clone()));
                     // Retire every in-flight dial/handshake whose target address
                     // left the effective dial address list, independently of the
                     // core's `connecting` flag. A Ready session accepted from the
@@ -327,7 +332,7 @@ impl Worker {
                         self.close_generation_driver(generation);
                     }
                     if directive.dial {
-                        self.start_dial(&env);
+                        self.start_dial(&env, policy);
                     }
                 }
                 if let Some(generation) = self.core.on_ttl_expired(now) {
@@ -453,8 +458,8 @@ impl Worker {
         self.shutdown().await;
     }
 
-    fn read_environment(&mut self, now: Instant) -> Option<PeerEnvironment> {
-        match self.directory.checked_environment(&self.peer_id) {
+    fn read_environment(&mut self, now: Instant) -> Option<PolicyEnvironment> {
+        match self.directory.checked_address_policy(&self.peer_id) {
             Ok(env) => {
                 self.environment_retry_deadline = None;
                 self.environment_retry_at = None;
@@ -487,7 +492,9 @@ impl Worker {
                 self.environment_retry_at = None;
                 // Preserve the existing fail-closed behavior for confirmed
                 // non-contention failures, including unavailable overrides.
-                Some(self.directory.environment(&self.peer_id))
+                let env = self.directory.environment(&self.peer_id);
+                let policy = Some(env.addresses.clone());
+                Some((env, policy))
             }
         }
     }
@@ -557,12 +564,13 @@ impl Worker {
     ) -> super::state::CoreDirective {
         let refresh = Arc::clone(&self.refresh);
         let local = refresh.lock_local_revocation();
-        self.plan_environment_locked(env, now, &local)
+        self.plan_environment_locked(env, Some(&env.addresses), now, &local)
     }
 
     fn plan_environment_locked(
         &mut self,
         env: &PeerEnvironment,
+        address_policy: Option<&[SocketAddr]>,
         now: Instant,
         local: &LocalRevocationState,
     ) -> super::state::CoreDirective {
@@ -585,11 +593,11 @@ impl Worker {
             if !in_grace {
                 self.revocation_grace = None;
             }
-            self.core.plan(env, now)
+            self.core.plan_with_address_policy(env, address_policy, now)
         }
     }
 
-    fn start_dial(&mut self, env: &PeerEnvironment) {
+    fn start_dial(&mut self, env: &PeerEnvironment, policy: AddressPolicy) {
         let Some(credential) = env.credential.clone() else {
             return;
         };
@@ -654,7 +662,7 @@ impl Worker {
                 join,
                 generation: None,
                 dial_address: Some(address),
-                dial_addresses: Some(env.addresses.clone()),
+                dial_addresses: Some((env.addresses.clone(), policy)),
             },
         );
         self.dial_io = Some(io_id);
@@ -740,7 +748,7 @@ impl Worker {
                 let grant_active = self
                     .last_env
                     .as_ref()
-                    .map(|env| env.has_active_grant)
+                    .map(|(env, _)| env.has_active_grant)
                     .unwrap_or(false);
                 if !grant_active {
                     if self.dial_io == Some(io_id) {
@@ -754,20 +762,24 @@ impl Worker {
                     self.publish();
                     return;
                 }
-                // A locally dialed session carries the address list its dial
-                // was started under, so a later change cannot be recorded on an
-                // older connection. An accepted session takes the effective
-                // list of the current evaluation. A later change of that list
-                // invalidates the session in `PeerCore::plan`.
+                // Locally dialed sessions inherit their original policy.
+                // Accepted sessions inherit the current policy.
                 let dial_addresses = self
                     .drivers
                     .get(&io_id)
                     .and_then(|slot| slot.dial_addresses.clone())
-                    .or_else(|| self.last_env.as_ref().map(|env| env.addresses.clone()))
+                    .or_else(|| {
+                        self.last_env
+                            .as_ref()
+                            .map(|(env, policy)| (env.addresses.clone(), policy.clone()))
+                    })
                     .unwrap_or_default();
-                let outcome =
-                    self.core
-                        .on_ready(generation, initiated_by_local, dial_addresses, now);
+                let outcome = self.core.on_ready_with_address_policy(
+                    generation,
+                    initiated_by_local,
+                    dial_addresses,
+                    now,
+                );
                 match outcome {
                     ReadyOutcome::Accepted => {
                         if let Some(slot) = self.drivers.get_mut(&io_id) {
@@ -1210,6 +1222,7 @@ mod revocation_lifecycle_tests {
         use crate::enrollment::EnrollmentStore;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("environment.sqlite");
+        crate::storage::create_database(&path, &"a".repeat(64)).expect("create database");
         let store = EnrollmentStore::open(&path).unwrap();
         store.use_nonblocking_busy_policy().unwrap();
         let blocker = rusqlite::Connection::open(&path).unwrap();
@@ -1237,7 +1250,7 @@ mod revocation_lifecycle_tests {
         );
         assert_eq!(worker.environment_retry_deadline, original_deadline);
         blocker.execute_batch("ROLLBACK").unwrap();
-        let env = worker
+        let (env, _) = worker
             .read_environment(now + Duration::from_millis(10))
             .unwrap();
         assert!(env.has_active_grant);
@@ -1245,7 +1258,7 @@ mod revocation_lifecycle_tests {
         blocker
             .execute("UPDATE relations SET state = 'revoked'", [])
             .unwrap();
-        let env = worker.read_environment(now).unwrap();
+        let (env, _) = worker.read_environment(now).unwrap();
         assert!(!env.has_active_grant);
         assert_eq!(worker.plan_environment(&env, now).close_generation, Some(1));
     }
@@ -1386,7 +1399,7 @@ mod revocation_lifecycle_tests {
                 join: tokio::spawn(async {}),
                 generation: None,
                 dial_address: Some(env.addresses[0]),
-                dial_addresses: Some(env.addresses.clone()),
+                dial_addresses: Some((env.addresses.clone(), Some(env.addresses.clone()))),
             },
         );
         worker.last_env = None;

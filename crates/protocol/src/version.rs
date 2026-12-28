@@ -25,16 +25,18 @@ pub struct ProtocolVersion {
 }
 
 /// Node protocol baseline version.
+///
+/// Protocol 1.0 contains the complete current session baseline: handshake,
+/// heartbeat, directory, health, invocation, revocation, TCP forwarding, and
+/// WebSocket upgrade intents. Optional features are gated by explicit
+/// capabilities rather than protocol minor versions.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
-
-/// Protocol 1.2 minor version that introduces TCP forwarding messages.
-pub const MINOR_TCP_FORWARDING: u16 = 2;
 
 /// Capability name negotiated for TCP service forwarding.
 pub const CAPABILITY_TCP: &str = "tcp";
 
 /// The only TCP capability version implemented by this node.
-pub const TCP_CAPABILITY_VERSION: u32 = 3;
+pub const TCP_CAPABILITY_VERSION: u32 = 1;
 
 /// Capability name negotiated for the same-channel TCP completion marker.
 pub const CAPABILITY_TCP_COMPLETE: &str = "tcp.complete";
@@ -48,22 +50,21 @@ pub const CAPABILITY_WEBSOCKET: &str = "websocket";
 /// The only WebSocket capability version implemented by this node.
 pub const WEBSOCKET_CAPABILITY_VERSION: u32 = 1;
 
-/// Returns whether a session may send or accept protocol 1.2 `tcp.*` messages.
+/// Returns whether a session may send or accept `tcp.*` messages.
 ///
-/// TCP forwarding requires all gates: the negotiated protocol minor is at
-/// least 1.2, the negotiated `tcp` capability version is exactly 3, and the
-/// negotiated `tcp.complete` capability version is exactly 1. A `tcp` version
-/// of 2, 4 or anything else disables TCP forwarding, and a peer that does not
-/// negotiate `tcp.complete:1` disables TCP before any channel is opened (mixed
-/// versions must not open tunnels whose abort/close release depends on an
-/// unnegotiated completion marker). Higher or unknown versions never imply
-/// support for the implemented versions.
+/// TCP forwarding requires all gates: negotiated protocol major 1, negotiated
+/// `tcp` capability version exactly 1, and negotiated `tcp.complete`
+/// capability version exactly 1. Any other `tcp` version (for example a
+/// legacy `tcp:3` or a future `tcp:2`/`tcp:4`) disables TCP forwarding, and a
+/// peer that does not negotiate `tcp.complete:1` disables TCP before any
+/// channel is opened (mixed versions must not open tunnels whose abort/close
+/// release depends on an unnegotiated completion marker). Higher or unknown
+/// versions never imply support for the implemented versions.
 pub fn tcp_channel_enabled(
     protocol: ProtocolVersion,
     capabilities: &NegotiatedCapabilities,
 ) -> bool {
     protocol.major == 1
-        && protocol.minor >= MINOR_TCP_FORWARDING
         && capabilities.get(CAPABILITY_TCP) == Some(&TCP_CAPABILITY_VERSION)
         && capabilities.get(CAPABILITY_TCP_COMPLETE) == Some(&TCP_COMPLETE_CAPABILITY_VERSION)
 }
@@ -87,16 +88,14 @@ pub fn tcp_capability_map() -> CapabilityMap {
 
 /// Returns whether a session may exchange WebSocket upgrade intents.
 ///
-/// WebSocket upgrades require all gates: the negotiated protocol major is 1
-/// with minor at least 1 (Ready sessions already require this), and the
-/// negotiated `websocket` capability version is exactly 1. A negotiated
-/// version other than 1 (for example a future-only selection) never enables
-/// the version-1 implementation. Capability results never grant service
-/// access; per-entry WebSocket policy, grants and owner admission still
-/// apply invocation by invocation.
+/// WebSocket upgrades require all gates: negotiated protocol major 1 and the
+/// negotiated `websocket` capability version exactly 1. A negotiated version
+/// other than 1 (for example a future-only selection) never enables the
+/// version-1 implementation. Capability results never grant service access;
+/// per-entry WebSocket policy, grants and owner admission still apply
+/// invocation by invocation.
 pub fn websocket_enabled(protocol: ProtocolVersion, capabilities: &NegotiatedCapabilities) -> bool {
     protocol.major == 1
-        && protocol.minor >= 1
         && capabilities.get(CAPABILITY_WEBSOCKET) == Some(&WEBSOCKET_CAPABILITY_VERSION)
 }
 
@@ -334,21 +333,27 @@ mod tests {
     }
 
     #[test]
-    fn tcp_channel_requires_protocol_1_2_tcp_version_3_and_tcp_complete_1() {
+    fn tcp_channel_requires_major_one_tcp_version_1_and_tcp_complete_1() {
         use super::{
             CAPABILITY_TCP as TCP_CAPABILITY, CAPABILITY_TCP_COMPLETE as TCP_COMPLETE,
             tcp_channel_enabled,
         };
         let ready: std::collections::BTreeMap<String, u32> = [
-            (TCP_CAPABILITY.to_string(), 3u32),
+            (TCP_CAPABILITY.to_string(), 1u32),
             (TCP_COMPLETE.to_string(), 1u32),
         ]
         .into_iter()
         .collect();
-        let tcp3_without_complete: std::collections::BTreeMap<String, u32> =
-            [(TCP_CAPABILITY.to_string(), 3u32)].into_iter().collect();
+        let tcp_without_complete: std::collections::BTreeMap<String, u32> =
+            [(TCP_CAPABILITY.to_string(), 1u32)].into_iter().collect();
         let tcp2 = [
             (TCP_CAPABILITY.to_string(), 2u32),
+            (TCP_COMPLETE.to_string(), 1u32),
+        ]
+        .into_iter()
+        .collect();
+        let tcp3 = [
+            (TCP_CAPABILITY.to_string(), 3u32),
             (TCP_COMPLETE.to_string(), 1u32),
         ]
         .into_iter()
@@ -360,24 +365,40 @@ mod tests {
         .into_iter()
         .collect();
         let complete2 = [
-            (TCP_CAPABILITY.to_string(), 3u32),
+            (TCP_CAPABILITY.to_string(), 1u32),
             (TCP_COMPLETE.to_string(), 2u32),
         ]
         .into_iter()
         .collect();
         let none = Default::default();
-        assert!(tcp_channel_enabled(ProtocolVersion::new(1, 2), &ready));
+        assert!(tcp_channel_enabled(ProtocolVersion::new(1, 0), &ready));
         assert!(tcp_channel_enabled(ProtocolVersion::new(1, 3), &ready));
-        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 1), &ready));
-        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 2), &tcp2));
-        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 2), &tcp4));
-        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 2), &complete2));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 0), &tcp2));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 0), &tcp3));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 0), &tcp4));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 0), &complete2));
         assert!(!tcp_channel_enabled(
-            ProtocolVersion::new(1, 2),
-            &tcp3_without_complete
+            ProtocolVersion::new(1, 0),
+            &tcp_without_complete
         ));
-        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 2), &none));
-        assert!(!tcp_channel_enabled(ProtocolVersion::new(2, 2), &ready));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(1, 0), &none));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(2, 0), &ready));
+        assert!(!tcp_channel_enabled(ProtocolVersion::new(0, 0), &ready));
+    }
+
+    #[test]
+    fn websocket_requires_major_one_and_version_1_without_minor_gate() {
+        use super::{CAPABILITY_WEBSOCKET as WS, websocket_enabled};
+        let ready: std::collections::BTreeMap<String, u32> =
+            [(WS.to_string(), 1u32)].into_iter().collect();
+        let future: std::collections::BTreeMap<String, u32> =
+            [(WS.to_string(), 2u32)].into_iter().collect();
+        let none = Default::default();
+        assert!(websocket_enabled(ProtocolVersion::new(1, 0), &ready));
+        assert!(websocket_enabled(ProtocolVersion::new(1, 4), &ready));
+        assert!(!websocket_enabled(ProtocolVersion::new(2, 0), &ready));
+        assert!(!websocket_enabled(ProtocolVersion::new(1, 0), &future));
+        assert!(!websocket_enabled(ProtocolVersion::new(1, 0), &none));
     }
 
     #[test]

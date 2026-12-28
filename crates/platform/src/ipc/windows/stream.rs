@@ -12,7 +12,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, OPEN_EXISTING, ReadFile, WriteFile,
 };
-use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe, WaitNamedPipeW};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, DisconnectNamedPipe, GetNamedPipeServerProcessId, WaitNamedPipeW,
+};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use super::cancellation::{PendingSpec, wait_blocking_operation, wait_pending};
@@ -70,6 +72,16 @@ impl IpcStream {
                 _ => return Err(IpcError::Io(error)),
             }
         }
+    }
+
+    /// Queries the process ID of the server on this connected named pipe.
+    pub fn server_process_id(&self) -> io::Result<u32> {
+        let mut pid = 0;
+        // The stream owns the pipe handle for the duration of the call.
+        if unsafe { GetNamedPipeServerProcessId(self.handle.0, &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pid)
     }
 }
 

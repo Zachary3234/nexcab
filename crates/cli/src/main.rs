@@ -667,9 +667,15 @@ fn group_id_from_path(path: &Path) -> Result<String, String> {
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if let [flag, rest @ ..] = args.as_slice()
+        && flag == "--service-ready"
+    {
+        return service_ready(rest);
+    }
     match parse_args(&args) {
         Ok(Command::Version) => {
-            println!("nexcab {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", nexcab_platform::version_line("nexcab"));
             ExitCode::from(EXIT_OK)
         }
         Ok(Command::Help) => {
@@ -1322,6 +1328,10 @@ fn report_error(error: AdminError) -> ExitCode {
             eprintln!("nexcab: daemon is not running");
             ExitCode::from(EXIT_NOT_RUNNING)
         }
+        AdminError::IncompatibleEnvelope => {
+            eprintln!("nexcab: incompatible management protocol version");
+            ExitCode::from(EXIT_INCOMPATIBLE_VERSION)
+        }
         AdminError::IncompatibleVersion { client, daemon } => {
             eprintln!(
                 "nexcab: incompatible management protocol version (client {client}, daemon {daemon})"
@@ -1403,4 +1413,28 @@ fn print_status(status: &DaemonStatus) {
     println!("software_version: {}", status.software_version);
     println!("node_id: {}", status.node_id);
     println!("schema_version: {}", status.schema_version);
+}
+
+#[cfg(windows)]
+fn service_ready(args: &[OsString]) -> ExitCode {
+    let [pid] = args else {
+        return ExitCode::from(EXIT_USAGE);
+    };
+    let Some(pid) = pid
+        .to_str()
+        .filter(|pid| pid.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|pid| pid.parse::<std::num::NonZeroU32>().ok())
+    else {
+        return ExitCode::from(EXIT_USAGE);
+    };
+
+    let result = AdminEndpoint::default_for_user()
+        .map_err(AdminError::from)
+        .and_then(|endpoint| AdminClient::connect_for_process(&endpoint, pid))
+        .and_then(|mut client| client.status());
+    ExitCode::from(if result.is_ok() {
+        EXIT_OK
+    } else {
+        EXIT_REQUEST_FAILED
+    })
 }

@@ -8,7 +8,10 @@
 
 #[cfg(windows)]
 mod windows_impl {
-    use std::io::Write;
+    use std::io::{ErrorKind, Write};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
     use nexcab_protocol::admin::{
@@ -62,8 +65,29 @@ mod windows_impl {
         value
     }
 
-    /// Hand-encoded named-msgpack request envelope for an unknown request type.
+    /// Hand-encoded new management outer envelope wrapping an unknown inner type.
     fn unknown_request_payload() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(map_header(2));
+        out.extend(raw_str("envelope"));
+        out.extend(raw_str("nexcab.admin.v1"));
+        out.extend(raw_str("message"));
+        out.push(map_header(2));
+        out.extend(raw_str("protocol"));
+        out.push(map_header(2));
+        out.extend(raw_str("major"));
+        out.push(uint(1));
+        out.extend(raw_str("minor"));
+        out.push(uint(0));
+        out.extend(raw_str("body"));
+        out.push(map_header(1));
+        out.extend(raw_str("type"));
+        out.extend(raw_str("unknown_request_type"));
+        out
+    }
+
+    /// Hand-encoded legacy flat management request (no outer envelope).
+    fn legacy_flat_payload() -> Vec<u8> {
         let mut out = Vec::new();
         out.push(map_header(2));
         out.extend(raw_str("protocol"));
@@ -71,12 +95,48 @@ mod windows_impl {
         out.extend(raw_str("major"));
         out.push(uint(1));
         out.extend(raw_str("minor"));
-        out.push(uint(1));
+        out.push(uint(5));
         out.extend(raw_str("body"));
         out.push(map_header(1));
         out.extend(raw_str("type"));
-        out.extend(raw_str("unknown_request_type"));
+        out.extend(raw_str("ping"));
         out
+    }
+
+    fn read_with_deadline(
+        mut stream: IpcStream,
+        timeout: Duration,
+    ) -> Result<Result<Option<Vec<u8>>, IpcError>, ()> {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = read_frame(&mut stream);
+            let _ = sender.send(result);
+        });
+        receiver.recv_timeout(timeout).map_err(|_| ())
+    }
+
+    /// Accepts only a clean peer close / broken-pipe read within a bounded
+    /// deadline; frames, timeouts and unrelated I/O errors are failures.
+    fn expect_connection_closed(stream: IpcStream) -> Result<(), String> {
+        let read = read_with_deadline(stream, Duration::from_secs(2))
+            .map_err(|()| "timed out waiting for connection close".to_owned())?;
+        match read {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err("unexpected response frame on closed connection".to_owned()),
+            Err(IpcError::Io(error))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::NotConnected
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(format!("unexpected read error instead of close: {error:?}")),
+        }
     }
 
     fn describe(response: &AdminResponse) -> String {
@@ -197,6 +257,18 @@ mod windows_impl {
             }
         };
 
+        macro_rules! connect_or_fail {
+            ($name:literal) => {
+                match connect_retry(pipe) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        check($name, false, format!("connect failed: {error:?}"));
+                        return 1;
+                    }
+                }
+            };
+        }
+
         // 1. Valid status request round trip.
         match connect(pipe) {
             Err(error) => {
@@ -214,7 +286,8 @@ mod windows_impl {
         }
 
         // 2. Incompatible major version.
-        if let Ok(mut stream) = connect_retry(pipe) {
+        {
+            let mut stream = connect_or_fail!("incompatible_version_connect");
             let payload = encode_request(&AdminRequest {
                 protocol: AdminProtocolVersion::new(2, 0),
                 body: AdminRequestBody::Status,
@@ -230,7 +303,8 @@ mod windows_impl {
         }
 
         // 3. Unknown request type, then a valid request on the same connection.
-        if let Ok(mut stream) = connect_retry(pipe) {
+        {
+            let mut stream = connect_or_fail!("unknown_request_connect");
             let payload = unknown_request_payload();
             match roundtrip(&mut stream, &payload) {
                 Ok(response) => {
@@ -248,51 +322,77 @@ mod windows_impl {
             }
         }
 
-        // 4. Malformed payload, then a valid request on the same connection.
-        if let Ok(mut stream) = connect_retry(pipe) {
+        // 4. Malformed/array outer payload: new-envelope incompatible_version then close.
+        {
+            let mut stream = connect_or_fail!("malformed_payload_connect");
             match roundtrip(&mut stream, &[0x92, 0xff, 0xff]) {
                 Ok(response) => {
-                    let ok = error_code(&response) == Some(AdminErrorCode::UnsupportedRequest);
-                    check("malformed_payload", ok, describe(&response));
+                    let ok = error_code(&response) == Some(AdminErrorCode::IncompatibleVersion);
+                    check(
+                        "malformed_payload_incompatible_version",
+                        ok,
+                        describe(&response),
+                    );
                 }
-                Err(error) => check("malformed_payload", false, error),
+                Err(error) => check("malformed_payload_incompatible_version", false, error),
             }
-            match roundtrip(&mut stream, &valid_request(AdminRequestBody::Ping)) {
+            match expect_connection_closed(stream) {
+                Ok(()) => check(
+                    "malformed_payload_closes_connection",
+                    true,
+                    "closed".to_owned(),
+                ),
+                Err(error) => check("malformed_payload_closes_connection", false, error),
+            }
+        }
+
+        // 4b. Legacy flat request: new-envelope incompatible_version then close.
+        {
+            let mut stream = connect_or_fail!("legacy_flat_connect");
+            match roundtrip(&mut stream, &legacy_flat_payload()) {
                 Ok(response) => {
-                    let ok = matches!(response.body, AdminResponseBody::Pong);
-                    check("same_connection_after_malformed", ok, describe(&response));
+                    let ok = error_code(&response) == Some(AdminErrorCode::IncompatibleVersion);
+                    check("legacy_flat_incompatible_version", ok, describe(&response));
                 }
-                Err(error) => check("same_connection_after_malformed", false, error),
+                Err(error) => check("legacy_flat_incompatible_version", false, error),
+            }
+            match expect_connection_closed(stream) {
+                Ok(()) => check("legacy_flat_closes_connection", true, "closed".to_owned()),
+                Err(error) => check("legacy_flat_closes_connection", false, error),
             }
         }
 
         // 5. Oversized frame (declared length above the 64 KiB limit).
-        if let Ok(mut stream) = connect_retry(pipe) {
+        {
+            let mut stream = connect_or_fail!("oversized_frame_connect");
             let mut header = ((MAX_FRAME + 1) as u32).to_be_bytes().to_vec();
             header.extend_from_slice(&[0u8; 16]);
-            let _ = stream.write_all(&header);
-            let _ = stream.flush();
-            match read_frame(&mut stream) {
-                Ok(None) => check("oversized_frame_closes_connection", true, "closed".to_owned()),
-                Ok(Some(_)) => check(
+            if let Err(error) = stream.write_all(&header).and_then(|()| stream.flush()) {
+                check(
                     "oversized_frame_closes_connection",
                     false,
-                    "unexpected response frame".to_owned(),
-                ),
-                Err(error) => check(
-                    "oversized_frame_closes_connection",
-                    true,
-                    format!("frame error {error}"),
-                ),
+                    format!("write failed: {error}"),
+                );
+            } else {
+                match expect_connection_closed(stream) {
+                    Ok(()) => check(
+                        "oversized_frame_closes_connection",
+                        true,
+                        "closed".to_owned(),
+                    ),
+                    Err(error) => check("oversized_frame_closes_connection", false, error),
+                }
             }
         }
 
         // 6. Truncated frame (declared 100 bytes, only 5 sent, then half-close).
-        if let Ok(mut stream) = connect_retry(pipe) {
+        {
+            let mut stream = connect_or_fail!("truncated_frame_connect");
             let mut bytes = 100u32.to_be_bytes().to_vec();
             bytes.extend_from_slice(&[0u8; 5]);
-            let _ = stream.write_all(&bytes);
-            let _ = stream.flush();
+            if let Err(error) = stream.write_all(&bytes).and_then(|()| stream.flush()) {
+                check("truncated_frame_write", false, format!("write failed: {error}"));
+            }
             drop(stream);
         }
 

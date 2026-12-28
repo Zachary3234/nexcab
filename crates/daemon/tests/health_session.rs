@@ -235,6 +235,10 @@ async fn health_reports_cover_recovery_expiry_and_session_rebuild() {
 
     // A is the owner: publishes shared services, has inbound B. Reports are
     // sent every 400 ms so a 150 ms consumer TTL can expire between reports.
+    // The coordinators and health stores require existing complete v1
+    // databases, so create each fixture before opening.
+    nexcab_daemon::storage::create_database(&db_a, &id_a).expect("create database a fixture");
+    nexcab_daemon::storage::create_database(&db_b, &id_b).expect("create database b fixture");
     let coord_a = Arc::new(DirectorySyncCoordinator::open(&db_a, &id_a).expect("coord a"));
     set_relation(&db_a, &id_b, "inbound", GRANT);
     let (_, published) = coord_a
@@ -352,6 +356,24 @@ async fn health_reports_cover_recovery_expiry_and_session_rebuild() {
     .await;
     let refreshed = health_b.view_now(&id_a, "api").expect("view");
     assert_eq!(refreshed.generation, generation_1);
+
+    // A new grant on the same session must restore the deleted projection
+    // even when the owner has not changed its publication version.
+    let renewed = "d7d8e9f00123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    health_b.revoke_outbound(&id_a);
+    assert!(coord_b.revoke_outbound(&id_a).expect("delete projection"));
+    set_relation(&db_b, &id_a, "outbound", renewed);
+    set_relation(&db_a, &id_b, "inbound", renewed);
+    wait_until(
+        || {
+            coord_b.projection(&id_a).expect("projection").is_some()
+                && health_b.view_now(&id_a, "api").is_some_and(|view| {
+                    view.generation == generation_1 && view.directory_version == 1
+                })
+        },
+        "new grant restores the projection without reconnecting",
+    )
+    .await;
 
     // Session rebuild: restart the owner; B clears health on the new Ready
     // generation and rebinds from a fresh report on that generation.

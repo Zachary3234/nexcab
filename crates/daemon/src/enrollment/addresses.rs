@@ -11,7 +11,7 @@
 //! transaction back, leaving the previously committed addresses in place both
 //! in the database and in every reader.
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 
 use super::EnrollmentStore;
 use super::types::EnrollmentError;
@@ -65,9 +65,7 @@ impl EnrollmentStore {
         addresses: &[String],
         now: u64,
     ) -> Result<(), EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM relations WHERE peer = ?1 AND state = 'active'",
             params![peer],
@@ -90,9 +88,7 @@ impl EnrollmentStore {
     /// Returns whether an override row existed. Requires an active relation
     /// for the peer (`EnrollmentError::NotFound` otherwise).
     pub fn clear_peer_address_override(&mut self, peer: &str) -> Result<bool, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM relations WHERE peer = ?1 AND state = 'active'",
             params![peer],

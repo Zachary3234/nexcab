@@ -1056,28 +1056,27 @@ fn admin_1_5_tcp_mapping_management_commands() {
     nodes.ready(outside);
     nodes.ready(pool_port);
 
-    // A 1.4 simulated client cannot use the 1.5 request bodies; the same
-    // connection keeps serving low-minor requests.
+    // A future-minor same-major request is clamped to the 1.0 baseline and
+    // keeps the same connection usable for subsequent requests.
     let mut stream = IpcStream::connect(&nodes.consumer.endpoint).expect("raw admin connection");
+    let future_minor = AdminProtocolVersion::new(1, 4);
     let payload = encode_request(&AdminRequest {
-        protocol: AdminProtocolVersion::new(1, 4),
+        protocol: future_minor,
         body: AdminRequestBody::TcpMappingList,
     })
-    .expect("encode 1.4 request");
-    write_frame(&mut stream, &payload).expect("write 1.4 request");
+    .expect("encode future-minor request");
+    write_frame(&mut stream, &payload).expect("write future-minor request");
     let frame = read_frame(&mut stream)
-        .expect("read 1.4 response")
+        .expect("read future-minor response")
         .expect("response frame");
-    let response = decode_response(&frame).expect("decode 1.4 response");
-    assert_eq!(response.protocol, AdminProtocolVersion::new(1, 4));
-    match response.body {
-        AdminResponseBody::Error { code, .. } => {
-            assert_eq!(code, AdminErrorCode::UnsupportedRequest)
-        }
-        other => panic!("unexpected 1.4 response: {other:?}"),
-    }
+    let response = decode_response(&frame).expect("decode future-minor response");
+    assert_eq!(response.protocol, AdminProtocolVersion::new(1, 0));
+    assert!(matches!(
+        response.body,
+        AdminResponseBody::TcpMappingList { .. }
+    ));
     let payload = encode_request(&AdminRequest {
-        protocol: AdminProtocolVersion::new(1, 4),
+        protocol: future_minor,
         body: AdminRequestBody::Ping,
     })
     .expect("encode ping");

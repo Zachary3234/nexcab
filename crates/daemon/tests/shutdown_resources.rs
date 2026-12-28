@@ -51,7 +51,7 @@ fn repeated_initialize_and_shutdown_releases_descriptors() {
     for _ in 0..25 {
         let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
         assert_eq!(runtime.node_id().len(), 64);
-        assert_eq!(runtime.schema_version(), 5);
+        assert_eq!(runtime.schema_version(), 1);
         runtime.shutdown().expect("shutdown runtime");
         assert!(runtime.is_shutdown());
     }
@@ -112,12 +112,17 @@ fn repeated_initialize_and_shutdown_releases_descriptors() {
     }
 
     // Repair the fixture and verify identity stability and restored read/write.
+    // The dedicated database has no migration path from a partial or older
+    // schema, so the fixture rebuilds the complete v1 structure: drop every
+    // table, re-run the published v1 DDL, restore the single `local_identity`
+    // row, and re-mark the format header.
     {
         let connection = Connection::open(&database_path).expect("open database to repair");
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
-                 DROP TABLE directory_snapshots;
+                 DROP TABLE IF EXISTS local_identity;
+                 DROP TABLE IF EXISTS directory_snapshots;
                  DROP TABLE IF EXISTS peers;
                  DROP TABLE IF EXISTS relations;
                  DROP TABLE IF EXISTS invites;
@@ -127,21 +132,30 @@ fn repeated_initialize_and_shutdown_releases_descriptors() {
                  DROP TABLE IF EXISTS remote_directory_watermarks;
                  DROP TABLE IF EXISTS remote_directory_projections;
                  DROP TABLE IF EXISTS peer_dial_addresses;
-                 DROP TABLE IF EXISTS tcp_mappings;
-                 CREATE TABLE directory_snapshots (
-                     node_id TEXT PRIMARY KEY NOT NULL,
-                     node_name TEXT NOT NULL,
-                     version INTEGER NOT NULL,
-                     snapshot BLOB NOT NULL
-                 );
-                 PRAGMA user_version = 0;",
+                 DROP TABLE IF EXISTS tcp_mappings;",
             )
-            .expect("restore compatible schema");
+            .expect("drop partial schema");
+        connection
+            .execute_batch(nexcab_daemon::storage::MIGRATIONS[0].sql)
+            .expect("rebuild complete v1 schema");
+        connection
+            .execute(
+                "INSERT INTO local_identity (node_id) VALUES (?1)",
+                [&node_id],
+            )
+            .expect("restore local identity row");
+        connection
+            .execute_batch(&format!(
+                "PRAGMA application_id = {}; PRAGMA user_version = {};",
+                nexcab_daemon::storage::APPLICATION_ID,
+                nexcab_daemon::storage::SCHEMA_VERSION
+            ))
+            .expect("restore format header");
     }
     let mut recovered =
         DaemonRuntime::initialize(Some(&fail_home)).expect("recover after fixture repair");
     assert_eq!(recovered.node_id(), node_id);
-    assert_eq!(recovered.schema_version(), 5);
+    assert_eq!(recovered.schema_version(), 1);
     let update = DirectoryUpdate {
         node_id: "a".repeat(64),
         node_name: "recovered-node".to_owned(),

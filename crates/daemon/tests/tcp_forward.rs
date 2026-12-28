@@ -31,7 +31,7 @@ use nexcab_daemon::tcp::forward::{
     EntryDenial, EntryOutcome, MAX_ENTRY_REJECTION_RECORDS, TcpCoordinator, TcpLimits,
 };
 use nexcab_protocol::message::{NodeMessage, ServiceRejectCode, TcpOpen};
-use nexcab_protocol::version::{CapabilityMap, ProtocolVersion, tcp_capability_map};
+use nexcab_protocol::version::{CapabilityMap, tcp_capability_map};
 use nexcab_transport::{NodeKeypair, ServerConfig, TransportListener};
 use rusqlite::{Connection, params};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -89,7 +89,7 @@ impl PeerDirectory for TestDirectory {
 
 #[derive(Clone, Copy)]
 enum HandshakeProfile {
-    Legacy11,
+    PlainNoTcp,
     TcpComplete,
     TcpWithoutComplete,
 }
@@ -98,18 +98,14 @@ fn dispatcher_profile(node_id: &str, profile: HandshakeProfile) -> Arc<SessionDi
     let mut config =
         HandshakeConfig::new(node_id.to_owned()).with_handshake_timeout(Duration::from_secs(5));
     match profile {
-        HandshakeProfile::Legacy11 => {}
+        HandshakeProfile::PlainNoTcp => {}
         HandshakeProfile::TcpComplete => {
-            config = config
-                .with_protocol(ProtocolVersion::new(1, 2))
-                .with_capabilities(tcp_capability_map());
+            config = config.with_capabilities(tcp_capability_map());
         }
         HandshakeProfile::TcpWithoutComplete => {
             let mut capabilities = CapabilityMap::new();
-            capabilities.insert("tcp".to_owned(), vec![3]);
-            config = config
-                .with_protocol(ProtocolVersion::new(1, 2))
-                .with_capabilities(capabilities);
+            capabilities.insert("tcp".to_owned(), vec![1]);
+            config = config.with_capabilities(capabilities);
         }
     }
     Arc::new(SessionDispatcher::new(config))
@@ -447,7 +443,7 @@ impl Nodes {
         let profile = if tcp_handshake {
             HandshakeProfile::TcpComplete
         } else {
-            HandshakeProfile::Legacy11
+            HandshakeProfile::PlainNoTcp
         };
         Self::start_with_profiles(owner_limits, entry_limits, profile, profile, upstream).await
     }
@@ -478,6 +474,8 @@ impl Nodes {
             .add_group("g", &tcp_group_toml("webui-tcp", upstream.port()))
             .expect("add tcp group");
         let owner_registry = Arc::new(owner_registry);
+        nexcab_daemon::storage::create_database(&owner_db, &owner_key.node_id())
+            .expect("create owner database");
         let owner_directory = Arc::new(
             DirectorySyncCoordinator::open(&owner_db, owner_key.node_id()).expect("owner sync"),
         );
@@ -538,6 +536,8 @@ impl Nodes {
         let (entry_registry, _entry_changes) =
             ServiceRegistry::open(&entry_services, 8).expect("entry registry");
         let entry_registry = Arc::new(entry_registry);
+        nexcab_daemon::storage::create_database(&entry_db, &entry_id)
+            .expect("create entry database");
         let entry_directory =
             Arc::new(DirectorySyncCoordinator::open(&entry_db, &entry_id).expect("entry sync"));
         set_relation(&entry_db, &owner_id, "outbound", GRANT);
@@ -979,9 +979,9 @@ async fn tcp_forward_session_close_cancels_entry_tunnel_and_releases_permits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tcp_forward_requires_1_2_tcp_version_3_and_active_mapping() {
+async fn tcp_forward_requires_tcp_capabilities_and_active_mapping() {
     let upstream = EchoUpstream::start().await;
-    // Protocol 1.1 session (no tcp capability): the entry gate refuses before
+    // Baseline session without tcp capabilities: the entry gate refuses before
     // opening any channel.
     let nodes = Nodes::start(
         TcpLimits::default(),
@@ -1005,7 +1005,7 @@ async fn tcp_forward_requires_1_2_tcp_version_3_and_active_mapping() {
     assert_eq!(nodes.upstream.accepts(), 0);
     assert!(nodes.entry_tcp.entry_rejections().is_empty());
 
-    // Negotiated 1.1 session receiving a `tcp.open` on a business channel: it
+    // Session without tcp capabilities receiving a `tcp.open` on a business channel: it
     // is a protocol violation, the owner closes the channel and writes no
     // reply frame at all (no `tcp.reject`).
     let generation = match nodes
@@ -1020,7 +1020,7 @@ async fn tcp_forward_requires_1_2_tcp_version_3_and_active_mapping() {
         .entry_mgr
         .open_stream(&nodes.owner_key.node_id(), generation)
         .await
-        .expect("open channel on 1.1 session");
+        .expect("open channel on no-tcp session");
     write_node_message(
         &mut stream,
         &NodeMessage::TcpOpen(TcpOpen {
@@ -1037,7 +1037,7 @@ async fn tcp_forward_requires_1_2_tcp_version_3_and_active_mapping() {
         .expect("read violating channel");
     assert!(
         violating_reply.is_empty(),
-        "1.1 session must close a violating tcp.open channel without any reply frame"
+        "no-tcp session must close a violating tcp.open channel without any reply frame"
     );
     nodes.wait_resources_released().await;
     nodes.shutdown().await;
@@ -1802,7 +1802,7 @@ async fn tcp_forward_requires_tcp_complete_capability_before_opening_channel() {
     assert_eq!(nodes.upstream.accepts(), 0);
 
     // A manually opened business channel carrying tcp.open on a session that
-    // negotiated 1.2 + tcp:3 but no tcp.complete:1 is closed without any reply
+    // negotiated tcp:1 without tcp.complete:1 is closed without any reply
     // frame and never dials upstream.
     let generation = match nodes
         .entry_mgr

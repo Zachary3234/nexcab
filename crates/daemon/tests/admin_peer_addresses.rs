@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use nexcab_client::{AdminClient, AdminError};
-use nexcab_daemon::admin::AdminServer;
+use nexcab_daemon::admin::{AdminMeasuredResponse, AdminMeasurementOverride, AdminServer};
 use nexcab_daemon::enrollment::{EnrollmentError, EnrollmentStore};
 use nexcab_daemon::identity::Identity;
 use nexcab_daemon::node::NodeManager;
@@ -38,9 +38,9 @@ const WRITE_FAILURE_MARKER: &str = "simulated address write failure marker";
 
 fn sample_status() -> DaemonStatus {
     DaemonStatus {
-        software_version: "0.1.0".to_owned(),
+        software_version: nexcab_platform::SOFTWARE_VERSION.to_owned(),
         node_id: "a".repeat(64),
-        schema_version: 5,
+        schema_version: 1,
     }
 }
 
@@ -53,10 +53,8 @@ fn new_nodes(
     let identity = Identity::load_or_create(&home.join("identity")).expect("identity");
     let db = home.join("data").join("nexcab.sqlite");
     std::fs::create_dir_all(db.parent().expect("data dir")).expect("data dir");
-    {
-        let store = EnrollmentStore::open(&db).expect("enrollment store");
-        drop(store);
-    }
+    nexcab_daemon::storage::create_database(&db, identity.node_id())
+        .expect("create complete v1 database");
     let store = Arc::new(Mutex::new(
         EnrollmentStore::open(&db).expect("enrollment store"),
     ));
@@ -177,7 +175,7 @@ fn address_view(peer: &str, source: NodeAddressSource, addresses: &[&str]) -> No
 }
 
 #[test]
-fn address_requests_require_minor_four_and_old_clients_keep_working() {
+fn address_requests_are_baseline_and_future_minor_clamps() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
     {
@@ -208,22 +206,22 @@ fn address_requests_require_minor_four_and_old_clients_keep_working() {
                 peer: ACTIVE_A.to_owned(),
             },
         ] {
-            let (response, payload) = raw_request(&mut stream, v13, body);
-            assert_eq!(response.protocol, v13);
-            match response.body {
-                AdminResponseBody::Error { code, message } => {
-                    assert_eq!(code, AdminErrorCode::UnsupportedRequest);
-                    assert!(message.contains("minor 4"), "{message}");
-                    assert!(message.contains("negotiated 1.3"), "{message}");
-                }
-                other => panic!("unexpected response: {other:?}"),
-            }
-            assert!(!String::from_utf8_lossy(&payload).contains(ACTIVE_A));
+            let (response, _payload) = raw_request(&mut stream, v13, body);
+            assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
+            assert!(
+                matches!(
+                    response.body,
+                    AdminResponseBody::NodeAddressList { .. }
+                        | AdminResponseBody::NodeAddressSet { .. }
+                        | AdminResponseBody::NodeAddressClear { .. }
+                ),
+                "unexpected response: {response:?}"
+            );
         }
 
-        // Old 1.3 requests still succeed on the same connection.
+        // Future-minor requests stay usable on the same connection.
         let (response, _) = raw_request(&mut stream, v13, AdminRequestBody::NodeList);
-        assert_eq!(response.protocol, v13);
+        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
         match response.body {
             AdminResponseBody::NodeList { nodes } => assert_eq!(nodes.len(), 1),
             other => panic!("unexpected node list response: {other:?}"),
@@ -865,10 +863,8 @@ fn concurrent_address_updates_and_revocation_leave_no_override_after_last_edge()
     for iteration in 0..8 {
         let temp = tempfile::tempdir().expect("tempdir");
         let db = temp.path().join("race.sqlite");
-        {
-            let store = EnrollmentStore::open(&db).expect("migrate database");
-            drop(store);
-        }
+        nexcab_daemon::storage::create_database(&db, &"a".repeat(64))
+            .expect("create complete v1 database");
         seed_store_with_active_relation(&db);
         let store_set = Arc::new(Mutex::new(EnrollmentStore::open(&db).expect("set store")));
         let store_unlink = Arc::new(Mutex::new(
@@ -930,10 +926,8 @@ fn concurrent_address_updates_and_revocation_leave_no_override_after_last_edge()
     for iteration in 0..8 {
         let temp = tempfile::tempdir().expect("tempdir");
         let db = temp.path().join("race-clear.sqlite");
-        {
-            let store = EnrollmentStore::open(&db).expect("migrate database");
-            drop(store);
-        }
+        nexcab_daemon::storage::create_database(&db, &"a".repeat(64))
+            .expect("create complete v1 database");
         seed_store_with_active_relation(&db);
         {
             let mut store = EnrollmentStore::open(&db).expect("seed store");
@@ -989,6 +983,147 @@ fn concurrent_address_updates_and_revocation_leave_no_override_after_last_edge()
             store.peer_address_override(&peer).expect("override"),
             None,
             "iteration {iteration}: concurrent clear and revocation must not leave an override"
+        );
+    }
+}
+
+fn run_measured_address_request<F>(
+    nodes: &Arc<NodeManager>,
+    measurement: AdminMeasurementOverride,
+    test: F,
+) -> usize
+where
+    F: FnOnce(&mut AdminClient) -> usize,
+{
+    let runtime = tempfile::tempdir().expect("runtime");
+    let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
+    let server = AdminServer::bind(&endpoint, sample_status())
+        .expect("bind")
+        .with_nodes(Arc::clone(nodes))
+        .with_measurement_override(measurement);
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one().expect("serve"));
+        let mut client = AdminClient::connect(&endpoint).expect("connect");
+        let served = test(&mut client);
+        drop(client);
+        let actual = handle.join().expect("server thread");
+        assert_eq!(actual, served);
+        served
+    })
+}
+
+#[test]
+fn node_address_measurement_injection_rejects_without_commit_or_connection_loss() {
+    // Read-only list overflow: structured error, no state change, connection
+    // reusable.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+        {
+            let connection = rusqlite::Connection::open(&db).expect("seed");
+            seed(&connection, ACTIVE_A, "alpha", SECRET_KEY, SECRET_ADDRESS);
+            relation(&connection, ACTIVE_A, "inbound", "active");
+        }
+        let served = run_measured_address_request(
+            &nodes,
+            AdminMeasurementOverride {
+                response: AdminMeasuredResponse::NodeAddressList,
+                bytes: 65537,
+            },
+            |client| {
+                match client.node_address_list(ACTIVE_A) {
+                    Err(AdminError::ServerError { code, message }) => {
+                        assert_eq!(code, AdminErrorCode::ResponseTooLarge);
+                        assert!(message.contains("node address response exceeds"));
+                    }
+                    other => panic!("unexpected list outcome: {other:?}"),
+                }
+                let status = client.status().expect("connection stays usable");
+                assert_eq!(status.software_version, nexcab_platform::SOFTWARE_VERSION);
+                2
+            },
+        );
+        assert_eq!(served, 2);
+    }
+
+    // Set overflow: rejected before commit and before refreshing the peer.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+        {
+            let connection = rusqlite::Connection::open(&db).expect("seed");
+            seed(&connection, ACTIVE_A, "alpha", SECRET_KEY, SECRET_ADDRESS);
+            relation(&connection, ACTIVE_A, "inbound", "active");
+        }
+        let served = run_measured_address_request(
+            &nodes,
+            AdminMeasurementOverride {
+                response: AdminMeasuredResponse::NodeAddressSet,
+                bytes: 65537,
+            },
+            |client| {
+                let addresses = vec!["127.0.0.1:5023".to_owned()];
+                match client.node_address_set(ACTIVE_A, &addresses) {
+                    Err(AdminError::ServerError { code, message }) => {
+                        assert_eq!(code, AdminErrorCode::ResponseTooLarge);
+                        assert!(message.contains("node address response exceeds"));
+                    }
+                    other => panic!("unexpected set outcome: {other:?}"),
+                }
+                let status = client.status().expect("connection stays usable");
+                assert_eq!(status.software_version, nexcab_platform::SOFTWARE_VERSION);
+                2
+            },
+        );
+        assert_eq!(served, 2);
+        let mut store = EnrollmentStore::open(&db).expect("reopen");
+        assert_eq!(
+            store.peer_address_override(ACTIVE_A).expect("override"),
+            None,
+            "oversized set must not commit an override"
+        );
+    }
+
+    // Clear overflow: rejected before deleting the existing override.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+        {
+            let connection = rusqlite::Connection::open(&db).expect("seed");
+            seed(&connection, ACTIVE_A, "alpha", SECRET_KEY, SECRET_ADDRESS);
+            relation(&connection, ACTIVE_A, "inbound", "active");
+        }
+        {
+            let mut store = EnrollmentStore::open(&db).expect("seed store");
+            store
+                .set_peer_address_override(ACTIVE_A, &["127.0.0.1:5023".to_owned()], 1)
+                .expect("seed override");
+        }
+        let served = run_measured_address_request(
+            &nodes,
+            AdminMeasurementOverride {
+                response: AdminMeasuredResponse::NodeAddressClear,
+                bytes: 65537,
+            },
+            |client| {
+                match client.node_address_clear(ACTIVE_A) {
+                    Err(AdminError::ServerError { code, message }) => {
+                        assert_eq!(code, AdminErrorCode::ResponseTooLarge);
+                        assert!(message.contains("node address response exceeds"));
+                    }
+                    other => panic!("unexpected clear outcome: {other:?}"),
+                }
+                let status = client.status().expect("connection stays usable");
+                assert_eq!(status.software_version, nexcab_platform::SOFTWARE_VERSION);
+                2
+            },
+        );
+        assert_eq!(served, 2);
+        let mut store = EnrollmentStore::open(&db).expect("reopen");
+        assert_eq!(
+            store.peer_address_override(ACTIVE_A).expect("override"),
+            Some(vec!["127.0.0.1:5023".to_owned()]),
+            "oversized clear must keep the committed override"
         );
     }
 }

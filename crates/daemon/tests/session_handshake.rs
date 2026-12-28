@@ -285,7 +285,7 @@ fn hello_message(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn handshake_negotiates_1_1_dispatches_heartbeats_and_closes() {
+async fn handshake_negotiates_1_0_dispatches_heartbeats_and_closes() {
     let server_key = NodeKeypair::generate().expect("server key");
     let client_key = NodeKeypair::generate().expect("client key");
     let client_key_openssh = public_key_openssh(client_key.public_key()).expect("client key");
@@ -326,7 +326,7 @@ async fn handshake_negotiates_1_1_dispatches_heartbeats_and_closes() {
 
     let expected_caps = negotiated(&[("tcp", 2)]);
     for ready in [client.ready(), server.ready()] {
-        assert_eq!(ready.negotiated.protocol, ProtocolVersion::new(1, 1));
+        assert_eq!(ready.negotiated.protocol, ProtocolVersion::new(1, 0));
         assert_eq!(ready.negotiated.capabilities, expected_caps);
         assert_eq!(ready.generation, 1);
     }
@@ -423,7 +423,7 @@ async fn handshake_rejects_protocol_downgrade_major_mismatch_and_identity_mismat
         HandshakeConfig::new(server_key.node_id()).with_capabilities(caps(&[("tcp", &[1, 2])])),
     ));
 
-    // Case 1: negotiated 1.0 downgrade -> unsupported_protocol, no 1.1 frame.
+    // Case 1: negotiated 1.0 is the baseline and completes the handshake.
     {
         let dial_task = {
             let client_key = client_key.clone();
@@ -440,36 +440,22 @@ async fn handshake_rejects_protocol_downgrade_major_mismatch_and_identity_mismat
                     ),
                 )
                 .await;
-                let kinds = collect_until_close(&mut control, BOUND).await;
-                (kinds, session)
+                let reply = read_message(&mut control, BOUND).await;
+                (reply, session)
             })
         };
         let server_session = listener.next_session().await;
-        let serve = {
+        let dispatch = {
             let hub = Arc::clone(&hub);
             tokio::spawn(async move { hub.serve_session(server_session).await })
         };
-        let (kinds, session) = dial_task.await.expect("dial task");
-        assert_eq!(
-            kinds,
-            vec!["hello".to_string()],
-            "no 1.1 frames may be sent"
-        );
-        let error = serve
-            .await
-            .expect("join")
-            .expect_err("1.0 must be rejected");
+        let (reply, session) = dial_task.await.expect("dial task");
         assert!(
-            matches!(error, SessionError::UnsupportedProtocol { .. }),
-            "error: {error:?}"
+            raw_desc(reply).starts_with("message hello"),
+            "server must send hello"
         );
-        assert!(
-            error.to_string().contains("unsupported_protocol"),
-            "error must name unsupported_protocol: {error}"
-        );
-        let recorded = hub.last_handshake_error().expect("failure recorded");
-        assert!(recorded.contains("unsupported_protocol"));
         drop(session);
+        let _ = tokio::time::timeout(BOUND, dispatch).await;
     }
 
     // Case 2: different major version is rejected with an explicit error.
@@ -523,7 +509,7 @@ async fn handshake_rejects_protocol_downgrade_major_mismatch_and_identity_mismat
                 let claimed = "a".repeat(64);
                 write_message(
                     &mut control,
-                    &hello_message(&claimed, ProtocolVersion::new(1, 1), CapabilityMap::new()),
+                    &hello_message(&claimed, ProtocolVersion::new(1, 0), CapabilityMap::new()),
                 )
                 .await;
                 let kinds = collect_until_close(&mut control, BOUND).await;
@@ -600,7 +586,7 @@ async fn handshake_rejects_out_of_order_duplicate_and_mismatched_ready() {
                 let mut control = session.open_stream().await.expect("control");
                 let hello = hello_message(
                     &client_key.node_id(),
-                    ProtocolVersion::new(1, 1),
+                    ProtocolVersion::new(1, 0),
                     CapabilityMap::new(),
                 );
                 write_message(&mut control, &hello).await;
@@ -646,7 +632,7 @@ async fn handshake_rejects_out_of_order_duplicate_and_mismatched_ready() {
                 write_message(
                     &mut control,
                     &NodeMessage::SessionReady(SessionReady {
-                        protocol: ProtocolVersion::new(1, 1),
+                        protocol: ProtocolVersion::new(1, 0),
                         capabilities: negotiated(&[("tcp", 2)]),
                     }),
                 )
@@ -678,7 +664,7 @@ async fn handshake_rejects_out_of_order_duplicate_and_mismatched_ready() {
         drop(session);
     }
 
-    // Case 3: ready selecting protocol 1.0 (contract reject fixture).
+    // Case 3: ready selecting a different protocol major is rejected.
     {
         let dial_task = {
             let client_key = client_key.clone();
@@ -690,14 +676,14 @@ async fn handshake_rejects_out_of_order_duplicate_and_mismatched_ready() {
                     &mut control,
                     &hello_message(
                         &client_key.node_id(),
-                        ProtocolVersion::new(1, 1),
+                        ProtocolVersion::new(1, 0),
                         caps(&[("tcp", &[2])]),
                     ),
                 )
                 .await;
                 let _server_hello = read_message(&mut control, BOUND).await;
                 let _server_ready = read_message(&mut control, BOUND).await;
-                let frame = sample_hex(sample!("reject_session_ready_protocol_1_0.frame.hex"));
+                let frame = sample_hex(sample!("reject_session_ready_protocol_2_0.frame.hex"));
                 control.write_all(&frame).await.expect("write raw");
                 control.flush().await.expect("flush raw");
                 let kinds = collect_until_close(&mut control, BOUND).await;
@@ -710,14 +696,10 @@ async fn handshake_rejects_out_of_order_duplicate_and_mismatched_ready() {
             tokio::spawn(async move { dispatcher.accept(server_session).await })
         };
         let (_kinds, session) = dial_task.await.expect("dial task");
-        let error = serve.await.expect("join").expect_err("ready 1.0 must fail");
+        let error = serve.await.expect("join").expect_err("ready 2.0 must fail");
         assert!(
             matches!(error, SessionError::Message(_)),
             "unexpected error: {error:?}"
-        );
-        assert!(
-            error.to_string().contains("must be at least 1.1"),
-            "error: {error}"
         );
         drop(session);
     }
@@ -734,7 +716,7 @@ async fn handshake_rejects_out_of_order_duplicate_and_mismatched_ready() {
                     &mut control,
                     &hello_message(
                         &client_key.node_id(),
-                        ProtocolVersion::new(1, 1),
+                        ProtocolVersion::new(1, 0),
                         caps(&[("tcp", &[2])]),
                     ),
                 )
@@ -744,7 +726,7 @@ async fn handshake_rejects_out_of_order_duplicate_and_mismatched_ready() {
                 write_message(
                     &mut control,
                     &NodeMessage::SessionReady(SessionReady {
-                        protocol: ProtocolVersion::new(1, 1),
+                        protocol: ProtocolVersion::new(1, 0),
                         capabilities: negotiated(&[]),
                     }),
                 )
@@ -769,8 +751,8 @@ async fn handshake_rejects_out_of_order_duplicate_and_mismatched_ready() {
                 peer_protocol,
                 capabilities_match,
             } => {
-                assert_eq!(local_protocol, ProtocolVersion::new(1, 1));
-                assert_eq!(peer_protocol, ProtocolVersion::new(1, 1));
+                assert_eq!(local_protocol, ProtocolVersion::new(1, 0));
+                assert_eq!(peer_protocol, ProtocolVersion::new(1, 0));
                 assert!(!capabilities_match);
             }
             other => panic!("unexpected error: {other:?}"),
@@ -910,7 +892,7 @@ async fn pre_ready_business_stream_is_closed_and_post_ready_streams_are_classifi
                 &mut control,
                 &hello_message(
                     &client_key.node_id(),
-                    ProtocolVersion::new(1, 1),
+                    ProtocolVersion::new(1, 0),
                     caps(&[("tcp", &[2])]),
                 ),
             )
@@ -931,7 +913,7 @@ async fn pre_ready_business_stream_is_closed_and_post_ready_streams_are_classifi
             write_message(
                 &mut control,
                 &NodeMessage::SessionReady(SessionReady {
-                    protocol: ProtocolVersion::new(1, 1),
+                    protocol: ProtocolVersion::new(1, 0),
                     capabilities: negotiated(&[("tcp", 2)]),
                 }),
             )
@@ -1045,7 +1027,7 @@ async fn post_ready_invalid_control_messages_and_eof_close_session() {
                     &mut control,
                     &hello_message(
                         &client_key.node_id(),
-                        ProtocolVersion::new(1, 1),
+                        ProtocolVersion::new(1, 0),
                         caps(&[("tcp", &[2])]),
                     ),
                 )
@@ -1055,7 +1037,7 @@ async fn post_ready_invalid_control_messages_and_eof_close_session() {
                 write_message(
                     &mut control,
                     &NodeMessage::SessionReady(SessionReady {
-                        protocol: ProtocolVersion::new(1, 1),
+                        protocol: ProtocolVersion::new(1, 0),
                         capabilities: negotiated(&[("tcp", 2)]),
                     }),
                 )
@@ -1102,7 +1084,7 @@ async fn post_ready_invalid_control_messages_and_eof_close_session() {
                     &mut control,
                     &hello_message(
                         &client_key.node_id(),
-                        ProtocolVersion::new(1, 1),
+                        ProtocolVersion::new(1, 0),
                         caps(&[("tcp", &[2])]),
                     ),
                 )
@@ -1112,7 +1094,7 @@ async fn post_ready_invalid_control_messages_and_eof_close_session() {
                 write_message(
                     &mut control,
                     &NodeMessage::SessionReady(SessionReady {
-                        protocol: ProtocolVersion::new(1, 1),
+                        protocol: ProtocolVersion::new(1, 0),
                         capabilities: negotiated(&[("tcp", 2)]),
                     }),
                 )
@@ -1158,7 +1140,7 @@ async fn post_ready_invalid_control_messages_and_eof_close_session() {
                     &mut control,
                     &hello_message(
                         &client_key.node_id(),
-                        ProtocolVersion::new(1, 1),
+                        ProtocolVersion::new(1, 0),
                         caps(&[("tcp", &[2])]),
                     ),
                 )
@@ -1168,7 +1150,7 @@ async fn post_ready_invalid_control_messages_and_eof_close_session() {
                 write_message(
                     &mut control,
                     &NodeMessage::SessionReady(SessionReady {
-                        protocol: ProtocolVersion::new(1, 1),
+                        protocol: ProtocolVersion::new(1, 0),
                         capabilities: negotiated(&[("tcp", 2)]),
                     }),
                 )
@@ -1353,7 +1335,7 @@ async fn raw_peer_violating_and_silent_business_streams_do_not_close_the_session
                 &mut control,
                 &hello_message(
                     &client_key.node_id(),
-                    ProtocolVersion::new(1, 1),
+                    ProtocolVersion::new(1, 0),
                     caps(&[("tcp", &[2])]),
                 ),
             )
@@ -1363,7 +1345,7 @@ async fn raw_peer_violating_and_silent_business_streams_do_not_close_the_session
             write_message(
                 &mut control,
                 &NodeMessage::SessionReady(SessionReady {
-                    protocol: ProtocolVersion::new(1, 1),
+                    protocol: ProtocolVersion::new(1, 0),
                     capabilities: negotiated(&[("tcp", 2)]),
                 }),
             )
@@ -1494,7 +1476,7 @@ async fn queue_overflow_isolates_excess_channels_and_control_stays_alive() {
                 &mut control,
                 &hello_message(
                     &client_key.node_id(),
-                    ProtocolVersion::new(1, 1),
+                    ProtocolVersion::new(1, 0),
                     caps(&[("tcp", &[2])]),
                 ),
             )
@@ -1504,7 +1486,7 @@ async fn queue_overflow_isolates_excess_channels_and_control_stays_alive() {
             write_message(
                 &mut control,
                 &NodeMessage::SessionReady(SessionReady {
-                    protocol: ProtocolVersion::new(1, 1),
+                    protocol: ProtocolVersion::new(1, 0),
                     capabilities: negotiated(&[("tcp", 2)]),
                 }),
             )
@@ -1749,7 +1731,7 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
         &mut control,
         &hello_message(
             &server_key.node_id(),
-            ProtocolVersion::new(1, 1),
+            ProtocolVersion::new(1, 0),
             CapabilityMap::new(),
         ),
     )
@@ -1767,7 +1749,7 @@ async fn dialer_closes_pre_ready_streams_and_keeps_immediate_ready_streams() {
     write_message(
         &mut control,
         &NodeMessage::SessionReady(SessionReady {
-            protocol: ProtocolVersion::new(1, 1),
+            protocol: ProtocolVersion::new(1, 0),
             capabilities: negotiated(&[]),
         }),
     )
@@ -1853,7 +1835,7 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
                 &mut control,
                 &hello_message(
                     &client_key.node_id(),
-                    ProtocolVersion::new(1, 1),
+                    ProtocolVersion::new(1, 0),
                     caps(&[("tcp", &[2])]),
                 ),
             )
@@ -1875,7 +1857,7 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
             }
             match read_message(&mut control, BOUND).await {
                 RawFrame::Message(NodeMessage::SessionReady(ready)) => {
-                    assert_eq!(ready.protocol, ProtocolVersion::new(1, 1));
+                    assert_eq!(ready.protocol, ProtocolVersion::new(1, 0));
                     assert_eq!(ready.capabilities, negotiated(&[("tcp", 2)]));
                 }
                 other => panic!("expected server session.ready, got {}", raw_desc(other)),
@@ -1883,7 +1865,7 @@ async fn passive_side_closes_pre_ready_streams_and_keeps_immediate_ready_streams
             write_message(
                 &mut control,
                 &NodeMessage::SessionReady(SessionReady {
-                    protocol: ProtocolVersion::new(1, 1),
+                    protocol: ProtocolVersion::new(1, 0),
                     capabilities: negotiated(&[("tcp", 2)]),
                 }),
             )
@@ -2162,7 +2144,7 @@ async fn post_ready_relation_revoke_notification_and_legacy_unlink_notify_rules(
                     &mut control,
                     &hello_message(
                         &client_key.node_id(),
-                        ProtocolVersion::new(1, 1),
+                        ProtocolVersion::new(1, 0),
                         caps(&[("tcp", &[2])]),
                     ),
                 )
@@ -2172,7 +2154,7 @@ async fn post_ready_relation_revoke_notification_and_legacy_unlink_notify_rules(
                 write_message(
                     &mut control,
                     &NodeMessage::SessionReady(SessionReady {
-                        protocol: ProtocolVersion::new(1, 1),
+                        protocol: ProtocolVersion::new(1, 0),
                         capabilities: negotiated(&[("tcp", 2)]),
                     }),
                 )
@@ -2234,7 +2216,7 @@ async fn post_ready_relation_revoke_notification_and_legacy_unlink_notify_rules(
                     &mut control,
                     &hello_message(
                         &client_key.node_id(),
-                        ProtocolVersion::new(1, 1),
+                        ProtocolVersion::new(1, 0),
                         caps(&[("tcp", &[2])]),
                     ),
                 )
@@ -2244,7 +2226,7 @@ async fn post_ready_relation_revoke_notification_and_legacy_unlink_notify_rules(
                 write_message(
                     &mut control,
                     &NodeMessage::SessionReady(SessionReady {
-                        protocol: ProtocolVersion::new(1, 1),
+                        protocol: ProtocolVersion::new(1, 0),
                         capabilities: negotiated(&[("tcp", 2)]),
                     }),
                 )
@@ -2294,7 +2276,7 @@ async fn post_ready_relation_revoke_notification_and_legacy_unlink_notify_rules(
                     &mut control,
                     &hello_message(
                         &client_key.node_id(),
-                        ProtocolVersion::new(1, 1),
+                        ProtocolVersion::new(1, 0),
                         caps(&[("tcp", &[2])]),
                     ),
                 )
@@ -2304,7 +2286,7 @@ async fn post_ready_relation_revoke_notification_and_legacy_unlink_notify_rules(
                 write_message(
                     &mut control,
                     &NodeMessage::SessionReady(SessionReady {
-                        protocol: ProtocolVersion::new(1, 1),
+                        protocol: ProtocolVersion::new(1, 0),
                         capabilities: negotiated(&[("tcp", 2)]),
                     }),
                 )
@@ -2375,7 +2357,7 @@ async fn websocket_form_on_unnegotiated_session_closes_without_reply() {
             let mut control = session.open_stream().await.expect("control");
             write_message(
                 &mut control,
-                &hello_message(&client_key.node_id(), ProtocolVersion::new(1, 1), caps(&[])),
+                &hello_message(&client_key.node_id(), ProtocolVersion::new(1, 0), caps(&[])),
             )
             .await;
             let _server_hello = read_message(&mut control, BOUND).await;
@@ -2383,7 +2365,7 @@ async fn websocket_form_on_unnegotiated_session_closes_without_reply() {
             write_message(
                 &mut control,
                 &NodeMessage::SessionReady(SessionReady {
-                    protocol: ProtocolVersion::new(1, 1),
+                    protocol: ProtocolVersion::new(1, 0),
                     capabilities: negotiated(&[]),
                 }),
             )
@@ -2481,7 +2463,7 @@ async fn websocket_form_on_negotiated_session_is_classified() {
                 &mut control,
                 &hello_message(
                     &client_key.node_id(),
-                    ProtocolVersion::new(1, 1),
+                    ProtocolVersion::new(1, 0),
                     caps(&[("websocket", &[1])]),
                 ),
             )
@@ -2491,7 +2473,7 @@ async fn websocket_form_on_negotiated_session_is_classified() {
             write_message(
                 &mut control,
                 &NodeMessage::SessionReady(SessionReady {
-                    protocol: ProtocolVersion::new(1, 1),
+                    protocol: ProtocolVersion::new(1, 0),
                     capabilities: negotiated(&[("websocket", 1)]),
                 }),
             )
@@ -2532,33 +2514,82 @@ async fn websocket_form_on_negotiated_session_is_classified() {
     };
     let (_session, _control) = dial_task.await.expect("dial task");
 
-    // The WS-form stream is classified with the form intact.
-    match tokio::time::timeout(BOUND, server.next_event())
-        .await
-        .expect("business bound")
-    {
-        SessionEvent::BusinessStream { invoke, .. } => {
-            assert!(
-                invoke.is_websocket_form(),
-                "WS form must survive classification: {invoke:?}"
-            );
-            assert_eq!(invoke.service_path, "ws:/rt/");
-            assert_eq!(invoke.upgrade, Some(UpgradeKind::WebSocket));
-            assert_eq!(invoke.websocket_registered_path(), Some("/rt/"));
+    // Both business streams are classified independently; concurrent stream
+    // open order is not guaranteed, so collect both and match by form.
+    let mut invokes = Vec::new();
+    for _ in 0..2 {
+        match tokio::time::timeout(BOUND, server.next_event())
+            .await
+            .expect("business bound")
+        {
+            SessionEvent::BusinessStream { invoke, .. } => invokes.push(invoke),
+            other => panic!("expected business stream, got {other:?}"),
         }
-        other => panic!("expected business stream, got {other:?}"),
     }
-    // The plain invoke keeps its existing classification.
-    match tokio::time::timeout(BOUND, server.next_event())
+    let ws = invokes
+        .iter()
+        .find(|invoke| invoke.service_path == "ws:/rt/")
+        .expect("WS form stream");
+    assert!(
+        ws.is_websocket_form(),
+        "WS form must survive classification: {ws:?}"
+    );
+    assert_eq!(ws.upgrade, Some(UpgradeKind::WebSocket));
+    assert_eq!(ws.websocket_registered_path(), Some("/rt/"));
+    let plain = invokes
+        .iter()
+        .find(|invoke| invoke.service_path == "/api/")
+        .expect("plain stream");
+    assert!(!plain.is_websocket_form());
+    assert_eq!(plain.upgrade, None);
+    listener.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_rejects_legacy_flat_control_frame_without_ready() {
+    let server_key = NodeKeypair::generate().expect("server key");
+    let client_key = NodeKeypair::generate().expect("client key");
+    let client_key_openssh = public_key_openssh(client_key.public_key()).expect("client key");
+    let mut listener = ReadyListener::start(&server_key, &client_key_openssh).await;
+    let addr = listener.addr;
+    let dispatcher = Arc::new(SessionDispatcher::new(HandshakeConfig::new(
+        server_key.node_id(),
+    )));
+
+    let dial_task = {
+        let client_key = client_key.clone();
+        let server_key = server_key.clone();
+        tokio::spawn(async move {
+            let session = raw_connect(addr, &client_key, &server_key).await;
+            let mut control = session.open_stream().await.expect("control");
+            // Legacy flat hello frame (no explicit outer envelope).
+            let frame = sample_hex(sample!("legacy_hello_v1_0.frame.hex"));
+            control.write_all(&frame).await.expect("write legacy frame");
+            control.flush().await.expect("flush legacy frame");
+            let kinds = collect_until_close(&mut control, BOUND).await;
+            (kinds, session)
+        })
+    };
+    let server_session = listener.next_session().await;
+    let serve = {
+        let dispatcher = Arc::clone(&dispatcher);
+        tokio::spawn(async move { dispatcher.accept(server_session).await })
+    };
+    let (_kinds, session) = dial_task.await.expect("dial task");
+    let error = serve
         .await
-        .expect("plain bound")
-    {
-        SessionEvent::BusinessStream { invoke, .. } => {
-            assert!(!invoke.is_websocket_form());
-            assert_eq!(invoke.service_path, "/api/");
-            assert_eq!(invoke.upgrade, None);
-        }
-        other => panic!("expected plain business stream, got {other:?}"),
-    }
+        .expect("join")
+        .expect_err("legacy flat frame must be rejected");
+    assert!(
+        matches!(error, SessionError::Message(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported node message envelope"),
+        "error must name outer envelope rejection: {error}"
+    );
+    drop(session);
     listener.stop().await;
 }

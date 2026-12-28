@@ -25,8 +25,16 @@
 
 use std::ffi::OsStr;
 use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 /// Environment variable overriding the platform default home directory.
 pub const ENV_HOME_VAR: &str = "NEXCAB_HOME";
@@ -48,6 +56,8 @@ pub const CACHE_DIR_NAME: &str = "cache";
 pub const DATABASE_FILE_NAME: &str = "nexcab.sqlite";
 /// Daemon log file name inside the logs directory.
 pub const LOG_FILE_NAME: &str = "nexcabd.log";
+/// Exclusive instance lock file name inside the data directory.
+pub const LOCK_FILE_NAME: &str = "nexcab.lock";
 
 #[cfg(unix)]
 const CREATED_DIRECTORY_MODE: u32 = 0o700;
@@ -175,6 +185,38 @@ pub fn ensure_directory(path: &Path, policy: DirectoryPolicy) -> Result<(), Home
             let metadata = std::fs::symlink_metadata(path).map_err(HomeError::Io)?;
             check_directory(path, &metadata, policy)
         }
+        Err(error) => Err(HomeError::Io(error)),
+    }
+}
+
+/// Result of inspecting a managed directory without creating or modifying it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryState {
+    /// The path does not exist.
+    Missing,
+    /// The path is an existing, policy-compliant real directory.
+    Present,
+}
+
+/// Inspects a managed directory path read-only without creating it.
+///
+/// A symlink, non-directory path, or directory that violates `policy` is
+/// rejected with the same error as [`ensure_directory`].
+pub fn inspect_directory(
+    path: &Path,
+    policy: DirectoryPolicy,
+) -> Result<DirectoryState, HomeError> {
+    if path.as_os_str().is_empty() {
+        return Err(HomeError::NotADirectory(path.to_path_buf()));
+    }
+    #[cfg(windows)]
+    let _guards = windows_acl::ancestors(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            check_directory(path, &metadata, policy)?;
+            Ok(DirectoryState::Present)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(DirectoryState::Missing),
         Err(error) => Err(HomeError::Io(error)),
     }
 }
@@ -355,6 +397,19 @@ impl HomeLayout {
         self.logs_dir().join(LOG_FILE_NAME)
     }
 
+    /// Exclusive daemon instance lock file path.
+    pub fn lock_path(&self) -> PathBuf {
+        self.data_dir().join(LOCK_FILE_NAME)
+    }
+
+    /// Creates or validates only the minimal private directories required
+    /// before acquiring the instance lock (`root` and `data`).
+    pub fn ensure_minimal_directories(&self) -> Result<(), HomeError> {
+        ensure_directory(&self.root, DirectoryPolicy::NotGroupOrWorldWritable)?;
+        ensure_directory(&self.data_dir(), DirectoryPolicy::NotGroupOrWorldWritable)?;
+        Ok(())
+    }
+
     /// Creates or validates the complete directory layout.
     ///
     /// The identity directory enforces the stricter owner-only policy; the
@@ -370,6 +425,190 @@ impl HomeLayout {
         ensure_directory(&self.logs_dir(), DirectoryPolicy::NotGroupOrWorldWritable)?;
         ensure_directory(&self.cache_dir(), DirectoryPolicy::NotGroupOrWorldWritable)?;
         Ok(())
+    }
+}
+
+/// Failures while acquiring the exclusive daemon instance lock.
+#[derive(Debug)]
+pub enum LockError {
+    /// Another process holds the lock.
+    Busy(PathBuf),
+    /// The lock path exists but is not a regular file.
+    NotAFile(PathBuf),
+    /// The lock file has unsafe permissions.
+    Insecure(PathBuf),
+    /// Filesystem operation failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for LockError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy(path) => write!(
+                formatter,
+                "instance lock is already held: {}",
+                path.display()
+            ),
+            Self::NotAFile(path) => write!(
+                formatter,
+                "instance lock path is not a regular file: {}",
+                path.display()
+            ),
+            Self::Insecure(path) => write!(
+                formatter,
+                "instance lock file is not private: {}",
+                path.display()
+            ),
+            Self::Io(error) => write!(formatter, "instance lock I/O error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for LockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for LockError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Exclusive OS-level lock for one NexCab home instance.
+///
+/// The lock is an advisory whole-file lock held for the lifetime of this value.
+/// The lock file is created owner-only when missing and is intentionally never
+/// removed on drop so a leftover empty lock file can be re-locked safely.
+#[derive(Debug)]
+pub struct InstanceLock {
+    file: File,
+    path: PathBuf,
+}
+
+impl InstanceLock {
+    /// Creates or opens `path` (owner-only) and acquires an exclusive
+    /// non-blocking lock. Failure to acquire returns quickly with
+    /// [`LockError::Busy`].
+    pub fn acquire(path: &Path) -> Result<Self, LockError> {
+        if path.as_os_str().is_empty() {
+            return Err(LockError::NotAFile(path.to_path_buf()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::os::unix::io::AsRawFd;
+
+            let existing = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => {
+                    if !metadata.file_type().is_file() {
+                        return Err(LockError::NotAFile(path.to_path_buf()));
+                    }
+                    verify_private_file(path)
+                        .map_err(|_| LockError::Insecure(path.to_path_buf()))?;
+                    true
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(LockError::Io(error)),
+            };
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW);
+            let file = options.open(path).map_err(LockError::Io)?;
+            if !existing {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || error.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err(LockError::Busy(path.to_path_buf()));
+                }
+                return Err(LockError::Io(error));
+            }
+            verify_private_file(path).map_err(|_| LockError::Insecure(path.to_path_buf()))?;
+            Ok(Self {
+                file,
+                path: path.to_path_buf(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+            };
+            use windows_sys::Win32::System::IO::OVERLAPPED;
+
+            let file = match windows_acl::create_lock(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let metadata = std::fs::symlink_metadata(path).map_err(LockError::Io)?;
+                    if !metadata.file_type().is_file() {
+                        return Err(LockError::NotAFile(path.to_path_buf()));
+                    }
+                    verify_private_file(path)
+                        .map_err(|_| LockError::Insecure(path.to_path_buf()))?;
+                    let mut options = OpenOptions::new();
+                    options
+                        .read(true)
+                        .write(true)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+                    options.open(path).map_err(LockError::Io)?
+                }
+                Err(error) => return Err(LockError::Io(error)),
+            };
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let locked = unsafe {
+                LockFileEx(
+                    file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut overlapped,
+                )
+            };
+            if locked == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(33) {
+                    return Err(LockError::Busy(path.to_path_buf()));
+                }
+                return Err(LockError::Io(error));
+            }
+            Ok(Self {
+                file,
+                path: path.to_path_buf(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Err(LockError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "instance lock is not supported on this platform",
+            )))
+        }
+    }
+
+    /// Returns the lock file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Explicitly releases the lock by closing the underlying handle.
+    pub fn release(self) {
+        drop(self.file);
     }
 }
 
@@ -586,6 +825,43 @@ pub mod windows_acl {
         }
         opts.open(path)
     }
+    fn handle_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the borrowed file keeps the handle live and info is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid());
+        }
+        Ok(info)
+    }
+
+    /// Return the volume and full file index without following a final reparse point.
+    pub fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+        let info = handle_info(&open(path, false)?)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(invalid());
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok((u64::from(info.dwVolumeSerialNumber), index))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn file_identity_tracks_the_object_across_renames() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("database");
+        let moved = root.path().join("moved");
+        std::fs::write(&path, b"same").unwrap();
+        let before = file_identity(&path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"same").unwrap();
+        assert_eq!(file_identity(&moved).unwrap(), before);
+        assert_ne!(file_identity(&path).unwrap(), before);
+        assert!(file_identity(root.path()).is_err());
+    }
+
     pub fn ancestors(path: &Path) -> Result<Vec<File>, HomeError> {
         let abs = std::path::absolute(path).map_err(HomeError::Io)?;
         let mut parts = abs.ancestors().skip(1).collect::<Vec<_>>();
@@ -633,10 +909,8 @@ pub mod windows_acl {
         dir: bool,
         new: bool,
     ) -> io::Result<(u32, u32, u32)> {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != dir
+        let info = handle_info(file)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != dir
             || (!dir && info.nNumberOfLinks != 1)
         {
             return Err(invalid());
@@ -747,6 +1021,16 @@ pub mod windows_acl {
         policy != Some(DirectoryPolicy::OwnerOnly) || own
     }
     pub fn create_key(path: &Path) -> io::Result<File> {
+        create_private(path, 0xc0000000 | DELETE)
+    }
+
+    pub fn create_lock(path: &Path) -> io::Result<File> {
+        // A contender must be able to pin the file without sharing DELETE.
+        // Only keys need deletion through their original creation handle.
+        create_private(path, 0xc0000000)
+    }
+
+    fn create_private(path: &Path, access: u32) -> io::Result<File> {
         let sid = current_user_sid_string()?;
         let sd = SecurityDescriptor::from_sddl(&wide(&format!("O:{sid}D:P(A;;GA;;;{sid})")))?;
         let sa = SECURITY_ATTRIBUTES {
@@ -757,7 +1041,7 @@ pub mod windows_acl {
         let h = unsafe {
             CreateFileW(
                 wide_path(path).as_ptr(),
-                0xc0000000 | DELETE,
+                access,
                 3,
                 &sa,
                 CREATE_NEW,
@@ -1050,6 +1334,7 @@ mod tests {
     fn verify_private_file_rejects_file_readable_by_other_trustee() {
         let temp = tempfile::tempdir().expect("temp directory");
         let key = temp.path().join("node_key");
+        drop(super::windows_acl::create_key(&key).expect("create private file"));
         std::fs::write(&key, b"test key placeholder").expect("write file");
         verify_private_file(&key).expect("fresh file is private to the current user");
         let owner = super::windows_acl::test_current_user_sid();

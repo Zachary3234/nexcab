@@ -1,9 +1,11 @@
 //! Relation queries, revocation, and enrollment-derived dial hints.
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 
 use super::EnrollmentStore;
-use super::codec::{encode_grants, parse_metadata};
+use super::codec::{
+    aggregate_grant_states, encode_grants, parse_operation_metadata, settle_operation_result,
+};
 use super::types::{Direction, EnrollmentError, GrantState, PeerDialHints, RelationRecord};
 
 impl EnrollmentStore {
@@ -14,9 +16,7 @@ impl EnrollmentStore {
         direction: Option<Direction>,
         now: u64,
     ) -> Result<Vec<RelationRecord>, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let mut removed = Vec::new();
         let rows: Vec<(String, String, String, i64, String, String)> = {
             let mut statement = tx.prepare(
@@ -91,40 +91,48 @@ impl EnrollmentStore {
         // concurrent address updates serialized with no ghost override row.
         Self::clear_override_if_no_active_relation(tx, peer)?;
         if let Some(mut op) = Self::load_op(tx, operation_id)? {
-            for edge in &mut op.grants {
-                if edge.grant.grant_id == grant_id {
-                    edge.state = GrantState::Revoked;
+            let matching = op
+                .grants
+                .iter()
+                .find(|item| item.grant.grant_id == grant_id)
+                .cloned();
+            if let Some(edge) = matching {
+                tx.execute(
+                    "INSERT OR REPLACE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
+                     VALUES (?1, ?2, ?3, ?4, 'revoked')",
+                    params![
+                        edge.grant.grant_id,
+                        edge.grant.caller,
+                        edge.grant.owner,
+                        operation_id
+                    ],
+                )?;
+                if op.state != GrantState::Pending {
+                    for item in &mut op.grants {
+                        if item.grant.grant_id == grant_id {
+                            item.state = GrantState::Revoked;
+                        }
+                    }
+                    // Revocation of a committed/terminal operation updates the
+                    // overall state with the same fixed aggregate priority.
+                    op.state = aggregate_grant_states(&op.grants)?;
+                    op.result = settle_operation_result(&op.result, op.state)?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO grant_tombstones (grant_id, caller, owner, operation_id, state) \
-                         VALUES (?1, ?2, ?3, ?4, 'revoked')",
+                        "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
                         params![
-                            edge.grant.grant_id,
-                            edge.grant.caller,
-                            edge.grant.owner,
+                            op.state.as_str(),
+                            encode_grants(&op.grants),
+                            op.result,
+                            now as i64,
                             operation_id
                         ],
                     )?;
                 }
+                // A pending operation keeps its all-pending grants/state until
+                // confirm: the relation row and tombstone are authoritative,
+                // and confirm resolves each edge without creating a mixed
+                // pending/terminal stored grant list.
             }
-            let all_revoked = op
-                .grants
-                .iter()
-                .all(|item| item.state == GrantState::Revoked);
-            op.state = if all_revoked {
-                GrantState::Revoked
-            } else {
-                op.state
-            };
-            tx.execute(
-                "UPDATE enrollment_operations SET state = ?1, grants = ?2, result = ?3, updated_at = ?4 WHERE id = ?5",
-                params![
-                    op.state.as_str(),
-                    encode_grants(&op.grants),
-                    if op.state == GrantState::Committed { op.result.as_str() } else { op.state.as_str() },
-                    now as i64,
-                    operation_id
-                ],
-            )?;
         }
         Ok(())
     }
@@ -145,9 +153,7 @@ impl EnrollmentStore {
         grants: &[(String, String, String)],
         now: u64,
     ) -> Result<Vec<RelationRecord>, EnrollmentError> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let mut removed = Vec::new();
         for (caller, owner, grant_id) in grants {
             let dir = if owner == local_node && caller == sender {
@@ -247,7 +253,9 @@ impl EnrollmentStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         for result in results {
-            let metadata = parse_metadata(&result);
+            let Ok((metadata, _, _)) = parse_operation_metadata(&result) else {
+                continue;
+            };
             if metadata.get("issuer").map(String::as_str) != Some(peer) {
                 continue;
             }

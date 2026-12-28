@@ -5,6 +5,7 @@
 
 pub mod ipc;
 pub mod paths;
+pub mod version;
 
 pub use ipc::{
     AdminEndpoint, IpcError, IpcListener, IpcStream, PendingEvent, PendingObserver,
@@ -17,3 +18,4 @@ pub use ipc::{
     shutdown_cancelled_error,
 };
 pub use paths::{DirectoryPolicy, HomeError, HomeLayout, ensure_directory, resolve_home_path};
+pub use version::{SOFTWARE_VERSION, version_line};

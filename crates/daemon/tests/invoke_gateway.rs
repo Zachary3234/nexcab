@@ -559,8 +559,14 @@ async fn start_harness(options: HarnessOptions) -> Harness {
     let registry_a = Arc::new(registry_a);
     let registry_b = Arc::new(registry_b);
 
-    let coord_a = Arc::new(DirectorySyncCoordinator::open(&db_a, &id_a).expect("coord a"));
-    let coord_b = Arc::new(DirectorySyncCoordinator::open(&db_b, &id_b).expect("coord b"));
+    let coord_a = {
+        nexcab_daemon::storage::create_database(&db_a, &id_a).expect("create database a fixture");
+        Arc::new(DirectorySyncCoordinator::open(&db_a, &id_a).expect("coord a"))
+    };
+    let coord_b = {
+        nexcab_daemon::storage::create_database(&db_b, &id_b).expect("create database b fixture");
+        Arc::new(DirectorySyncCoordinator::open(&db_b, &id_b).expect("coord b"))
+    };
     set_relation(&db_a, &id_b, "inbound", GRANT);
     set_relation(&db_b, &id_a, "outbound", GRANT);
     coord_a
@@ -1298,6 +1304,7 @@ async fn invocation_default_timeouts_match_cross_node_contract() {
     let services = temp.path().join("svc");
     std::fs::create_dir(&services).expect("services dir");
     let (registry, _consumer) = ServiceRegistry::open(&services, 4).expect("registry");
+    nexcab_daemon::storage::create_database(&db, &"a".repeat(64)).expect("create database fixture");
     let coord = Arc::new(DirectorySyncCoordinator::open(&db, "a".repeat(64)).expect("coord"));
     let coordinator = InvocationCoordinator::with_limits(
         "a".repeat(64),

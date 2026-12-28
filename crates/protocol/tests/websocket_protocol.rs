@@ -53,8 +53,19 @@ fn push_int(vec: &mut Vec<u8>, value: i64) {
     vec.push(value as u8);
 }
 
-/// Encodes a `service.invoke` envelope whose body is a named map with the
-/// given entries, preserving insertion order and allowing duplicate keys.
+/// Wraps an inner message value in the explicit node outer envelope.
+fn node_outer(inner: &[u8]) -> Vec<u8> {
+    let mut outer = Vec::new();
+    push_map(&mut outer, 2);
+    push_str(&mut outer, "envelope");
+    push_str(&mut outer, nexcab_protocol::message::NODE_ENVELOPE);
+    push_str(&mut outer, "message");
+    outer.extend_from_slice(inner);
+    outer
+}
+
+/// Encodes a `service.invoke` message whose body is a named map with the given
+/// entries, preserving insertion order and allowing duplicate keys.
 fn service_invoke_wire(entries: &[(&str, WireValue<'_>)]) -> Vec<u8> {
     let mut envelope = Vec::new();
     push_map(&mut envelope, 2);
@@ -69,7 +80,7 @@ fn service_invoke_wire(entries: &[(&str, WireValue<'_>)]) -> Vec<u8> {
             WireValue::Int(number) => push_int(&mut envelope, *number),
         }
     }
-    envelope
+    node_outer(&envelope)
 }
 
 enum WireValue<'a> {
@@ -389,6 +400,7 @@ fn bad_accept_upgrade_is_rejected() {
     push_map(&mut bytes, 1);
     push_str(&mut bytes, "upgrade");
     push_str(&mut bytes, "h2");
+    let bytes = node_outer(&bytes);
     let error = decode_message(&bytes).expect_err("accept upgrade \"h2\" must be rejected");
     assert!(
         matches!(error, MessageError::Decode(_)),
@@ -404,6 +416,7 @@ fn bad_accept_upgrade_is_rejected() {
     push_map(&mut bytes, 1);
     push_str(&mut bytes, "upgrade");
     push_int(&mut bytes, 1);
+    let bytes = node_outer(&bytes);
     let error = decode_message(&bytes).expect_err("non-string accept upgrade");
     assert!(
         matches!(
@@ -427,6 +440,7 @@ fn bad_accept_upgrade_is_rejected() {
     push_str(&mut bytes, "websocket");
     push_str(&mut bytes, "upgrade");
     push_str(&mut bytes, "websocket");
+    let bytes = node_outer(&bytes);
     match decode_message(&bytes) {
         Err(MessageError::DuplicateKey { path, key }) => {
             assert_eq!(path, "service.accept.body");
@@ -446,25 +460,24 @@ fn caps(entries: &[(&str, Vec<u32>)]) -> CapabilityMap {
 }
 
 /// Both sides declare `websocket:[1]`: negotiation selects version 1 and the
-/// production predicate enables WS on protocol 1.1/1.2; tcp results are
+/// production predicate enables WS on protocol 1.0 and future minors; tcp results are
 /// unaffected.
 #[test]
 fn websocket_negotiation_both_sides() {
-    let local = caps(&[("tcp", vec![3]), ("tcp.complete", vec![1])]);
-    let mut local = local;
+    let mut local = caps(&[("tcp", vec![1]), ("tcp.complete", vec![1])]);
     for (name, versions) in websocket_capability_map() {
         local.insert(name, versions);
     }
     let peer = local.clone();
     let result = negotiate_capabilities(&local, &peer).expect("negotiate");
     assert_eq!(result.get("websocket"), Some(&1));
-    assert_eq!(result.get("tcp"), Some(&3));
+    assert_eq!(result.get("tcp"), Some(&1));
     assert_eq!(result.get("tcp.complete"), Some(&1));
-    for minor in [1, 2] {
+    // No minor gate: protocol 1.0 and future same-major minors enable WS.
+    for minor in [0, 1, 2] {
         assert!(websocket_enabled(ProtocolVersion::new(1, minor), &result));
     }
-    assert!(!websocket_enabled(ProtocolVersion::new(1, 0), &result));
-    assert!(!websocket_enabled(ProtocolVersion::new(2, 1), &result));
+    assert!(!websocket_enabled(ProtocolVersion::new(2, 0), &result));
 }
 
 /// One side declares the capability and the peer does not: no common
@@ -472,10 +485,10 @@ fn websocket_negotiation_both_sides() {
 #[test]
 fn websocket_negotiation_one_sided() {
     let local = websocket_capability_map();
-    let peer = caps(&[("tcp", vec![3])]);
+    let peer = caps(&[("tcp", vec![1])]);
     let result = negotiate_capabilities(&local, &peer).expect("negotiate");
     assert!(!result.contains_key("websocket"));
-    assert!(!websocket_enabled(ProtocolVersion::new(1, 2), &result));
+    assert!(!websocket_enabled(ProtocolVersion::new(1, 0), &result));
     // The reverse direction behaves identically.
     let result = negotiate_capabilities(&peer, &local).expect("negotiate");
     assert!(!result.contains_key("websocket"));
@@ -500,7 +513,7 @@ fn websocket_negotiation_highest_common_version() {
     let peer = caps(&[("websocket", vec![1, 2])]);
     let result = negotiate_capabilities(&local, &peer).expect("negotiate");
     assert_eq!(result.get("websocket"), Some(&1));
-    assert!(websocket_enabled(ProtocolVersion::new(1, 2), &result));
+    assert!(websocket_enabled(ProtocolVersion::new(1, 0), &result));
 
     let local = caps(&[("websocket", vec![1, 2])]);
     let peer = caps(&[("websocket", vec![2])]);
@@ -523,12 +536,12 @@ fn websocket_negotiation_generation_change() {
 
     let result = negotiate_capabilities(&with_ws, &peer).expect("negotiate");
     assert_eq!(result.get("websocket"), Some(&1));
-    assert!(websocket_enabled(ProtocolVersion::new(1, 1), &result));
+    assert!(websocket_enabled(ProtocolVersion::new(1, 0), &result));
 
     // Reconnect: local no longer declares the capability.
     let result = negotiate_capabilities(&without_ws, &peer).expect("negotiate");
     assert!(!result.contains_key("websocket"));
-    assert!(!websocket_enabled(ProtocolVersion::new(1, 1), &result));
+    assert!(!websocket_enabled(ProtocolVersion::new(1, 0), &result));
 }
 
 /// The new reject code is additive: it encodes as `not_implemented`, and an
@@ -550,4 +563,44 @@ fn not_implemented_reject_code_is_additive() {
         ServiceRejectCode::NotImplemented.as_str(),
         "not_implemented"
     );
+}
+
+#[test]
+fn legacy_flat_websocket_frames_are_rejected_at_outer_envelope() {
+    // Old flat service.invoke wire value (inner envelope only, no outer map).
+    let mut flat = Vec::new();
+    push_map(&mut flat, 2);
+    push_str(&mut flat, "type");
+    push_str(&mut flat, "service.invoke");
+    push_str(&mut flat, "body");
+    push_map(&mut flat, 2);
+    push_str(&mut flat, "service_path");
+    push_str(&mut flat, "ws:/rt/");
+    push_str(&mut flat, "upgrade");
+    push_str(&mut flat, "websocket");
+    assert!(matches!(
+        decode_message(&flat),
+        Err(MessageError::UnsupportedEnvelope { .. })
+    ));
+
+    // Legacy flat sample file from the repository fixtures.
+    let legacy = include_str!(concat!(
+        "../../../docs/protocols/samples/legacy_service_invoke_v1_1.frame.hex"
+    ));
+    let digits: Vec<u8> = legacy
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    let frame: Vec<u8> = digits
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).expect("ascii");
+            u8::from_str_radix(pair, 16).expect("hex")
+        })
+        .collect();
+    let payload = &frame[4..];
+    assert!(matches!(
+        decode_message(payload),
+        Err(MessageError::UnsupportedEnvelope { .. })
+    ));
 }

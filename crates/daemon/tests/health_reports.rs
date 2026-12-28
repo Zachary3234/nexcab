@@ -17,6 +17,15 @@ const PEER: &str = "b4e9d3e20123456789abcdef0123456789abcdef0123456789abcdef0123
 const GRANT_1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const GRANT_2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
+/// Ensures a complete v1 database exists at `path` before a coordinator or
+/// health store opens it; opening requires an existing validated database.
+fn ensure_database(path: &Path, node_id: &str) {
+    if !path.exists() {
+        nexcab_daemon::storage::create_database(path, node_id)
+            .expect("create complete v1 database fixture");
+    }
+}
+
 fn set_relation(path: &Path, peer: &str, direction: &str, state: &str, grant_id: &str) {
     let connection = Connection::open(path).expect("open db for relation");
     connection
@@ -76,6 +85,7 @@ fn setup(
     generation: u64,
     version: u64,
 ) -> (DirectorySyncCoordinator, HealthCoordinator) {
+    ensure_database(path, LOCAL);
     let directory = DirectorySyncCoordinator::open(path, LOCAL).expect("directory coordinator");
     set_relation(path, PEER, "outbound", "active", GRANT_1);
     directory.on_session_ready(PEER, generation);
@@ -840,7 +850,7 @@ fn sign_probe_leaf(
     )
 }
 
-/// A TLS upstream fixture on 127.0.0.1:0 answering `status_line` with an
+/// A TLS upstream fixture on localhost:0 answering `status_line` with an
 /// empty body to any request, offering the standard `http/1.1` ALPN protocol.
 struct ProbeTlsFixture {
     port: u16,
@@ -877,7 +887,7 @@ async fn start_probe_tls_fixture(
         .expect("server config");
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(std::sync::Arc::new(server));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind("localhost:0")
         .await
         .expect("bind probe TLS upstream");
     let port = listener.local_addr().expect("probe addr").port();
@@ -1067,6 +1077,7 @@ async fn run_probe_child_scenario(scenario: &str) {
     let open_health = || {
         let temp = tempfile::tempdir().expect("temp");
         let path = temp.path().join("health.sqlite");
+        ensure_database(&path, LOCAL);
         let health = Arc::new(HealthCoordinator::open(&path, LOCAL).expect("open"));
         (temp, health)
     };
@@ -1136,7 +1147,7 @@ async fn run_probe_child_scenario(scenario: &str) {
             write_probe_bundle(&ca.pem);
             // Accept TCP and never send a TLS byte: the probe must fail on
             // its own bounded timeout, not hang.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            let listener = tokio::net::TcpListener::bind("localhost:0")
                 .await
                 .expect("bind stall listener");
             let port = listener.local_addr().expect("stall addr").port();
@@ -1349,6 +1360,7 @@ async fn probe_snapshot_marks_unhealthy_after_three_failures_and_recovers() {
 
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("health.sqlite");
+    ensure_database(&path, LOCAL);
     let health = std::sync::Arc::new(HealthCoordinator::open(&path, LOCAL).expect("open"));
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let dead_port = closed_listener.local_addr().expect("addr").port();
@@ -1621,6 +1633,7 @@ async fn probe_round_stop_cancels_queued_and_inflight_tasks() {
 
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("health.sqlite");
+    ensure_database(&path, LOCAL);
     let health = std::sync::Arc::new(HealthCoordinator::open(&path, LOCAL).expect("open"));
 
     // More hanging targets than the concurrency limit: the excess tasks queue
@@ -1736,6 +1749,7 @@ async fn health_probe_service_stop_and_join_is_bounded() {
 
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("health.sqlite");
+    ensure_database(&path, LOCAL);
     let health = std::sync::Arc::new(HealthCoordinator::open(&path, LOCAL).expect("open"));
 
     let services_dir = temp.path().join("services");

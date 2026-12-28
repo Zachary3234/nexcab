@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use nexcab_daemon::config::TcpPool;
 use nexcab_daemon::storage::{
-    MIGRATIONS, SCHEMA_VERSION, StorageError, migrate, open_database, schema_version,
+    MIGRATIONS, Migration, MigrationContract, SCHEMA_VERSION, StorageError, create_database,
+    encode_snapshot, migrate, open_database, open_tcp_mapping_database, schema_version,
+    verify_tcp_fence_schema,
 };
 use nexcab_daemon::tcp::mapping::{
     AutoAllocation, ERROR_BIND_FAILED, ERROR_POOL_EXHAUSTED, ERROR_PORT_IN_USE,
@@ -22,6 +24,9 @@ use nexcab_daemon::tcp::mapping::{
     PortBinder, RowOutcome, TcpMapping, TcpMappingError, allocate_auto, load_all_mappings,
     load_mapping, rebind_mapping, remove_mapping, restore_all, restore_auto, retry_unallocated,
     retry_unallocated_keys, set_manual_port, upsert_mapping,
+};
+use nexcab_protocol::message::{
+    DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
 };
 use rusqlite::{Connection, params};
 
@@ -159,10 +164,20 @@ fn mapping(
     }
 }
 
-fn open(path: &Path) -> Connection {
-    let (connection, version) = open_database(path).expect("open database");
+fn open_mapping(path: &Path) -> Connection {
+    let (connection, version) = open_tcp_mapping_database(path).expect("open TCP mapping database");
     assert_eq!(version, SCHEMA_VERSION);
     connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    connection
+}
+
+fn open(path: &Path) -> Connection {
+    if !path.exists() {
+        create_database(path, &node_id('a')).expect("create complete v1 database");
+    }
+    open_mapping(path)
 }
 
 fn table_exists(connection: &Connection, name: &str) -> bool {
@@ -215,9 +230,10 @@ fn fresh_database_applies_v5_and_table_has_only_mapping_columns() {
     let temp = tempfile::tempdir().expect("temp directory");
     let path = temp.path().join("fresh.sqlite");
     let connection = open(&path);
-    assert_eq!(SCHEMA_VERSION, 5);
-    assert_eq!(schema_version(&connection).expect("read version"), 5);
+    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(schema_version(&connection).expect("read version"), 1);
     for table in [
+        "local_identity",
         "directory_snapshots",
         "peers",
         "relations",
@@ -264,150 +280,109 @@ fn fresh_database_applies_v5_and_table_has_only_mapping_columns() {
     let before = catalog_names(&connection);
     drop(connection);
     let reopened = open(&path);
-    assert_eq!(schema_version(&reopened).expect("read version"), 5);
+    assert_eq!(schema_version(&reopened).expect("read version"), 1);
     assert_eq!(catalog_names(&reopened), before);
 }
 
 #[test]
-fn v4_database_migrates_to_v5_and_keeps_v1_to_v4_rows() {
+fn production_migrations_are_single_step_v1() {
+    assert_eq!(MIGRATIONS.len(), 1);
+    assert_eq!(MIGRATIONS[0].version, 1);
+    assert_eq!(SCHEMA_VERSION, 1);
+    assert!(matches!(MIGRATIONS[0].contract, MigrationContract::FullV1));
     let temp = tempfile::tempdir().expect("temp directory");
-    let path = temp.path().join("v4.sqlite");
-    {
-        let mut connection = Connection::open(&path).expect("open raw");
-        connection
-            .execute_batch("PRAGMA foreign_keys = ON;")
-            .expect("foreign keys");
-        let applied = migrate(&mut connection, &MIGRATIONS[..4]).expect("apply v1-v4");
-        assert_eq!(applied, 4);
-        connection
-            .execute_batch(
-                "INSERT INTO directory_snapshots (node_id, node_name, version, snapshot) VALUES ('node-1', 'A', 7, X'01');
-                 INSERT INTO peers (node_id, key, name, addresses) VALUES ('peer-1', 'key-1', 'Peer', '10.0.0.1:5022');
-                 INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES ('peer-1', 'outbound', 'active', 3, 'grant-1', 'op-1');
-                 INSERT INTO peer_dial_addresses (peer, addresses, updated_at) VALUES ('peer-1', '127.0.0.1:4100', 99);
-                 INSERT INTO remote_directory_watermarks (source_node_id, version, digest) VALUES ('node-1', 7, 'digest-7');",
-            )
-            .expect("seed v4 rows");
-        let upgraded = migrate(&mut connection, MIGRATIONS).expect("upgrade to v5");
-        assert_eq!(upgraded, 5);
-        assert_eq!(schema_version(&connection).expect("version"), 5);
-        assert!(table_exists(&connection, "tcp_mappings"));
-        let (snapshot_version,): (i64,) = connection
-            .query_row(
-                "SELECT version FROM directory_snapshots WHERE node_id = 'node-1'",
-                [],
-                |row| Ok((row.get(0)?,)),
-            )
-            .expect("snapshot row preserved");
-        assert_eq!(snapshot_version, 7);
-        let (addresses, updated_at): (String, i64) = connection
-            .query_row(
-                "SELECT addresses, updated_at FROM peer_dial_addresses WHERE peer = 'peer-1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("v4 row preserved");
-        assert_eq!(addresses, "127.0.0.1:4100");
-        assert_eq!(updated_at, 99);
-        let (relation_state, epoch): (String, i64) = connection
-            .query_row(
-                "SELECT state, epoch FROM relations WHERE peer = 'peer-1' AND direction = 'outbound'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("relation preserved");
-        assert_eq!(relation_state, "active");
-        assert_eq!(epoch, 3);
-        let watermark: i64 = connection
-            .query_row(
-                "SELECT version FROM remote_directory_watermarks WHERE source_node_id = 'node-1'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("watermark preserved");
-        assert_eq!(watermark, 7);
-        let mapping_count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM tcp_mappings", [], |row| row.get(0))
-            .expect("count mappings");
-        assert_eq!(mapping_count, 0);
-        connection.close().expect("close upgraded");
-    }
-    let reopened = open(&path);
-    assert_eq!(schema_version(&reopened).expect("version"), 5);
+    let path = temp.path().join("v1.sqlite");
+    let connection = open(&path);
+    assert_eq!(schema_version(&connection).expect("version"), 1);
+    assert!(table_exists(&connection, "tcp_mappings"));
+    assert!(index_exists(&connection, "tcp_mappings_port_unique"));
 }
 
 #[test]
-fn failed_v5_migration_rolls_back_keeping_v4_and_no_partial_objects() {
+fn successor_engine_migration_updates_and_future_reopen_is_rejected() {
     let temp = tempfile::tempdir().expect("temp directory");
-    let path = temp.path().join("v4-broken.sqlite");
-    let mut connection = Connection::open(&path).expect("open raw");
-    connection
-        .execute_batch("PRAGMA foreign_keys = ON;")
-        .expect("foreign keys");
-    migrate(&mut connection, &MIGRATIONS[..4]).expect("apply v1-v4");
-    connection
-        .execute_batch(
-            "INSERT INTO peers (node_id, key, name, addresses) VALUES ('peer-1', 'key-1', 'Peer', '10.0.0.1:5022');
-             INSERT INTO peer_dial_addresses (peer, addresses, updated_at) VALUES ('peer-1', '127.0.0.1:4100', 5);
-             CREATE INDEX tcp_mappings ON directory_snapshots (node_id);",
-        )
-        .expect("seed v4 rows and a conflicting object named tcp_mappings");
-    let before_catalog = catalog_names(&connection);
+    let path = temp.path().join("successor.sqlite");
+    create_database(&path, &node_id('a')).expect("create");
+    let (mut connection, _) = open_database(&path).expect("open database");
+    let migrations = [
+        Migration {
+            version: 1,
+            name: "noop_v1",
+            sql: "",
+            contract: MigrationContract::None,
+        },
+        Migration {
+            version: 2,
+            name: "successor_v2",
+            sql: "CREATE TABLE future_rows (id TEXT PRIMARY KEY NOT NULL)",
+            contract: MigrationContract::None,
+        },
+    ];
+    assert_eq!(
+        migrate(&mut connection, &migrations).expect("apply successor"),
+        2
+    );
+    assert!(table_exists(&connection, "future_rows"));
+    drop(connection);
+    let before = catalog_snapshot(&path);
+    let error = open_database(&path).expect_err("future version rejected");
+    assert!(
+        matches!(
+            error,
+            StorageError::UnsupportedSchemaVersion {
+                found: 2,
+                supported: 1
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(catalog_snapshot(&path), before);
+}
 
-    let error = migrate(&mut connection, MIGRATIONS).expect_err("v5 must fail and roll back");
+#[test]
+fn failed_engine_migration_rolls_back_on_real_database() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("rollback.sqlite");
+    if !path.exists() {
+        create_database(&path, &node_id('a')).expect("create");
+    }
+    let (mut connection, _) = open_database(&path).expect("open database");
+    let broken = [
+        Migration {
+            version: 1,
+            name: "noop_v1",
+            sql: "",
+            contract: MigrationContract::None,
+        },
+        Migration {
+            version: 2,
+            name: "broken_v2",
+            sql: "CREATE TABLE first_step (id TEXT PRIMARY KEY NOT NULL); CREATE TABLE invalid (",
+            contract: MigrationContract::None,
+        },
+    ];
+    let error = migrate(&mut connection, &broken).expect_err("broken migration fails");
     assert!(
         matches!(
             error,
             StorageError::MigrationFailed {
-                version: 5,
-                name: "tcp_mappings_v5",
+                version: 2,
+                name: "broken_v2",
                 ..
             }
         ),
         "unexpected error: {error:?}"
     );
-    assert_eq!(schema_version(&connection).expect("version"), 4);
-    // No half-migrated table or unique index remains, and the pre-existing
-    // conflicting object plus all v1-v4 rows are untouched.
-    assert_eq!(catalog_names(&connection), before_catalog);
-    let tcp_table: i64 = connection
+    assert_eq!(schema_version(&connection).expect("version"), 1);
+    let first_step: i64 = connection
         .query_row(
-            "SELECT COUNT(*) FROM main.sqlite_schema WHERE type = 'table' AND name = 'tcp_mappings'",
+            "SELECT COUNT(*) FROM main.sqlite_schema WHERE name = 'first_step'",
             [],
             |row| row.get(0),
         )
-        .expect("query table");
-    assert_eq!(tcp_table, 0);
-    let unique_index: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM main.sqlite_schema WHERE type = 'index' AND name = 'tcp_mappings_port_unique'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("query index");
-    assert_eq!(unique_index, 0);
-    let (addresses, updated_at): (String, i64) = connection
-        .query_row(
-            "SELECT addresses, updated_at FROM peer_dial_addresses WHERE peer = 'peer-1'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("v4 rows preserved");
-    assert_eq!(addresses, "127.0.0.1:4100");
-    assert_eq!(updated_at, 5);
-    let peers: i64 = connection
-        .query_row("SELECT COUNT(*) FROM peers", [], |row| row.get(0))
-        .expect("count peers");
-    assert_eq!(peers, 1);
-
-    // Removing the conflicting object lets the same database upgrade cleanly.
-    connection
-        .execute_batch("DROP INDEX tcp_mappings;")
-        .expect("drop conflicting index");
-    let upgraded = migrate(&mut connection, MIGRATIONS).expect("upgrade succeeds");
-    assert_eq!(upgraded, 5);
-    assert!(table_exists(&connection, "tcp_mappings"));
-    assert!(index_exists(&connection, "tcp_mappings_port_unique"));
+        .expect("catalog");
+    assert_eq!(first_step, 0);
+    assert_eq!(catalog_snapshot(&path).0, 1);
 }
 
 #[test]
@@ -528,9 +503,9 @@ fn catalog_snapshot(path: &Path) -> (i64, Vec<(String, String, Option<String>)>)
 }
 
 #[test]
-fn old_v4_binary_rejects_v5_database_without_changes() {
+fn future_version_rejects_old_binary_style_without_changes() {
     let temp = tempfile::tempdir().expect("temp directory");
-    let path = temp.path().join("v5.sqlite");
+    let path = temp.path().join("future.sqlite");
     {
         let mut connection = open(&path);
         upsert_mapping(
@@ -547,23 +522,21 @@ fn old_v4_binary_rejects_v5_database_without_changes() {
         .expect("seed mapping");
         connection.close().expect("close");
     }
+    {
+        let connection = Connection::open(&path).expect("open raw");
+        connection
+            .execute_batch("PRAGMA user_version = 2;")
+            .expect("bump version");
+    }
     let before = catalog_snapshot(&path);
     let rows_before = dump_mappings(&path);
-
-    // The previous (v4) binary runs the same migration engine with its v1-v4
-    // migration list; it must refuse the newer database instead of migrating
-    // down or dropping the new table.
-    let mut connection = Connection::open(&path).expect("open v4 binary connection");
-    connection
-        .execute_batch("PRAGMA foreign_keys = ON;")
-        .expect("foreign keys");
-    let error = migrate(&mut connection, &MIGRATIONS[..4]).expect_err("v4 binary rejects v5");
+    let error = open_database(&path).expect_err("future version rejected");
     assert!(
         matches!(
             error,
             StorageError::UnsupportedSchemaVersion {
-                found: 5,
-                supported: 4
+                found: 2,
+                supported: 1
             }
         ),
         "unexpected error: {error:?}"
@@ -1275,7 +1248,7 @@ fn fresh_allocation_write_failure_releases_handle_and_leaves_no_row() {
             .is_none()
     );
     assert!(load_all_mappings(&connection).expect("load all").is_empty());
-    assert_eq!(schema_version(&connection).expect("version"), 5);
+    assert_eq!(schema_version(&connection).expect("version"), 1);
 
     // Once the failure source is removed, the same allocation succeeds.
     drop_trigger(&path, "abort_tcp_insert");
@@ -1715,7 +1688,7 @@ fn unique_index_resolves_port_races_between_independent_connections() {
             let barrier = Arc::clone(&barrier);
             let node_a = node_a.clone();
             threads.push(thread::spawn(move || {
-                let mut connection = Connection::open(&path).expect("open concurrent connection");
+                let mut connection = open_mapping(&path);
                 connection
                     .busy_timeout(Duration::from_secs(5))
                     .expect("busy timeout");
@@ -1821,7 +1794,7 @@ fn concurrent_allocations_never_share_a_port() {
         let barrier = Arc::clone(&barrier);
         let node_a = node_a.clone();
         handles.push(thread::spawn(move || {
-            let mut connection = Connection::open(&path).expect("open concurrent connection");
+            let mut connection = open_mapping(&path);
             connection
                 .busy_timeout(Duration::from_secs(5))
                 .expect("busy timeout");
@@ -1904,7 +1877,7 @@ fn concurrent_allocations_for_the_same_mapping_yield_one_row_and_one_handle() {
         let barrier = Arc::clone(&barrier);
         let node_a = node_a.clone();
         handles.push(thread::spawn(move || {
-            let mut connection = Connection::open(&path).expect("open concurrent connection");
+            let mut connection = open_mapping(&path);
             connection
                 .busy_timeout(Duration::from_secs(5))
                 .expect("busy timeout");
@@ -2347,7 +2320,7 @@ fn v5_contract_rejects_wrong_partial_index_predicate() {
         connection.close().expect("close");
     }
     let reopened = open(&path);
-    assert_eq!(schema_version(&reopened).expect("version"), 5);
+    assert_eq!(schema_version(&reopened).expect("version"), 1);
 }
 
 #[test]
@@ -4178,4 +4151,155 @@ fn retry_unallocated_keys_touches_only_listed_unallocated_rows() {
     .expect("retry of an active row");
     assert!(outcomes.is_empty());
     assert!(state.attempts().is_empty());
+}
+
+#[test]
+fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_bind() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("fence.sqlite");
+    let mut connection = open(&path);
+    let source = node_id('c');
+    let grant = node_id('d');
+    let update = DirectoryUpdate {
+        node_id: source.clone(),
+        node_name: "node-c".to_owned(),
+        version: 1,
+        entries: vec![DirectoryEntry {
+            service: ServiceSummary {
+                entry_id: "tcp".to_owned(),
+                name: "TCP".to_owned(),
+                endpoint_type: EndpointType::TcpPort,
+                endpoint: None,
+                group_id: "g".to_owned(),
+                group_name: "G".to_owned(),
+            },
+            status: ServiceStatus::Unknown,
+            last_updated: 0,
+        }],
+        grant_id: None,
+    };
+    let snapshot = encode_snapshot(&update).expect("encode snapshot");
+    connection
+        .execute(
+            "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES (?1, 'outbound', 'active', 1, ?2, 'op')",
+            params![source, grant],
+        )
+        .expect("seed relation");
+    connection
+        .execute(
+            "INSERT INTO remote_directory_projections (source_node_id, node_name, version, grant_id, snapshot) VALUES (?1, 'node-c', 1, ?2, ?3)",
+            params![source, grant, &snapshot],
+        )
+        .expect("seed projection");
+    connection
+        .execute(
+            "INSERT INTO temp.tcp_fence_enabled (enabled) VALUES (1)",
+            [],
+        )
+        .expect("enable fence");
+    connection
+        .execute(
+            "INSERT INTO temp.tcp_expected_sources (source, snapshot, grant_id) VALUES (?1, ?2, ?3)",
+            params![source, &snapshot, grant],
+        )
+        .expect("expected source");
+    connection
+        .execute(
+            "INSERT INTO temp.tcp_expected_keys (source, entry) VALUES (?1, 'tcp')",
+            [&source],
+        )
+        .expect("expected key");
+    verify_tcp_fence_schema(&connection).expect("valid fence schema");
+
+    // A legitimate mapping write commits with the real fence objects intact.
+    let (mut binder, _state) = FakeBinder::new();
+    let outcome = allocate_auto(&mut connection, &mut binder, FULL_POOL, &source, "tcp", 10)
+        .expect("valid fence mapping commits");
+    let AutoAllocation::Bound { mapping, handle } = outcome else {
+        panic!("valid mapping must bind");
+    };
+    assert_eq!(mapping.assigned_port, Some(45_000));
+    drop(handle);
+    verify_tcp_fence_schema(&connection).expect("fence objects are retained");
+    assert_eq!(
+        load_mapping(&connection, &source, "tcp")
+            .expect("load")
+            .and_then(|row| row.assigned_port),
+        Some(45_000)
+    );
+
+    // Candidate selection occurs before the write transaction; a revoked
+    // projection between the two is rejected by the TEMP fence trigger. The
+    // fresh candidate handle is released, no second row is committed, and the
+    // previously committed valid mapping remains.
+    connection
+        .execute(
+            "INSERT INTO temp.tcp_expected_keys (source, entry) VALUES (?1, 'tcp2')",
+            [&source],
+        )
+        .expect("second expected key");
+    struct StaleBinder {
+        state: Arc<BinderState>,
+        db_path: std::path::PathBuf,
+        fired: bool,
+    }
+    impl PortBinder for StaleBinder {
+        type Handle = FakeHandle;
+        fn bind_loopback(&mut self, port: u16) -> Result<Self::Handle, PortBindFailure> {
+            self.state.attempts.lock().expect("attempts").push(port);
+            if self.state.occupied.lock().expect("occupied").insert(port) {
+                if !self.fired {
+                    self.fired = true;
+                    let writer = Connection::open(&self.db_path).expect("stale writer");
+                    writer
+                        .execute(
+                            "UPDATE relations SET state = 'revoked' WHERE peer = ?1",
+                            params![node_id('c')],
+                        )
+                        .expect("revoke grant between bind and transaction");
+                }
+                Ok(FakeHandle {
+                    port,
+                    state: Arc::clone(&self.state),
+                })
+            } else {
+                Err(PortBindFailure::InUse)
+            }
+        }
+    }
+    let stale_state = Arc::new(BinderState::default());
+    let mut stale_binder = StaleBinder {
+        state: Arc::clone(&stale_state),
+        db_path: path.clone(),
+        fired: false,
+    };
+    let error = allocate_auto(
+        &mut connection,
+        &mut stale_binder,
+        FULL_POOL,
+        &source,
+        "tcp2",
+        11,
+    )
+    .expect_err("stale projection must be rejected by fence");
+    assert!(
+        matches!(error, TcpMappingError::Sqlite(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(stale_state.attempts(), vec![45_001]);
+    assert_eq!(stale_state.release_count(45_001), 1);
+    assert!(
+        load_mapping(&connection, &source, "tcp2")
+            .expect("load")
+            .is_none(),
+        "rejected mapping must not be committed"
+    );
+    assert_eq!(
+        load_mapping(&connection, &source, "tcp")
+            .expect("load")
+            .and_then(|row| row.assigned_port),
+        Some(45_000),
+        "previously committed valid mapping is preserved"
+    );
+    verify_tcp_fence_schema(&connection).expect("fence objects still intact");
 }

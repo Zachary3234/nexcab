@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
+use crate::runtime::wait_for_thread;
 use crate::services::ServiceRegistry;
 
 use super::types::{
@@ -475,24 +476,20 @@ impl HealthProbeService {
 
     /// Signals shutdown and waits for the probe thread until `deadline`.
     ///
-    /// Returns `(result, unjoined)`. On deadline expiry the join handle is
-    /// dropped (the thread continues detached), `unjoined` is true and an
-    /// error describes the unjoined probe thread so the caller can include the
-    /// fact in its final shutdown diagnostics.
+    /// Returns `(result, unjoined)`. If the thread is still running at the
+    /// deadline, the join handle is dropped, `unjoined` is true and an error
+    /// describes the unjoined probe thread for shutdown diagnostics.
     pub fn stop_and_join_before(&mut self, deadline: Instant) -> (Result<(), String>, bool) {
         self.request_stop();
         let Some(join) = self.join.take() else {
             return (Ok(()), false);
         };
-        while !join.is_finished() {
-            if Instant::now() >= deadline {
-                drop(join);
-                return (
-                    Err("health probe thread did not stop within budget".to_owned()),
-                    true,
-                );
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        if !wait_for_thread(deadline, || join.is_finished()) {
+            drop(join);
+            return (
+                Err("health probe thread did not stop within budget".to_owned()),
+                true,
+            );
         }
         match join.join() {
             Ok(()) => (Ok(()), false),

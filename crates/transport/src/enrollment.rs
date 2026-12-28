@@ -48,7 +48,12 @@ use crate::{INCOMING_STREAM_QUEUE, TransportError};
 pub(crate) const ENROLL_USER: &str = "nexcab-enroll";
 pub(crate) const RECOVERY_USER: &str = "nexcab-recovery";
 pub(crate) const READY_USER: &str = "nexcab";
-const CHALLENGE_PREFIX: &str = "enrollment-challenge:";
+/// Explicit enrollment authentication transport envelope prefix for the
+/// keyboard-interactive challenge prompt.
+pub const ENROLLMENT_CHALLENGE_PREFIX: &str = "nexcab.enroll.v1:enrollment-challenge:";
+/// Explicit enrollment authentication transport envelope prefix for the
+/// keyboard-interactive response (`nexcab.enroll.v1|enroll|...`).
+pub const ENROLLMENT_RESPONSE_PREFIX: &str = "nexcab.enroll.v1|enroll|";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Default maximum failed recovery attempts allowed per applicant key within
@@ -162,6 +167,10 @@ pub struct EnrollmentView {
     pub grants: Vec<GrantResult>,
 }
 
+/// A request-scoped local binding operation. Dropping it cancels pending waits.
+pub type BindFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<String, EnrollmentErrorCode>> + Send + 'a>>;
+
 /// Issuer-side persistence interface implemented by the daemon store.
 pub trait EnrollmentAuthority: Send + Sync {
     /// Verifies/binds an invite after token and proof verification.
@@ -172,6 +181,17 @@ pub trait EnrollmentAuthority: Send + Sync {
         operation_id: &str,
         now: u64,
     ) -> Result<String, EnrollmentErrorCode>;
+    /// Binds within the current request, after the same proof and token checks.
+    /// Synchronous authorities keep their single-attempt behavior.
+    fn bind_async<'a>(
+        &'a self,
+        claims: &'a InviteTokenClaims,
+        applicant_key_openssh: &'a str,
+        operation_id: &'a str,
+        now: u64,
+    ) -> BindFuture<'a> {
+        Box::pin(async move { self.bind(claims, applicant_key_openssh, operation_id, now) })
+    }
     /// Prepares grants for a bound operation.
     fn prepare(
         &self,
@@ -608,7 +628,11 @@ impl ServerHandlerTrait for ServerHandlerImpl {
             return Ok(Auth::Partial {
                 name: "nexcab-enrollment".into(),
                 instructions: "return token, operation id, applicant key and proof".into(),
-                prompts: vec![(format!("{CHALLENGE_PREFIX}{challenge}").into(), false)].into(),
+                prompts: vec![(
+                    format!("{ENROLLMENT_CHALLENGE_PREFIX}{challenge}").into(),
+                    false,
+                )]
+                .into(),
             });
         }
         let Some(challenge) = self.challenge.clone() else {
@@ -619,14 +643,20 @@ impl ServerHandlerTrait for ServerHandlerImpl {
             return Ok(Auth::reject());
         };
         let text = String::from_utf8_lossy(&first).to_string();
-        let parts: Vec<&str> = text.splitn(5, '|').collect();
-        if parts.len() != 5 || parts[0] != "enroll" {
+        // The explicit response prefix is validated before token verification
+        // and binding: a legacy or injected flat response never reaches
+        // `verify_invite_token` or `authority.bind`.
+        let Some(rest) = text.strip_prefix(ENROLLMENT_RESPONSE_PREFIX) else {
+            return Ok(Auth::reject());
+        };
+        let parts: Vec<&str> = rest.splitn(4, '|').collect();
+        if parts.len() != 4 {
             return Ok(Auth::reject());
         }
-        let token = parts[1];
-        let operation_id = parts[2];
-        let applicant_key = parts[3];
-        let proof_hex = parts[4];
+        let token = parts[0];
+        let operation_id = parts[1];
+        let applicant_key = parts[2];
+        let proof_hex = parts[3];
         let Ok(applicant_pub) = parse_public_key(applicant_key) else {
             return Ok(Auth::reject());
         };
@@ -639,10 +669,11 @@ impl ServerHandlerTrait for ServerHandlerImpl {
         let Ok(claims) = verify_invite_token(&self.config.host_key, token, now) else {
             return Ok(Auth::reject());
         };
-        let Ok(applicant_node) =
-            self.config
-                .authority
-                .bind(&claims, applicant_key, operation_id, now)
+        let Ok(applicant_node) = self
+            .config
+            .authority
+            .bind_async(&claims, applicant_key, operation_id, now)
+            .await
         else {
             return Ok(Auth::reject());
         };
@@ -853,16 +884,47 @@ async fn serve_control(
         let Ok(payload) = read_enrollment_frame(&mut reader).await else {
             break;
         };
-        let Ok(message) = decode_enrollment_message(&payload) else {
-            let _ = write_enrollment_message(
-                &mut writer,
-                &EnrollmentMessage::Error(EnrollError {
-                    protocol: nexcab_protocol::enrollment::ENROLLMENT_PROTOCOL_VERSION,
-                    code: EnrollmentErrorCode::InvalidGrants,
-                }),
-            )
-            .await;
-            break;
+        let message = match decode_enrollment_message(&payload) {
+            Ok(message) => message,
+            Err(nexcab_protocol::enrollment::EnrollmentCodecError::UnsupportedEnvelope) => {
+                // Outer envelope failure closes the restricted channel with no
+                // response and no state mutation.
+                break;
+            }
+            Err(nexcab_protocol::enrollment::EnrollmentCodecError::UnsupportedVersion {
+                ..
+            })
+            | Err(
+                nexcab_protocol::enrollment::EnrollmentCodecError::UnknownField {
+                    future_minor: true,
+                    ..
+                }
+                | nexcab_protocol::enrollment::EnrollmentCodecError::UnknownMessageType {
+                    future_minor: true,
+                    ..
+                },
+            ) => {
+                let _ = write_enrollment_message(
+                    &mut writer,
+                    &EnrollmentMessage::Error(EnrollError {
+                        protocol: nexcab_protocol::enrollment::ENROLLMENT_PROTOCOL_VERSION,
+                        code: EnrollmentErrorCode::VersionUnsupported,
+                    }),
+                )
+                .await;
+                break;
+            }
+            Err(_) => {
+                let _ = write_enrollment_message(
+                    &mut writer,
+                    &EnrollmentMessage::Error(EnrollError {
+                        protocol: nexcab_protocol::enrollment::ENROLLMENT_PROTOCOL_VERSION,
+                        code: EnrollmentErrorCode::InvalidGrants,
+                    }),
+                )
+                .await;
+                break;
+            }
         };
         let now = now_secs();
         let response = match &role {
@@ -1122,6 +1184,21 @@ impl EnrollmentClientConfig {
 /// Callback used by the applicant daemon to persist the pending local
 /// operation before confirming it with the issuer.
 pub trait EnrollmentClientRecorder: Send + Sync {
+    /// Records the local unbound operation after the issuer challenge prefix
+    /// was verified and before any authentication response is sent.
+    ///
+    /// Returning an error aborts the exchange without sending the response.
+    fn on_unbound(
+        &self,
+        _operation_id: &str,
+        _issuer_node: &str,
+        _issuer_key_openssh: &str,
+        _mode: InviteMode,
+        _offered: &[GrantRef],
+    ) -> Result<(), EnrollmentErrorCode> {
+        Ok(())
+    }
+
     /// Records prepared grants and issuer identity for `operation_id`.
     fn on_prepared(
         &self,
@@ -1268,6 +1345,18 @@ fn protocol_response_to_error(message: &EnrollmentMessage) -> Option<EnrollmentE
     }
 }
 
+/// Validates that every server response carries the exact 1.0 baseline
+/// protocol before its body or error code is interpreted.
+fn validate_response_protocol(response: &EnrollmentMessage) -> Result<(), EnrollmentClientError> {
+    let protocol = response.protocol();
+    if protocol.major != 1 || protocol.minor != 0 {
+        return Err(EnrollmentClientError::UnexpectedResponse(format!(
+            "unsupported enrollment response protocol {protocol}"
+        )));
+    }
+    Ok(())
+}
+
 async fn send_and_receive(
     stream: &mut ChannelStream<ClientMsg>,
     message: &EnrollmentMessage,
@@ -1276,6 +1365,11 @@ async fn send_and_receive(
     let payload = read_enrollment_frame(stream).await?;
     let response = decode_enrollment_message(&payload)
         .map_err(|e| EnrollmentClientError::UnexpectedResponse(e.to_string()))?;
+    // Every server response must first carry the exact 1.0 response protocol
+    // before its body or error code is interpreted. A same-major future minor
+    // or a wrong major is an unexpected response, never a local version
+    // decision based on a peer-provided error code.
+    validate_response_protocol(&response)?;
     if let Some(code) = protocol_response_to_error(&response) {
         return Err(EnrollmentClientError::Rejected(code));
     }
@@ -1316,7 +1410,7 @@ pub async fn enroll_link(
                 .prompt
                 .clone();
             prompt
-                .strip_prefix(CHALLENGE_PREFIX)
+                .strip_prefix(ENROLLMENT_CHALLENGE_PREFIX)
                 .ok_or_else(|| {
                     EnrollmentClientError::UnexpectedResponse("bad challenge prompt".to_owned())
                 })?
@@ -1328,13 +1422,38 @@ pub async fn enroll_link(
             ));
         }
     };
+    // The applicant persists its unbound operation only after the issuer
+    // challenge prefix was verified and before the authentication response is
+    // sent. A local persistence failure aborts without sending the response.
+    let applicant_node = config.client_key.node_id();
+    let offered: Vec<GrantRef> = match mode {
+        InviteMode::Outbound => Vec::new(),
+        InviteMode::Mutual => {
+            let Some(grant_id) = offered_grant_id else {
+                return Err(EnrollmentClientError::UnexpectedResponse(
+                    "mutual enrollment requires an offered grant id".to_owned(),
+                ));
+            };
+            vec![GrantRef {
+                caller: issuer_node.clone(),
+                owner: applicant_node.clone(),
+                grant_id: grant_id.to_owned(),
+            }]
+        }
+    };
+    if let Some(recorder) = recorder {
+        recorder
+            .on_unbound(operation_id, &issuer_node, &issuer_key, mode, &offered)
+            .map_err(EnrollmentClientError::Rejected)?;
+    }
     let proof = sign_enrollment_proof(&config.client_key, &challenge, token, operation_id)?;
     let applicant_key = config
         .client_key
         .public_key()
         .to_openssh()
         .map_err(|error| EnrollmentClientError::Transport(TransportError::Key(error)))?;
-    let response = format!("enroll|{token}|{operation_id}|{applicant_key}|{proof}");
+    let response =
+        format!("{ENROLLMENT_RESPONSE_PREFIX}{token}|{operation_id}|{applicant_key}|{proof}");
     let auth_result = tokio::time::timeout(
         config.handshake_timeout,
         handle.authenticate_keyboard_interactive_respond(vec![response]),
@@ -1355,22 +1474,6 @@ pub async fn enroll_link(
         .await
         .map_err(|error| EnrollmentClientError::Transport(TransportError::Ssh(error)))?;
     let mut stream = channel.into_stream();
-    let applicant_node = config.client_key.node_id();
-    let offered: Vec<GrantRef> = match mode {
-        InviteMode::Outbound => Vec::new(),
-        InviteMode::Mutual => {
-            let Some(grant_id) = offered_grant_id else {
-                return Err(EnrollmentClientError::UnexpectedResponse(
-                    "mutual enrollment requires an offered grant id".to_owned(),
-                ));
-            };
-            vec![GrantRef {
-                caller: issuer_node.clone(),
-                owner: applicant_node.clone(),
-                grant_id: grant_id.to_owned(),
-            }]
-        }
-    };
     let request = EnrollmentMessage::Request(EnrollRequest {
         protocol: nexcab_protocol::enrollment::ENROLLMENT_PROTOCOL_VERSION,
         operation_id: operation_id.to_owned(),
@@ -1847,5 +1950,47 @@ mod tests {
             .await
             .expect("stop bounded")
             .expect("join");
+    }
+}
+
+#[cfg(test)]
+mod response_protocol_tests {
+    use super::{EnrollmentClientError, validate_response_protocol};
+    use nexcab_protocol::enrollment::{
+        EnrollError, EnrollStatus, EnrollmentErrorCode, EnrollmentMessage, EnrollmentState,
+        InviteMode,
+    };
+    use nexcab_protocol::version::ProtocolVersion;
+
+    #[test]
+    fn client_requires_exact_baseline_protocol_before_error_or_body_mapping() {
+        let status = |protocol| {
+            EnrollmentMessage::Status(EnrollStatus {
+                protocol,
+                operation_id: "op".to_owned(),
+                mode: InviteMode::Outbound,
+                state: EnrollmentState::Expired,
+                grants: vec![],
+            })
+        };
+        let error = |protocol| {
+            EnrollmentMessage::Error(EnrollError {
+                protocol,
+                code: EnrollmentErrorCode::VersionUnsupported,
+            })
+        };
+        let v10 = ProtocolVersion::new(1, 0);
+        assert!(validate_response_protocol(&status(v10)).is_ok());
+        assert!(validate_response_protocol(&error(v10)).is_ok());
+        for protocol in [ProtocolVersion::new(1, 1), ProtocolVersion::new(2, 0)] {
+            assert!(matches!(
+                validate_response_protocol(&status(protocol)),
+                Err(EnrollmentClientError::UnexpectedResponse(_))
+            ));
+            assert!(matches!(
+                validate_response_protocol(&error(protocol)),
+                Err(EnrollmentClientError::UnexpectedResponse(_))
+            ));
+        }
     }
 }

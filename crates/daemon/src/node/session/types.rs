@@ -8,7 +8,8 @@ use nexcab_protocol::message::{
     DirectoryUpdate, HealthReport, MessageError, RelationRevoke, ServiceInvoke, TcpOpen,
 };
 use nexcab_protocol::version::{
-    CapabilityError, CapabilityMap, NegotiatedCapabilities, ProtocolVersion, VersionError,
+    CapabilityError, CapabilityMap, NegotiatedCapabilities, PROTOCOL_VERSION, ProtocolVersion,
+    VersionError,
 };
 use nexcab_transport::{AuthenticatedPeer, TransportError, TransportStream};
 
@@ -17,9 +18,6 @@ pub const SESSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bound on reading the initial `service.invoke` frame of a new business stream.
 pub const BUSINESS_CLASSIFY_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Minimum protocol minor version required for P2 Ready business sessions.
-pub const MINIMUM_P2_PROTOCOL_MINOR: u16 = 1;
 
 /// Configuration for the handshake of one local node session endpoint.
 #[derive(Debug, Clone)]
@@ -39,12 +37,12 @@ pub struct HandshakeConfig {
 }
 
 impl HandshakeConfig {
-    /// Creates a protocol 1.1 configuration for the local node id.
+    /// Creates a protocol 1.0 configuration for the local node id.
     pub fn new(node_id: impl Into<String>) -> Self {
         Self {
             node_id: node_id.into(),
             addresses: Vec::new(),
-            protocol: ProtocolVersion::new(1, MINIMUM_P2_PROTOCOL_MINOR),
+            protocol: PROTOCOL_VERSION,
             capabilities: CapabilityMap::new(),
             handshake_timeout: SESSION_HANDSHAKE_TIMEOUT,
             classify_timeout: BUSINESS_CLASSIFY_TIMEOUT,
@@ -85,7 +83,7 @@ impl HandshakeConfig {
 /// Negotiated session protocol version and single-version capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NegotiatedSession {
-    /// Negotiated protocol version (at least 1.1 for P2 Ready sessions).
+    /// Negotiated protocol version (protocol 1.0 is the current baseline).
     pub protocol: ProtocolVersion,
     /// Negotiated capability name to selected version.
     pub capabilities: NegotiatedCapabilities,
@@ -159,11 +157,11 @@ pub enum SessionEvent {
         /// Stream that carried the update.
         stream: Box<TransportStream>,
     },
-    /// A peer-opened business stream starting with protocol 1.2 `tcp.open`.
+    /// A peer-opened business stream starting with `tcp.open`.
     ///
-    /// Only produced when the session negotiated protocol minor at least 1.2
-    /// and the `tcp` capability version exactly 3; other sessions close the
-    /// violating stream without any reply frame.
+    /// Only produced when the session negotiated protocol major 1 together
+    /// with `tcp:1` and `tcp.complete:1`; other sessions close the violating
+    /// stream without any reply frame.
     TcpStream {
         /// Session generation the stream belongs to.
         generation: u64,
@@ -185,8 +183,7 @@ pub enum SessionEvent {
         /// Stream that carried the report.
         stream: Box<TransportStream>,
     },
-    /// A protocol 1.1 `relation.revoke` notification arrived on the control
-    /// stream.
+    /// A `relation.revoke` notification arrived on the control stream.
     RelationRevoke {
         /// Session generation the notification belongs to.
         generation: u64,
@@ -321,12 +318,6 @@ pub enum SessionError {
         /// Node id derived from the authenticated SSH public key.
         authenticated: String,
     },
-    /// Negotiated protocol is below 1.1; the session is closed without sending
-    /// any 1.1 message.
-    UnsupportedProtocol {
-        /// Negotiated protocol version.
-        negotiated: ProtocolVersion,
-    },
     /// The peer `session.ready` did not match the negotiated result.
     ReadyMismatch {
         /// Local negotiated protocol version.
@@ -363,10 +354,6 @@ impl fmt::Display for SessionError {
             } => write!(
                 formatter,
                 "hello node id {claimed} does not match authenticated peer {authenticated}"
-            ),
-            Self::UnsupportedProtocol { negotiated } => write!(
-                formatter,
-                "unsupported_protocol: negotiated protocol {negotiated} is below 1.1"
             ),
             Self::ReadyMismatch {
                 local_protocol,

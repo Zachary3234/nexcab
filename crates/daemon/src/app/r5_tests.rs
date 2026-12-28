@@ -68,12 +68,23 @@ fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> std::process
     }
 }
 
+#[test]
+fn shutdown_total_release_time_is_distinct_from_admin_release() {
+    assert_eq!(
+        released_ms("admin_released_at_t0=12ms released_at_t0=205.25ms"),
+        205.25
+    );
+}
+
 fn released_ms(budget_line: &str) -> f64 {
-    let marker = "released_at_t0=";
-    let start = budget_line.find(marker).expect("released_at_t0") + marker.len();
-    let rest = &budget_line[start..];
-    let end = rest.find("ms").expect("ms suffix");
-    rest[..end].parse::<f64>().expect("released ms")
+    budget_line
+        .split_ascii_whitespace()
+        .find_map(|field| field.strip_prefix("released_at_t0="))
+        .expect("total release time")
+        .strip_suffix("ms")
+        .expect("release time in milliseconds")
+        .parse()
+        .expect("released ms")
 }
 
 fn budget_line(stderr: &str) -> String {
@@ -91,8 +102,18 @@ fn spawn_fault_child(
     admin_socket: &std::path::Path,
     fault: &str,
 ) -> (std::process::Child, std::net::SocketAddr) {
+    let mut child = start_child(home, runtime, fault);
+    let addr = wait_gateway_ready(log_path, admin_socket, &mut child);
+    (child, addr)
+}
+
+fn start_child(
+    home: &std::path::Path,
+    runtime: &std::path::Path,
+    fault: &str,
+) -> std::process::Child {
     let exe = std::env::current_exe().expect("current exe");
-    let mut child = Command::new(exe)
+    Command::new(exe)
         .arg("--exact")
         .arg("app::tests::r04_injection_child_driver")
         .arg("--nocapture")
@@ -103,9 +124,34 @@ fn spawn_fault_child(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn child driver");
-    let addr = wait_gateway_ready(log_path, admin_socket, &mut child);
-    (child, addr)
+        .expect("spawn child driver")
+}
+
+#[test]
+fn shutdown_log_failure_keeps_the_startup_error_and_reports_cleanup() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (home, runtime) = setup_home_fixture(&temp);
+    let mut child = start_child(&home, &runtime, "first_log_flush,shutdown_sequence_log");
+    let status = wait_exit(&mut child, Duration::from_secs(5));
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("failed to flush gateway startup log"),
+        "{stderr}"
+    );
+    let summary = budget_line(&stderr);
+    assert!(
+        summary.contains("first_cause=startup_failure "),
+        "{summary}"
+    );
+    assert!(summary.contains("log_flush"), "{summary}");
+    assert!(!runtime.join("nexcab/admin.sock").exists());
 }
 
 #[test]
@@ -281,6 +327,65 @@ fn setup_home_fixture(temp: &tempfile::TempDir) -> (std::path::PathBuf, std::pat
         "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
     );
     (home, runtime)
+}
+
+#[test]
+fn shutdown_log_failure_in_gateway_sequence() {
+    assert_shutdown_log_failure(
+        "shutdown_sequence_log",
+        "gateway shutdown sequence:",
+        "shutdown: admin endpoint released",
+    );
+}
+
+#[test]
+fn shutdown_log_failure_in_admin_release() {
+    assert_shutdown_log_failure(
+        "admin_release_log",
+        "shutdown: admin endpoint released",
+        "gateway shutdown sequence:",
+    );
+}
+
+fn assert_shutdown_log_failure(fault: &str, missing: &str, retained: &str) {
+    let temp = tempfile::tempdir().expect("temp");
+    let (home, runtime) = setup_home_fixture(&temp);
+    let log_path = home.join("logs").join("nexcabd.log");
+    let admin_socket = runtime.join("nexcab").join("admin.sock");
+    let (mut child, gateway_addr) =
+        spawn_fault_child(&home, &runtime, &log_path, &admin_socket, fault);
+    let endpoint = nexcab_platform::AdminEndpoint::from_path(admin_socket.clone());
+    nexcab_client::AdminClient::connect(&endpoint)
+        .expect("connect admin")
+        .status()
+        .expect("ready before shutdown");
+
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let status = wait_exit(&mut child, Duration::from_secs(3));
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{fault}: {stderr}");
+    let budget = budget_line(&stderr);
+    assert!(
+        budget.contains("first_cause=signal failures=log_flush "),
+        "{budget}"
+    );
+    assert!(budget.contains("threads_unjoined=0 "), "{budget}");
+    assert!(
+        budget.contains("cleanup_error=none log_sync_incomplete=false"),
+        "{budget}"
+    );
+    let log = std::fs::read_to_string(log_path).expect("shutdown log");
+    assert!(!log.contains(missing), "{fault}: {log}");
+    assert!(log.contains(retained), "{fault}: {log}");
+    assert!(log.contains("shutdown: closing storage and log"), "{log}");
+    assert!(!admin_socket.exists(), "admin endpoint released");
+    std::net::TcpListener::bind(gateway_addr).expect("gateway port rebindable");
 }
 
 #[test]

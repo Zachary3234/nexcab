@@ -30,6 +30,9 @@ pub enum AdminError {
     Decode(AdminDecodeError),
     /// The request could not be encoded.
     Encode(AdminEncodeError),
+    /// The daemon answered without the explicit management outer envelope
+    /// (for example a legacy flat prototype response).
+    IncompatibleEnvelope,
     /// The daemon speaks an incompatible management protocol major version.
     IncompatibleVersion {
         /// Management protocol version used by this client.
@@ -61,6 +64,9 @@ impl fmt::Display for AdminError {
             }
             Self::Decode(error) => write!(formatter, "admin client decode error: {error}"),
             Self::Encode(error) => write!(formatter, "admin client encode error: {error}"),
+            Self::IncompatibleEnvelope => {
+                write!(formatter, "incompatible management protocol envelope")
+            }
             Self::IncompatibleVersion { client, daemon } => write!(
                 formatter,
                 "incompatible management protocol version: client {client}, daemon {daemon}"
@@ -124,20 +130,28 @@ impl AdminClient {
         let payload = read_frame(&mut self.stream)
             .map_err(AdminError::Frame)?
             .ok_or(AdminError::ConnectionClosed)?;
-        let response = decode_response(&payload).map_err(AdminError::Decode)?;
+        let response = match decode_response(&payload) {
+            Ok(response) => response,
+            Err(AdminDecodeError::UnsupportedEnvelope) => {
+                return Err(AdminError::IncompatibleEnvelope);
+            }
+            Err(error) => return Err(AdminError::Decode(error)),
+        };
         self.interpret(response)
     }
 
     fn interpret(&self, response: AdminResponse) -> Result<AdminResponseBody, AdminError> {
         let client = ADMIN_PROTOCOL_VERSION;
-        if response.protocol.validate().is_err() {
-            return Err(AdminError::Decode(AdminDecodeError::InvalidMessage));
-        }
         if response.protocol.major != client.major {
             return Err(AdminError::IncompatibleVersion {
                 client,
                 daemon: response.protocol,
             });
+        }
+        // This 1.0 client requires the exact 1.0 response minor; a future
+        // same-major minor is an offline protocol/decode error, never inferred.
+        if response.protocol.minor != client.minor {
+            return Err(AdminError::Decode(AdminDecodeError::InvalidMessage));
         }
         match response.body {
             AdminResponseBody::Error {
@@ -418,5 +432,25 @@ impl AdminClient {
             }),
             _ => Err(AdminError::UnexpectedResponse),
         }
+    }
+}
+
+#[cfg(windows)]
+impl AdminClient {
+    /// Connects and checks the connected pipe's server process ID before any
+    /// management request can be sent.
+    pub fn connect_for_process(
+        endpoint: &AdminEndpoint,
+        expected_pid: std::num::NonZeroU32,
+    ) -> Result<Self, AdminError> {
+        let client = Self::connect(endpoint)?;
+        let pid = client.stream.server_process_id().map_err(IpcError::Io)?;
+        if pid != expected_pid.get() {
+            return Err(IpcError::Io(std::io::Error::other(
+                "admin pipe belongs to a different process",
+            ))
+            .into());
+        }
+        Ok(client)
     }
 }

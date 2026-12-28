@@ -48,6 +48,9 @@ pub struct PeerEnvironment {
     pub credential: Option<DialCredential>,
 }
 
+pub(super) type AddressPolicy = Option<Vec<SocketAddr>>;
+pub(super) type PolicyEnvironment = (PeerEnvironment, AddressPolicy);
+
 /// Source of peer eligibility, addresses and credentials.
 pub trait PeerDirectory: Send + Sync {
     /// Known peers (configured peers plus peers with relations).
@@ -61,6 +64,13 @@ pub trait PeerDirectory: Send + Sync {
     /// Reads an authoritative environment, preserving transient storage errors.
     fn checked_environment(&self, peer: &str) -> Result<PeerEnvironment, EnrollmentError> {
         Ok(self.environment(peer))
+    }
+    /// Reads the dial environment and its explicit address policy together.
+    /// Custom directories treat their complete list as explicit by default.
+    fn checked_address_policy(&self, peer: &str) -> Result<PolicyEnvironment, EnrollmentError> {
+        let env = self.checked_environment(peer)?;
+        let policy = Some(env.addresses.clone());
+        Ok((env, policy))
     }
 }
 
@@ -116,6 +126,10 @@ impl PeerDirectory for StorePeerDirectory {
     }
 
     fn checked_environment(&self, peer: &str) -> Result<PeerEnvironment, EnrollmentError> {
+        self.checked_address_policy(peer).map(|(env, _)| env)
+    }
+
+    fn checked_address_policy(&self, peer: &str) -> Result<PolicyEnvironment, EnrollmentError> {
         let mut store = self
             .store
             .lock()
@@ -124,12 +138,15 @@ impl PeerDirectory for StorePeerDirectory {
         let hints = store.peer_dial_hints(&self.local_node_id, peer)?;
         let overrides = store.peer_address_override(peer)?;
         let configured = self.configured.get(peer).map(Vec::as_slice).unwrap_or(&[]);
-        Ok(PeerEnvironment {
+        let env = PeerEnvironment {
             mode: self.mode,
             has_active_grant: relations.iter().any(|record| record.state == "active"),
             addresses: effective_dial_addresses(configured, &hints.addresses, overrides.as_deref()),
             credential: resolve_credential(&hints),
-        })
+        };
+        // Configured addresses are immutable for the lifetime of this directory.
+        let policy = overrides.map(|_| env.addresses.clone());
+        Ok((env, policy))
     }
 
     fn peers(&self) -> Vec<String> {
@@ -292,6 +309,7 @@ mod sql_revocation_tests {
     ) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("revoke.sqlite");
+        crate::storage::create_database(&path, &"a".repeat(64)).expect("create database");
         let store = EnrollmentStore::open(&path).unwrap();
         store.use_nonblocking_busy_policy().unwrap();
         let connection = rusqlite::Connection::open(path).unwrap();

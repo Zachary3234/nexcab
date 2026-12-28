@@ -155,7 +155,7 @@ async fn run_server(addr: SocketAddr, server_key: NodeKeypair, client_pubkey: St
         assert_eq!(dispatched.ready().peer.node_id(), expected_peer_id);
         assert_eq!(
             dispatched.ready().negotiated.protocol,
-            ProtocolVersion::new(1, 1)
+            ProtocolVersion::new(1, 0)
         );
         let mut heartbeats = Vec::new();
         let mut echoed = false;
@@ -291,7 +291,7 @@ async fn run_client(addr: SocketAddr, client_key: NodeKeypair, server_pubkey: St
     let mut dispatched = dispatcher.dial(session).await.expect("client handshake");
     assert_eq!(
         dispatched.ready().negotiated.protocol,
-        ProtocolVersion::new(1, 1)
+        ProtocolVersion::new(1, 0)
     );
     assert_eq!(
         dispatched.ready().peer.node_id(),

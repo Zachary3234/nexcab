@@ -272,7 +272,7 @@ fn service_commands_crud_queries_and_errors_over_admin_connection() {
 }
 
 #[test]
-fn protocol_minor_zero_service_request_is_rejected_and_connection_recovers() {
+fn baseline_protocol_service_request_succeeds_and_connection_recovers() {
     let (_temp, registry, _receiver) = temporary_registry(8);
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
@@ -297,9 +297,12 @@ fn protocol_minor_zero_service_request_is_rejected_and_connection_recovers() {
         let response = decode_response(&payload).expect("decode response");
         assert_eq!(response.protocol, AdminProtocolVersion::new(1, 0));
         match response.body {
-            AdminResponseBody::Error { code, message } => {
-                assert_eq!(code, AdminErrorCode::UnsupportedRequest);
-                assert!(message.contains("protocol minor 1"));
+            AdminResponseBody::ServiceList {
+                snapshot_version,
+                groups,
+            } => {
+                assert_eq!(snapshot_version, 0);
+                assert!(groups.is_empty());
             }
             other => panic!("unexpected response: {other:?}"),
         }
@@ -348,8 +351,8 @@ fn protocol_minor_zero_service_request_is_rejected_and_connection_recovers() {
 }
 
 #[test]
-fn current_protocol_version_is_negotiated_for_service_requests() {
-    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 5));
+fn current_protocol_version_is_baseline() {
+    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 0));
 }
 
 #[test]
@@ -586,6 +589,8 @@ fn publication_failure_returns_structured_error_then_recovers_on_retry() {
     let (temp, registry, _receiver) = temporary_registry(16);
     let db_path = temp.path().join("sync.sqlite");
     let node_id = "a".repeat(64);
+    nexcab_daemon::storage::create_database(&db_path, &node_id)
+        .expect("create complete v1 database");
     let coordinator =
         Arc::new(DirectorySyncCoordinator::open(&db_path, &node_id).expect("open coordinator"));
     coordinator

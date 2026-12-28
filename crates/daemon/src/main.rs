@@ -68,7 +68,7 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match parse_args(&args) {
         Ok(Command::Version) => {
-            println!("nexcabd {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", nexcab_platform::version_line("nexcabd"));
             ExitCode::from(EXIT_OK)
         }
         Ok(Command::Help) => {

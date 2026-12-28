@@ -1,6 +1,6 @@
 //! Persistent TCP service mappings and automatic port-pool allocation.
 //!
-//! The `tcp_mappings` table (schema v5) is the local authority for the
+//! The `tcp_mappings` table in complete v1 is the local authority for the
 //! loopback ports assigned to remote `tcp_port` entries. Rows are keyed by
 //! `(source_node_id, entry_id)`: two owner nodes that publish the same entry id
 //! or display name never merge, and the table stores no display name, group,
@@ -26,6 +26,7 @@ use std::fmt;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::runtime::config::TcpPool;
+use crate::storage::{TempPolicy, verify_write_preconditions};
 
 /// Diagnostic code written to `last_error` when the pool cannot satisfy a
 /// mapping: every candidate port is already assigned or cannot be bound.
@@ -142,6 +143,8 @@ pub struct TcpMapping {
 pub enum TcpMappingError {
     /// SQLite operation failed; the enclosing transaction was rolled back.
     Sqlite(rusqlite::Error),
+    /// Transaction preconditions (connection/TEMP schema) were not satisfied.
+    Preconditions(String),
     /// A stored row could not be decoded (value outside the schema contract).
     InvalidRow {
         /// Source node id of the offending row.
@@ -157,6 +160,12 @@ impl fmt::Display for TcpMappingError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sqlite(error) => write!(formatter, "tcp mapping SQLite error: {error}"),
+            Self::Preconditions(reason) => {
+                write!(
+                    formatter,
+                    "tcp mapping transaction preconditions failed: {reason}"
+                )
+            }
             Self::InvalidRow {
                 source_node_id,
                 entry_id,
@@ -173,7 +182,7 @@ impl std::error::Error for TcpMappingError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(error) => Some(error),
-            Self::InvalidRow { .. } => None,
+            Self::Preconditions(_) | Self::InvalidRow { .. } => None,
         }
     }
 }
@@ -288,6 +297,11 @@ pub enum RowOutcome<H> {
     },
 }
 
+fn check_write_preconditions(connection: &Connection) -> Result<(), TcpMappingError> {
+    verify_write_preconditions(connection, TempPolicy::TcpFence)
+        .map_err(|error| TcpMappingError::Preconditions(error.to_string()))
+}
+
 /// Loads every mapping row ordered by `(source_node_id, entry_id)`.
 pub fn load_all_mappings(connection: &Connection) -> Result<Vec<TcpMapping>, TcpMappingError> {
     let mut statement = connection.prepare(SELECT_ALL_MAPPINGS_SQL)?;
@@ -321,6 +335,7 @@ pub fn remove_mapping(
     source_node_id: &str,
     entry_id: &str,
 ) -> Result<bool, TcpMappingError> {
+    check_write_preconditions(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let removed = transaction.execute(
         "DELETE FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
@@ -340,6 +355,7 @@ pub fn upsert_mapping(
     connection: &mut Connection,
     mapping: &TcpMapping,
 ) -> Result<(), TcpMappingError> {
+    check_write_preconditions(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     write_mapping_row(&transaction, mapping)?;
     transaction.commit()?;
@@ -717,6 +733,7 @@ fn persist_new_active(
     connection: &mut Connection,
     mapping: &TcpMapping,
 ) -> Result<PersistNewActive, PersistNewActiveError> {
+    check_write_preconditions(connection).map_err(PersistNewActiveError::Mapping)?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| PersistNewActiveError::Mapping(error.into()))?;
@@ -744,6 +761,7 @@ fn persist_unallocated(
     connection: &mut Connection,
     mapping: &TcpMapping,
 ) -> Result<Option<TcpMapping>, TcpMappingError> {
+    check_write_preconditions(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(existing) =
         load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?
@@ -774,6 +792,7 @@ fn persist_retry_active(
     connection: &mut Connection,
     mapping: &TcpMapping,
 ) -> Result<PersistRetry, PersistNewActiveError> {
+    check_write_preconditions(connection).map_err(PersistNewActiveError::Mapping)?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| PersistNewActiveError::Mapping(error.into()))?;
@@ -821,6 +840,7 @@ fn persist_retry_unallocated(
     connection: &mut Connection,
     mapping: &TcpMapping,
 ) -> Result<PersistRetry, TcpMappingError> {
+    check_write_preconditions(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
     let Some(existing) = existing else {
@@ -872,6 +892,7 @@ fn persist_rebind_state(
     connection: &mut Connection,
     mapping: &TcpMapping,
 ) -> Result<PersistRebind, TcpMappingError> {
+    check_write_preconditions(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
     let Some(existing) = existing else {
@@ -1342,6 +1363,7 @@ fn commit_active_row(
     connection: &mut Connection,
     mapping: &TcpMapping,
 ) -> Result<CommitActive, TcpMappingError> {
+    check_write_preconditions(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = load_mapping_tx(&transaction, &mapping.source_node_id, &mapping.entry_id)?;
     if existing.is_none() {
@@ -1383,6 +1405,7 @@ fn update_mode_in_place(
     mode: MappingMode,
     now: i64,
 ) -> Result<(), MappingCommandError> {
+    check_write_preconditions(connection).map_err(MappingCommandError::Storage)?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| MappingCommandError::Storage(error.into()))?;

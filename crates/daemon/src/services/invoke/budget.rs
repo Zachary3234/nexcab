@@ -110,6 +110,8 @@ pub enum AdmitError {
     Unavailable,
     /// In-flight and queue budgets are exhausted.
     Overloaded,
+    /// Admission did not finish before the owner acceptance deadline.
+    Deadline,
 }
 
 impl AdmitError {
@@ -119,6 +121,7 @@ impl AdmitError {
             Self::NotFound => ServiceRejectCode::NotFound,
             Self::Unavailable => ServiceRejectCode::Unavailable,
             Self::Overloaded => ServiceRejectCode::Overloaded,
+            Self::Deadline => ServiceRejectCode::Deadline,
         }
     }
 }

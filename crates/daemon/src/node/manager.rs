@@ -20,14 +20,46 @@ use crate::peer::PeerManager;
 
 use super::types::{NodeError, now_secs, relation_view};
 
-/// Bounded retry budget for the management unlink while the shared
+/// Bounded retry budget for local enrollment operations while the shared
 /// enrollment store reports SQLite lock contention (`SQLITE_BUSY`/
 /// `SQLITE_LOCKED`). Matches the startup publication budget so a transient
 /// external writer cannot fail the admin request immediately and cannot
 /// block it forever either.
-const UNLINK_CONTENTION_TIMEOUT: Duration = Duration::from_secs(5);
-/// Interval between bounded unlink contention retries.
-const UNLINK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+const WRITE_CONTENTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Interval between enrollment contention retries.
+const WRITE_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+/// One monotonic contention deadline per management operation. The daemon
+/// installs the stop check at startup, before serving any requests.
+pub(super) struct WriteRetry {
+    deadline: Instant,
+    stop: Option<SignalCheck>,
+}
+
+impl WriteRetry {
+    pub(super) fn new(stop: Option<SignalCheck>) -> Self {
+        Self {
+            deadline: Instant::now() + WRITE_CONTENTION_TIMEOUT,
+            stop,
+        }
+    }
+
+    pub(super) fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// Release the store and any admission guards before sleeping. The
+    /// applicant retains only the single-flight gate for the current join.
+    pub(super) fn wait(&self) -> bool {
+        let stopped = || self.stop.as_ref().is_some_and(|check| check());
+        let now = Instant::now();
+        if now >= self.deadline || stopped() {
+            return false;
+        }
+        std::thread::sleep(WRITE_RETRY_INTERVAL.min(self.deadline - now));
+        Instant::now() < self.deadline && !stopped()
+    }
+}
 
 /// Daemon-side enrollment manager shared by admin requests and the viewer.
 pub struct NodeManager {
@@ -45,10 +77,10 @@ pub struct NodeManager {
     /// joins for one invitation must observe the first attempt's persisted
     /// operation instead of creating a second unbound operation.
     pub(super) link_gate: Mutex<()>,
-    /// Shutdown observation consulted by the bounded unlink contention retry.
+    /// Shutdown observation consulted by local enrollment operations while waiting for a writer.
     /// Attached once during daemon startup; when unset the retry honors only
     /// its deadline.
-    unlink_stop: Mutex<Option<SignalCheck>>,
+    write_stop: Mutex<Option<SignalCheck>>,
 }
 
 impl std::fmt::Debug for NodeManager {
@@ -78,30 +110,28 @@ impl NodeManager {
             tcp: Mutex::new(None),
             configured_peers: BTreeMap::new(),
             link_gate: Mutex::new(()),
-            unlink_stop: Mutex::new(None),
+            write_stop: Mutex::new(None),
         })
     }
 
-    /// Attaches the shutdown observation used by the bounded unlink
-    /// contention retry. The administration loop serves requests
+    /// Attaches the shutdown observation used by the local enrollment
+    /// contention retries. The administration loop serves requests
     /// synchronously on the daemon thread, so a persistent enrollment-store
     /// write lock would otherwise hold that thread inside the retry for its
     /// whole deadline after a stop request. The retry consults the predicate
     /// before every bounded wait and returns the last contention error when
     /// stop is observed, without changing any authorization state.
     pub fn attach_unlink_stop_check(&self, check: SignalCheck) {
-        *self.unlink_stop.lock().expect("unlink stop check") = Some(check);
+        *self.write_stop.lock().expect("enrollment stop check") = Some(check);
     }
 
-    /// Returns whether the attached shutdown observation reports stop. An
-    /// unattached manager never reports stop here and only honors the
-    /// deadline.
-    fn unlink_stop_observed(&self) -> bool {
-        self.unlink_stop
-            .lock()
-            .expect("unlink stop check")
-            .as_ref()
-            .is_some_and(|check| check())
+    pub(super) fn write_retry(&self) -> WriteRetry {
+        WriteRetry::new(
+            self.write_stop
+                .lock()
+                .expect("enrollment stop check")
+                .clone(),
+        )
     }
 
     /// Attaches the legacy configured dial addresses so address listing and
@@ -178,6 +208,15 @@ impl NodeManager {
 
     /// Creates a signed invitation token and persists its nonce hash.
     pub fn invite(&self, mode_text: &str, ttl_secs: u64) -> Result<NodeInviteResult, NodeError> {
+        self.invite_with_clock(mode_text, ttl_secs, now_secs)
+    }
+
+    fn invite_with_clock(
+        &self,
+        mode_text: &str,
+        ttl_secs: u64,
+        now_secs: impl Fn() -> u64,
+    ) -> Result<NodeInviteResult, NodeError> {
         let mode = InviteMode::parse(mode_text).ok_or_else(|| {
             NodeError::InvalidRequest("mode must be outbound or mutual".to_owned())
         })?;
@@ -186,19 +225,41 @@ impl NodeManager {
                 "ttl_secs must be within 1..=3600".to_owned(),
             ));
         }
-        let now = now_secs();
-        let expires_at = now.saturating_add(ttl_secs);
+        let retry = self.write_retry();
         let nonce = random_hex(16);
-        let token = sign_invite_token(&self.host_key, &nonce, mode.as_str(), expires_at)
-            .map_err(|error| NodeError::Internal(error.to_string()))?;
-        let mut store = self.store.lock().expect("enrollment store");
-        store.insert_invite(&invite_nonce_hash(&nonce), mode, expires_at, now)?;
-        Ok(NodeInviteResult {
-            token,
-            mode: mode.as_str().to_owned(),
-            expires_at,
-            issuer: self.node_id.clone(),
-        })
+        let nonce_hash = invite_nonce_hash(&nonce);
+        let mut signed = None;
+        loop {
+            // A short TTL can expire during contention. Reuse the nonce, but
+            // sign the successful attempt's expiry before touching the store.
+            let now = now_secs();
+            let expires_at = now.saturating_add(ttl_secs);
+            let token = match signed {
+                Some((expiry, token)) if expiry == expires_at => token,
+                _ => sign_invite_token(&self.host_key, &nonce, mode.as_str(), expires_at)
+                    .map_err(|error| NodeError::Internal(error.to_string()))?,
+            };
+            let stored = self.store.lock().expect("enrollment store").insert_invite(
+                &nonce_hash,
+                mode,
+                expires_at,
+                now,
+            );
+            match stored {
+                Ok(()) => {
+                    return Ok(NodeInviteResult {
+                        token,
+                        mode: mode.as_str().to_owned(),
+                        expires_at,
+                        issuer: self.node_id.clone(),
+                    });
+                }
+                Err(error) if error.is_sqlite_contention() && retry.wait() => {
+                    signed = Some((expires_at, token));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub(super) fn runtime() -> Result<tokio::runtime::Runtime, NodeError> {
@@ -253,7 +314,7 @@ impl NodeManager {
                 ));
             }
         };
-        let deadline = Instant::now() + UNLINK_CONTENTION_TIMEOUT;
+        let retry = self.write_retry();
         loop {
             let manager = self.peer_manager();
             let local_revocation_signal = manager
@@ -302,27 +363,9 @@ impl NodeManager {
                     // invocation gate, both released again here.
                     drop(tcp_guard);
                     drop(local_revocation);
-                    let now = Instant::now();
-                    if now >= deadline {
-                        // The bounded budget expired under persistent
-                        // contention. The failing attempt is the last
-                        // contention error; nothing was committed and no
-                        // rejection state, capture or timer was published.
+                    if !retry.wait() {
                         return Err(error.into());
                     }
-                    if self.unlink_stop_observed() {
-                        // A stop request observed while waiting must not keep
-                        // the administration thread inside the bounded retry:
-                        // the administration loop runs on this thread, so
-                        // returning here lets the caller observe the stop and
-                        // run its shutdown path without waiting out the
-                        // deadline. Nothing was committed, so the failing
-                        // attempt is still the last contention error and no
-                        // rejection state, capture or timer was published.
-                        return Err(error.into());
-                    }
-                    let wake = (now + UNLINK_RETRY_INTERVAL).min(deadline);
-                    std::thread::sleep(wake - now);
                     continue;
                 }
                 Err(error) => {
@@ -427,5 +470,159 @@ impl NodeManager {
             }
             return Ok(removed.iter().map(relation_view).collect());
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rusqlite::Connection;
+
+    use super::*;
+
+    pub(in crate::node) fn contended_connection(
+        path: &std::path::Path,
+        node_id: &str,
+    ) -> (Connection, Arc<AtomicBool>) {
+        crate::storage::create_database(path, node_id).expect("create fixture database");
+        let mut connection = Connection::open(path).expect("open enrollment connection");
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .expect("configure enrollment connection");
+        let writer = Connection::open(path).expect("open competing connection");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("start competing write");
+        let mut writer = Some(writer);
+        let contended = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&contended);
+        connection
+            .busy_handler(Some(move |_| {
+                // Release the independent writer on the first real collision.
+                // Returning false preserves the production fail-fast policy
+                // for the current SQLite operation.
+                if let Some(writer) = writer.take() {
+                    writer.execute_batch("ROLLBACK").expect("release writer");
+                    observed.store(true, Ordering::Relaxed);
+                }
+                false
+            }))
+            .expect("observe the start of write contention");
+
+        (connection, contended)
+    }
+
+    fn contended_manager(temp: &tempfile::TempDir) -> (NodeManager, Arc<AtomicBool>) {
+        let identity = Identity::load_or_create(&temp.path().join("identity"))
+            .expect("generate a disposable test identity");
+        let path = temp.path().join("enrollment.sqlite");
+        let (connection, contended) = contended_connection(&path, identity.node_id());
+        let store = Arc::new(Mutex::new(EnrollmentStore::from_connection(connection)));
+        let manager = NodeManager::new(store, &identity).expect("create node manager");
+        (manager, contended)
+    }
+
+    fn reader(temp: &tempfile::TempDir) -> Connection {
+        Connection::open(temp.path().join("enrollment.sqlite")).expect("verification connection")
+    }
+
+    #[test]
+    fn invite_recovers_from_transient_sqlite_write_contention() {
+        let temp = tempfile::tempdir().expect("isolated test directory");
+        let (manager, contended) = contended_manager(&temp);
+        let result = manager.invite("outbound", 600);
+
+        assert!(
+            contended.load(Ordering::Relaxed),
+            "writer lock was never observed"
+        );
+        let invite = result.expect("invitation should succeed after the writer releases its lock");
+        assert_eq!(invite.mode, "outbound");
+        assert_eq!(invite.issuer, manager.node_id());
+
+        let persisted: (i64, String, String, i64) = reader(&temp)
+            .query_row(
+                "SELECT COUNT(*) OVER (), mode, state, expires_at FROM invites",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read committed invitation");
+        assert_eq!(
+            persisted,
+            (
+                1,
+                invite.mode,
+                "pending".to_owned(),
+                invite.expires_at as i64
+            )
+        );
+    }
+
+    #[test]
+    fn invite_recomputes_short_ttl_after_contention() {
+        let temp = tempfile::tempdir().expect("isolated test directory");
+        let (manager, contended) = contended_manager(&temp);
+        let invite = manager
+            .invite_with_clock("mutual", 1, || {
+                if contended.load(Ordering::Relaxed) {
+                    102
+                } else {
+                    100
+                }
+            })
+            .expect("issue after the first expiry");
+        let claims = nexcab_transport::verify_invite_token(manager.host_key(), &invite.token, 102)
+            .expect("signed expiry reflects the successful attempt");
+        assert_eq!(claims.expires_at, 103);
+        assert_eq!(invite.expires_at, claims.expires_at);
+        let expiry: i64 = reader(&temp)
+            .query_row(
+                "SELECT expires_at FROM invites WHERE nonce_hash = ?1",
+                [invite_nonce_hash(&claims.nonce)],
+                |row| row.get(0),
+            )
+            .expect("read stored expiry for this invitation");
+        assert_eq!(expiry, claims.expires_at as i64);
+    }
+
+    #[test]
+    fn invite_stops_without_committing_or_holding_the_store() {
+        check_invite_stop(false);
+        check_invite_stop(true);
+    }
+
+    fn check_invite_stop(after_wait: bool) {
+        let temp = tempfile::tempdir().expect("isolated test directory");
+        let (manager, contended) = contended_manager(&temp);
+        let store = manager.store();
+        let stop = AtomicBool::new(!after_wait);
+        manager.attach_unlink_stop_check(Arc::new(move || {
+            assert!(store.try_lock().is_ok(), "retry held the store mutex");
+            stop.swap(true, Ordering::Relaxed)
+        }));
+        assert!(matches!(
+            manager.invite("mutual", 600),
+            Err(NodeError::Internal(_))
+        ));
+        assert!(contended.load(Ordering::Relaxed));
+        let count: i64 = reader(&temp)
+            .query_row("SELECT COUNT(*) FROM invites", [], |row| row.get(0))
+            .expect("read after stop");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn invite_does_not_retry_a_non_contention_error() {
+        let temp = tempfile::tempdir().expect("isolated test directory");
+        let (manager, _) = contended_manager(&temp);
+        manager
+            .close_store()
+            .expect("replace store with an empty database");
+        manager.attach_unlink_stop_check(Arc::new(|| panic!("unexpected contention retry")));
+        assert!(matches!(
+            manager.invite("mutual", 600),
+            Err(NodeError::Internal(_))
+        ));
     }
 }

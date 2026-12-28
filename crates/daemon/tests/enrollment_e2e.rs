@@ -11,7 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nexcab_client::{AdminClient, AdminError};
-use nexcab_daemon::enrollment::{EnrollmentStore, GrantRef, GrantState, InviteMode};
+use nexcab_daemon::enrollment::{
+    EnrollmentStore, GrantRef, GrantState, InviteMode, RelationRecord,
+};
 use nexcab_daemon::identity::Identity;
 use nexcab_platform::AdminEndpoint;
 use nexcab_protocol::admin::AdminErrorCode;
@@ -19,6 +21,8 @@ use nexcab_transport::enrollment::{EnrollmentClientConfig, EnrollmentClientError
 use nexcab_transport::{
     NodeKeypair, parse_invite_token_claims, public_key_fingerprint, public_key_openssh,
 };
+
+use rusqlite::{Connection, OpenFlags};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -140,6 +144,21 @@ fn connect(endpoint: &AdminEndpoint) -> AdminClient {
     AdminClient::connect(endpoint).expect("connect admin client")
 }
 
+fn read_live_relations(home: &Path, peer: &str) -> Vec<RelationRecord> {
+    // A running daemon may have a rollback journal for an in-flight transaction.
+    let connection = Connection::open_with_flags(
+        home.join("data").join("nexcab.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open live enrollment database read-only");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("set busy timeout");
+    EnrollmentStore::from_connection(connection)
+        .relations_for(peer)
+        .expect("read committed relations")
+}
+
 fn identity_for(home: &Path) -> Identity {
     Identity::load_or_create(&home.join("identity")).expect("local identity")
 }
@@ -187,8 +206,8 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
 
     let node_a = connect(&endpoint_a).status().expect("status a");
     let node_b = connect(&endpoint_b).status().expect("status b");
-    assert_eq!(node_a.schema_version, 5);
-    assert_eq!(node_b.schema_version, 5);
+    assert_eq!(node_a.schema_version, 1);
+    assert_eq!(node_b.schema_version, 1);
     let identity_a = identity_for(&home_a);
     let pin_a = pin_for(&identity_a);
 
@@ -206,11 +225,7 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
         admin_error_code(error),
         AdminErrorCode::NodeIdentityMismatch
     );
-    let relations_b = {
-        let mut store = EnrollmentStore::open(&home_b.join("data").join("nexcab.sqlite"))
-            .expect("open b store");
-        store.relations_for(&node_a.node_id).expect("relations")
-    };
+    let relations_b = read_live_relations(&home_b, &node_a.node_id);
     assert!(relations_b.is_empty(), "failed pin must leave no relation");
 
     // Correct pin binds and commits mutual directed relations.
@@ -222,18 +237,10 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
     assert_eq!(linked.grants.len(), 2);
     assert!(linked.grants.iter().all(|g| g.state == "committed"));
 
-    let a_relations = {
-        let mut store = EnrollmentStore::open(&home_a.join("data").join("nexcab.sqlite"))
-            .expect("open a store");
-        store.relations_for(&node_b.node_id).expect("a relations")
-    };
+    let a_relations = read_live_relations(&home_a, &node_b.node_id);
     assert_eq!(a_relations.len(), 2);
     assert!(a_relations.iter().all(|r| r.state == "active"));
-    let b_relations = {
-        let mut store = EnrollmentStore::open(&home_b.join("data").join("nexcab.sqlite"))
-            .expect("open b store");
-        store.relations_for(&node_a.node_id).expect("b relations")
-    };
+    let b_relations = read_live_relations(&home_b, &node_a.node_id);
     assert_eq!(b_relations.len(), 2);
     assert!(b_relations.iter().all(|r| r.state == "active"));
     let a_grants: Vec<&str> = a_relations.iter().map(|r| r.grant_id.as_str()).collect();
@@ -251,13 +258,15 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
     let mut daemon_b = Daemon::spawn(temp.path().join("run-b"), home_b.clone());
     daemon_b.wait_for_socket();
     let endpoint_b = daemon_b.endpoint();
-    let b_after_restart = {
-        let mut store = EnrollmentStore::open(&home_b.join("data").join("nexcab.sqlite"))
-            .expect("open b store after restart");
-        store.relations_for(&node_a.node_id).expect("relations")
-    };
+    let restarted_b = connect(&endpoint_b)
+        .status()
+        .expect("status b after restart");
+    assert_eq!(restarted_b.node_id, node_b.node_id);
+    assert_eq!(restarted_b.schema_version, node_b.schema_version);
+    let b_after_restart = read_live_relations(&home_b, &node_a.node_id);
     assert_eq!(b_after_restart.len(), 2);
     assert!(b_after_restart.iter().all(|r| r.state == "active"));
+    assert_eq!(b_after_restart, b_relations);
 
     // Single-direction unlink revokes only that edge.
     let revoked = connect(&endpoint_b)
@@ -266,11 +275,8 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
     assert_eq!(revoked.len(), 1);
     assert_eq!(revoked[0].direction, "outbound");
     assert_eq!(revoked[0].state, "revoked");
-    let remaining = {
-        let mut store = EnrollmentStore::open(&home_b.join("data").join("nexcab.sqlite"))
-            .expect("open b store");
-        store.relations_for(&node_a.node_id).expect("relations")
-    };
+    let remaining = read_live_relations(&home_b, &node_a.node_id);
+    assert_eq!(remaining.len(), 2);
     let outbound = remaining
         .iter()
         .find(|r| r.direction.as_str() == "outbound")
@@ -317,7 +323,7 @@ fn config_without_daemon_table_defaults_to_loopback_ephemeral_node_listener() {
     daemon.wait_for_socket();
     let endpoint = daemon.endpoint();
     let status = connect(&endpoint).status().expect("status");
-    assert_eq!(status.schema_version, 5);
+    assert_eq!(status.schema_version, 1);
     let log = std::fs::read_to_string(home.join("logs").join("nexcabd.log")).expect("log");
     assert!(
         log.contains("node enrollment listening: 127.0.0.1:"),
@@ -363,7 +369,7 @@ fn occupied_node_port_fails_startup_cleanly_and_restart_succeeds() {
             .status()
             .expect("status")
             .schema_version,
-        5
+        1
     );
     let status = restarted.stop();
     assert!(status.success());
@@ -396,7 +402,7 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
         ),
     );
 
-    let mut daemon_a = Daemon::spawn(runtime_a, home_a.clone());
+    let mut daemon_a = Daemon::spawn(runtime_a.clone(), home_a.clone());
     daemon_a.wait_for_socket();
     let endpoint_a = daemon_a.endpoint();
     let node_a = connect(&endpoint_a).status().expect("status a");
@@ -410,6 +416,11 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
         .create(home_b.join("data"))
         .expect("b data dir");
     let identity_b = identity_for(&home_b);
+    nexcab_daemon::storage::create_database(
+        &home_b.join("data").join("nexcab.sqlite"),
+        identity_b.node_id(),
+    )
+    .expect("create complete v1 database for b");
     let node_b = identity_b.node_id().to_owned();
     let key_b = public_key_openssh(identity_b.keypair().public_key()).expect("key b");
     let key_a = public_key_openssh(identity_a.keypair().public_key()).expect("key a");
@@ -427,7 +438,12 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
         owner: node_b.clone(),
         grant_id: "c".repeat(64),
     };
-    // A binds, prepares and commits; B never receives the committed response
+    assert!(
+        daemon_a.stop().success(),
+        "clean A shutdown before fixture writes"
+    );
+
+    // A binds, prepares and commits offline; B never receives the committed response
     // (only its persisted pending operation exists on disk).
     let full_grants = {
         let mut store_a =
@@ -475,6 +491,14 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
         assert!(pending.iter().all(|r| r.state == "pending"));
     }
 
+    let mut daemon_a = Daemon::spawn(runtime_a, home_a.clone());
+    daemon_a.wait_for_socket();
+    let restarted_a = connect(&daemon_a.endpoint())
+        .status()
+        .expect("status a after restart");
+    assert_eq!(restarted_a.node_id, node_a.node_id);
+    assert_eq!(restarted_a.schema_version, node_a.schema_version);
+
     // Wait until the token is expired, then start B (restart simulation).
     thread::sleep(Duration::from_secs(2));
     let mut daemon_b = Daemon::spawn(runtime_b, home_b.clone());
@@ -489,11 +513,8 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
     assert_eq!(recovered.state, "committed");
     assert_eq!(recovered.grants.len(), 2);
     assert!(recovered.grants.iter().all(|g| g.state == "committed"));
-    let b_relations = {
-        let mut store_b =
-            EnrollmentStore::open(&home_b.join("data").join("nexcab.sqlite")).expect("store b");
-        store_b.relations_for(&node_a.node_id).expect("relations")
-    };
+    let b_relations = read_live_relations(&home_b, &node_a.node_id);
+    assert_eq!(b_relations.len(), 2);
     assert!(b_relations.iter().all(|r| r.state == "active"));
 
     // Unbound key recovery is rejected by the real listener.
@@ -526,11 +547,8 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
         ),
         "unknown operation must be rejected uniformly: {outcome:?}"
     );
-    let still_pending = {
-        let mut store_b =
-            EnrollmentStore::open(&home_b.join("data").join("nexcab.sqlite")).expect("store b");
-        store_b.relations_for(&node_a.node_id).expect("relations")
-    };
+    let still_pending = read_live_relations(&home_b, &node_a.node_id);
+    assert_eq!(still_pending, b_relations);
     assert!(
         still_pending
             .iter()

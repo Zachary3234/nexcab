@@ -42,8 +42,8 @@ pub(super) enum DriverEvent {
     AcceptFailed {
         io_id: u64,
     },
-    /// A protocol 1.1 `relation.revoke` notification arrived on the current
-    /// generation's control stream.
+    /// A `relation.revoke` notification arrived on the current generation's
+    /// control stream.
     RelationRevoke {
         generation: u64,
         sender: String,
@@ -76,10 +76,19 @@ fn classify_transport_error(error: &nexcab_transport::TransportError) -> DialFai
 fn classify_session_error(error: &crate::session::SessionError) -> DialFailure {
     use crate::session::SessionError as E;
     match error {
-        E::Version(nexcab_protocol::version::VersionError::IncompatibleMajor { .. })
-        | E::UnsupportedProtocol { .. } => DialFailure::Protocol,
+        // Actual observed protocol failures (outer envelope, framing shape,
+        // version, identity, capability or session.ready disagreement) are
+        // permanent rejections and never enter the automatic redial loop.
+        E::Version(_)
+        | E::Message(_)
+        | E::Capability(_)
+        | E::IdentityMismatch { .. }
+        | E::ReadyMismatch { .. }
+        | E::UnexpectedMessage { .. } => DialFailure::Protocol,
+        E::Frame(nexcab_protocol::framing::NodeFrameError::Io(_)) => DialFailure::Transport,
+        E::Frame(_) => DialFailure::Protocol,
         E::Transport(inner) => classify_transport_error(inner),
-        _ => DialFailure::Handshake,
+        E::StreamClosed | E::HandshakeTimeout => DialFailure::Transport,
     }
 }
 

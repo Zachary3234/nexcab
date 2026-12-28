@@ -330,6 +330,7 @@ impl ServiceRegistry {
             loaded_contents.insert(group_id, content);
         }
         let snapshot = build_snapshot(0, groups)?;
+        super::view::validate_snapshot_query_responses(&snapshot)?;
         let (sender, receiver) = sync_channel(queue_capacity);
         Ok((
             Self {
@@ -395,6 +396,7 @@ impl ServiceRegistry {
             groups.push(group.clone());
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
+            super::view::validate_snapshot_commit_responses(&candidate)?;
             if !self.store.create(group_id, content)? {
                 return Err(ServiceError::GroupExists {
                     group_id: group_id.to_owned(),
@@ -439,6 +441,7 @@ impl ServiceRegistry {
                 .collect();
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
+            super::view::validate_snapshot_commit_responses(&candidate)?;
             self.store.replace(group_id, content)?;
             Ok(PreparedCommit {
                 kind: RouteChangeKind::Update,
@@ -472,6 +475,7 @@ impl ServiceRegistry {
                 .collect();
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
+            super::view::validate_snapshot_commit_responses(&candidate)?;
             if !self.store.remove(group_id)? {
                 return Err(ServiceError::ReloadRequired {
                     group_id: group_id.to_owned(),
@@ -519,6 +523,7 @@ impl ServiceRegistry {
                 .collect();
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
+            super::view::validate_snapshot_commit_responses(&candidate)?;
             self.store.replace(group_id, &updated)?;
             Ok(PreparedCommit {
                 kind: if enabled {
@@ -551,6 +556,7 @@ impl ServiceRegistry {
             }
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
+            super::view::validate_snapshot_commit_responses(&candidate)?;
             Ok(PreparedCommit {
                 kind: RouteChangeKind::Reload,
                 group_id: None,
@@ -713,9 +719,7 @@ fn next_version(version: u64) -> Result<u64, ServiceError> {
 }
 
 fn build_snapshot(version: u64, groups: Vec<ServiceGroup>) -> Result<RouteSnapshot, ServiceError> {
-    let snapshot = RouteSnapshot::build(version, groups).map_err(snapshot_error)?;
-    super::view::validate_snapshot_query_responses(&snapshot)?;
-    Ok(snapshot)
+    RouteSnapshot::build(version, groups).map_err(snapshot_error)
 }
 
 fn snapshot_error(error: ValidationError) -> ServiceError {

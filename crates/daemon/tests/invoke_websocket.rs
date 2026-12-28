@@ -69,7 +69,7 @@ fn ws_group_toml(
 
 fn plain_session() -> nexcab_daemon::session::NegotiatedSession {
     nexcab_daemon::session::NegotiatedSession {
-        protocol: ProtocolVersion::new(1, 1),
+        protocol: ProtocolVersion::new(1, 0),
         capabilities: NegotiatedCapabilities::new(),
     }
 }
@@ -78,7 +78,7 @@ fn websocket_session() -> nexcab_daemon::session::NegotiatedSession {
     let mut capabilities = NegotiatedCapabilities::new();
     capabilities.insert("websocket".to_owned(), 1);
     nexcab_daemon::session::NegotiatedSession {
-        protocol: ProtocolVersion::new(1, 1),
+        protocol: ProtocolVersion::new(1, 0),
         capabilities,
     }
 }
@@ -115,6 +115,15 @@ fn setup(ws_upstream: &str, origin_upstream: Option<&str>) -> Setup {
     registry
         .add_group("plain", &group_toml("api", "/v1/", ws_upstream, ""))
         .expect("add plain group");
+    registry
+        .add_group(
+            "protected",
+            &format!(
+                "name = \"Protected\"\nvisibility = \"local\"\n[[entries]]\nid = \"prot\"\nendpoint_type = \"http_path\"\nendpoint = \"/prot/\"\nupstream = \"{ws_upstream}\"\nwebsocket = true\nws_allow_missing_origin = true\n"
+            ),
+        )
+        .expect("add protected group");
+    nexcab_daemon::storage::create_database(&db, LOCAL).expect("create database fixture");
     let directory = Arc::new(DirectorySyncCoordinator::open(&db, LOCAL).expect("directory"));
     let store = Arc::new(Mutex::new(EnrollmentStore::open(&db).expect("store")));
     let connection = Connection::open(&db).expect("open db");
@@ -809,4 +818,42 @@ async fn websocket_post_accept_target_mismatch_is_400() {
         .expect("serve task bound")
         .expect("serve task panic");
     wait_no_leases(&setup.coordinator).await;
+}
+
+/// A protected (non-shared) entry is rejected as unauthorized for a
+/// negotiated WS session without accepting or dialing the upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_protected_entry_rejects_unauthorized_without_upstream() {
+    let upstream = TestWsUpstream::start().await;
+    let setup = setup(&upstream.url(), None);
+    setup
+        .coordinator
+        .on_session_ready(CALLER, 1, &websocket_session());
+
+    let (mut client, owner) = tokio::io::duplex(64 * 1024);
+    let task = spawn_serve(
+        Arc::clone(&setup.coordinator),
+        websocket_session(),
+        ws_invoke("/prot/", Some(GRANT)),
+        owner,
+        1,
+    );
+
+    let frame = read_node_frame(&mut client, BOUND)
+        .await
+        .expect("reply within bound")
+        .expect("reply decodes");
+    match frame {
+        NodeMessage::ServiceReject(reject) => {
+            assert_eq!(reject.code, ServiceRejectCode::Unauthorized);
+        }
+        other => panic!("expected unauthorized service.reject, got {}", other.kind()),
+    }
+    drop(client);
+    tokio::time::timeout(BOUND, task)
+        .await
+        .expect("serve task bound")
+        .expect("serve task panic");
+    wait_no_leases(&setup.coordinator).await;
+    assert_eq!(upstream.handshake_count(), 0, "never dialed the upstream");
 }

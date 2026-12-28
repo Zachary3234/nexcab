@@ -18,14 +18,22 @@ mod types;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 pub use types::{
     ApplicantOperationRecord, Direction, EnrollmentError, GrantRef, GrantResult, GrantState,
     InviteMode, OperationView, PeerDialHints, PendingApplicantOperation, RelationRecord,
 };
 
-use crate::storage::open_database;
+use crate::storage::{
+    FileIdentity, TempPolicy, open_component_database, open_database, verify_write_preconditions,
+};
+
+/// Only a failed BEGIN is eligible for another local binding attempt.
+pub(crate) enum BindAttempt {
+    Bound,
+    Contended(EnrollmentError),
+}
 
 /// SQLite-backed enrollment authority store.
 pub struct EnrollmentStore {
@@ -33,9 +41,33 @@ pub struct EnrollmentStore {
 }
 
 impl EnrollmentStore {
-    /// Opens and migrates the dedicated database at `path`.
+    /// Starts one immediate write transaction after enforcing the ordinary
+    /// connection preconditions and empty TEMP whitelist before every write.
+    pub(super) fn begin_write(&mut self) -> Result<rusqlite::Transaction<'_>, EnrollmentError> {
+        Ok(self
+            .checked_writer()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    fn checked_writer(&mut self) -> Result<&mut Connection, EnrollmentError> {
+        verify_write_preconditions(&self.connection, TempPolicy::Empty)?;
+        Ok(&mut self.connection)
+    }
+
+    /// Opens the existing dedicated database at `path` after full preflight.
     pub fn open(path: &Path) -> Result<Self, EnrollmentError> {
         let (connection, _) = open_database(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        Ok(Self { connection })
+    }
+
+    /// Opens the database as an attached component connection that verifies
+    /// the main preflight file object identity and full contract.
+    pub(crate) fn open_attached(
+        path: &Path,
+        expected: &FileIdentity,
+    ) -> Result<Self, EnrollmentError> {
+        let (connection, _) = open_component_database(path, Some(expected))?;
         connection.busy_timeout(Duration::from_secs(5))?;
         Ok(Self { connection })
     }
@@ -72,6 +104,7 @@ mod sql_busy_tests {
     fn tcp_busy_policy_fails_revocation_without_mutation() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("enrollment.sqlite");
+        crate::storage::create_database(&path, &"a".repeat(64)).expect("create database");
         let mut store = EnrollmentStore::open(&path).unwrap();
         let standalone_timeout: i64 = store
             .connection

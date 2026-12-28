@@ -16,10 +16,13 @@ use rusqlite::Connection;
 const SAMPLE_FRAME_HEX: &str =
     include_str!("../../../docs/protocols/samples/directory_update.frame.hex");
 const TCP_ENDPOINT_NIL_FRAME_HEX: &str =
-    include_str!("../../../docs/protocols/samples/reject_tcp_endpoint_nil.frame.hex");
+    include_str!("../../../docs/protocols/samples/legacy_reject_tcp_endpoint_nil.frame.hex");
 const POSITIONAL_SERVICE_FRAME_HEX: &str =
-    include_str!("../../../docs/protocols/samples/reject_positional_service.frame.hex");
+    include_str!("../../../docs/protocols/samples/legacy_reject_positional_service.frame.hex");
 const OTHER_NODE_ID: &str = "c5fa04f30123456789abcdef0123456789abcdef0123456789abcdef01234567";
+/// Node identity written into the `local_identity` row of the test database.
+/// The store itself keys snapshots by source node and never reads this row.
+const STORE_NODE_ID: &str = "a3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567";
 
 fn decode_hex(text: &str) -> Vec<u8> {
     let digits: Vec<u8> = text
@@ -55,6 +58,12 @@ fn sample_update() -> DirectoryUpdate {
 }
 
 fn open_store(path: &Path) -> DirectoryStore {
+    // The store requires an existing complete v1 database; restart scenarios
+    // reuse the same path, so create the fixture only when it is missing.
+    if !path.exists() {
+        nexcab_daemon::storage::create_database(path, STORE_NODE_ID)
+            .expect("create complete v1 database fixture");
+    }
     DirectoryStore::open(path).expect("open directory store")
 }
 

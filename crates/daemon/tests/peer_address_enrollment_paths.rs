@@ -61,6 +61,8 @@ fn committed_mutual() -> MutualFixture {
 
     let now = 10_000u64;
     let expires = now + 600;
+    nexcab_daemon::storage::create_database(&a_path, &a_node).expect("create issuer database");
+    nexcab_daemon::storage::create_database(&b_path, &b_node).expect("create applicant database");
     let mut store_a = EnrollmentStore::open(&a_path).expect("store a");
     let mut store_b = EnrollmentStore::open(&b_path).expect("store b");
     let nonce = "a".repeat(32);
@@ -428,10 +430,8 @@ fn applicant_reject_pending_and_invite_expiry_clear_override_for_last_active_edg
     let local_node = local.node_id().to_owned();
     let peer = peer_identity.node_id().to_owned();
     let path = dir.path().join("applicant.db");
-    {
-        let store = EnrollmentStore::open(&path).expect("migrate");
-        drop(store);
-    }
+    nexcab_daemon::storage::create_database(&path, &local_node)
+        .expect("create complete v1 database");
     let mut store = EnrollmentStore::open(&path).expect("store");
     store
         .applicant_create_unbound(
@@ -482,6 +482,8 @@ fn applicant_reject_pending_and_invite_expiry_clear_override_for_last_active_edg
     let applicant_key = public_key_openssh(applicant.keypair().public_key()).expect("key");
     let expires_at = now + 30;
     let path = dir.path().join("issuer-exp.db");
+    nexcab_daemon::storage::create_database(&path, &issuer_node)
+        .expect("create complete v1 database");
     let mut store = EnrollmentStore::open(&path).expect("store");
     let nonce = "c".repeat(32);
     let token = sign_invite_token(issuer.keypair(), &nonce, "outbound", expires_at)
@@ -732,16 +734,24 @@ fn cleanup_delete_failure_rolls_back_relation_and_override_together() {
 }
 
 #[test]
-fn active_to_pending_re_enrollment_entries_clear_override_until_commit() {
+fn prepare_preserves_existing_relations_and_override_until_commit() {
     let now = 12_000u64;
 
-    // applicant_prepare_pending: preparing a new mutual operation downgrades
-    // both active directions of the existing peer relation to pending, so the
-    // last active edge disappears and the override must be cleared.
+    // applicant_prepare_pending: prepared pending relations are inserted only
+    // for missing edges; existing active edges stay active with their original
+    // grant/operation and the override remains until an authoritative commit.
     let mut fixture = committed_mutual();
     seed(&mut fixture.store_b, &fixture.a_node, now);
     let a_key = public_key_openssh(fixture.issuer.keypair().public_key()).expect("a key");
     let b_key = public_key_openssh(fixture.applicant.keypair().public_key()).expect("b key");
+    let before_relations = fixture
+        .store_b
+        .relations_for(&fixture.a_node)
+        .expect("relations before");
+    let before_override = fixture
+        .store_b
+        .peer_address_override(&fixture.a_node)
+        .expect("override before");
     let new_grants = vec![
         GrantRef {
             caller: fixture.a_node.clone(),
@@ -769,28 +779,27 @@ fn active_to_pending_re_enrollment_entries_clear_override_until_commit() {
         )
         .expect("prepare re-enrollment");
     let relations = fixture.store_b.relations_for(&fixture.a_node).expect("rel");
-    assert!(relations.iter().all(|record| record.state == "pending"));
+    assert_eq!(relations, before_relations);
+    assert!(relations.iter().all(|record| record.state == "active"));
     assert_eq!(
         fixture
             .store_b
             .peer_address_override(&fixture.a_node)
-            .expect("override after prepare pending"),
-        None,
-        "downgrading the last active edge to pending must clear the override"
+            .expect("override after prepare"),
+        before_override,
+        "prepare must not downgrade existing active edges or clear the override"
     );
 
-    // applicant_record_response: same transition via the recorded response
-    // path uses the same helper.
+    // applicant_record_response: same insert-only behavior via the recorded
+    // response path.
     let dir = tempfile::tempdir().expect("tempdir");
     let local = make_identity(dir.path(), "local");
     let peer_identity = make_identity(dir.path(), "peer");
     let local_node = local.node_id().to_owned();
     let peer = peer_identity.node_id().to_owned();
     let path = dir.path().join("record.db");
-    {
-        let store = EnrollmentStore::open(&path).expect("migrate");
-        drop(store);
-    }
+    nexcab_daemon::storage::create_database(&path, &local_node)
+        .expect("create complete v1 database");
     {
         let connection = Connection::open(&path).expect("seed connection");
         connection
@@ -799,13 +808,14 @@ fn active_to_pending_re_enrollment_entries_clear_override_until_commit() {
         connection
             .execute(
                 "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
-                 VALUES (?1, 'inbound', 'active', 1, ?2, 'op-old')",
+                 VALUES (?1, 'outbound', 'active', 4, ?2, 'op-old')",
                 rusqlite::params![peer, hex_id("e1")],
             )
-            .expect("seed active inbound relation");
+            .expect("seed active outbound relation");
     }
     let mut store = EnrollmentStore::open(&path).expect("store");
     seed(&mut store, &peer, now);
+    let before_override = store.peer_address_override(&peer).expect("override");
     store
         .applicant_begin(
             "op-response",
@@ -820,8 +830,8 @@ fn active_to_pending_re_enrollment_entries_clear_override_until_commit() {
         )
         .expect("applicant begin");
     let response_grants = vec![GrantRef {
-        caller: peer.clone(),
-        owner: local_node.clone(),
+        caller: local_node.clone(),
+        owner: peer.clone(),
         grant_id: hex_id("e2"),
     }];
     store
@@ -829,10 +839,13 @@ fn active_to_pending_re_enrollment_entries_clear_override_until_commit() {
         .expect("record response");
     let relations = store.relations_for(&peer).expect("relations");
     assert_eq!(relations.len(), 1);
-    assert_eq!(relations[0].state, "pending");
+    assert_eq!(relations[0].state, "active");
+    assert_eq!(relations[0].epoch, 4);
+    assert_eq!(relations[0].grant_id, hex_id("e1"));
+    assert_eq!(relations[0].operation_id, "op-old");
     assert_eq!(
         store.peer_address_override(&peer).expect("override"),
-        None,
-        "downgrading the last active edge via applicant_record_response must clear the override"
+        before_override,
+        "prepare/record response must not overwrite existing relations or clear override"
     );
 }

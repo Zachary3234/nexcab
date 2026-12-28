@@ -1,6 +1,8 @@
 //! Consumer cache application, watermark handling and routing status.
 
-use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message, encode_message};
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage};
+
+use crate::storage::{TempPolicy, decode_snapshot, encode_snapshot, verify_write_preconditions};
 use rusqlite::{OptionalExtension, params};
 
 use super::content::{content_digest, normalize_update};
@@ -142,8 +144,9 @@ impl DirectorySyncCoordinator {
             .map(|entry| entry.service.entry_id.clone())
             .collect();
         let digest = content_digest(&normalized);
-        let encoded = encode_message(&NodeMessage::DirectoryUpdate(normalized.clone()))?;
+        let encoded = encode_snapshot(&normalized)?;
 
+        verify_write_preconditions(&state.connection, TempPolicy::Empty)?;
         let tx = state
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -328,7 +331,7 @@ impl DirectorySyncCoordinator {
         let Some((node_name, version, _grant_id, snapshot)) = row else {
             return Ok(None);
         };
-        let message = decode_message(&snapshot)?;
+        let message = decode_snapshot(&snapshot)?;
         let NodeMessage::DirectoryUpdate(mut update) = message else {
             return Err(DirectorySyncError::ProjectionCorrupt {
                 source: source.to_owned(),
@@ -432,6 +435,7 @@ mod sql_wait_tests {
     ) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sync.sqlite");
+        crate::storage::create_database(&path, PEER).expect("create database");
         let coordinator = Arc::new(DirectorySyncCoordinator::open(&path, "local").unwrap());
         coordinator
             .state

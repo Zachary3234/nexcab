@@ -80,10 +80,8 @@ fn open_store_with_peer(
     peer_keypair: &NodeKeypair,
 ) -> (Arc<Mutex<EnrollmentStore>>, String, std::path::PathBuf) {
     let db = temp.path().join("nexcab.sqlite");
-    {
-        let store = EnrollmentStore::open(&db).expect("migrate database");
-        drop(store);
-    }
+    nexcab_daemon::storage::create_database(&db, &"a".repeat(64))
+        .expect("create complete v1 database");
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
         connection

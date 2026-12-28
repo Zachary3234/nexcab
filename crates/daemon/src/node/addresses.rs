@@ -128,9 +128,38 @@ impl NodeManager {
         peer: &str,
         addresses: &[String],
     ) -> Result<NodeAddressView, NodeError> {
+        self.node_address_set_checked(peer, addresses, |_| Ok(()))
+    }
+
+    /// Replaces the local dial address override after `precheck` accepts the
+    /// candidate response view.
+    ///
+    /// The precheck runs under the enrollment store lock before any write, so
+    /// an oversized management response rejects the request without changing
+    /// storage or refreshing the peer worker.
+    pub fn node_address_set_checked<F>(
+        &self,
+        peer: &str,
+        addresses: &[String],
+        precheck: F,
+    ) -> Result<NodeAddressView, NodeError>
+    where
+        F: FnOnce(&NodeAddressView) -> Result<(), NodeError>,
+    {
         Self::validate_address_peer(peer)?;
         let normalized = normalize_dial_addresses(addresses)?;
         let mut store = self.store.lock().expect("enrollment store");
+        if !store.has_active_relation(peer)? {
+            return Err(NodeError::NotFound(
+                "no active relation for peer".to_owned(),
+            ));
+        }
+        let candidate = NodeAddressView {
+            node_id: peer.to_owned(),
+            source: NodeAddressSource::Override,
+            addresses: normalized.clone(),
+        };
+        precheck(&candidate)?;
         match store.set_peer_address_override(peer, &normalized, now_secs()) {
             Ok(()) => {}
             Err(EnrollmentError::NotFound) => {
@@ -148,19 +177,29 @@ impl NodeManager {
         // Only a committed override refreshes the worker; a rejected or failed
         // write leaves the running connection state and address view unchanged.
         self.refresh_peer(peer);
-        Ok(NodeAddressView {
-            node_id: peer.to_owned(),
-            source: NodeAddressSource::Override,
-            addresses: normalized,
-        })
+        Ok(candidate)
     }
 
     /// Removes the local dial address override, restoring recorded addresses.
-    ///
-    /// The post-clear default view is resolved before the override row is
-    /// deleted, so any read failure leaves the committed override intact and
-    /// does not refresh the worker. Only a committed delete refreshes.
     pub fn node_address_clear(&self, peer: &str) -> Result<NodeAddressView, NodeError> {
+        self.node_address_clear_checked(peer, |_| Ok(()))
+    }
+
+    /// Removes the local dial address override after `precheck` accepts the
+    /// candidate response view.
+    ///
+    /// The post-clear default view is resolved and prechecked before the
+    /// override row is deleted, so a rejection, read failure, or oversized
+    /// response leaves the committed override intact and never refreshes the
+    /// worker. Only a committed delete refreshes.
+    pub fn node_address_clear_checked<F>(
+        &self,
+        peer: &str,
+        precheck: F,
+    ) -> Result<NodeAddressView, NodeError>
+    where
+        F: FnOnce(&NodeAddressView) -> Result<(), NodeError>,
+    {
         Self::validate_address_peer(peer)?;
         let mut store = self.store.lock().expect("enrollment store");
         match store.has_active_relation(peer) {
@@ -197,6 +236,7 @@ impl NodeManager {
                 .map(ToString::to_string)
                 .collect(),
         };
+        precheck(&view)?;
         match store.clear_peer_address_override(peer) {
             Ok(_) => {}
             Err(EnrollmentError::NotFound) => {

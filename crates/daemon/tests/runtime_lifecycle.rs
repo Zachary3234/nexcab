@@ -1,16 +1,23 @@
 //! Integration tests for daemon startup, restart, and shutdown lifecycle.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nexcab_daemon::directory_store::StoreError;
 use nexcab_daemon::directory_sync::PublishOutcome;
+use nexcab_daemon::identity::Identity;
 use nexcab_daemon::identity::NODE_KEY_FILE_NAME;
 use nexcab_daemon::logging::{Logger, REDACTED_PLACEHOLDER};
 use nexcab_daemon::runtime::{DaemonRuntime, INITIAL_CONFIG_CONTENT, RuntimeError};
-use nexcab_daemon::storage::StorageError;
+use nexcab_daemon::storage::{
+    DatabasePreflight, StorageError, create_database, open_component_database, open_database,
+    register_database_identity,
+};
 use nexcab_protocol::framing::NodeFrameDecoder;
 use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message};
 use rusqlite::Connection;
@@ -65,13 +72,8 @@ fn assert_log_has_no_key_material(log: &str, key_pem: &str) {
 /// Writes a new-schema config with isolated ephemeral listeners so parallel
 /// tests never contend for the default fixed node and gateway ports.
 fn write_isolated_daemon_config(home_path: &Path) {
-    std::fs::create_dir_all(home_path).expect("create home");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(home_path, std::fs::Permissions::from_mode(0o700))
-            .expect("private home");
-    }
+    nexcab_platform::ensure_directory(home_path, nexcab_platform::DirectoryPolicy::OwnerOnly)
+        .expect("private directory");
     let config_path = home_path.join("config.toml");
     std::fs::write(
         &config_path,
@@ -86,141 +88,71 @@ fn write_isolated_daemon_config(home_path: &Path) {
     }
 }
 
-#[test]
-fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
-    let temp = tempfile::tempdir().expect("temp directory");
-    let home_path = temp.path().join("home");
-    let mut runtime =
-        DaemonRuntime::initialize(Some(&home_path)).expect("initialize daemon runtime");
+fn default_isolated_config() -> &'static str {
+    "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n"
+}
 
-    let home = runtime.home();
-    assert_eq!(home.root(), home_path.as_path());
-    assert_eq!(home.config_path(), home_path.join("config.toml"));
-    assert_eq!(runtime.schema_version(), 5);
-    assert!(home.identity_dir().is_dir());
-    assert!(home.services_dir().is_dir());
-    assert!(home.data_dir().is_dir());
-    assert!(home.logs_dir().is_dir());
-    assert!(home.cache_dir().is_dir());
-    assert!(home.database_path().is_file());
-    assert_eq!(
-        std::fs::read_to_string(home.config_path()).expect("read config"),
-        INITIAL_CONFIG_CONTENT
-    );
-
-    let node_id = runtime.node_id().to_owned();
-    assert_eq!(node_id.len(), 64);
-    assert!(node_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    assert!(runtime.identity().created());
-
-    let key_pem = std::fs::read_to_string(home.identity_dir().join(NODE_KEY_FILE_NAME))
-        .expect("read identity key");
-    let log = read_log(&home_path);
-    assert!(log.contains(&format!("node_id={node_id}")));
-    assert!(log.contains("identity created"));
-    assert!(log.contains("schema_version=5"));
-    assert!(
-        log.contains("daemon name: "),
-        "fresh template must report the display-only system host name: {log}"
-    );
-    assert!(
-        log.contains("node enrollment listening: 0.0.0.0:5022"),
-        "fresh install must bind the default node port on the IPv4 wildcard: {log}"
-    );
-    assert_log_has_no_key_material(&log, &key_pem);
-
+fn write_config(home: &Path, content: &str) {
+    let path = home.join("config.toml");
+    fs::write(&path, content).expect("write config");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for directory in [
-            home_path.clone(),
-            home.identity_dir(),
-            home.services_dir(),
-            home.data_dir(),
-            home.logs_dir(),
-            home.cache_dir(),
-        ] {
-            let mode = std::fs::metadata(&directory)
-                .expect("directory metadata")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o700, "unexpected mode for {}", directory.display());
-        }
-        let key_mode = std::fs::metadata(home.identity_dir().join(NODE_KEY_FILE_NAME))
-            .expect("key metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(key_mode, 0o600);
-        let log_mode = std::fs::metadata(home.log_path())
-            .expect("log metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(log_mode, 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private config");
     }
-
-    runtime.shutdown().expect("shutdown runtime");
 }
 
-#[test]
-fn restart_restores_identity_and_directory_state() {
-    let temp = tempfile::tempdir().expect("temp directory");
-    let home_path = temp.path().join("home");
-    write_isolated_daemon_config(&home_path);
-    let update = sample_update();
+fn ensure_private_dir(path: &Path) {
+    nexcab_platform::ensure_directory(path, nexcab_platform::DirectoryPolicy::OwnerOnly)
+        .expect("private directory");
+}
 
-    let node_id = {
-        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("first initialize");
-        let node_id = runtime.node_id().to_owned();
-        runtime
-            .store_mut()
-            .expect("open store")
-            .replace_snapshot(&update)
-            .expect("store snapshot");
-        runtime.shutdown().expect("shutdown first runtime");
-        assert!(runtime.is_shutdown());
-        node_id
-    };
+fn db_path(home: &Path) -> PathBuf {
+    home.join("data").join("nexcab.sqlite")
+}
 
-    let key_path = home_path.join("identity").join(NODE_KEY_FILE_NAME);
-    let key_before = std::fs::read(&key_path).expect("read key before restart");
+fn key_path(home: &Path) -> PathBuf {
+    home.join("identity").join(NODE_KEY_FILE_NAME)
+}
 
-    let mut restarted = DaemonRuntime::initialize(Some(&home_path)).expect("second initialize");
-    assert_eq!(restarted.node_id(), node_id);
-    assert!(!restarted.identity().created());
-    assert_eq!(restarted.schema_version(), 5);
-    assert_eq!(
-        std::fs::read(&key_path).expect("read key after restart"),
-        key_before
-    );
-    assert_eq!(
-        restarted
-            .store()
-            .expect("open store")
-            .load_snapshot(&update.node_id)
-            .expect("load snapshot"),
-        Some(update)
-    );
+#[allow(clippy::result_large_err)]
+fn initialize_home_preserving_cleanup(home: &Path) -> Result<DaemonRuntime, RuntimeError> {
+    DaemonRuntime::initialize(Some(home))
+}
 
-    let log = read_log(&home_path);
-    assert!(log.contains("identity loaded"));
-    assert!(log.contains("shutdown: closing storage and log"));
-    restarted.shutdown().expect("shutdown restarted runtime");
+fn make_initialized_home(temp: &Path, name: &str) -> (PathBuf, String) {
+    let home = temp.join(name);
+    write_isolated_daemon_config(&home);
+    let mut runtime = DaemonRuntime::initialize(Some(&home)).expect("initialize fixture");
+    let node_id = runtime.node_id().to_owned();
+    runtime.shutdown().expect("shutdown fixture");
+    (home, node_id)
+}
+
+fn sidecar_paths(path: &Path) -> [PathBuf; 3] {
+    ["-journal", "-wal", "-shm"].map(|suffix| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    })
+}
+
+fn assert_no_sidecars(path: &Path) {
+    for sidecar in sidecar_paths(path) {
+        assert!(
+            !sidecar.exists(),
+            "unexpected sidecar {}",
+            sidecar.display()
+        );
+    }
 }
 
 #[test]
 fn legacy_config_logs_migration_hint_and_daemon_config_logs_gateway_exposure_warning() {
     let temp = tempfile::tempdir().expect("temp directory");
     let legacy_home = temp.path().join("legacy-home");
-    std::fs::create_dir(&legacy_home).expect("create legacy home");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&legacy_home, std::fs::Permissions::from_mode(0o700))
-            .expect("private legacy home");
-    }
+    nexcab_platform::ensure_directory(&legacy_home, nexcab_platform::DirectoryPolicy::OwnerOnly)
+        .expect("private directory");
     // Previous placeholder content from earlier releases: must be treated as
     // legacy, never overwritten, and never expanded to wildcard listeners.
     let legacy_placeholder = "# NexCab static runtime configuration.\n# Created on first start. Static parameters are added by later tasks.\n";
@@ -261,13 +193,8 @@ fn legacy_config_logs_migration_hint_and_daemon_config_logs_gateway_exposure_war
     );
 
     let daemon_home = temp.path().join("daemon-home");
-    std::fs::create_dir(&daemon_home).expect("create daemon home");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&daemon_home, std::fs::Permissions::from_mode(0o700))
-            .expect("private home");
-    }
+    nexcab_platform::ensure_directory(&daemon_home, nexcab_platform::DirectoryPolicy::OwnerOnly)
+        .expect("private directory");
     let config_path = daemon_home.join("config.toml");
     std::fs::write(
         &config_path,
@@ -301,83 +228,82 @@ fn legacy_config_logs_migration_hint_and_daemon_config_logs_gateway_exposure_war
 }
 
 #[test]
-fn repeated_initialization_preserves_identity_and_custom_config() {
+fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
     write_isolated_daemon_config(&home_path);
+    let mut runtime =
+        DaemonRuntime::initialize(Some(&home_path)).expect("initialize daemon runtime");
 
-    let first_node_id = {
-        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("first initialize");
-        let node_id = runtime.node_id().to_owned();
-        runtime.shutdown().expect("shutdown first runtime");
-        node_id
-    };
+    let home = runtime.home();
+    assert_eq!(home.root(), home_path.as_path());
+    assert_eq!(home.config_path(), home_path.join("config.toml"));
+    assert_eq!(runtime.schema_version(), 1);
+    assert!(home.identity_dir().is_dir());
+    assert!(home.services_dir().is_dir());
+    assert!(home.data_dir().is_dir());
+    assert!(home.logs_dir().is_dir());
+    assert!(home.cache_dir().is_dir());
+    assert!(home.database_path().is_file());
+    assert_eq!(
+        std::fs::read_to_string(home.config_path()).expect("read config"),
+        default_isolated_config()
+    );
 
-    let custom_config = "# custom configuration\nsetting = 1\n";
-    std::fs::write(home_path.join("config.toml"), custom_config).expect("write custom config");
+    let node_id = runtime.node_id().to_owned();
+    assert_eq!(node_id.len(), 64);
+    assert!(node_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(runtime.identity().created());
 
-    for _ in 0..2 {
-        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("repeated initialize");
-        assert_eq!(runtime.node_id(), first_node_id);
-        assert!(!runtime.identity().created());
-        assert_eq!(
-            std::fs::read_to_string(home_path.join("config.toml")).expect("read config"),
-            custom_config
-        );
-        runtime.shutdown().expect("shutdown repeated runtime");
+    let key_pem = std::fs::read_to_string(home.identity_dir().join(NODE_KEY_FILE_NAME))
+        .expect("read identity key");
+    let log = read_log(&home_path);
+    assert!(log.contains(&format!("node_id={node_id}")));
+    assert!(log.contains("identity created"));
+    assert!(log.contains("schema_version=1"));
+    assert!(
+        log.contains("daemon name: "),
+        "fresh template must report the display-only system host name: {log}"
+    );
+    assert!(
+        log.contains("node enrollment listening: 127.0.0.1:"),
+        "isolated config must bind the loopback node listener: {log}"
+    );
+    assert_log_has_no_key_material(&log, &key_pem);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in [
+            home_path.clone(),
+            home.identity_dir(),
+            home.services_dir(),
+            home.data_dir(),
+            home.logs_dir(),
+            home.cache_dir(),
+        ] {
+            let mode = std::fs::metadata(&directory)
+                .expect("directory metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "unexpected mode for {}", directory.display());
+        }
+        let key_mode = std::fs::metadata(home.identity_dir().join(NODE_KEY_FILE_NAME))
+            .expect("key metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
+        let log_mode = std::fs::metadata(home.log_path())
+            .expect("log metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(log_mode, 0o600);
     }
-}
 
-#[cfg(unix)]
-#[test]
-fn initialize_rejects_insecure_home_and_identity_directories() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = tempfile::tempdir().expect("temp directory");
-    let home_path = temp.path().join("home");
-    std::fs::create_dir(&home_path).expect("create home");
-    std::fs::set_permissions(&home_path, std::fs::Permissions::from_mode(0o777))
-        .expect("widen home permissions");
-
-    let error = DaemonRuntime::initialize(Some(&home_path)).expect_err("insecure home rejected");
-    assert!(matches!(error, RuntimeError::Home(_)));
-    assert!(!home_path.join("identity").exists());
-    assert!(!home_path.join("data").exists());
-
-    std::fs::set_permissions(&home_path, std::fs::Permissions::from_mode(0o700))
-        .expect("restore home permissions");
-    write_isolated_daemon_config(&home_path);
-    let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize after fix");
     runtime.shutdown().expect("shutdown runtime");
-
-    std::fs::set_permissions(
-        home_path.join("identity"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .expect("widen identity directory permissions");
-    let error =
-        DaemonRuntime::initialize(Some(&home_path)).expect_err("insecure identity dir rejected");
-    assert!(matches!(error, RuntimeError::Home(_)));
-}
-
-#[test]
-fn shutdown_is_idempotent_and_releases_store_access() {
-    let temp = tempfile::tempdir().expect("temp directory");
-    let home_path = temp.path().join("home");
-    write_isolated_daemon_config(&home_path);
-    let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
-
-    assert!(runtime.store().is_ok());
-    runtime.shutdown().expect("first shutdown");
-    assert!(runtime.is_shutdown());
-    runtime.shutdown().expect("second shutdown is a no-op");
-    assert!(matches!(runtime.store(), Err(RuntimeError::Shutdown)));
-    assert!(matches!(runtime.store_mut(), Err(RuntimeError::Shutdown)));
-
-    let mut restarted =
-        DaemonRuntime::initialize(Some(&home_path)).expect("restart after shutdown");
-    assert_eq!(restarted.schema_version(), 5);
-    restarted.shutdown().expect("shutdown restarted runtime");
 }
 
 #[test]
@@ -413,123 +339,77 @@ QyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAJgAIAxdACAM
 }
 
 #[test]
-fn initialize_rejects_incompatible_database_and_preserves_data_and_version() {
+fn restart_restores_identity_and_directory_state() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
     write_isolated_daemon_config(&home_path);
+    let update = sample_update();
+
     let node_id = {
-        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("initialize runtime");
+        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("first initialize");
         let node_id = runtime.node_id().to_owned();
-        runtime.shutdown().expect("shutdown runtime");
+        runtime
+            .store_mut()
+            .expect("open store")
+            .replace_snapshot(&update)
+            .expect("store snapshot");
+        runtime.shutdown().expect("shutdown first runtime");
+        assert!(runtime.is_shutdown());
         node_id
     };
-    let database_path = home_path.join("data").join("nexcab.sqlite");
-    {
-        let connection = Connection::open(&database_path).expect("open database");
-        connection
-            .execute_batch(
-                "DROP TABLE directory_snapshots;
-                 CREATE TABLE directory_snapshots (x TEXT);
-                 INSERT INTO directory_snapshots (x) VALUES ('keep');
-                 PRAGMA user_version = 0;",
-            )
-            .expect("replace snapshot table with incompatible schema");
-    }
 
-    let error = DaemonRuntime::initialize(Some(&home_path))
-        .expect_err("incompatible database must be rejected");
-    assert!(matches!(
-        error,
-        RuntimeError::Storage(StoreError::Storage(StorageError::IncompatibleSchema {
-            table: "directory_snapshots",
-            ..
-        }))
-    ));
+    let key_path = home_path.join("identity").join(NODE_KEY_FILE_NAME);
+    let key_before = std::fs::read(&key_path).expect("read key before restart");
 
-    {
-        let connection = Connection::open(&database_path).expect("reopen database");
-        let version: i64 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .expect("read user_version");
-        assert_eq!(version, 0);
-        let columns: Vec<String> = connection
-            .prepare("PRAGMA table_info(directory_snapshots)")
-            .expect("prepare table_info")
-            .query_map([], |row| row.get(1))
-            .expect("query table_info")
-            .collect::<Result<_, _>>()
-            .expect("collect columns");
-        assert_eq!(columns, vec!["x".to_owned()]);
-        let kept: String = connection
-            .query_row("SELECT x FROM directory_snapshots", [], |row| row.get(0))
-            .expect("read original row");
-        assert_eq!(kept, "keep");
-    }
+    let mut restarted = DaemonRuntime::initialize(Some(&home_path)).expect("second initialize");
+    assert_eq!(restarted.node_id(), node_id);
+    assert!(!restarted.identity().created());
+    assert_eq!(restarted.schema_version(), 1);
+    assert_eq!(
+        std::fs::read(&key_path).expect("read key after restart"),
+        key_before
+    );
+    assert_eq!(
+        restarted
+            .store()
+            .expect("open store")
+            .load_snapshot(&update.node_id)
+            .expect("load snapshot"),
+        Some(update)
+    );
 
-    {
-        let connection = Connection::open(&database_path).expect("open database to repair");
-        connection
-            .execute_batch(
-                "DROP TABLE directory_snapshots;
-                 DROP TABLE IF EXISTS peers;
-                 DROP TABLE IF EXISTS relations;
-                 DROP TABLE IF EXISTS invites;
-                 DROP TABLE IF EXISTS enrollment_operations;
-                 DROP TABLE IF EXISTS grant_tombstones;
-                 DROP TABLE IF EXISTS local_directory_publications;
-                 DROP TABLE IF EXISTS remote_directory_watermarks;
-                 DROP TABLE IF EXISTS remote_directory_projections;
-                 DROP TABLE IF EXISTS peer_dial_addresses;
-                 DROP TABLE IF EXISTS tcp_mappings;
-                 CREATE TABLE directory_snapshots (
-                     node_id TEXT PRIMARY KEY NOT NULL,
-                     node_name TEXT NOT NULL,
-                     version INTEGER NOT NULL,
-                     snapshot BLOB NOT NULL
-                 );
-                 PRAGMA user_version = 0;",
-            )
-            .expect("restore compatible schema");
-    }
-
-    let mut recovered =
-        DaemonRuntime::initialize(Some(&home_path)).expect("initialize after schema repair");
-    assert_eq!(recovered.node_id(), node_id);
-    assert_eq!(recovered.schema_version(), 5);
-    recovered
-        .store()
-        .expect("open store after repair")
-        .load_all()
-        .expect("load snapshots after repair");
-    recovered.shutdown().expect("shutdown recovered runtime");
+    let log = read_log(&home_path);
+    assert!(log.contains("identity loaded"));
+    assert!(log.contains("shutdown: closing storage and log"));
+    restarted.shutdown().expect("shutdown restarted runtime");
 }
 
 #[test]
-fn initialize_rejects_invalid_service_file_and_recovers_without_modifying_it() {
+fn repeated_initialization_preserves_identity_and_custom_config() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
     write_isolated_daemon_config(&home_path);
-    let mut initial = DaemonRuntime::initialize(Some(&home_path)).expect("initial runtime");
-    initial.shutdown().expect("shutdown initial runtime");
-    let invalid_path = home_path.join("services").join("web.toml");
-    std::fs::write(&invalid_path, "entries = [").expect("write invalid services file");
 
-    let error = DaemonRuntime::initialize(Some(&home_path))
-        .expect_err("invalid service configuration must fail initialization");
-    assert!(
-        matches!(error, RuntimeError::Services(_)),
-        "unexpected error: {error:?}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&invalid_path).expect("invalid file remains"),
-        "entries = ["
-    );
+    let first_node_id = {
+        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("first initialize");
+        let node_id = runtime.node_id().to_owned();
+        runtime.shutdown().expect("shutdown first runtime");
+        node_id
+    };
 
-    std::fs::remove_file(&invalid_path).expect("remove invalid services file");
-    let mut recovered = DaemonRuntime::initialize(Some(&home_path)).expect("initialize after fix");
-    assert_eq!(recovered.schema_version(), 5);
-    assert_eq!(recovered.services().snapshot_version(), 0);
-    recovered.shutdown().expect("shutdown recovered runtime");
+    let custom_config = "# custom configuration\nsetting = 1\n";
+    std::fs::write(home_path.join("config.toml"), custom_config).expect("write custom config");
+
+    for _ in 0..2 {
+        let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("repeated initialize");
+        assert_eq!(runtime.node_id(), first_node_id);
+        assert!(!runtime.identity().created());
+        assert_eq!(
+            std::fs::read_to_string(home_path.join("config.toml")).expect("read config"),
+            custom_config
+        );
+        runtime.shutdown().expect("shutdown repeated runtime");
+    }
 }
 
 #[test]
@@ -711,4 +591,748 @@ fn publish_directory_at_startup_until_retries_contention_and_publishes_once() {
     );
 
     runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn new_database_binds_local_identity_and_creates_owner_only_lock() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home = temp.path().join("home");
+    let mut runtime = DaemonRuntime::initialize(Some(&home)).expect("initialize");
+    let node_id = runtime.node_id().to_owned();
+    let lock = home.join("data").join("nexcab.lock");
+    assert!(lock.is_file(), "instance lock file must exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&lock)
+            .expect("lock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let connection = Connection::open(db_path(&home)).expect("open db");
+    let stored: String = connection
+        .query_row("SELECT node_id FROM local_identity", [], |row| row.get(0))
+        .expect("local_identity row");
+    assert_eq!(stored, node_id);
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("version");
+    let marker: i64 = connection
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .expect("marker");
+    assert_eq!(version, 1);
+    assert_eq!(marker, 1_314_407_234);
+    assert_no_sidecars(&db_path(&home));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn instance_lock_is_exclusive_and_released_on_shutdown() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home = temp.path().join("home");
+    write_isolated_daemon_config(&home);
+    let mut runtime = DaemonRuntime::initialize(Some(&home)).expect("first instance");
+    let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    let db_before = fs::read(db_path(&home)).expect("db");
+    let key_before = fs::read(key_path(&home)).expect("key");
+    let config_before = fs::read(home.join("config.toml")).expect("config");
+
+    let error = DaemonRuntime::initialize(Some(&home)).expect_err("second instance must fail");
+    assert!(
+        matches!(error, RuntimeError::Lock(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(error.to_string().contains("already held"), "{error:?}");
+    assert_eq!(
+        fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+        log_before
+    );
+    assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+    assert_eq!(fs::read(key_path(&home)).expect("key"), key_before);
+    assert_eq!(
+        fs::read(home.join("config.toml")).expect("config"),
+        config_before
+    );
+
+    runtime.shutdown().expect("shutdown");
+    let lock_path = home.join("data").join("nexcab.lock");
+    assert!(lock_path.is_file(), "lock file is not auto-deleted");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o666))
+            .expect("widen lock permissions");
+        let error = DaemonRuntime::initialize(Some(&home)).expect_err("insecure lock rejected");
+        assert!(
+            matches!(error, RuntimeError::Lock(_)),
+            "unexpected error: {error:?}"
+        );
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
+            .expect("restore lock permissions");
+    }
+    let mut restarted = DaemonRuntime::initialize(Some(&home)).expect("lock released");
+    restarted.shutdown().expect("shutdown restarted");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_home_or_data_is_rejected_before_lock_or_any_write() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("temp directory");
+    let other = temp.path().join("other");
+    ensure_private_dir(&other);
+    ensure_private_dir(&other.join("data"));
+    fs::write(other.join("data").join("marker"), b"keep").expect("marker");
+
+    let home = temp.path().join("home");
+    ensure_private_dir(&home);
+    symlink(other.join("data"), home.join("data")).expect("data symlink");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("data symlink rejected");
+    assert!(
+        matches!(error, RuntimeError::Home(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(!other.join("data").join("nexcab.lock").exists());
+    assert!(!home.join("config.toml").exists());
+    assert!(!home.join("identity").exists());
+    assert!(!home.join("services").exists());
+    assert_eq!(
+        fs::read(other.join("data").join("marker")).expect("marker"),
+        b"keep"
+    );
+
+    let real_home = temp.path().join("real-home");
+    ensure_private_dir(&real_home);
+    let linked_home = temp.path().join("linked-home");
+    symlink(&real_home, &linked_home).expect("home symlink");
+    let error =
+        initialize_home_preserving_cleanup(&linked_home).expect_err("home symlink rejected");
+    assert!(
+        matches!(error, RuntimeError::Home(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(!real_home.join("data").exists());
+    assert!(!real_home.join("config.toml").exists());
+}
+
+#[test]
+fn existing_database_identity_missing_or_corrupt_is_rejected_without_generation() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    for case in ["missing_key", "missing_dir", "corrupt_key", "insecure_key"] {
+        let (home, _) = make_initialized_home(temp.path(), &format!("identity-{case}"));
+        let key = key_path(&home);
+        let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+        let db_before = fs::read(db_path(&home)).expect("db");
+        let config_before = fs::read(home.join("config.toml")).expect("config");
+        match case {
+            "missing_key" => fs::remove_file(&key).expect("remove key"),
+            "missing_dir" => {
+                fs::remove_dir_all(home.join("identity")).expect("remove identity dir")
+            }
+            "corrupt_key" => fs::write(&key, b"not a key").expect("corrupt key"),
+            #[cfg(windows)]
+            "insecure_key" => {
+                // A second hard link violates the Windows private-key policy.
+                fs::hard_link(&key, home.join("extra-key-link")).expect("link key");
+            }
+            #[cfg(unix)]
+            "insecure_key" => {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("widen key");
+            }
+            _ => unreachable!(),
+        }
+        let key_after_corruption = fs::read(&key).ok();
+        let error = initialize_home_preserving_cleanup(&home).expect_err("identity rejected");
+        assert!(
+            matches!(error, RuntimeError::Identity(_)),
+            "{case}: unexpected error {error:?}"
+        );
+        assert_eq!(
+            fs::read(&key).ok(),
+            key_after_corruption,
+            "{case}: key changed"
+        );
+        assert_eq!(
+            fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+            log_before
+        );
+        assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+        assert_eq!(
+            fs::read(home.join("config.toml")).expect("config"),
+            config_before
+        );
+        if case == "missing_key" {
+            assert!(!key.exists());
+        }
+    }
+}
+
+#[test]
+fn ownership_mismatch_is_rejected_on_every_restart_and_never_overwritten() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let (home, node_id) = make_initialized_home(temp.path(), "ownership");
+    let other = "b3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    {
+        let connection = Connection::open(db_path(&home)).expect("open db");
+        connection
+            .execute("UPDATE local_identity SET node_id = ?1", [other])
+            .expect("change ownership");
+    }
+    let db_before = fs::read(db_path(&home)).expect("db");
+    let key_before = fs::read(key_path(&home)).expect("key");
+    let config_before = fs::read(home.join("config.toml")).expect("config");
+    let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    for attempt in 0..2 {
+        let error = initialize_home_preserving_cleanup(&home).expect_err("mismatch rejected");
+        assert!(
+            matches!(error, RuntimeError::OwnershipMismatch { .. }),
+            "attempt {attempt}: unexpected error {error:?}"
+        );
+        assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+        assert_eq!(fs::read(key_path(&home)).expect("key"), key_before);
+        assert_eq!(
+            fs::read(home.join("config.toml")).expect("config"),
+            config_before
+        );
+        assert_eq!(
+            fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+            log_before
+        );
+    }
+    let connection = Connection::open(db_path(&home)).expect("open db");
+    let stored: String = connection
+        .query_row("SELECT node_id FROM local_identity", [], |row| row.get(0))
+        .expect("stored identity");
+    assert_eq!(stored, other);
+    connection
+        .execute("UPDATE local_identity SET node_id = ?1", [&node_id])
+        .expect("restore ownership");
+    drop(connection);
+    let mut recovered = DaemonRuntime::initialize(Some(&home)).expect("matching restart succeeds");
+    recovered.shutdown().expect("shutdown");
+}
+
+#[test]
+fn structure_failure_precedes_missing_identity() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let (home, _) = make_initialized_home(temp.path(), "structure-first");
+    fs::remove_file(key_path(&home)).expect("remove key");
+    {
+        let connection = Connection::open(db_path(&home)).expect("open db");
+        connection
+            .execute_batch("DROP TABLE local_identity;")
+            .expect("drop identity table");
+    }
+    let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    let config_before = fs::read(home.join("config.toml")).expect("config");
+    let db_before = fs::read(db_path(&home)).expect("db");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("structure failure wins");
+    assert!(
+        matches!(
+            error,
+            RuntimeError::Storage(StoreError::Storage(StorageError::IncompatibleSchema { .. }))
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(!key_path(&home).exists(), "identity must not be generated");
+    assert_eq!(
+        fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+        log_before
+    );
+    assert_eq!(
+        fs::read(home.join("config.toml")).expect("config"),
+        config_before
+    );
+    assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+}
+
+#[test]
+fn existing_sidecar_rejected_without_log_changes_and_orphan_sidecar_before_layout() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let (home, _) = make_initialized_home(temp.path(), "sidecar");
+    let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    let config_before = fs::read(home.join("config.toml")).expect("config");
+    let db_before = fs::read(db_path(&home)).expect("db");
+    let journal = home.join("data").join("nexcab.sqlite-journal");
+    fs::write(&journal, b"partial journal").expect("journal");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("sidecar rejected");
+    assert!(
+        matches!(
+            error,
+            RuntimeError::Storage(StoreError::Storage(StorageError::SidecarPresent { .. }))
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+        log_before
+    );
+    assert_eq!(
+        fs::read(home.join("config.toml")).expect("config"),
+        config_before
+    );
+    assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+    assert!(journal.exists(), "sidecar must remain untouched");
+    fs::remove_file(&journal).expect("remove journal");
+    let mut recovered = DaemonRuntime::initialize(Some(&home)).expect("recover after cleanup");
+    recovered.shutdown().expect("shutdown");
+
+    let partial = temp.path().join("partial");
+    ensure_private_dir(&partial);
+    ensure_private_dir(&partial.join("data"));
+    fs::write(
+        partial.join("data").join("nexcab.sqlite-journal"),
+        b"orphan",
+    )
+    .expect("orphan");
+    let error = initialize_home_preserving_cleanup(&partial).expect_err("orphan rejected");
+    assert!(
+        matches!(
+            error,
+            RuntimeError::Storage(StoreError::Storage(StorageError::OrphanSidecar { .. }))
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(!partial.join("config.toml").exists());
+    assert!(!partial.join("identity").exists());
+    assert!(!partial.join("services").exists());
+    assert!(!partial.join("logs").exists());
+    assert!(!partial.join("cache").exists());
+    assert!(!db_path(&partial).exists());
+    assert!(partial.join("data").join("nexcab.lock").exists());
+    assert!(partial.join("data").join("nexcab.sqlite-journal").exists());
+}
+
+#[test]
+fn existing_config_and_service_errors_reject_before_log_and_writes() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let (home, _) = make_initialized_home(temp.path(), "bad-config");
+    let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    let db_before = fs::read(db_path(&home)).expect("db");
+    write_config(&home, "[daemon\nbroken");
+    let invalid_config = fs::read(home.join("config.toml")).expect("config");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("config rejected");
+    assert!(
+        matches!(error, RuntimeError::Config(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+        log_before
+    );
+    assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+    assert_eq!(
+        fs::read(home.join("config.toml")).expect("config"),
+        invalid_config
+    );
+
+    let (home, _) = make_initialized_home(temp.path(), "bad-service");
+    let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    let db_before = fs::read(db_path(&home)).expect("db");
+    fs::write(home.join("services").join("web.toml"), "entries = [").expect("bad service");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("service rejected");
+    assert!(
+        matches!(error, RuntimeError::Services(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+        log_before
+    );
+    assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+    assert_eq!(
+        fs::read_to_string(home.join("services").join("web.toml")).expect("service"),
+        "entries = ["
+    );
+}
+
+#[test]
+fn existing_unsafe_services_dir_rejects_after_ownership_check() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let (home, _) = make_initialized_home(temp.path(), "unsafe-services");
+    let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    let db_before = fs::read(db_path(&home)).expect("db");
+    fs::remove_dir_all(home.join("services")).expect("remove services");
+    fs::write(home.join("services"), b"not a dir").expect("services file");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("unsafe services rejected");
+    assert!(
+        matches!(error, RuntimeError::Home(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+        log_before
+    );
+    assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+
+    // Ownership mismatch takes priority over the directory check.
+    {
+        let connection = Connection::open(db_path(&home)).expect("open db");
+        connection
+            .execute(
+                "UPDATE local_identity SET node_id = ?1",
+                ["b3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567"],
+            )
+            .expect("mismatch");
+    }
+    let db_mismatch = fs::read(db_path(&home)).expect("db");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("ownership wins");
+    assert!(
+        matches!(error, RuntimeError::OwnershipMismatch { .. }),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(fs::read(db_path(&home)).expect("db"), db_mismatch);
+}
+
+#[test]
+fn existing_missing_services_logs_cache_are_created_at_first_visible_write_only() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let (home, node_id) = make_initialized_home(temp.path(), "missing-dirs");
+    fs::remove_dir_all(home.join("services")).expect("remove services");
+    fs::remove_dir_all(home.join("logs")).expect("remove logs");
+    fs::remove_dir_all(home.join("cache")).expect("remove cache");
+    let config_before = fs::read(home.join("config.toml")).expect("config");
+    let key_before = fs::read(key_path(&home)).expect("key");
+    let mut runtime = DaemonRuntime::initialize(Some(&home)).expect("existing partial layout");
+    assert_eq!(runtime.node_id(), node_id);
+    assert!(!runtime.identity().created());
+    assert_eq!(runtime.schema_version(), 1);
+    assert!(home.join("services").is_dir());
+    assert!(home.join("logs").is_dir());
+    assert!(home.join("cache").is_dir());
+    assert!(home.join("logs").join("nexcabd.log").is_file());
+    assert_eq!(
+        fs::read(home.join("config.toml")).expect("config"),
+        config_before
+    );
+    assert_eq!(fs::read(key_path(&home)).expect("key"), key_before);
+    assert!(read_log(&home).contains("identity loaded"));
+    assert!(read_log(&home).contains("schema_version=1"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn post_first_visible_listener_failure_preserves_database_config_and_log() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blocking port");
+    let port = listener.local_addr().expect("addr").port();
+    let home = temp.path().join("listener-home");
+    ensure_private_dir(&home);
+    write_config(
+        &home,
+        &format!("[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n"),
+    );
+    let config_before = fs::read(home.join("config.toml")).expect("config");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("bind must fail");
+    assert!(
+        matches!(error, RuntimeError::NodeService(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        fs::read(home.join("config.toml")).expect("config"),
+        config_before
+    );
+    assert!(
+        db_path(&home).is_file(),
+        "committed database must be retained"
+    );
+    assert!(key_path(&home).is_file(), "identity must be retained");
+    assert!(home.join("logs").join("nexcabd.log").is_file());
+    assert!(read_log(&home).contains("startup: home"));
+    let node_id = Identity::load_existing(&home.join("identity"))
+        .expect("identity still valid")
+        .node_id()
+        .to_owned();
+    let connection = Connection::open(db_path(&home)).expect("open db");
+    let stored: String = connection
+        .query_row("SELECT node_id FROM local_identity", [], |row| row.get(0))
+        .expect("local_identity");
+    assert_eq!(stored, node_id);
+    assert_no_sidecars(&db_path(&home));
+    drop(listener);
+    let mut restarted = DaemonRuntime::initialize(Some(&home)).expect("retry after port free");
+    restarted.shutdown().expect("shutdown");
+}
+
+#[test]
+fn new_partial_layout_preserves_existing_config_identity_and_rejects_invalid_config_precommit() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home = temp.path().join("partial-new");
+    ensure_private_dir(&home);
+    write_config(&home, default_isolated_config());
+    let config_before = fs::read(home.join("config.toml")).expect("config");
+    let identity = Identity::load_or_create(&home.join("identity")).expect("existing identity");
+    let node_id = identity.node_id().to_owned();
+    let key_before = fs::read(key_path(&home)).expect("key");
+    let mut runtime = DaemonRuntime::initialize(Some(&home)).expect("partial new layout");
+    assert_eq!(runtime.node_id(), node_id);
+    assert!(!runtime.identity().created());
+    assert_eq!(
+        fs::read(home.join("config.toml")).expect("config"),
+        config_before
+    );
+    assert_eq!(fs::read(key_path(&home)).expect("key"), key_before);
+    let connection = Connection::open(db_path(&home)).expect("open db");
+    let stored: String = connection
+        .query_row("SELECT node_id FROM local_identity", [], |row| row.get(0))
+        .expect("local_identity");
+    assert_eq!(stored, node_id);
+    runtime.shutdown().expect("shutdown");
+
+    let broken = temp.path().join("broken-new");
+    ensure_private_dir(&broken);
+    write_config(&broken, "[daemon\nbroken");
+    let config_before = fs::read(broken.join("config.toml")).expect("config");
+    let error = initialize_home_preserving_cleanup(&broken).expect_err("invalid config fails");
+    assert!(
+        matches!(error, RuntimeError::Config(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        !db_path(&broken).exists(),
+        "database target must not be created"
+    );
+    assert!(
+        !key_path(&broken).exists(),
+        "identity key must not be created"
+    );
+    assert_eq!(
+        fs::read(broken.join("config.toml")).expect("config"),
+        config_before
+    );
+    assert!(
+        sidecar_paths(&db_path(&broken))
+            .iter()
+            .all(|sidecar| !sidecar.exists())
+    );
+}
+
+#[test]
+fn new_partial_layout_symlinked_services_fails_before_database_creation() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("temp directory");
+        let home = temp.path().join("bad-layout");
+        ensure_private_dir(&home);
+        write_config(&home, default_isolated_config());
+        let target = temp.path().join("target");
+        ensure_private_dir(&target);
+        symlink(&target, home.join("services")).expect("services symlink");
+        let config_before = fs::read(home.join("config.toml")).expect("config");
+        let error = initialize_home_preserving_cleanup(&home).expect_err("unsafe layout fails");
+        assert!(
+            matches!(error, RuntimeError::Home(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(!db_path(&home).exists());
+        assert!(
+            !key_path(&home).exists(),
+            "identity key must not be created"
+        );
+        assert_eq!(
+            fs::read(home.join("config.toml")).expect("config"),
+            config_before
+        );
+        assert!(!target.join("any").exists());
+    }
+}
+
+fn spawn_already_exists_watcher(
+    home: PathBuf,
+    external_db: PathBuf,
+) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let linked = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&linked);
+    let handle = thread::spawn(move || {
+        let data = home.join("data");
+        let target = data.join("nexcab.sqlite");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if target.exists() {
+                break;
+            }
+            if data.is_dir() {
+                let staging_exists = fs::read_dir(&data)
+                    .map(|entries| {
+                        entries.filter_map(Result::ok).any(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".nexcab-tmp-")
+                        })
+                    })
+                    .unwrap_or(false);
+                if staging_exists && fs::hard_link(&external_db, &target).is_ok() {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            thread::yield_now();
+        }
+    });
+    (linked, handle)
+}
+
+#[test]
+fn already_exists_defense_rejects_mismatch_and_reuses_matching_external_database() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let other = "b3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    for attempt in 0..5 {
+        let home = temp.path().join(format!("race-mismatch-{attempt}"));
+        write_isolated_daemon_config(&home);
+        let external = temp
+            .path()
+            .join(format!("external-mismatch-{attempt}.sqlite"));
+        create_database(&external, other).expect("external db");
+        let external_bytes = fs::read(&external).expect("external bytes");
+        let (linked, handle) = spawn_already_exists_watcher(home.clone(), external.clone());
+        let result = DaemonRuntime::initialize(Some(&home));
+        handle.join().expect("watcher");
+        if !linked.load(Ordering::SeqCst) {
+            continue;
+        }
+        let error = result.expect_err("mismatched external database must be rejected");
+        assert!(
+            matches!(error, RuntimeError::OwnershipMismatch { .. }),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(fs::read(db_path(&home)).expect("target"), external_bytes);
+        assert!(home.join("config.toml").is_file());
+        assert!(key_path(&home).is_file());
+        let leftover_temp = fs::read_dir(home.join("data"))
+            .expect("data")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".nexcab-tmp-")
+            });
+        assert!(
+            !leftover_temp,
+            "temp should be removed on controlled cleanup"
+        );
+        return;
+    }
+    panic!("could not deterministically trigger AlreadyExists race for mismatch");
+}
+
+#[test]
+fn already_exists_defense_reuses_matching_external_database_with_same_identity() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    for attempt in 0..5 {
+        let home = temp.path().join(format!("race-match-{attempt}"));
+        ensure_private_dir(&home);
+        write_config(&home, default_isolated_config());
+        let identity = Identity::load_or_create(&home.join("identity")).expect("identity");
+        let node_id = identity.node_id().to_owned();
+        let external = temp.path().join(format!("external-match-{attempt}.sqlite"));
+        create_database(&external, &node_id).expect("external db");
+        let external_bytes = fs::read(&external).expect("external bytes");
+        let (linked, handle) = spawn_already_exists_watcher(home.clone(), external.clone());
+        let result = DaemonRuntime::initialize(Some(&home));
+        handle.join().expect("watcher");
+        if !linked.load(Ordering::SeqCst) {
+            continue;
+        }
+        let mut runtime = result.expect("matching external database reuses");
+        assert_eq!(runtime.node_id(), node_id);
+        assert!(!runtime.identity().created());
+        assert_eq!(runtime.schema_version(), 1);
+        runtime.shutdown().expect("shutdown");
+        assert_eq!(fs::read(db_path(&home)).expect("target"), external_bytes);
+        return;
+    }
+    panic!("could not deterministically trigger AlreadyExists race for match");
+}
+
+#[test]
+fn component_connection_object_continuity_mismatch_is_rejected() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path_a = temp.path().join("a.sqlite");
+    let path_b = temp.path().join("b.sqlite");
+    create_database(
+        &path_a,
+        "a3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567",
+    )
+    .expect("a");
+    create_database(
+        &path_b,
+        "b3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567",
+    )
+    .expect("b");
+    let preflight = DatabasePreflight::open(&path_a).expect("preflight");
+    let object = preflight.file_identity();
+    let registration = register_database_identity(&path_a, object);
+    #[cfg(windows)]
+    {
+        // SQLite denies deletion until the preflight connection closes.
+        let error = fs::remove_file(&path_a).expect_err("open database is pinned");
+        assert_eq!(error.raw_os_error(), Some(32));
+        drop(preflight);
+    }
+    fs::remove_file(&path_a).expect("remove a");
+    fs::rename(&path_b, &path_a).expect("replace path with b");
+    let error = open_component_database(&path_a, None).expect_err("wrong object rejected");
+    assert!(
+        matches!(error, StorageError::FileIdentityMismatch { .. }),
+        "unexpected error: {error:?}"
+    );
+    #[cfg(not(windows))]
+    {
+        let error = preflight
+            .into_connection()
+            .expect_err("main connection recheck rejects");
+        assert!(matches!(error, StorageError::FileIdentityMismatch { .. }));
+    }
+    assert!(open_database(&path_a).is_err());
+    drop(registration);
+}
+
+#[test]
+fn existing_database_missing_config_creates_template_at_first_visible_write() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let (home, node_id) = make_initialized_home(temp.path(), "missing-config");
+    fs::remove_file(home.join("config.toml")).expect("remove config");
+    let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    let key_before = fs::read(key_path(&home)).expect("key");
+    let db_before = fs::read(db_path(&home)).expect("db");
+    let mut runtime = DaemonRuntime::initialize(Some(&home)).expect("initialize without config");
+    assert_eq!(runtime.node_id(), node_id);
+    assert_eq!(
+        fs::read_to_string(home.join("config.toml")).expect("config"),
+        INITIAL_CONFIG_CONTENT
+    );
+    assert_eq!(fs::read(key_path(&home)).expect("key"), key_before);
+    assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+    let log = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
+    assert!(log.starts_with(&log_before), "log must append, not rewrite");
+    assert!(String::from_utf8_lossy(&log).contains("schema_version=1"));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn corrupt_identity_rejects_before_ownership_mismatch_comparison() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let (home, _) = make_initialized_home(temp.path(), "corrupt-vs-mismatch");
+    {
+        let connection = Connection::open(db_path(&home)).expect("open db");
+        connection
+            .execute(
+                "UPDATE local_identity SET node_id = ?1",
+                ["b3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567"],
+            )
+            .expect("mismatch");
+    }
+    fs::write(key_path(&home), b"corrupt").expect("corrupt key");
+    let error = initialize_home_preserving_cleanup(&home).expect_err("identity stage wins");
+    assert!(
+        matches!(error, RuntimeError::Identity(_)),
+        "identity corruption must reject before ownership comparison: {error:?}"
+    );
 }

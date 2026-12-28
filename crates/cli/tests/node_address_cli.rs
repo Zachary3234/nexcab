@@ -435,20 +435,13 @@ fn server_errors_use_fixed_safe_messages_without_echoing_server_text() {
 }
 
 #[test]
-fn address_commands_send_minor_four_protocol_version() {
+fn address_commands_send_baseline_protocol_version() {
     let id = node_id('a');
     let run = run_cli_against_home(
         |stream| {
             let request = read_request(stream);
             assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
-            // Node address maintenance was introduced in protocol minor 4; the
-            // client advertises the current version, which must stay at or
-            // above that minimum for the command to be accepted.
-            assert!(
-                request.protocol.minor >= 4,
-                "node address requires protocol minor >= 4, client sends {}",
-                request.protocol
-            );
+            assert_eq!(request.protocol.minor, 0);
             respond(
                 stream,
                 &AdminResponse {

@@ -26,6 +26,12 @@ const GRANT_1: &str = "111111111111111111111111111111111111111111111111111111111
 const GRANT_2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 fn coordinator(path: &Path, node_id: &str) -> DirectorySyncCoordinator {
+    // The coordinator requires an existing complete v1 database; restart
+    // scenarios reuse the same path, so create it only when missing.
+    if !path.exists() {
+        nexcab_daemon::storage::create_database(path, node_id)
+            .expect("create complete v1 database fixture");
+    }
     DirectorySyncCoordinator::open(path, node_id).expect("open coordinator")
 }
 

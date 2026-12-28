@@ -839,7 +839,7 @@ mod tcp_resolver_tests {
     }
 
     fn ready_tcp() -> NegotiatedSession {
-        negotiated(ProtocolVersion::new(1, 2), Some(3), true)
+        negotiated(ProtocolVersion::new(1, 0), Some(1), true)
     }
 
     /// A free loopback port released again so the mapping worker can bind it.
@@ -873,6 +873,7 @@ mod tcp_resolver_tests {
         async fn new() -> Self {
             let temp = tempfile::tempdir().expect("temp dir");
             let path = temp.path().join("tcp.sqlite");
+            crate::storage::create_database(&path, LOCAL_NODE).expect("create database");
             let directory = Arc::new(
                 DirectorySyncCoordinator::open(&path, LOCAL_NODE).expect("directory sync open"),
             );
@@ -1060,26 +1061,26 @@ mod tcp_resolver_tests {
             resolver.resolve_entry(REMOTE_NODE, "echo").await,
             Err(TcpRedirectError::Unavailable)
         );
-        // Negotiated 1.2 with tcp:2 only.
-        fixture.register_session(&negotiated(ProtocolVersion::new(1, 2), Some(2), true));
+        // Negotiated tcp:2 only.
+        fixture.register_session(&negotiated(ProtocolVersion::new(1, 0), Some(2), true));
         assert_eq!(
             resolver.resolve_entry(REMOTE_NODE, "echo").await,
             Err(TcpRedirectError::Unavailable)
         );
-        // Negotiated 1.2 with tcp:4 only (never inferred as 3).
-        fixture.register_session(&negotiated(ProtocolVersion::new(1, 2), Some(4), true));
+        // Legacy tcp:3 has no intersection with tcp:1 (fail-closed).
+        fixture.register_session(&negotiated(ProtocolVersion::new(1, 0), Some(3), true));
         assert_eq!(
             resolver.resolve_entry(REMOTE_NODE, "echo").await,
             Err(TcpRedirectError::Unavailable)
         );
-        // Negotiated 1.1 session.
-        fixture.register_session(&negotiated(ProtocolVersion::new(1, 1), None, false));
+        // Protocol major mismatch.
+        fixture.register_session(&negotiated(ProtocolVersion::new(2, 0), Some(1), true));
         assert_eq!(
             resolver.resolve_entry(REMOTE_NODE, "echo").await,
             Err(TcpRedirectError::Unavailable)
         );
-        // Negotiated 1.2 tcp:3 without the completion marker.
-        fixture.register_session(&negotiated(ProtocolVersion::new(1, 2), Some(3), false));
+        // tcp:1 without the completion marker.
+        fixture.register_session(&negotiated(ProtocolVersion::new(1, 0), Some(1), false));
         assert_eq!(
             resolver.resolve_entry(REMOTE_NODE, "echo").await,
             Err(TcpRedirectError::Unavailable)

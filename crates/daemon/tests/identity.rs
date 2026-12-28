@@ -67,13 +67,8 @@ fn existing_key_file_is_loaded_instead_of_generating_a_new_identity() {
     let first = Identity::load_or_create(&first_dir).expect("create identity");
 
     let restored_dir = temp.path().join("identity-b");
-    std::fs::create_dir(&restored_dir).expect("create restored dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&restored_dir, std::fs::Permissions::from_mode(0o700))
-            .expect("restrict restored dir");
-    }
+    nexcab_platform::ensure_directory(&restored_dir, nexcab_platform::DirectoryPolicy::OwnerOnly)
+        .expect("private identity directory");
     std::fs::write(key_path(&restored_dir), read_key(&first_dir)).expect("copy key file");
     #[cfg(unix)]
     {
@@ -139,13 +134,8 @@ fn non_ed25519_key_file_is_rejected() {
     let temp = tempfile::tempdir().expect("temp directory");
     let dir = temp.path().join("identity");
 
-    std::fs::create_dir(&dir).expect("create identity dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .expect("restrict identity dir");
-    }
+    nexcab_platform::ensure_directory(&dir, nexcab_platform::DirectoryPolicy::OwnerOnly)
+        .expect("private identity directory");
     std::fs::write(key_path(&dir), ECDSA_TEST_FIXTURE).expect("write non-ed25519 key");
     #[cfg(unix)]
     {

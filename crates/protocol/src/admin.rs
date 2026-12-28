@@ -1,46 +1,47 @@
 //! Local management protocol.
 //!
 //! Management messages travel in the bounded local administration frames from
-//! [`crate::frame`] as named MessagePack maps. The management protocol has its
-//! own `major.minor` version, independent of the node protocol and of the
-//! software release version: matching major versions are compatible and
-//! negotiate the lower minor version; a different major version is rejected
-//! with an explicit error response that carries the daemon protocol version.
+//! [`crate::frame`] as named MessagePack maps. Every request and response uses
+//! the explicit outer envelope `nexcab.admin.v1`: a two-key map with
+//! `envelope` and `message`, where `message` is the versioned
+//! `{protocol, body}` map. The management protocol has its own `major.minor`
+//! version, independent of the node protocol and of the software release
+//! version: matching major versions are compatible and negotiate the lower
+//! minor version; a different major version is rejected with an explicit error
+//! response that carries the daemon protocol version.
 //!
-//! Protocol 1.0 defines two requests (`ping` and `status`) and three response
-//! shapes (`pong`, `status`, and `error`). Protocol 1.1 defines service
-//! registration requests (`service_add`, `service_update`, `service_remove`,
-//! `service_enable`, `service_disable`, `service_list`, `service_show`, and
-//! `reload`) plus typed service views and `service_changed`, `service_list`,
-//! and `service_show` responses. Service requests require a negotiated minor
-//! version of at least 1. Protocol 1.2 adds node invitation, enrollment and
-//! revocation requests; protocol 1.3 adds read-only node diagnostics
-//! (`node_list`, `node_show`) with safe typed node views; protocol 1.4 adds
-//! per-peer dial address maintenance (`node_address_list`,
-//! `node_address_set`, `node_address_clear`) with typed address views;
-//! protocol 1.5 adds TCP mapping management (`tcp_mapping_list`,
-//! `tcp_mapping_show`, `tcp_mapping_set_port`, `tcp_mapping_set_auto`) with a
-//! read-only mapping view and dedicated TCP mapping error codes.
-//! Unknown request types and malformed payloads are rejected with an
-//! `unsupported_request` error response. Unknown fields inside a known message are ignored so that
+//! Protocol 1.0 contains the complete management set: two baseline requests
+//! (`ping` and `status`), service registration requests (`service_add`,
+//! `service_update`, `service_remove`, `service_enable`, `service_disable`,
+//! `service_list`, `service_show`, and `reload`), node invitation, enrollment
+//! and revocation requests (`invite`, `link`, `unlink`), read-only node
+//! diagnostics (`node_list`, `node_show`), per-peer dial address maintenance
+//! (`node_address_list`, `node_address_set`, `node_address_clear`), and TCP
+//! mapping management (`tcp_mapping_list`, `tcp_mapping_show`,
+//! `tcp_mapping_set_port`, `tcp_mapping_set_auto`), together with all 17 typed
+//! response bodies, the error response body, and all 24 error codes. There are
+//! no per-request minor gates. The outer envelope is validated before inner
+//! decoding and before any business dispatch. Unknown request types and
+//! malformed inner payloads are rejected with an `unsupported_request` error
+//! response. Unknown fields inside a known inner message are ignored so that
 //! compatible minor versions can append optional fields.
 
 use std::fmt;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Management protocol version implemented by this build.
+use crate::raw::{RawValue, parse_exact};
+
+/// Exact outer envelope identifier for all management protocol messages.
+pub const ADMIN_ENVELOPE: &str = "nexcab.admin.v1";
+
+/// Management protocol baseline version implemented by this build.
 ///
-/// Minor 0 is the baseline (`ping`, `status`); minor 1 supports
-/// service registration requests and responses; minor 2 adds node invitation,
-/// enrollment and directed relation revocation requests within the same major;
-/// minor 3 adds read-only node diagnostics (`node_list`, `node_show`); minor 4
-/// adds per-peer dial address maintenance (`node_address_list`,
-/// `node_address_set`, `node_address_clear`); minor 5 adds TCP mapping
-/// management (`tcp_mapping_list`, `tcp_mapping_show`,
-/// `tcp_mapping_set_port`, `tcp_mapping_set_auto`).
+/// Version 1.0 contains the complete current request, response, and error set
+/// with no per-request minor gates.
 pub const ADMIN_PROTOCOL_VERSION: AdminProtocolVersion =
-    AdminProtocolVersion { major: 1, minor: 5 };
+    AdminProtocolVersion { major: 1, minor: 0 };
 
 /// Management protocol version exchanged by local administration messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -138,52 +139,52 @@ pub enum AdminRequestBody {
     Ping,
     /// Daemon status request.
     Status,
-    /// Add a new service group from TOML content (protocol minor >= 1).
+    /// Add a new service group from TOML content.
     ServiceAdd {
         /// Group id derived from the service file stem.
         group_id: String,
         /// Validated TOML document content.
         toml: String,
     },
-    /// Replace an existing service group from TOML content (minor >= 1).
+    /// Replace an existing service group from TOML content.
     ServiceUpdate {
         /// Existing group id.
         group_id: String,
         /// Validated TOML document content.
         toml: String,
     },
-    /// Remove an existing service group (minor >= 1).
+    /// Remove an existing service group.
     ServiceRemove {
         /// Existing group id.
         group_id: String,
     },
-    /// Enable an existing service group (minor >= 1).
+    /// Enable an existing service group.
     ServiceEnable {
         /// Existing group id.
         group_id: String,
     },
-    /// Disable an existing service group (minor >= 1).
+    /// Disable an existing service group.
     ServiceDisable {
         /// Existing group id.
         group_id: String,
     },
-    /// List service groups from the current snapshot (minor >= 1).
+    /// List service groups from the current snapshot.
     ServiceList,
-    /// Show one service group from the current snapshot (minor >= 1).
+    /// Show one service group from the current snapshot.
     ServiceShow {
         /// Group id to query.
         group_id: String,
     },
-    /// Reload all service files from disk (minor >= 1).
+    /// Reload all service files from disk.
     Reload,
-    /// Create a signed node invitation token (minor >= 2).
+    /// Create a signed node invitation token.
     Invite {
         /// Invite mode: `outbound` or `mutual`.
         mode: String,
         /// Token validity in seconds (1..=3600).
         ttl_secs: u64,
     },
-    /// Consume an invitation and establish directed relations (minor >= 2).
+    /// Consume an invitation and establish directed relations.
     Link {
         /// Issuer numeric socket address (`IP:port`).
         address: String,
@@ -192,47 +193,47 @@ pub enum AdminRequestBody {
         /// Pinned issuer SSH SHA-256 fingerprint (`SHA256:...`).
         pin: String,
     },
-    /// Revoke one or both directions for a peer (minor >= 2).
+    /// Revoke one or both directions for a peer.
     Unlink {
         /// Peer node id (64 lowercase hex characters).
         peer: String,
         /// Optional direction (`outbound` or `inbound`); absent revokes both.
         direction: Option<String>,
     },
-    /// List nodes that currently have at least one active relation (minor >= 3).
+    /// List nodes that currently have at least one active relation.
     NodeList,
-    /// Show one node that currently has at least one active relation (minor >= 3).
+    /// Show one node that currently has at least one active relation.
     NodeShow {
         /// Peer node id (64 lowercase hex characters).
         peer: String,
     },
-    /// List the effective dial addresses of one enrolled peer (minor >= 4).
+    /// List the effective dial addresses of one enrolled peer.
     NodeAddressList {
         /// Peer node id (64 lowercase hex characters).
         peer: String,
     },
-    /// Replace the local dial address override of one enrolled peer (minor >= 4).
+    /// Replace the local dial address override of one enrolled peer.
     NodeAddressSet {
         /// Peer node id (64 lowercase hex characters).
         peer: String,
         /// Numeric `IP:port` addresses in dial preference order; at least one.
         addresses: Vec<String>,
     },
-    /// Remove the local dial address override, restoring recorded addresses (minor >= 4).
+    /// Remove the local dial address override, restoring recorded addresses.
     NodeAddressClear {
         /// Peer node id (64 lowercase hex characters).
         peer: String,
     },
-    /// List the TCP mappings currently held for remote entries (minor >= 5).
+    /// List the TCP mappings currently held for remote entries.
     TcpMappingList,
-    /// Show one TCP mapping of a remote entry (minor >= 5).
+    /// Show one TCP mapping of a remote entry.
     TcpMappingShow {
         /// Source node id (64 lowercase hex characters).
         source_node_id: String,
         /// Remote entry id.
         entry_id: String,
     },
-    /// Bind one remote TCP mapping to a fixed loopback port (minor >= 5).
+    /// Bind one remote TCP mapping to a fixed loopback port.
     TcpMappingSetPort {
         /// Source node id (64 lowercase hex characters).
         source_node_id: String,
@@ -241,39 +242,13 @@ pub enum AdminRequestBody {
         /// Requested port; the daemon validates the 1..=65535 range.
         port: u32,
     },
-    /// Restore pool-driven automatic port allocation for one mapping (minor >= 5).
+    /// Restore pool-driven automatic port allocation for one mapping.
     TcpMappingSetAuto {
         /// Source node id (64 lowercase hex characters).
         source_node_id: String,
         /// Remote entry id.
         entry_id: String,
     },
-}
-
-impl AdminRequestBody {
-    /// Minimum protocol minor version required to send this request.
-    pub const fn min_minor(&self) -> u16 {
-        match self {
-            Self::Ping | Self::Status => 0,
-            Self::ServiceAdd { .. }
-            | Self::ServiceUpdate { .. }
-            | Self::ServiceRemove { .. }
-            | Self::ServiceEnable { .. }
-            | Self::ServiceDisable { .. }
-            | Self::ServiceList
-            | Self::ServiceShow { .. }
-            | Self::Reload => 1,
-            Self::Invite { .. } | Self::Link { .. } | Self::Unlink { .. } => 2,
-            Self::NodeList | Self::NodeShow { .. } => 3,
-            Self::NodeAddressList { .. }
-            | Self::NodeAddressSet { .. }
-            | Self::NodeAddressClear { .. } => 4,
-            Self::TcpMappingList
-            | Self::TcpMappingShow { .. }
-            | Self::TcpMappingSetPort { .. }
-            | Self::TcpMappingSetAuto { .. } => 5,
-        }
-    }
 }
 
 /// Service entry endpoint type exposed by the management protocol.
@@ -881,47 +856,47 @@ pub enum AdminResponseBody {
         /// Revoked relation edges.
         revoked: Vec<NodeRelationView>,
     },
-    /// Response to a node list request (minor >= 3).
+    /// Response to a node list request.
     NodeList {
         /// Nodes with at least one active relation, sorted by node id.
         nodes: Vec<NodeSummaryView>,
     },
-    /// Response to a node show request (minor >= 3).
+    /// Response to a node show request.
     NodeShow {
         /// Requested node detail.
         node: NodeDetailView,
     },
-    /// Response to a node address list request (minor >= 4).
+    /// Response to a node address list request.
     NodeAddressList {
         /// Effective dial addresses of the requested peer.
         node: NodeAddressView,
     },
-    /// Response to a successful node address set request (minor >= 4).
+    /// Response to a successful node address set request.
     NodeAddressSet {
         /// Committed effective dial addresses of the requested peer.
         node: NodeAddressView,
     },
-    /// Response to a successful node address clear request (minor >= 4).
+    /// Response to a successful node address clear request.
     NodeAddressClear {
         /// Effective dial addresses after removing the override.
         node: NodeAddressView,
     },
-    /// Response to a TCP mapping list request (minor >= 5).
+    /// Response to a TCP mapping list request.
     TcpMappingList {
         /// Mappings sorted by (source_node_id, entry_id).
         mappings: Vec<TcpMappingView>,
     },
-    /// Response to a TCP mapping show request (minor >= 5).
+    /// Response to a TCP mapping show request.
     TcpMappingShow {
         /// Requested mapping view.
         mapping: TcpMappingView,
     },
-    /// Response to a successful manual port assignment (minor >= 5).
+    /// Response to a successful manual port assignment.
     TcpMappingSetPort {
         /// Committed mapping view.
         mapping: TcpMappingView,
     },
-    /// Response to a successful restore-auto command (minor >= 5).
+    /// Response to a successful restore-auto command.
     TcpMappingSetAuto {
         /// Committed mapping view.
         mapping: TcpMappingView,
@@ -935,7 +910,22 @@ pub enum AdminResponseBody {
     },
 }
 
-/// Management request envelope carrying the client protocol version.
+/// Outer management wire envelope with the exact protocol identifier.
+#[derive(Debug, Serialize)]
+struct AdminOuterRef<'a, T> {
+    envelope: &'a str,
+    message: &'a T,
+}
+
+/// Outer management wire envelope decoded after raw shape validation.
+#[derive(Debug, Deserialize)]
+struct AdminOuter<T> {
+    #[allow(dead_code)]
+    envelope: String,
+    message: T,
+}
+
+/// Management request inner message carrying the client protocol version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminRequest {
     /// Management protocol version used by the client.
@@ -944,7 +934,7 @@ pub struct AdminRequest {
     pub body: AdminRequestBody,
 }
 
-/// Management response envelope carrying the daemon protocol version.
+/// Management response inner message carrying the daemon protocol version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminResponse {
     /// Management protocol version used by the daemon (negotiated when majors match).
@@ -973,14 +963,20 @@ impl AdminResponse {
 /// Failure to decode a management protocol payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminDecodeError {
-    /// The payload is not a valid management protocol message.
+    /// The payload is not a valid management protocol inner message.
     InvalidMessage,
+    /// The explicit outer management envelope is missing, malformed, or
+    /// unsupported. Callers reject the peer before any business dispatch.
+    UnsupportedEnvelope,
 }
 
 impl fmt::Display for AdminDecodeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidMessage => write!(formatter, "invalid management protocol message"),
+            Self::UnsupportedEnvelope => {
+                write!(formatter, "unsupported management protocol envelope")
+            }
         }
     }
 }
@@ -1004,24 +1000,109 @@ impl fmt::Display for AdminEncodeError {
 
 impl std::error::Error for AdminEncodeError {}
 
-/// Encodes one management request as a named MessagePack payload.
+/// Encodes one management request inside the explicit management outer
+/// envelope as a named MessagePack payload.
 pub fn encode_request(request: &AdminRequest) -> Result<Vec<u8>, AdminEncodeError> {
-    rmp_serde::to_vec_named(request).map_err(|_| AdminEncodeError::Failed)
+    encode_wire(request)
 }
 
 /// Decodes one management request payload.
 pub fn decode_request(payload: &[u8]) -> Result<AdminRequest, AdminDecodeError> {
-    rmp_serde::from_slice(payload).map_err(|_| AdminDecodeError::InvalidMessage)
+    decode_wire(payload)
 }
 
-/// Encodes one management response as a named MessagePack payload.
+/// Encodes one management response inside the explicit management outer
+/// envelope as a named MessagePack payload.
 pub fn encode_response(response: &AdminResponse) -> Result<Vec<u8>, AdminEncodeError> {
-    rmp_serde::to_vec_named(response).map_err(|_| AdminEncodeError::Failed)
+    encode_wire(response)
 }
 
 /// Decodes one management response payload.
 pub fn decode_response(payload: &[u8]) -> Result<AdminResponse, AdminDecodeError> {
-    rmp_serde::from_slice(payload).map_err(|_| AdminDecodeError::InvalidMessage)
+    decode_wire(payload)
+}
+
+fn encode_wire<T: Serialize>(message: &T) -> Result<Vec<u8>, AdminEncodeError> {
+    let wire = AdminOuterRef {
+        envelope: ADMIN_ENVELOPE,
+        message,
+    };
+    rmp_serde::to_vec_named(&wire).map_err(|_| AdminEncodeError::Failed)
+}
+
+fn decode_wire<T: DeserializeOwned>(payload: &[u8]) -> Result<T, AdminDecodeError> {
+    if payload.is_empty() {
+        return Err(AdminDecodeError::InvalidMessage);
+    }
+    let raw = parse_exact(payload).map_err(|_| AdminDecodeError::InvalidMessage)?;
+    let message = validate_outer(&raw)?;
+    validate_inner(message)?;
+    let wire: AdminOuter<T> =
+        rmp_serde::from_slice(payload).map_err(|_| AdminDecodeError::InvalidMessage)?;
+    Ok(wire.message)
+}
+
+/// Validates the explicit outer management envelope and returns its `message`.
+fn validate_outer(raw: &RawValue) -> Result<&RawValue, AdminDecodeError> {
+    let RawValue::Map(entries) = raw else {
+        return Err(AdminDecodeError::UnsupportedEnvelope);
+    };
+    let mut envelope_seen = false;
+    let mut message = None;
+    for (key, value) in entries {
+        let RawValue::Str(key) = key else {
+            return Err(AdminDecodeError::UnsupportedEnvelope);
+        };
+        match key.as_str() {
+            "envelope" => {
+                if envelope_seen {
+                    return Err(AdminDecodeError::UnsupportedEnvelope);
+                }
+                envelope_seen = true;
+                if !matches!(value, RawValue::Str(text) if text == ADMIN_ENVELOPE) {
+                    return Err(AdminDecodeError::UnsupportedEnvelope);
+                }
+            }
+            "message" => {
+                if message.is_some() {
+                    return Err(AdminDecodeError::UnsupportedEnvelope);
+                }
+                if !matches!(value, RawValue::Map(_)) {
+                    return Err(AdminDecodeError::UnsupportedEnvelope);
+                }
+                message = Some(value);
+            }
+            _ => return Err(AdminDecodeError::UnsupportedEnvelope),
+        }
+    }
+    match (envelope_seen, message) {
+        (true, Some(message)) => Ok(message),
+        _ => Err(AdminDecodeError::UnsupportedEnvelope),
+    }
+}
+
+/// Validates the inner `{protocol, body}` map shape while keeping unknown
+/// optional fields compatible.
+fn validate_inner(message: &RawValue) -> Result<(), AdminDecodeError> {
+    let RawValue::Map(entries) = message else {
+        return Err(AdminDecodeError::InvalidMessage);
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, value) in entries {
+        let RawValue::Str(key) = key else {
+            return Err(AdminDecodeError::InvalidMessage);
+        };
+        if !seen.insert(key.as_str()) {
+            return Err(AdminDecodeError::InvalidMessage);
+        }
+        match key.as_str() {
+            "protocol" | "body" if !matches!(value, RawValue::Map(_)) => {
+                return Err(AdminDecodeError::InvalidMessage);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1029,13 +1110,24 @@ mod tests {
     use serde::Serialize;
 
     use super::{
-        ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest,
-        AdminRequestBody, AdminResponse, AdminResponseBody, DaemonStatus, MappingMode,
-        MappingState, NodeAddressSource, NodeAddressView, NodeConnectionState, NodeDetailView,
-        NodeOfflineReason, NodeSummaryView, NotificationStatus, ServiceEndpointType,
-        ServiceEntryView, ServiceGroupView, ServiceHealthCheck, ServiceVisibility, TcpMappingView,
-        decode_request, decode_response, encode_request, encode_response,
+        ADMIN_ENVELOPE, ADMIN_PROTOCOL_VERSION, AdminDecodeError, AdminErrorCode,
+        AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponse, AdminResponseBody,
+        DaemonStatus, MappingMode, MappingState, NodeAddressSource, NodeAddressView,
+        NodeConnectionState, NodeDetailView, NodeOfflineReason, NodeSummaryView,
+        NotificationStatus, ServiceEndpointType, ServiceEntryView, ServiceGroupView,
+        ServiceHealthCheck, ServiceVisibility, TcpMappingView, decode_request, decode_response,
+        encode_request, encode_response,
     };
+
+    fn decode_hex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).expect("ascii hex");
+                u8::from_str_radix(pair, 16).expect("valid hex")
+            })
+            .collect()
+    }
 
     fn sample_node_summary(
         state: NodeConnectionState,
@@ -1068,6 +1160,89 @@ mod tests {
         raw_map(value).into_keys().collect()
     }
 
+    fn inner_message(payload: &[u8]) -> crate::raw::RawValue {
+        let raw = crate::raw::parse_exact(payload).expect("parse outer");
+        let outer = raw_map(&raw);
+        assert_eq!(
+            raw_keys(&raw),
+            ["envelope".to_owned(), "message".to_owned()]
+                .into_iter()
+                .collect(),
+            "outer management envelope must have exactly two keys"
+        );
+        match outer["envelope"] {
+            crate::raw::RawValue::Str(text) => assert_eq!(text, ADMIN_ENVELOPE),
+            other => panic!("envelope must be string: {other:?}"),
+        }
+        outer["message"].clone()
+    }
+
+    #[test]
+    fn outer_envelope_is_exact_and_flat_payloads_are_rejected() {
+        let request = AdminRequest {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminRequestBody::Ping,
+        };
+        let payload = encode_request(&request).expect("encode request");
+        let message = inner_message(&payload);
+        assert_eq!(
+            raw_keys(&message),
+            ["body".to_owned(), "protocol".to_owned()]
+                .into_iter()
+                .collect()
+        );
+
+        let response = AdminResponse {
+            protocol: ADMIN_PROTOCOL_VERSION,
+            body: AdminResponseBody::Pong,
+        };
+        let payload = encode_response(&response).expect("encode response");
+        let message = inner_message(&payload);
+        assert_eq!(
+            raw_keys(&message),
+            ["body".to_owned(), "protocol".to_owned()]
+                .into_iter()
+                .collect()
+        );
+
+        let flat = rmp_serde::to_vec_named(&request).expect("encode flat request");
+        assert_eq!(
+            decode_request(&flat),
+            Err(AdminDecodeError::UnsupportedEnvelope)
+        );
+        let flat_response = rmp_serde::to_vec_named(&response).expect("encode flat response");
+        assert_eq!(
+            decode_response(&flat_response),
+            Err(AdminDecodeError::UnsupportedEnvelope)
+        );
+
+        for hex in [
+            "81a76d65737361676582a870726f746f636f6c82a56d616a6f7201a56d696e6f7200a4626f647981a474797065a470696e67",
+            "82a8656e76656c6f7065af6e65786361622e61646d696e2e7632a76d65737361676582a870726f746f636f6c82a56d616a6f7201a56d696e6f7200a4626f647981a474797065a470696e67",
+            "83a8656e76656c6f7065af6e65786361622e61646d696e2e7631a76d65737361676582a870726f746f636f6c82a56d616a6f7201a56d696e6f7200a4626f647981a474797065a470696e67a5657874726101",
+            "83a8656e76656c6f7065af6e65786361622e61646d696e2e7631a76d65737361676582a870726f746f636f6c82a56d616a6f7201a56d696e6f7200a4626f647981a474797065a470696e67a76d65737361676582a870726f746f636f6c82a56d616a6f7201a56d696e6f7200a4626f647981a474797065a470696e67",
+            "92af6e65786361622e61646d696e2e763182a870726f746f636f6c82a56d616a6f7201a56d696e6f7200a4626f647981a474797065a470696e67",
+        ] {
+            let bytes = decode_hex(hex);
+            assert_eq!(
+                decode_request(&bytes),
+                Err(AdminDecodeError::UnsupportedEnvelope),
+                "request hex {hex}"
+            );
+            assert_eq!(
+                decode_response(&bytes),
+                Err(AdminDecodeError::UnsupportedEnvelope),
+                "response hex {hex}"
+            );
+        }
+
+        // Positive outer fixture decodes to the ping request.
+        let ping = decode_hex(
+            "82a8656e76656c6f7065af6e65786361622e61646d696e2e7631a76d65737361676582a870726f746f636f6c82a56d616a6f7201a56d696e6f7200a4626f647981a474797065a470696e67",
+        );
+        assert_eq!(decode_request(&ping), Ok(request));
+    }
+
     #[test]
     fn node_view_wire_field_sets_are_exactly_allowlisted() {
         let list = encode_response(&AdminResponse {
@@ -1080,14 +1255,8 @@ mod tests {
             },
         })
         .expect("encode node list");
-        let raw = crate::raw::parse_exact(&list).expect("parse node list");
-        assert_eq!(
-            raw_keys(&raw),
-            ["body".to_owned(), "protocol".to_owned()]
-                .into_iter()
-                .collect()
-        );
-        let envelope = raw_map(&raw);
+        let message = inner_message(&list);
+        let envelope = raw_map(&message);
         let body = raw_map(envelope["body"]);
         assert_eq!(
             raw_keys(envelope["body"]),
@@ -1119,8 +1288,8 @@ mod tests {
             },
         })
         .expect("encode node show");
-        let raw = crate::raw::parse_exact(&show).expect("parse node show");
-        let envelope = raw_map(&raw);
+        let message = inner_message(&show);
+        let envelope = raw_map(&message);
         let body = raw_map(envelope["body"]);
         assert_eq!(
             raw_keys(envelope["body"]),
@@ -1166,8 +1335,8 @@ mod tests {
             },
         })
         .expect("encode minimal node show");
-        let raw = crate::raw::parse_exact(&minimal).expect("parse minimal node show");
-        let envelope = raw_map(&raw);
+        let message = inner_message(&minimal);
+        let envelope = raw_map(&message);
         let body = raw_map(envelope["body"]);
         let detail = raw_map(body["node"]);
         assert_eq!(
@@ -1186,7 +1355,7 @@ mod tests {
         DaemonStatus {
             software_version: "0.1.0".to_owned(),
             node_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-            schema_version: 2,
+            schema_version: 1,
         }
     }
 
@@ -1198,7 +1367,9 @@ mod tests {
         assert_eq!(v10.negotiate(v10), Ok(v10));
         assert_eq!(v10.negotiate(v11), Ok(v10));
         assert_eq!(v11.negotiate(v10), Ok(v10));
-        assert_eq!(v11.negotiate(v11), Ok(v11));
+        assert_eq!(ADMIN_PROTOCOL_VERSION, v10);
+        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v11), Ok(v10));
+        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v10), Ok(v10));
         assert!(matches!(
             v10.negotiate(v20),
             Err(super::AdminVersionError::IncompatibleMajor { local, peer })
@@ -1208,109 +1379,6 @@ mod tests {
             v20.negotiate(v10),
             Err(super::AdminVersionError::IncompatibleMajor { .. })
         ));
-        assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 5));
-        let v14 = AdminProtocolVersion::new(1, 4);
-        let v15 = AdminProtocolVersion::new(1, 5);
-        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v10), Ok(v10));
-        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v11), Ok(v11));
-        assert_eq!(
-            ADMIN_PROTOCOL_VERSION.negotiate(AdminProtocolVersion::new(1, 2)),
-            Ok(AdminProtocolVersion::new(1, 2))
-        );
-        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v14), Ok(v14));
-        assert_eq!(v14.negotiate(v14), Ok(v14));
-        assert_eq!(v15.negotiate(v15), Ok(v15));
-    }
-
-    #[test]
-    fn service_requests_require_minor_one() {
-        assert_eq!(AdminRequestBody::Ping.min_minor(), 0);
-        assert_eq!(AdminRequestBody::Status.min_minor(), 0);
-        assert_eq!(AdminRequestBody::ServiceList.min_minor(), 1);
-        assert_eq!(AdminRequestBody::Reload.min_minor(), 1);
-        assert_eq!(
-            AdminRequestBody::ServiceShow {
-                group_id: "web".to_owned()
-            }
-            .min_minor(),
-            1
-        );
-    }
-
-    #[test]
-    fn node_requests_require_minor_three() {
-        assert_eq!(
-            AdminRequestBody::Invite {
-                mode: "mutual".to_owned(),
-                ttl_secs: 60
-            }
-            .min_minor(),
-            2
-        );
-        assert_eq!(AdminRequestBody::NodeList.min_minor(), 3);
-        assert_eq!(
-            AdminRequestBody::NodeShow {
-                peer: "a".repeat(64)
-            }
-            .min_minor(),
-            3
-        );
-    }
-
-    #[test]
-    fn node_address_requests_require_minor_four() {
-        assert_eq!(
-            AdminRequestBody::NodeAddressList {
-                peer: "a".repeat(64)
-            }
-            .min_minor(),
-            4
-        );
-        assert_eq!(
-            AdminRequestBody::NodeAddressSet {
-                peer: "a".repeat(64),
-                addresses: vec!["127.0.0.1:5022".to_owned()],
-            }
-            .min_minor(),
-            4
-        );
-        assert_eq!(
-            AdminRequestBody::NodeAddressClear {
-                peer: "a".repeat(64)
-            }
-            .min_minor(),
-            4
-        );
-    }
-
-    #[test]
-    fn tcp_mapping_requests_require_minor_five() {
-        assert_eq!(AdminRequestBody::TcpMappingList.min_minor(), 5);
-        assert_eq!(
-            AdminRequestBody::TcpMappingShow {
-                source_node_id: "a".repeat(64),
-                entry_id: "webui".to_owned(),
-            }
-            .min_minor(),
-            5
-        );
-        assert_eq!(
-            AdminRequestBody::TcpMappingSetPort {
-                source_node_id: "a".repeat(64),
-                entry_id: "webui".to_owned(),
-                port: 50001,
-            }
-            .min_minor(),
-            5
-        );
-        assert_eq!(
-            AdminRequestBody::TcpMappingSetAuto {
-                source_node_id: "a".repeat(64),
-                entry_id: "webui".to_owned(),
-            }
-            .min_minor(),
-            5
-        );
     }
 
     fn sample_tcp_mapping(assigned_port: Option<u16>, last_error: Option<&str>) -> TcpMappingView {
@@ -1333,8 +1401,8 @@ mod tests {
             },
         })
         .expect("encode full tcp mapping show");
-        let raw = crate::raw::parse_exact(&full).expect("parse full tcp mapping show");
-        let envelope = raw_map(&raw);
+        let message = inner_message(&full);
+        let envelope = raw_map(&message);
         assert_eq!(
             raw_keys(envelope["body"]),
             ["mapping".to_owned(), "type".to_owned()]
@@ -1364,8 +1432,8 @@ mod tests {
             },
         })
         .expect("encode minimal tcp mapping list");
-        let raw = crate::raw::parse_exact(&minimal).expect("parse minimal tcp mapping list");
-        let envelope = raw_map(&raw);
+        let message = inner_message(&minimal);
+        let envelope = raw_map(&message);
         let body = raw_map(envelope["body"]);
         assert_eq!(
             raw_keys(envelope["body"]),
@@ -1499,6 +1567,14 @@ mod tests {
                 body,
             };
             let payload = encode_request(&request).expect("encode request");
+            let message = inner_message(&payload);
+            let protocol = raw_map(&message);
+            assert_eq!(
+                raw_keys(protocol["protocol"]),
+                ["major".to_owned(), "minor".to_owned()]
+                    .into_iter()
+                    .collect()
+            );
             assert_eq!(decode_request(&payload), Ok(request));
         }
         assert_eq!(sample_group.entries.len(), 1);
@@ -1646,56 +1722,115 @@ mod tests {
                     mapping: sample_tcp_mapping(Some(50000), None),
                 },
             },
-            AdminResponse::error(
-                ADMIN_PROTOCOL_VERSION,
-                AdminErrorCode::InvalidTcpRequest,
-                "invalid tcp mapping request",
-            ),
-            AdminResponse::error(
-                ADMIN_PROTOCOL_VERSION,
-                AdminErrorCode::TcpTargetNotFound,
-                "tcp mapping not found",
-            ),
-            AdminResponse::error(
-                ADMIN_PROTOCOL_VERSION,
-                AdminErrorCode::TcpTargetNotTcpPort,
-                "target is not a remote tcp_port mapping",
-            ),
-            AdminResponse::error(
-                ADMIN_PROTOCOL_VERSION,
-                AdminErrorCode::TcpPortConflict,
-                "tcp port is already assigned to another mapping",
-            ),
-            AdminResponse::error(
-                ADMIN_PROTOCOL_VERSION,
-                AdminErrorCode::TcpPortUnavailable,
-                "tcp port is unavailable",
-            ),
-            AdminResponse::error(
-                ADMIN_PROTOCOL_VERSION,
-                AdminErrorCode::TcpPoolExhausted,
-                "tcp port pool is exhausted",
-            ),
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::Invite {
+                    invite: super::NodeInviteResult {
+                        token: "v1:token".to_owned(),
+                        mode: "mutual".to_owned(),
+                        expires_at: 1,
+                        issuer: "a".repeat(64),
+                    },
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::Linked {
+                    operation: super::NodeOperationView {
+                        operation_id: "op".to_owned(),
+                        mode: "mutual".to_owned(),
+                        state: "committed".to_owned(),
+                        grants: vec![],
+                    },
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::Unlinked { revoked: vec![] },
+            },
         ];
         for response in responses {
             let payload = encode_response(&response).expect("encode response");
+            let message = inner_message(&payload);
+            let inner = raw_map(&message);
+            assert_eq!(
+                raw_keys(&message),
+                ["body".to_owned(), "protocol".to_owned()]
+                    .into_iter()
+                    .collect()
+            );
+            assert_eq!(raw_keys(inner["body"]).len(), {
+                let body = raw_map(inner["body"]);
+                body.len()
+            });
             assert_eq!(decode_response(&payload), Ok(response));
         }
     }
 
     #[test]
-    fn unknown_fields_in_known_messages_are_ignored() {
+    fn all_error_codes_roundtrip_with_outer_envelope() {
+        let codes = [
+            ("incompatible_version", AdminErrorCode::IncompatibleVersion),
+            ("unsupported_request", AdminErrorCode::UnsupportedRequest),
+            ("internal", AdminErrorCode::Internal),
+            ("invalid_service", AdminErrorCode::InvalidService),
+            ("service_exists", AdminErrorCode::ServiceExists),
+            ("service_not_found", AdminErrorCode::ServiceNotFound),
+            ("service_conflict", AdminErrorCode::ServiceConflict),
+            ("commit_failed", AdminErrorCode::CommitFailed),
+            ("reload_required", AdminErrorCode::ReloadRequired),
+            ("publication_failed", AdminErrorCode::PublicationFailed),
+            ("response_too_large", AdminErrorCode::ResponseTooLarge),
+            ("invalid_node_request", AdminErrorCode::InvalidNodeRequest),
+            ("node_conflict", AdminErrorCode::NodeConflict),
+            ("node_expired", AdminErrorCode::NodeExpired),
+            ("node_token_invalid", AdminErrorCode::NodeTokenInvalid),
+            (
+                "node_identity_mismatch",
+                AdminErrorCode::NodeIdentityMismatch,
+            ),
+            ("node_not_found", AdminErrorCode::NodeNotFound),
+            ("node_network", AdminErrorCode::NodeNetwork),
+            ("invalid_tcp_request", AdminErrorCode::InvalidTcpRequest),
+            ("tcp_target_not_found", AdminErrorCode::TcpTargetNotFound),
+            (
+                "tcp_target_not_tcp_port",
+                AdminErrorCode::TcpTargetNotTcpPort,
+            ),
+            ("tcp_port_conflict", AdminErrorCode::TcpPortConflict),
+            ("tcp_port_unavailable", AdminErrorCode::TcpPortUnavailable),
+            ("tcp_pool_exhausted", AdminErrorCode::TcpPoolExhausted),
+        ];
+        assert_eq!(codes.len(), 24);
+        for (wire, code) in codes {
+            assert_eq!(code.to_string(), wire);
+            let response = AdminResponse::error(ADMIN_PROTOCOL_VERSION, code, "fixed message");
+            let payload = encode_response(&response).expect("encode error response");
+            assert_eq!(decode_response(&payload), Ok(response));
+        }
+    }
+
+    #[test]
+    fn unknown_fields_in_known_inner_messages_are_ignored() {
         #[derive(Serialize)]
         struct FutureRequest {
             protocol: AdminProtocolVersion,
             body: AdminRequestBody,
             future_field: u32,
         }
+        #[derive(Serialize)]
+        struct Outer<T> {
+            envelope: &'static str,
+            message: T,
+        }
 
-        let payload = rmp_serde::to_vec_named(&FutureRequest {
-            protocol: ADMIN_PROTOCOL_VERSION,
-            body: AdminRequestBody::Status,
-            future_field: 7,
+        let payload = rmp_serde::to_vec_named(&Outer {
+            envelope: ADMIN_ENVELOPE,
+            message: FutureRequest {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminRequestBody::Status,
+                future_field: 7,
+            },
         })
         .expect("encode future request");
         assert_eq!(
@@ -1720,15 +1855,23 @@ mod tests {
             protocol: AdminProtocolVersion,
             body: FutureRequestBody,
         }
+        #[derive(Serialize)]
+        struct Outer<T> {
+            envelope: &'static str,
+            message: T,
+        }
 
-        let payload = rmp_serde::to_vec_named(&FutureRequest {
-            protocol: ADMIN_PROTOCOL_VERSION,
-            body: FutureRequestBody::FutureCommand,
+        let payload = rmp_serde::to_vec_named(&Outer {
+            envelope: ADMIN_ENVELOPE,
+            message: FutureRequest {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: FutureRequestBody::FutureCommand,
+            },
         })
         .expect("encode unknown request");
         assert_eq!(
             decode_request(&payload),
-            Err(super::AdminDecodeError::InvalidMessage)
+            Err(AdminDecodeError::InvalidMessage)
         );
     }
 
@@ -1737,11 +1880,11 @@ mod tests {
         for payload in [b"".as_slice(), b"nope".as_slice(), &[0xc1, 0xff]] {
             assert_eq!(
                 decode_request(payload),
-                Err(super::AdminDecodeError::InvalidMessage)
+                Err(AdminDecodeError::InvalidMessage)
             );
             assert_eq!(
                 decode_response(payload),
-                Err(super::AdminDecodeError::InvalidMessage)
+                Err(AdminDecodeError::InvalidMessage)
             );
         }
     }

@@ -1,5 +1,5 @@
-//! Protocol 1.1 handshake and heartbeat codec samples plus compatibility
-//! checks for the 1.0 baseline codec.
+//! Session handshake, heartbeat, and revocation codec samples for protocol 1.0
+//! with the explicit node outer envelope.
 
 use std::collections::BTreeMap;
 
@@ -44,9 +44,13 @@ fn session_ready_sample_roundtrips_canonically() {
     let frame = decode_hex(sample!("session_ready.frame.hex"));
     let payload = single_frame(&frame);
     let message = decode_message(&payload).expect("decode session.ready sample");
-    let capabilities = BTreeMap::from([("file.transfer".to_string(), 2), ("tcp".to_string(), 2)]);
+    let capabilities = BTreeMap::from([
+        ("tcp".to_string(), 1),
+        ("tcp.complete".to_string(), 1),
+        ("websocket".to_string(), 1),
+    ]);
     let expected = NodeMessage::SessionReady(SessionReady {
-        protocol: ProtocolVersion::new(1, 1),
+        protocol: ProtocolVersion::new(1, 0),
         capabilities,
     });
     assert_eq!(message, expected);
@@ -93,25 +97,63 @@ fn heartbeat_zero_seq_sample_is_rejected_by_validation() {
 }
 
 #[test]
-fn session_ready_protocol_1_0_sample_is_rejected_by_validation() {
-    let frame = decode_hex(sample!("reject_session_ready_protocol_1_0.frame.hex"));
+fn session_ready_accepts_protocol_1_0_and_rejects_other_majors() {
+    let ready_1_0 = NodeMessage::SessionReady(SessionReady {
+        protocol: ProtocolVersion::new(1, 0),
+        capabilities: BTreeMap::new(),
+    });
+    let encoded = encode_message(&ready_1_0).expect("encoding ready with 1.0 succeeds");
+    assert_eq!(
+        decode_message(&encoded).expect("decoding ready 1.0"),
+        ready_1_0
+    );
+
+    let frame = decode_hex(sample!("reject_session_ready_protocol_2_0.frame.hex"));
     let payload = single_frame(&frame);
-    let error = decode_message(&payload).expect_err("ready with 1.0 must be rejected");
+    let error = decode_message(&payload).expect_err("ready with 2.0 must be rejected");
     match error {
         MessageError::Validate(ValidationError::UnsupportedProtocolVersion { version }) => {
-            assert_eq!(version, ProtocolVersion::new(1, 0));
+            assert_eq!(version, ProtocolVersion::new(2, 0));
         }
         other => panic!("unexpected error: {other:?}"),
     }
     let encode_error = encode_message(&NodeMessage::SessionReady(SessionReady {
-        protocol: ProtocolVersion::new(1, 0),
+        protocol: ProtocolVersion::new(2, 0),
         capabilities: BTreeMap::new(),
     }))
-    .expect_err("encoding ready with 1.0 must fail");
+    .expect_err("encoding ready with 2.0 must fail");
     assert!(matches!(
         encode_error,
         MessageError::Validate(ValidationError::UnsupportedProtocolVersion { .. })
     ));
+}
+
+#[test]
+fn legacy_flat_session_frames_are_rejected_at_the_outer_envelope() {
+    for (name, text) in [
+        (
+            "legacy_session_ready.frame.hex",
+            sample!("legacy_session_ready.frame.hex"),
+        ),
+        (
+            "legacy_reject_session_ready_protocol_1_0.frame.hex",
+            sample!("legacy_reject_session_ready_protocol_1_0.frame.hex"),
+        ),
+        (
+            "legacy_session_heartbeat.frame.hex",
+            sample!("legacy_session_heartbeat.frame.hex"),
+        ),
+    ] {
+        let frame = decode_hex(text);
+        let payload = single_frame(&frame);
+        assert!(
+            matches!(
+                decode_message(&payload),
+                Err(MessageError::UnsupportedEnvelope { .. })
+            ),
+            "legacy sample {name} must fail at the outer envelope"
+        );
+    }
 }
 
 #[test]
@@ -129,8 +171,10 @@ fn session_ready_rejects_zero_capability_version() {
 
 #[test]
 fn session_messages_reject_positional_bodies() {
-    // `{"type": "session.ready", "body": []}`
-    let ready_payload = decode_hex("82a474797065ad73657373696f6e2e7265616479a4626f647990");
+    // Outer node envelope wrapping `{"type": "session.ready", "body": []}`.
+    let ready_payload = decode_hex(
+        "82a8656e76656c6f7065ae6e65786361622e6e6f64652e7631a76d65737361676582a474797065ad73657373696f6e2e7265616479a4626f647990",
+    );
     let error = decode_message(&ready_payload).expect_err("array body must be rejected");
     assert!(
         matches!(
@@ -143,9 +187,10 @@ fn session_messages_reject_positional_bodies() {
         "unexpected error: {error:?}"
     );
 
-    // `{"type": "session.heartbeat", "body": []}`
-    let heartbeat_payload =
-        decode_hex("82a474797065b173657373696f6e2e686561727462656174a4626f647990");
+    // Outer node envelope wrapping `{"type": "session.heartbeat", "body": []}`.
+    let heartbeat_payload = decode_hex(
+        "82a8656e76656c6f7065ae6e65786361622e6e6f64652e7631a76d65737361676582a474797065b173657373696f6e2e686561727462656174a4626f647990",
+    );
     let error = decode_message(&heartbeat_payload).expect_err("array body must be rejected");
     assert!(
         matches!(
@@ -161,9 +206,9 @@ fn session_messages_reject_positional_bodies() {
 
 #[test]
 fn session_messages_reject_duplicate_keys_and_positional_protocol() {
-    // `{"type": "session.heartbeat", "body": {"seq": 1, "seq": 1}}`
+    // Outer node envelope wrapping `{"type": "session.heartbeat", "body": {"seq": 1, "seq": 1}}`.
     let duplicate = decode_hex(
-        "82a474797065b173657373696f6e2e686561727462656174a4626f647982a373657101a373657101",
+        "82a8656e76656c6f7065ae6e65786361622e6e6f64652e7631a76d65737361676582a474797065b173657373696f6e2e686561727462656174a4626f647982a373657101a373657101",
     );
     let error = decode_message(&duplicate).expect_err("duplicate seq must be rejected");
     match error {
@@ -174,9 +219,9 @@ fn session_messages_reject_duplicate_keys_and_positional_protocol() {
         other => panic!("unexpected error: {other:?}"),
     }
 
-    // `{"type": "session.ready", "body": {"protocol": [1, 1], "capabilities": {}}}`
+    // Outer node envelope wrapping `{"type": "session.ready", "body": {"protocol": [1, 1], "capabilities": {}}}`.
     let positional_protocol = decode_hex(
-        "82a474797065ad73657373696f6e2e7265616479a4626f647982a870726f746f636f6c920101ac6361706162696c697469657380",
+        "82a8656e76656c6f7065ae6e65786361622e6e6f64652e7631a76d65737361676582a474797065ad73657373696f6e2e7265616479a4626f647982a870726f746f636f6c920101ac6361706162696c697469657380",
     );
     let error = decode_message(&positional_protocol).expect_err("positional protocol must fail");
     assert!(
@@ -215,13 +260,26 @@ fn session_messages_ignore_unknown_optional_fields() {
         seq: u64,
         future: bool,
     }
+    #[derive(serde::Serialize)]
+    struct Outer {
+        envelope: &'static str,
+        message: Envelope<ReadyBody>,
+    }
+    #[derive(serde::Serialize)]
+    struct OuterHeartbeat {
+        envelope: &'static str,
+        message: Envelope<HeartbeatBody>,
+    }
 
-    let ready_payload = rmp_serde::to_vec_named(&Envelope {
-        kind: "session.ready".to_string(),
-        body: ReadyBody {
-            protocol: Proto { major: 1, minor: 1 },
-            capabilities: BTreeMap::from([("tcp".to_string(), 2)]),
-            future: true,
+    let ready_payload = rmp_serde::to_vec_named(&Outer {
+        envelope: nexcab_protocol::message::NODE_ENVELOPE,
+        message: Envelope {
+            kind: "session.ready".to_string(),
+            body: ReadyBody {
+                protocol: Proto { major: 1, minor: 0 },
+                capabilities: BTreeMap::from([("tcp".to_string(), 1)]),
+                future: true,
+            },
         },
     })
     .expect("encode ready with unknown field");
@@ -229,8 +287,8 @@ fn session_messages_ignore_unknown_optional_fields() {
     assert_eq!(
         message,
         NodeMessage::SessionReady(SessionReady {
-            protocol: ProtocolVersion::new(1, 1),
-            capabilities: BTreeMap::from([("tcp".to_string(), 2)]),
+            protocol: ProtocolVersion::new(1, 0),
+            capabilities: BTreeMap::from([("tcp".to_string(), 1)]),
         })
     );
     let reencoded = encode_message(&message).expect("re-encode ready");
@@ -239,11 +297,14 @@ fn session_messages_ignore_unknown_optional_fields() {
         "unknown fields are dropped on canonical re-encode"
     );
 
-    let heartbeat_payload = rmp_serde::to_vec_named(&Envelope {
-        kind: "session.heartbeat".to_string(),
-        body: HeartbeatBody {
-            seq: 1,
-            future: true,
+    let heartbeat_payload = rmp_serde::to_vec_named(&OuterHeartbeat {
+        envelope: nexcab_protocol::message::NODE_ENVELOPE,
+        message: Envelope {
+            kind: "session.heartbeat".to_string(),
+            body: HeartbeatBody {
+                seq: 1,
+                future: true,
+            },
         },
     })
     .expect("encode heartbeat with unknown field");
@@ -256,7 +317,7 @@ fn session_messages_ignore_unknown_optional_fields() {
 
 #[test]
 fn legacy_1_1_samples_stay_compatible_at_the_1_0_codec_boundary() {
-    // The 1.1 invoke sample now preserves grant_id on re-encode; the 1.0
+    // The grant invoke sample preserves grant_id on re-encode; the base
     // sample without grant_id remains canonical in the codec test.
     let frame = decode_hex(sample!("service_invoke_v1_1.frame.hex"));
     let payload = single_frame(&frame);
@@ -272,7 +333,7 @@ fn legacy_1_1_samples_stay_compatible_at_the_1_0_codec_boundary() {
     assert_eq!(service_path, "/v1/chat/completions");
     assert!(grant_id.is_some());
     let reencoded = encode_message(&message).expect("re-encode invoke");
-    assert_eq!(reencoded, payload, "1.1 codec preserves grant_id");
+    assert_eq!(reencoded, payload, "codec preserves grant_id");
 }
 
 #[test]

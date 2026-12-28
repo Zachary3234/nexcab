@@ -112,7 +112,7 @@ impl Daemon {
                 AdminClient::connect(&self.endpoint()).and_then(|mut client| client.status());
             match result {
                 Ok(status) => {
-                    assert_eq!(status.schema_version, 5, "unexpected schema");
+                    assert_eq!(status.schema_version, 1, "unexpected schema");
                     return;
                 }
                 Err(AdminError::Ipc(_) | AdminError::Frame(_) | AdminError::ConnectionClosed) => {

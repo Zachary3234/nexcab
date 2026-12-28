@@ -21,8 +21,6 @@ use nexcab_protocol::admin::{
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
 
-const V14: AdminProtocolVersion = AdminProtocolVersion { major: 1, minor: 4 };
-
 struct CliRun {
     status: ExitStatus,
     stdout: String,
@@ -419,22 +417,26 @@ fn service_list_without_mappings_is_byte_identical_to_local_only_output() {
 }
 
 #[test]
-fn service_list_treats_unsupported_request_from_old_daemon_as_empty() {
-    // A 1.4 daemon answers the 1.5 mapping query with `unsupported_request`;
-    // the service list still succeeds and prints only the local groups.
+fn service_list_treats_unsupported_mapping_request_as_empty() {
+    // A daemon that does not implement the optional mapping query answers
+    // `unsupported_request`; the service list still succeeds and prints only
+    // the local groups.
     let run = run_cli_against(
         |stream| {
             let request = read_request(stream);
             assert_eq!(request.body, AdminRequestBody::ServiceList);
-            respond(stream, &service_list_response(V14, vec![web_group()]));
+            respond(
+                stream,
+                &service_list_response(ADMIN_PROTOCOL_VERSION, vec![web_group()]),
+            );
             let request = read_request(stream);
             assert_eq!(request.body, AdminRequestBody::TcpMappingList);
             respond(
                 stream,
                 &AdminResponse::error(
-                    V14,
+                    ADMIN_PROTOCOL_VERSION,
                     AdminErrorCode::UnsupportedRequest,
-                    "management request requires protocol minor 5, negotiated 1.4",
+                    "tcp port management is not supported by the daemon",
                 ),
             );
         },

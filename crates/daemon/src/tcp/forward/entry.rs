@@ -50,8 +50,8 @@ pub enum EntryDenial {
     MappingInactive,
     /// No Ready session for the peer, or its generation is not current.
     SessionNotReady,
-    /// The session did not negotiate protocol minor >= 1.2 with `tcp` == 3
-    /// and `tcp.complete` == 1.
+    /// The session did not negotiate protocol major 1 with `tcp` == 1 and
+    /// `tcp.complete` == 1.
     ProtocolNotReady,
     /// No active outbound grant for the peer.
     Unauthorized,

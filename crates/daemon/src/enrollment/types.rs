@@ -230,6 +230,9 @@ pub struct PendingApplicantOperation {
     pub token_digest: String,
     /// Local phase (`unbound` or `prepared`).
     pub phase: String,
+    /// Whether the local pending operation carries the durable
+    /// `settlement=expired-unsettled` marker (not a local terminal state).
+    pub expired_unsettled: bool,
     /// Offered applicant-owned grant id for mutual invitations.
     pub offered_grant_id: Option<String>,
     /// Invite mode.
@@ -263,6 +266,9 @@ pub struct ApplicantOperationRecord {
     pub token_digest: String,
     /// Local phase (`unbound` or `prepared`).
     pub phase: String,
+    /// Whether the local pending operation carries the durable
+    /// `settlement=expired-unsettled` marker.
+    pub expired_unsettled: bool,
     /// Offered applicant-owned grant id for mutual invitations.
     pub offered_grant_id: Option<String>,
     /// Stored grants.

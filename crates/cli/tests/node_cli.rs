@@ -373,7 +373,8 @@ fn node_show_reports_not_found_and_old_daemon_rejection_with_exit_five() {
     assert!(!missing.stderr.contains(&node_id('b')));
     assert!(!missing.stderr.contains("no active relation"));
 
-    // A daemon that negotiated the older 1.2 minor rejects node queries.
+    // A same-major response with a non-zero minor is a protocol/decode
+    // failure for this 1.0 client; it is never inferred as a supported feature.
     let old_daemon = run_cli_against(
         |stream| {
             let request = read_request(stream);
@@ -396,7 +397,10 @@ fn node_show_reports_not_found_and_old_daemon_rejection_with_exit_five() {
         old_daemon.stderr
     );
     assert_eq!(old_daemon.stdout, "");
-    assert!(old_daemon.stderr.contains("unsupported_request"));
+    assert_eq!(
+        old_daemon.stderr,
+        "nexcab: admin request failed: admin client decode error: invalid management protocol message\n"
+    );
 }
 
 #[test]
@@ -919,7 +923,7 @@ fn unresolved_reference_on_old_daemon_reports_unsupported() {
     assert!(run.stdout.is_empty());
     assert_eq!(
         run.stderr,
-        "nexcab: node diagnostics are not supported by the daemon (unsupported_request)\n"
+        "nexcab: admin request failed: admin client decode error: invalid management protocol message\n"
     );
 }
 

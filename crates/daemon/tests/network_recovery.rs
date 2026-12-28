@@ -496,10 +496,7 @@ async fn address_change_closes_old_session_and_connects_to_new_address() {
 
     // Seed a real enrollment store with one active outbound relation to B.
     let db = temp.path().join("nexcab.sqlite");
-    {
-        let store = EnrollmentStore::open(&db).expect("migrate database");
-        drop(store);
-    }
+    nexcab_daemon::storage::create_database(&db, &node_a).expect("create complete v1 database");
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
         connection

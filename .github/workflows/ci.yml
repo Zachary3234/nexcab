@@ -103,24 +103,14 @@ jobs:
       - name: Locked build
         run: cargo build --workspace --locked
 
-      - name: Assert nexcab version
-        shell: bash
-        run: |
-          set -euo pipefail
-          output="$(cargo run --locked --quiet --bin nexcab -- --version)"
-          expected="nexcab 0.1.0"
-          if [ "$output" != "$expected" ]; then
-            echo "nexcab version mismatch: got '$output', expected '$expected'" >&2
-            exit 1
-          fi
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
 
-      - name: Assert nexcabd version
-        shell: bash
-        run: |
-          set -euo pipefail
-          output="$(cargo run --locked --quiet --bin nexcabd -- --version)"
-          expected="nexcabd 0.1.0"
-          if [ "$output" != "$expected" ]; then
-            echo "nexcabd version mismatch: got '$output', expected '$expected'" >&2
-            exit 1
-          fi
+      - name: Check version consistency and channel output
+        run: node scripts/check-versions.js --mode dev --check-ci
+
+      - name: Test version checker regression fixtures
+        if: runner.os == 'Linux'
+        run: node --test scripts/test-versions.js

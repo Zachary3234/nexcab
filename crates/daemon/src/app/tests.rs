@@ -480,7 +480,7 @@ fn startup_publication_short_external_lock_retries_and_publishes_once() {
 
     let endpoint = AdminEndpoint::from_path(admin_socket.clone());
     let status = wait_publication_ready(&endpoint, &log_path, &mut child, Duration::from_secs(10));
-    assert_eq!(status.schema_version, 5);
+    assert_eq!(status.schema_version, 1);
 
     // Retries never advance the version more than once: exactly one row at
     // the fresh-home baseline + 1, and exactly one success log line.
@@ -580,7 +580,7 @@ fn startup_publication_sustained_external_lock_fails_startup_and_cleans_listener
         &mut restarted,
         Duration::from_secs(10),
     );
-    assert_eq!(status.schema_version, 5);
+    assert_eq!(status.schema_version, 1);
     let (count, version) = publication_state(&db_path);
     assert_eq!(count, 1, "restart persists exactly one publication row");
     assert_eq!(

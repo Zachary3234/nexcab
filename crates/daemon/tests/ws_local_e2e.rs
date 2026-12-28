@@ -57,19 +57,20 @@ fn alloc_ports(count: usize) -> Vec<u16> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut ports = Vec::with_capacity(count);
-    for port in PORT_BAND_START..=PORT_BAND_END {
+    // Allocate loopback ephemeral ports outside the shared 39200-39299 test
+    // band so concurrent integration test binaries cannot claim the same port.
+    for _ in 0..(count * 64 + 128) {
         if ports.len() == count {
             break;
         }
-        if taken.contains(&port) {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("probe ephemeral loopback port");
+        let port = probe.local_addr().expect("ephemeral port address").port();
+        if (PORT_BAND_START..=39299).contains(&port) || taken.contains(&port) {
             continue;
         }
-        // Probe availability, then reserve the port for this process.
-        if let Ok(probe) = TcpListener::bind(("127.0.0.1", port)) {
-            drop(probe);
-            taken.push(port);
-            ports.push(port);
-        }
+        drop(probe);
+        taken.push(port);
+        ports.push(port);
     }
     assert_eq!(
         ports.len(),
@@ -441,9 +442,17 @@ struct Upstream {
 
 impl Upstream {
     fn start(config: UpstreamConfig) -> Self {
-        let port = alloc_ports(1).remove(0);
-        let std_listener = std::net::TcpListener::bind(("127.0.0.1", port))
-            .unwrap_or_else(|error| panic!("bind upstream {port}: {error}"));
+        let mut last_error = None;
+        let std_listener = loop {
+            let port = alloc_ports(1).remove(0);
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => break listener,
+                Err(error) => last_error = Some(format!("bind upstream {port}: {error}")),
+            }
+        };
+        if let Some(error) = last_error {
+            eprintln!("retried upstream bind after {error}");
+        }
         std_listener
             .set_nonblocking(true)
             .expect("set listener nonblocking");

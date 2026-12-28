@@ -44,7 +44,7 @@ fn sample_status() -> DaemonStatus {
     DaemonStatus {
         software_version: "0.1.0".to_owned(),
         node_id: PEER.to_owned(),
-        schema_version: 5,
+        schema_version: 1,
     }
 }
 
@@ -66,10 +66,9 @@ impl Harness {
         std::fs::create_dir_all(&home).expect("home");
         let identity = Identity::load_or_create(&home.join("identity")).expect("local identity");
         let db = home.join("nexcab.sqlite");
-        {
-            // Migrate once so the test connection reopens a full schema.
-            EnrollmentStore::open(&db).expect("migrate database");
-        }
+        // Create the complete v1 database the store and admin server require.
+        nexcab_daemon::storage::create_database(&db, identity.node_id())
+            .expect("create complete v1 database");
         // Mirror the production zero-wait busy policy: an external write
         // lock fails the store immediately instead of after 5 s of waiting.
         let connection = rusqlite::Connection::open(&db).expect("open store connection");
