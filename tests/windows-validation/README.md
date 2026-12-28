@@ -34,3 +34,17 @@ Windows 在原生 MSVC shell 使用同样的 manifest 路径构建。运行 `win
   - `-Action Stop -WorkDir <run-dir> [-StopTimeoutSeconds 10]`：按 `daemon.pid` 附加目标控制台并发送 `CTRL_BREAK_EVENT`，等待退出并报告退出码。
   - `-InstanceName` 会设置进程级 `USERNAME`，用于同用户多实例的管理命名管道隔离；`-EnvPairs KEY=VALUE` 可传递测试进程环境（如信任材料路径）。就绪判定仍应同时核对本次 PID 的监听日志与 `status` RPC 成功。
 - `win-stop/scripts/build-native.ps1` 已改用 `cmd.exe` 文件重定向 + 退出码等待，不再使用旧版 PowerShell 的 `*>` 原生命令重定向；其回归仍由 `test-failure-paths.ps1` 覆盖。
+
+## Windows 服务就绪归属回归
+
+在原生 Windows 上，以当前账户运行。传入同一构建产出的 `nexcab.exe` 和 `nexcabd.exe` 所在目录，以及父目录已存在的全新工作目录。使用系统 .NET Framework C# 5 编译器直接编译仓库中的 `packaging/windows/NexCabService.cs`，由夹具调用实际 `OnStart` 和 `OnStop`。夹具无需注册服务或变更账户。每个场景使用独立的运行目录、随机命名管理管道和回环临时端口。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\windows-validation\scripts\test-service-readiness.ps1 `
+  -BinDir C:\work\target\release -WorkDir 'C:\work\evidence\service readiness'
+```
+
+- 真实 daemon/CLI 验证启动、普通 `status`、PID 归属、定向停止和重启。
+- 同一隔离管道已有 daemon 时，先确认普通 `status` 可读。新子进程保持存活但不绑定该管道，包装器必须拒绝启动、回收本次子进程并保留旧 daemon 的查询能力。独立的错误 PID 用例确认私有探针连到管道后直接关闭，服务端未收到管理请求。
+- 受控子进程提供同 PID 的错误响应和无响应端点，并验证提前退出、探针返回成功时子进程已退出，以及探针死等超时的拒绝和回收。
+- 成功时 `readiness.log` 最后一行是 `PASS service readiness`。失败返回非零并保留日志、输入及夹具 SHA-256 和故障触发标记。Windows Job Object 统计每个场景的进程回收，并在夹具退出或被超时终止时兜底回收其进程树。

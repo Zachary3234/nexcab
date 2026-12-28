@@ -20,7 +20,7 @@
 
 - **TCP 生产后端**：运行时强持有 `TcpCoordinator`，在 peer 启动前接齐准入与撤销；生产节点声明节点协议 1.0 与 `websocket:[1]`，装配 TCP 后端时追加 `tcp:[1]`、`tcp.complete:[1]`，通用 `HandshakeConfig::new` 默认声明 1.0 且能力为空。已提交的授权目录驱动回环端口自动分配、重启恢复与监听，拨号和既有连接使用独立的受限任务；映射 SQLite 操作在专属线程执行，监听 I/O、连接任务和宽限定时器由节点 runtime 管理。撤权同时删除对应投影及端口记录、保留目录水位，新连接立即拒绝，捕获的既有连接按原宽限截止关闭；删除或隐藏条目会释放映射，名称与上游变更保留既有连接。SQL 繁忙只做有界重试，映射或 SSH 监听致命退出会触发整个 daemon 失败收尾。映射管理（管理协议 1.0）经有界命令通道（容量 16，`tcp::management::TcpMappingHandle`）进入同一映射 worker：查询命令只读 SQLite，不触发刷新/分配/监听器变更；手动指定端口与恢复自动执行绑定先于事务的映射操作（`tcp::mapping::set_manual_port`/`restore_auto`），提交后先装新监听器再停旧监听器并等待释放，随后对已知 `unallocated` 行执行一次有界重试；worker 主循环按 stop > command > refresh 有序选择：停止请求总是优先，管理命令先于下一次目录刷新应答，且命令处理后若已合并刷新则立即执行，持续就绪的查询队列不饿死目录更新——持续查询下目录撤权/条目移除仍回收端口与映射，停止沿用既有 T0+200ms 共享停止预算；运行时在节点服务启动前创建命令通道并持有句柄（`DaemonRuntime::tcp_mappings()`），停止时关闭通道使未回复的管理/网关请求立即失败。网关 `/tcp/node:` 跳转由 `services::gateway` 的 `DaemonTcpEntryResolver` 经同一通道查询映射并复用 `TcpCoordinator::redirect_gate`（`entry_ready` 入口门禁的时点复用），只读、不创建监听器。真实双 daemon 用例见 `tests/tcp_daemon_e2e.rs`，平台范围为 Unix；Windows 与跨机阶段验收尚未完成。
 
-边界之外：被动转发健康更新（仅主动探针）、安装/升级/发布（CAB-020+）未实现；TCP 映射管理（管理协议 1.0）、CLI 端口命令与网关 `/tcp/` 跳转入口已接入；撤销协调、`relation.revoke` 通知与在途宽限期已由 CAB-015 实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
+边界之外：被动转发健康更新（仅主动探针）、升级/发布未实现；离线分发包打包与 Linux/Windows 安装、服务控制、诊断入口已提供（`scripts/package.js` 与 `packaging/`，见[首次部署与安装指南](../../docs/deployment/2026-12-24-首次部署与安装指南.md)）；TCP 映射管理（管理协议 1.0）、CLI 端口命令与网关 `/tcp/` 跳转入口已接入；撤销协调、`relation.revoke` 通知与在途宽限期已由 CAB-015 实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
 
 ## 二进制入口与用法
 
@@ -50,7 +50,7 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 | `identity/node_key` | Ed25519 节点私钥（OpenSSH PEM，Unix 权限 `0600`，目录 `0700`；Windows 身份目录以受保护仅属主 DACL 创建，密钥临时文件显式指定用户属主和 DACL，提交后不撤销，复用由同一文件句柄检查并读取） |
 | `services/<group_id>.toml` | 本机服务组定义（唯一权威来源） |
 | `data/nexcab.sqlite` | SQLite 动态状态库（完整 v1 单步建库，`SCHEMA_VERSION = 1`、`APPLICATION_ID` 识别：`local_identity` + `directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones` + `local_directory_publications/remote_directory_watermarks/remote_directory_projections` + `peer_dial_addresses` + `tcp_mappings`） |
-| `logs/nexcabd.log` | 每行格式为 `<unix-seconds> <LEVEL> <message>`。PEM 块替换为 `[redacted]`，脱敏后的消息正文连同截断标记最多 8 KiB。单文件轮转阈值为 1 MiB，最多保留 3 份历史。轮转失败时尝试继续追加，仍可能写入失败。 |
+| `logs/nexcabd.log` | 每行格式为 `<unix-seconds> <LEVEL> <message>`。PEM 块替换为 `[redacted]`，脱敏后的消息正文连同截断标记最多 8 KiB。单文件轮转阈值为 1 MiB，最多保留 3 份历史。轮转失败时尝试继续追加，仍可能写入失败。见[日志轮转边界](../../docs/deployment/2026-12-24-首次部署与安装指南.md#日志轮转边界)。 |
 | `cache/` | 可重建缓存目录（当前无生产写入方） |
 
 ### 配置示例

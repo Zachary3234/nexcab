@@ -9,7 +9,7 @@
 | `architecture/` | 架构设计、实现边界与选型验证 |
 | `api/` | 本机管理与 HTTP 网关接口契约 |
 | `protocols/` | 跨节点协议与消息样本 |
-| `deployment/` | 部署与运行运维 runbook |
+| `deployment/` | 部署与运行运维 runbook；离线分发、安装、服务控制与诊断见[首次部署与安装指南](deployment/2026-12-24-首次部署与安装指南.md)，离线升级、迁移与恢复见[升级、迁移与恢复指南](deployment/2026-12-24-升级迁移与恢复指南.md) |
 | `development/` | 开发计划、验收与维护建议 |
 
 ## 规范

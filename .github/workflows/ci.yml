@@ -114,3 +114,20 @@ jobs:
       - name: Test version checker regression fixtures
         if: runner.os == 'Linux'
         run: node --test scripts/test-versions.js
+
+      - name: Prepare the pinned Windows package inputs
+        if: runner.os == 'Linux'
+        run: |
+          cache="$RUNNER_TEMP/nexcab-windows-upgrade-archives"
+          mkdir -p "$cache"
+          curl --fail --silent --show-error -o "$cache/koffi-3.5.1.tgz" https://registry.npmjs.org/koffi/-/koffi-3.5.1.tgz
+          curl --fail --silent --show-error -o "$cache/koffi-win32-x64-3.5.1.tgz" https://registry.npmjs.org/@koromix/koffi-win32-x64/-/koffi-win32-x64-3.5.1.tgz
+          echo "NEXCAB_WINDOWS_UPGRADE_ARCHIVES=$cache" >> "$GITHUB_ENV"
+
+      - name: Test offline packaging pipeline
+        if: runner.os == 'Linux'
+        run: node --test scripts/test-packaging.js
+
+      - name: Test upgrade and recovery pipeline
+        if: runner.os == 'Linux'
+        run: node --test scripts/test-upgrade.js
