@@ -9,7 +9,7 @@ let MarkdownIt;
 try {
   MarkdownIt = require("markdown-it");
 } catch (err) {
-  console.error("Install documentation dependencies: npm ci");
+  console.error("Install documentation dependencies: npm ci --ignore-scripts --no-audit --no-fund");
   process.exit(1);
 }
 

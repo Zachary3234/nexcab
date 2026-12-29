@@ -19,6 +19,8 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 
 Rust 最低版本以 `Cargo.toml` 的 `rust-version` 为准，Node.js 要求以 `package.json` 为准。使用已有工具链，宿主依赖与临时目录遵守上级规范。
 
+在首次 Cargo 构建或测试前先完成 `node scripts/prepare-russh.js`。已缓存原始归档时可加 `--offline`。
+
 Rust 变更按影响范围先做定向验证，交付前执行与 [.github/workflows/ci.yml](.github/workflows/ci.yml) 一致的工作区检查：
 
 ```sh

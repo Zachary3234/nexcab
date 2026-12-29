@@ -132,7 +132,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。
 
-构建前先运行 `python3 scripts/prepare-russh.py`；补丁评估见[依赖与工具链选型](../../docs/development/2026-12-19-依赖与工具链选型.md)。
+构建前先运行 `node scripts/prepare-russh.js`；补丁评估见[依赖与工具链选型](../../docs/development/2026-12-19-依赖与工具链选型.md)。
 
 ## 测试
 

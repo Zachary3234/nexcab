@@ -22,13 +22,13 @@
 
 ## 维护文档
 
-首次构建前运行 `python3 scripts/prepare-russh.py`，以校验并准备 russh；已有归档时可使用 `--offline`。Windows 可用 `python` 替代 `python3`。
+首次构建前运行 `node scripts/prepare-russh.js` 校验并准备 russh。已有归档时可使用 `--offline`。仅构建两个 Rust 程序时，准备脚本使用 Node.js 内置模块、Git 和系统 tar。
 
 
 提交前启用[提交前检查](../.githooks/pre-commit)与[提交消息检查](../.githooks/commit-msg)，并运行[引用检查器](../scripts/check-docs.js)（需 Node.js 20 或更高版本，依赖见 [package.json](../package.json)）：
 
 ```sh
-npm ci
+npm ci --ignore-scripts --no-audit --no-fund
 git config --local core.hooksPath .githooks
 node scripts/check-docs.js
 ```

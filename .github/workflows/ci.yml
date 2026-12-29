@@ -27,7 +27,7 @@ jobs:
           cache: npm
 
       - name: Install documentation dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Validate documentation and test the staged snapshot hook
         run: |
@@ -76,11 +76,19 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install development dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
       - name: Test russh preparation
-        run: python -B scripts/test-prepare-russh.py
+        run: node --test scripts/test-prepare-russh.js
 
       - name: Prepare russh
-        run: python scripts/prepare-russh.py
+        run: node scripts/prepare-russh.js
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@master
@@ -103,10 +111,8 @@ jobs:
       - name: Locked build
         run: cargo build --workspace --locked
 
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
+      - name: Test distribution archive checks
+        run: npm run test-archives
 
       - name: Check version consistency and channel output
         run: node scripts/check-versions.js --mode dev --check-ci

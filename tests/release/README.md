@@ -135,7 +135,7 @@ python3 -B tests/release/preflight.py "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$
 
 - `source.tar`：从冻结树导出且成员位于归档根的源码归档，以及独立记录的归档
   SHA-256 和源树指纹。构建根须在 Git 工作区外，`a` 和 `b` 须为全新目录。
-- `russh-0.66.2.crate`：原始 russh 归档，由[准备脚本](../../scripts/prepare-russh.py)
+- `russh-0.66.2.crate`：原始 russh 归档，由[准备脚本](../../scripts/prepare-russh.js)
   离线校验并应用项目补丁。
 - `rt`：独立的 Rust 1.100.0 MSVC 工具链目录，包含 `bin/rustc.exe`、`bin/cargo.exe`。
 - `cargo`：已按 `Cargo.lock` 准备的离线 Cargo 缓存。`upgrade-archives` 放入
@@ -221,7 +221,7 @@ foreach ($lane in 'a', 'b') {
     ) -join [char]31
     Push-Location -LiteralPath $source
     try {
-        & python3 -B scripts/prepare-russh.py --offline
+        & node scripts/prepare-russh.js --offline
         if ($LASTEXITCODE) { throw 'russh preparation failed' }
         & node scripts/package.js --platform windows --arch x86_64 --out $out --windows-upgrade-archives "$buildRoot\upgrade-archives"
         if ($LASTEXITCODE) { throw 'Windows packaging failed' }
