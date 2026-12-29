@@ -1,8 +1,8 @@
 # NexCab service control (Windows SCM).
 #
 # Controls the NexCabDaemon service through the built-in service tooling.
-# Service control requires elevation for start/stop/enable/disable; status and
-# diagnose work without elevation. Never escalates silently.
+# Service control requires elevation for start/stop/enable/disable. Status
+# works without elevation. The script never escalates silently.
 #
 # Before start/stop/enable/disable the script verifies that the registered
 # service image path points at this installation's wrapper by exact
@@ -12,7 +12,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('start', 'stop', 'status', 'enable', 'disable', 'diagnose')]
+    [ValidateSet('start', 'stop', 'status', 'enable', 'disable')]
     [string]$Action
 )
 
@@ -150,8 +150,5 @@ switch ($Action) {
             Write-Host 'daemon status:'
             & $cli status
         }
-    }
-    'diagnose' {
-        & (Join-Path $self 'diagnose.ps1')
     }
 }

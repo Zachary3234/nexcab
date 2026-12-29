@@ -26,7 +26,7 @@
 
 运行文档检查、打包和发布核验前，在仓库根目录安装锁定的 npm 开发依赖。完整升级测试使用 Node.js 22.14 及以上版本的内置 SQLite，CI 使用 Node.js 24。各工具用途见[依赖与工具链选型](development/2026-12-19-依赖与工具链选型.md)。
 
-测试会复用已有的调试程序。切换分支或修改源码后先更新构建，确保测试运行的是当前版本。Windows 的归档测试使用构建目录中的 `nexcab.exe` 和 `nexcabd.exe` 生成真实 ZIP，检查原生解包、参数传递和退出码。直接运行 `nexcab update` 无需脚本解释器。安装、卸载与兼容入口脚本需要 Windows PowerShell 5.1 允许本地脚本运行。
+测试会复用已有的调试程序。切换分支或修改源码后先更新构建，确保测试运行的是当前版本。Windows 的归档测试使用构建目录中的 `nexcab.exe` 和 `nexcabd.exe` 生成真实 ZIP，检查原生解包、参数传递和退出码。直接运行 `nexcab update` 无需脚本解释器。随包安装、卸载、服务控制及诊断脚本需要 PowerShell 允许本地脚本运行。
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund

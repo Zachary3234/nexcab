@@ -224,11 +224,9 @@ fn edit_config(contents: &str, changes: &Value) -> Result<String> {
     if changes.is_empty() {
         return Ok(contents.to_owned());
     }
-    if !document.contains_key("daemon") {
-        document["daemon"] = Item::Table(toml_edit::Table::new());
-    }
-    let daemon = document["daemon"]
-        .as_table_like_mut()
+    let daemon = document
+        .get_mut("daemon")
+        .and_then(Item::as_table_like_mut)
         .ok_or_else(|| blocked("the daemon configuration is not a table"))?;
     for (path, value) in changes {
         let key = path

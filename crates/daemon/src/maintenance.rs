@@ -35,7 +35,7 @@ use ledger::*;
 use paths::*;
 
 // This identifier is part of existing ledgers and backup ownership records.
-const TOOL: &str = "upgrade.js";
+const TOOL: &str = "nexcab update";
 const APPLICATION_ID: u32 = 0x4e584342;
 const V1_TABLES: &[&str] = &[
     "local_identity",

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NexCab service control (Linux, systemd user or foreground diagnostics).
+# NexCab service control (Linux systemd user).
 #
 # Uses the absolute program/home paths recorded by the installer. Service
 # control goes through `systemctl --user` whenever a systemd user manager is
@@ -14,8 +14,7 @@ die() {
 }
 
 action=${1:-}
-[ -n "$action" ] || die "usage: $PROGRAM <start|stop|status|enable|disable|diagnose>"
-shift
+[ -n "$action" ] || die "usage: $PROGRAM <start|stop|status|enable|disable>"
 
 self=$(cd -- "$(dirname -- "$0")" && pwd)
 program_dir=$(cd -- "$self/.." && pwd)
@@ -126,9 +125,6 @@ case "$action" in
         require_service
         systemctl --user disable "$unit" || true
         printf 'disabled %s\n' "$unit"
-        ;;
-    diagnose)
-        exec "$self/diagnose.sh" "$@"
         ;;
     *)
         die "unknown action: $action"

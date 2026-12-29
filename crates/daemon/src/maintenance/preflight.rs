@@ -34,13 +34,7 @@ pub(super) fn installation(ctx: &Context) -> Result<&Record> {
         ));
     }
     let entries = source["files"].as_array().unwrap();
-    let shipped = |item: &str| entries.iter().filter(|f| f["path"] == item).count() == 1;
-    let required = if cfg!(windows) {
-        ["install.ps1", "uninstall.ps1", "upgrade.ps1"]
-    } else {
-        ["install.sh", "uninstall.sh", "upgrade.sh"]
-    };
-    if !required.iter().all(|name| shipped(name)) {
+    if !archive::matches_manifest_inventory(entries) {
         return Err(rejected(
             "unrecognized installation channel. Use the original package manager or verify the standalone installation manually",
         ));
@@ -50,8 +44,7 @@ pub(super) fn installation(ctx: &Context) -> Result<&Record> {
             continue;
         }
         let file = ctx.program_dir.join(local);
-        if !shipped(remote)
-            || !plain_file(&file)
+        if !plain_file(&file)
             || canonical(&file)? != file
             || !entries.iter().any(|f| {
                 f["path"] == remote && file_sha(&file).is_ok_and(|hash| f["sha256"] == hash)

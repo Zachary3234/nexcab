@@ -107,7 +107,8 @@ test("check both native package inventories against repacked manifests", async (
   const fixture = await new ArchiveFixture(t).build();
   for (const platform of platforms) {
     const suffix = platform === "windows" ? ".exe" : "";
-    for (const extra of [`bin/helper${suffix}`, "upgrade/upgrade.js", "upgrade/node_modules/koffi/LICENSE.txt"]) {
+    const removedWrapper = platform === "windows" ? "upgrade.ps1" : "upgrade.sh";
+    for (const extra of [`bin/helper${suffix}`, removedWrapper, "upgrade/upgrade.js", "upgrade/node_modules/koffi/LICENSE.txt"]) {
       await fixture.package(platform, { extra });
       await assert.rejects(() => fixture.check(), /^Error: package inventory$/, extra);
     }
@@ -117,9 +118,9 @@ test("check both native package inventories against repacked manifests", async (
   }
 });
 
-test("compare the compatibility entry to its trusted source", async (t) => {
+test("compare the installation script to its trusted source", async (t) => {
   const fixture = await new ArchiveFixture(t).build();
-  for (const [platform, file] of [["linux", "upgrade.sh"], ["windows", "upgrade.ps1"]]) {
+  for (const [platform, file] of [["linux", "install.sh"], ["windows", "install.ps1"]]) {
     await fixture.package(platform, { changeSource: file });
     await assert.rejects(() => fixture.check(), { message: `packaged source differs: ${file}` });
     await fixture.package(platform);

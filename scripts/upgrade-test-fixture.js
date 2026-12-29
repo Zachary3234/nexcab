@@ -361,7 +361,6 @@ async function setupScene(label, aVersion) {
 function runUpgrade(extractB, archivePath, scene, extraArgs = [], envExtra = {}) {
   const digest = fileSha256(archivePath);
   const args = [
-    path.join(extractB, "upgrade.sh"),
     "--archive", archivePath,
     "--expected-sha256", digest,
     "--prefix", scene.prefix,
@@ -370,7 +369,7 @@ function runUpgrade(extractB, archivePath, scene, extraArgs = [], envExtra = {})
     "--json",
     ...extraArgs,
   ];
-  return runUpgradeTool(extractB, args.slice(1), scene, envExtra);
+  return runUpgradeTool(extractB, args, scene, envExtra);
 }
 
 
@@ -422,7 +421,7 @@ function combinedOutput(result) {
 function runUpgradeTool(extractB, args, scene, envExtra = {}) {
   const env = { ...process.env, HOME: scene.homeRoot, ...envExtra };
   if (envExtra.NEXCAB_FIXTURE_POINT) return native.runNative(args, { env });
-  return run("bash", [path.join(extractB, "upgrade.sh"), ...args], { env });
+  return run(path.join(extractB, "bin", "nexcab"), ["update", ...args], { env });
 }
 
 
@@ -455,7 +454,6 @@ function sampleSceneState(scene) {
 
 function spawnUpgradeChild(extractB, archivePath, scene, envExtra = {}) {
   const args = [
-    path.join(extractB, "upgrade.sh"),
     "--archive", archivePath,
     "--expected-sha256", fileSha256(archivePath),
     "--prefix", scene.prefix,
@@ -463,12 +461,12 @@ function spawnUpgradeChild(extractB, archivePath, scene, envExtra = {}) {
     "--no-service",
     "--json",
   ];
-  return spawnOperation(args, { ...process.env, HOME: scene.homeRoot, ...envExtra });
+  return spawnOperation(extractB, args, { ...process.env, HOME: scene.homeRoot, ...envExtra });
 }
 
-function spawnOperation(args, env) {
+function spawnOperation(extract, args, env) {
   const opts = { env, stdio: ["ignore", "pipe", "pipe"], detached: true };
-  return env.NEXCAB_FIXTURE_POINT ? native.spawnNative(args.slice(1), opts) : spawn("bash", args, opts);
+  return env.NEXCAB_FIXTURE_POINT ? native.spawnNative(args, opts) : spawn(path.join(extract, "bin", "nexcab"), ["update", ...args], opts);
 }
 
 
@@ -1185,7 +1183,6 @@ function serviceUpgradeEnv(scene, runtimeDir, stub, envExtra = {}) {
 
 function spawnServiceUpgradeChild(bExtract, bArchive, scene, service, runtimeDir, stub, envExtra = {}) {
   const args = [
-    path.join(bExtract, "upgrade.sh"),
     "--archive", bArchive,
     "--expected-sha256", fileSha256(bArchive),
     "--prefix", scene.prefix,
@@ -1193,7 +1190,7 @@ function spawnServiceUpgradeChild(bExtract, bArchive, scene, service, runtimeDir
     service ? "--service" : "--no-service",
     "--json",
   ];
-  return spawnOperation(args, serviceUpgradeEnv(scene, runtimeDir, stub, envExtra));
+  return spawnOperation(bExtract, args, serviceUpgradeEnv(scene, runtimeDir, stub, envExtra));
 }
 
 

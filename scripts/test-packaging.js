@@ -300,6 +300,24 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
     throw new Error(`verify failed: ${verified.stderr}`);
   }
   const extract = extractArchive(archive, path.join(work, "extract"));
+  for (const script of ["install.sh", "uninstall.sh"]) {
+    const env = { ...process.env, HOME: path.join(work, "unused-home") };
+    const help = ["-h", "--help"].map((flag) => {
+      const result = run("bash", [path.join(extract, script), flag], { env });
+      assert.equal(result.status, 0, `${script} ${flag}: ${result.stderr}`);
+      assert.equal(result.stderr, "");
+      assert.ok(result.stdout.startsWith(`Usage: ${script} `));
+      assert.match(result.stdout, /--no-service/);
+      return result.stdout;
+    });
+    assert.equal(help[0], help[1]);
+    if (script === "install.sh") {
+      assert.match(help[0], /--enable-now/);
+      assert.match(help[0], /--expected-sha256/);
+      assert.doesNotMatch(help[0], /--start\b/);
+    }
+    assert.ok(!fs.existsSync(env.HOME));
+  }
   const manifest = readManifest(extract);
   const entries = await readTarGz(fs.readFileSync(archive));
   assert.ok(entries.length > 0);
@@ -312,7 +330,7 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
   assert.match(readme, /仅使用其解包树校验与安装，不读取或比较执行目录/);
   assert.doesNotMatch(readme, /逐文件比对当前脚本目录|无写入|\.ps1\b/);
   assert.match(readme, /\.\/bin\/nexcab update --archive .*--expected-sha256[\s\S]*\.\/bin\/nexcab update --status/);
-  assert.match(readme, /\.\/upgrade\.sh --archive .*--expected-sha256[\s\S]*--restore-prefix` 和 `--restore-home/);
+  assert.match(readme, /`--restore`[\s\S]*--restore-prefix` 和 `--restore-home/);
   assert.match(readme, /\/bin\/nexcab" status[\s\S]*diagnose\.sh[\s\S]*卸载保留 home/);
   assert.match(readme, /相同且非空的 `XDG_RUNTIME_DIR`[\s\S]*`nexcab\/admin\.sock` 的完整路径最多 107 字节/);
   assert.match(readme, /`TMPDIR` 指定较短的私有临时目录/);
@@ -342,7 +360,6 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
     "uninstall.sh",
     "nexcab-service.sh",
     "diagnose.sh",
-    "upgrade.sh",
     "README.md",
     "DEPENDENCIES.md",
     "LICENSE",
@@ -739,6 +756,11 @@ test("service unit content and systemctl stub interactions", () => {
     XDG_RUNTIME_DIR: runtimeDir,
     PATH: `${stubDir}:${process.env.PATH}`,
   };
+  const removed = run("bash", [path.join(installDir, "service", "nexcab-service.sh"), "diagnose"], { env: stubEnv });
+  assert.equal(removed.status, 1);
+  assert.match(removed.stderr, /unknown action: diagnose/);
+  assert.equal(removed.stdout, "");
+  assert.equal(readStubLog(logPath), "");
   for (const action of ["status", "enable", "disable", "start", "stop"]) {
     const result = run(
       "bash",
@@ -764,7 +786,7 @@ test("service unit content and systemctl stub interactions", () => {
     }
   }
 
-  // Without a usable systemd user manager, --start must fail without sudo.
+  // Without a usable systemd user manager, --enable-now must fail without sudo.
   const work2 = makeTempDir("install-start-fail");
   const homeRoot2 = path.join(work2, "user");
   fs.mkdirSync(homeRoot2, { recursive: true });
@@ -781,23 +803,32 @@ test("service unit content and systemctl stub interactions", () => {
     "#!/bin/sh\nexit 1\n",
     { mode: 0o755 },
   );
+  const args = [
+    path.join(extract2, "install.sh"),
+    "--prefix",
+    path.join(homeRoot2, "prefix"),
+    "--home",
+    path.join(homeRoot2, "home"),
+  ];
+  const env = { ...failEnv, PATH: `${failingStub}:${failEnv.PATH}` };
+  const removedFlag = run("bash", [...args, "--start"], { env });
+  assert.equal(removedFlag.status, 1);
+  assert.match(removedFlag.stderr, /unknown argument: --start/);
+  assert.equal(fs.existsSync(path.join(homeRoot2, "prefix")), false);
+  const conflict = run("bash", [...args, "--enable-now", "--no-service"], { env });
+  assert.equal(conflict.status, 1);
+  assert.match(conflict.stderr, /--enable-now was requested but --no-service/);
+  assert.equal(fs.existsSync(path.join(homeRoot2, "prefix", "lib", "nexcab")), false);
   const startResult = run(
     "bash",
-    [
-      path.join(extract2, "install.sh"),
-      "--prefix",
-      path.join(homeRoot2, "prefix"),
-      "--home",
-      path.join(homeRoot2, "home"),
-      "--start",
-    ],
-    { env: { ...failEnv, PATH: `${failingStub}:${failEnv.PATH}` } },
+    [...args, "--enable-now"],
+    { env },
   );
   if (startResult.status === 0) {
-    throw new Error("--start succeeded although systemctl failed");
+    throw new Error("--enable-now succeeded although systemctl failed");
   }
   if ((startResult.stdout + startResult.stderr).includes("sudo")) {
-    throw new Error("--start fell back to privilege escalation");
+    throw new Error("--enable-now fell back to privilege escalation");
   }
 });
 
@@ -1189,15 +1220,15 @@ test("foreign units are preserved and never enabled or started", () => {
     PATH: `${stubDir}:${process.env.PATH}`,
   };
 
-  // --start over a pre-existing foreign unit fails before any write and
+  // --enable-now over a pre-existing foreign unit fails before any write and
   // records no enable/start call.
   const refused = run(
     "bash",
-    [path.join(extract, "install.sh"), "--prefix", prefix, "--home", home, "--start"],
+    [path.join(extract, "install.sh"), "--prefix", prefix, "--home", home, "--enable-now"],
     { env: stubEnv },
   );
   if (refused.status === 0) {
-    throw new Error("install accepted --start over a foreign unit");
+    throw new Error("install accepted --enable-now over a foreign unit");
   }
   if (!refused.stderr.includes("not managed by the nexcab installer")) {
     throw new Error(`the foreign-unit refusal lacks guidance: ${refused.stderr}`);
@@ -1207,13 +1238,13 @@ test("foreign units are preserved and never enabled or started", () => {
     throw new Error(`the stub recorded control calls over a foreign unit:\n${refusedCalls}`);
   }
   if (fs.readFileSync(unitPath, "utf8") !== foreignContent) {
-    throw new Error("the foreign unit was modified by a refused --start install");
+    throw new Error("the foreign unit was modified by a refused --enable-now install");
   }
   if (fs.existsSync(path.join(prefix, "lib", "nexcab"))) {
     throw new Error("a refused foreign-unit install wrote program files");
   }
 
-  // Without --start the foreign unit is preserved with a warning and the
+  // Without --enable-now the foreign unit is preserved with a warning and the
   // programs install normally.
   const preserved = install({
     extractDir: extract,
@@ -1221,7 +1252,7 @@ test("foreign units are preserved and never enabled or started", () => {
     env: stubEnv,
   });
   if (preserved.status !== 0) {
-    throw new Error(`install over a foreign unit without --start failed: ${preserved.stderr}`);
+    throw new Error(`install over a foreign unit without --enable-now failed: ${preserved.stderr}`);
   }
   if (!(preserved.stdout + preserved.stderr).includes("not managed by the nexcab installer")) {
     throw new Error("the foreign-unit warning is missing");
@@ -1233,7 +1264,7 @@ test("foreign units are preserved and never enabled or started", () => {
     throw new Error("programs were not installed alongside a preserved foreign unit");
   }
 
-  // A fresh installer-managed unit with --start drives systemctl correctly.
+  // A fresh installer-managed unit with --enable-now drives systemctl correctly.
   const work2 = makeTempDir("install-start-args");
   const homeRoot2 = path.join(work2, "user");
   fs.mkdirSync(homeRoot2, { recursive: true });
@@ -1249,7 +1280,7 @@ test("foreign units are preserved and never enabled or started", () => {
       path.join(extract, "install.sh"),
       "--prefix", path.join(homeRoot2, "prefix"),
       "--home", path.join(homeRoot2, "home"),
-      "--start",
+      "--enable-now",
     ],
     {
       env: {
@@ -1261,7 +1292,7 @@ test("foreign units are preserved and never enabled or started", () => {
     },
   );
   if (started.status !== 0) {
-    throw new Error(`--start over a managed unit failed: ${started.stderr}`);
+    throw new Error(`--enable-now over a managed unit failed: ${started.stderr}`);
   }
   const calls = readStubLog(logPath2);
   for (const expected of ["--user daemon-reload", "--user enable --now nexcab.service"]) {
@@ -1763,7 +1794,7 @@ test("installer and uninstaller verify common.sh before sourcing it and reject t
 
     const refusedInstall = run(
       "bash",
-      [path.join(extract, "install.sh"), "--prefix", prefix, "--home", home, "--start"],
+      [path.join(extract, "install.sh"), "--prefix", prefix, "--home", home, "--enable-now"],
       { env },
     );
     if (refusedInstall.status === 0) {
@@ -1834,6 +1865,8 @@ test("windows installer scripts verify common.ps1 before dot-sourcing (static; r
     fs.readFileSync(path.join(REPO_ROOT, "packaging", "windows", name), "utf8");
   for (const name of ["install.ps1", "uninstall.ps1"]) {
     const text = readSource(name);
+    assert.match(text, /\[string\]\$HomeDir\b/);
+    assert.doesNotMatch(text, /\[Alias\(['"]Home['"]\)\]/i);
     if (!text.includes("function Assert-PlainFile")) {
       throw new Error(`${name} lacks the pre-load plain-file check`);
     }
@@ -1856,8 +1889,7 @@ test("windows installer scripts verify common.ps1 before dot-sourcing (static; r
       throw new Error(`${name} dot-sources common.ps1 before the SHA256SUMS/digest gate`);
     }
   }
-  const upgrade = readSource("upgrade.ps1");
-  assert.match(upgrade, /& \$cli update @args\s+exit \$LASTEXITCODE/);
+
   const installPs1Text = readSource("install.ps1");
   for (const fragment of [
     "ArchiveTempDir",
@@ -1907,6 +1939,7 @@ test("windows installer scripts verify common.ps1 before dot-sourcing (static; r
   const common = readSource("common.ps1");
   assert.match(common, /Get-FileHash -LiteralPath \$Daemon[\s\S]*& \$Daemon --check-upgrade-ledger \$ledger \$Prefix/);
   const service = readSource("nexcab-service.ps1");
+  assert.match(service, /\[ValidateSet\('start', 'stop', 'status', 'enable', 'disable'\)\]/);
   if (!service.includes("function Assert-PlainFile") || !service.includes("ReparsePoint")) {
     throw new Error("nexcab-service.ps1 lacks the pre-load plain-file check");
   }
@@ -1971,7 +2004,7 @@ test("windows package builds, verifies and ships the expected entries", async ()
   assert.match(readme, /仅使用其解包树校验与安装，不读取或比较执行目录/);
   assert.doesNotMatch(readme, /逐文件比对当前脚本目录|无写入|powershell .* -File|\.sh\b/);
   assert.match(readme, /& \.\\bin\\nexcab\.exe update --archive .*--expected-sha256[\s\S]*\.\\bin\\nexcab\.exe update --status/);
-  assert.match(readme, /& \.\\upgrade\.ps1 --archive .*--expected-sha256[\s\S]*--restore-prefix` 和 `--restore-home/);
+  assert.match(readme, /`--restore`[\s\S]*--restore-prefix` 和 `--restore-home/);
   assert.match(readme, /\\bin\\nexcab\.exe" status[\s\S]*diagnose\.ps1[\s\S]*卸载保留 home/);
   assert.match(readme, /程序目录与 home 须位于本机固定 NTFS 卷，安装和卸载均适用/);
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
@@ -1983,7 +2016,6 @@ test("windows package builds, verifies and ships the expected entries", async ()
   const expected = new Set([
     "bin/nexcab.exe",
     "bin/nexcabd.exe",
-    "upgrade.ps1",
     "install.ps1",
     "uninstall.ps1",
     "nexcab-service.ps1",
@@ -2134,7 +2166,6 @@ test("windows package builds, verifies and ships the expected entries", async ()
     "SetConsoleCtrlHandler",
     "TerminateProcess",
     "did not become",
-    "--daemon",
     "--home",
     "EventLog",
   ]) {
@@ -2142,6 +2173,8 @@ test("windows package builds, verifies and ships the expected entries", async ()
       throw new Error(`NexCabService.cs is missing expected fragment: ${fragment}`);
     }
   }
+  assert.match(serviceCs, /if \(args\.Length != 2\)[\s\S]*daemonPath = args\[0\];\s*homePath = args\[1\];/);
+  assert.doesNotMatch(serviceCs, /"--daemon"/);
   if (serviceCs.includes("BaseDirectory")) {
     throw new Error(
       "NexCabService.cs still derives the daemon path from its own directory",
@@ -2254,14 +2287,13 @@ test("Linux package maintenance requires a complete ledger without a language ru
   const first = reinstall();
   assert.equal(first.status, 0, first.stderr);
   const direct = run(path.join(extract, "bin", "nexcab"), ["update", "--help"], { env });
-  const compat = run("bash", [path.join(extract, "upgrade.sh"), "--help"], { env });
   assert.equal(direct.status, 0, direct.stderr);
-  assert.deepEqual(compat, direct);
+  assert.match(direct.stdout, /nexcab update --restore <DIR>/);
 
   const stamp = "2026-12-29T12:00:00Z";
   const step = { intent_at: stamp, result_at: stamp, outcome: "ok" };
   const incomplete = {
-    tool: "upgrade.js", prefix, home, opid: "native-ledger-test", phase: "completed",
+    tool: "nexcab update", prefix, home, opid: "native-ledger-test", phase: "completed",
     source: {}, target: {}, artifacts: {}, steps: { completed: step },
   };
   fs.writeFileSync(state, JSON.stringify(incomplete), { mode: 0o600 });

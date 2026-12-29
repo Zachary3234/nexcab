@@ -77,7 +77,7 @@ async function interruptUpgrade(extract, archive, scene, point, envExtra = {}) {
 
 
 function manualRestoreCommand(text) {
-  const entry = "./bin/nexcab update --restore-backup";
+  const entry = "./bin/nexcab update --restore";
   const commandLine = text.split("\n").find((line) => line.includes(entry));
   assert.ok(commandLine, `manual path includes the executable restore command: ${text}`);
   return commandLine.slice(commandLine.indexOf(entry));
@@ -162,7 +162,7 @@ test("same-version replacement completes and preserves business state", async ()
     assert.equal(configDigest(scene.configPath), scene.before.config, "config preserved");
 
     // --status reports the completed operation.
-    const status = run("bash", [path.join(bExtract, "upgrade.sh"), "--status", "--prefix", scene.prefix, "--home", scene.home, "--json"], {
+    const status = run(path.join(bExtract, "bin", "nexcab"), ["update", "--status", "--prefix", scene.prefix, "--home", scene.home, "--json"], {
       env: { ...process.env, HOME: scene.homeRoot },
     });
     const statusReport = parseUpgradeJson(status.stdout);
@@ -968,7 +968,7 @@ test("partial switch between program renames recovers via the emitted isolated r
       assert.ok(index >= 0 && index + 1 < shellArgs.length, `manual command has ${flag}`);
       return shellArgs[index + 1];
     };
-    const backupArg = argValue("--restore-backup");
+    const backupArg = argValue("--restore");
     const prefixArg = argValue("--prefix");
     const homeArg = argValue("--home");
     const restorePrefixArg = argValue("--restore-prefix");
@@ -1186,7 +1186,7 @@ test("manual recovery command safely shell-quotes paths with spaces and literal 
     assert.ok(shellCommand.includes("'"), "command uses POSIX single-quote quoting");
     const shellArgs = parseShellCommand(shellCommand);
     const argValue = (flag) => shellArgs[shellArgs.indexOf(flag) + 1];
-    assert.equal(argValue("--restore-backup"), backupDir, "quoted backup path preserves spaces and literal dollar sign");
+    assert.equal(argValue("--restore"), backupDir, "quoted backup path preserves spaces and literal dollar sign");
     assert.equal(argValue("--prefix"), prefix, "quoted prefix path preserves spaces and literal dollar sign");
     assert.equal(argValue("--home"), home, "quoted home path preserves spaces and literal dollar sign");
     assert.ok(argValue("--restore-prefix").startsWith(homeRoot), "suggested restore prefix uses the quoted HOME root");

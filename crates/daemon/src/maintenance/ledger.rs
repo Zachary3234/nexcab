@@ -225,10 +225,10 @@ fn manual_path(ctx: &Context, ledger: &Value) -> String {
                 })
         });
     if let Some(root) = candidate {
-        message.push_str(&format!("4. From the extracted target package directory, restore to a fresh isolated root without modifying or clearing the current ledger:\n{entry} --restore-backup {} --prefix {} --home {} --restore-prefix {} --restore-home {}\n",
+        message.push_str(&format!("4. From the extracted target package directory, restore to a fresh isolated root without modifying or clearing the current ledger:\n{entry} --restore {} --prefix {} --home {} --restore-prefix {} --restore-home {}\n",
             quote(backup),quote(&ctx.prefix),quote(&ctx.home),quote(&root.join("prefix")),quote(&root.join("home"))));
     } else {
-        message.push_str("4. Choose two fresh, separate destinations outside the installation and backup. See nexcab update --help for --restore-backup.\n");
+        message.push_str("4. Choose two fresh, separate destinations outside the installation and backup. See nexcab update --help for --restore.\n");
     }
     message.push_str(
         "5. Preserve all artifacts until the installation and backup have been inspected.",

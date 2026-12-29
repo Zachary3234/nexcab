@@ -70,9 +70,8 @@ internal static class NexCabServiceEntry
         Environment.Exit(2);
     }
 
-    // Accepted forms: "<daemon> <home>" (what the installer registers) and
-    // "--daemon <path> --home <path>" (manual runs). Mixed forms are
-    // refused. Double quotes are refused because SCM cannot round-trip them.
+    // The installer registers the daemon path and home as positional arguments.
+    // Double quotes are refused because SCM cannot round-trip them.
     private static bool TryParseArgs(
         string[] args,
         out string daemonPath,
@@ -82,52 +81,22 @@ internal static class NexCabServiceEntry
         daemonPath = null;
         homePath = null;
         error = null;
-        bool flagForm = false;
-        foreach (string arg in args)
+        if (args.Length != 2)
         {
-            if (arg.StartsWith("--", StringComparison.Ordinal))
-            {
-                flagForm = true;
-                break;
-            }
+            error = "expected <daemon-path> <home>, got " + args.Length + " argument(s)";
+            return false;
         }
-        if (flagForm)
-        {
-            for (int i = 0; i < args.Length; i++)
-            {
-                if ((args[i] == "--daemon" || args[i] == "--home") && i + 1 < args.Length)
-                {
-                    if (args[i] == "--daemon")
-                    {
-                        i++;
-                        daemonPath = args[i];
-                    }
-                    else
-                    {
-                        i++;
-                        homePath = args[i];
-                    }
-                }
-                else
-                {
-                    error = "expected --daemon <path> and --home <path>, got: " + args[i];
-                    return false;
-                }
-            }
-        }
-        else
-        {
-            if (args.Length != 2)
-            {
-                error = "expected <daemon-path> <home>, got " + args.Length + " argument(s)";
-                return false;
-            }
-            daemonPath = args[0];
-            homePath = args[1];
-        }
+        daemonPath = args[0];
+        homePath = args[1];
         if (string.IsNullOrEmpty(daemonPath) || string.IsNullOrEmpty(homePath))
         {
             error = "the daemon path and the home directory are both required";
+            return false;
+        }
+        if (daemonPath.StartsWith("--", StringComparison.Ordinal) ||
+            homePath.StartsWith("--", StringComparison.Ordinal))
+        {
+            error = "expected positional daemon and home paths";
             return false;
         }
         if (daemonPath.Contains("\"") || homePath.Contains("\""))

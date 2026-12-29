@@ -19,7 +19,7 @@ Usage: nexcab update --archive <FILE> --expected-sha256 <SHA256>
                      [--service|--no-service] [--dry-run] [--json]
        nexcab update --status [--prefix <DIR>] [--home <DIR>] [--json]
        nexcab update --recover [--prefix <DIR>] [--home <DIR>] [--json]
-       nexcab update --restore-backup <DIR> [--prefix <DIR>] [--home <DIR>]
+       nexcab update --restore <DIR> [--prefix <DIR>] [--home <DIR>]
                      --restore-prefix <NEW_DIR> --restore-home <NEW_DIR> [--json]
        nexcab update --help
 

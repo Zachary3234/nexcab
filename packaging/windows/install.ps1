@@ -35,7 +35,7 @@
 [CmdletBinding()]
 param(
     [string]$Prefix,
-    [Alias('Home')][string]$HomeDir,
+    [string]$HomeDir,
     [switch]$NoService,
     [System.Management.Automation.PSCredential]$Credential,
     [string]$ArchivePath,
@@ -482,7 +482,7 @@ Write-Host @"
 NexCab $packageVersion installed.
 
   programs:  $Prefix\bin\nexcab.exe, $Prefix\bin\nexcabd.exe
-  service:   $Prefix\service\nexcab-service.ps1 <start|stop|status|enable|disable|diagnose>
+  service:   $Prefix\service\nexcab-service.ps1 <start|stop|status|enable|disable>
   diagnose:  $Prefix\service\diagnose.ps1
   home:      $HomeDir (created by the daemon on first start; not touched by this installer)
   service:   $serviceSummary

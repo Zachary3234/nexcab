@@ -91,7 +91,27 @@ fn maintenance_flags_are_private_and_malformed_requests_leave_no_home() {
     assert!(json_error.stderr.is_empty());
     let report: Value = serde_json::from_slice(&json_error.stdout).unwrap();
     assert_eq!(report["exit_class"], 2);
+    assert_eq!(report["tool"], "nexcab update");
     assert!(!String::from_utf8_lossy(&json_error.stdout).contains("fixture-data"));
+    let old_restore = daemon(root)
+        .args([
+            "--upgrade-worker",
+            "--restore-backup",
+            "fixture-data",
+            "--restore-prefix",
+            "unused-prefix",
+            "--restore-home",
+            "unused-home",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_exit(&old_restore, 1);
+    assert!(old_restore.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&old_restore.stdout).unwrap();
+    assert_eq!(report["tool"], "nexcab update");
+    assert_eq!(report["message"], "unknown argument: --restore-backup");
+    assert!(!String::from_utf8_lossy(&old_restore.stdout).contains("fixture-data"));
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }
 
@@ -130,7 +150,7 @@ fn ledger_gate_requires_complete_evidence_at_the_exact_prefix() {
     assert!(!state.exists());
 
     let mut completed = json!({
-        "tool": "upgrade.js",
+        "tool": "nexcab update",
         "opid": "maintenance-fixture",
         "phase": "completed",
         "prefix": prefix,
@@ -181,6 +201,7 @@ fn ledger_gate_requires_complete_evidence_at_the_exact_prefix() {
         ("prefix", json!(root.join("other prefix"))),
         ("phase", json!("in-progress")),
         ("tool", json!("unrecognized")),
+        ("tool", json!("upgrade.js")),
         ("home", json!("relative-home")),
     ] {
         let mut invalid = completed.clone();

@@ -42,7 +42,6 @@ const LINUX: Format = Format {
         ("install.sh", 0o755),
         ("nexcab-service.sh", 0o755),
         ("uninstall.sh", 0o755),
-        ("upgrade.sh", 0o755),
     ],
     read: tarball::read,
 };
@@ -59,10 +58,14 @@ const WINDOWS: Format = Format {
         ("install.ps1", 0o755),
         ("nexcab-service.ps1", 0o755),
         ("uninstall.ps1", 0o755),
-        ("upgrade.ps1", 0o755),
     ],
     read: zip::read,
 };
+
+#[cfg(unix)]
+const NATIVE: &Format = &LINUX;
+#[cfg(windows)]
+const NATIVE: &Format = &WINDOWS;
 
 type Visitor<'a> = dyn FnMut(Member<'_>, &mut dyn Read) -> Result<()> + 'a;
 
@@ -149,11 +152,17 @@ struct VerifiedFile {
 }
 
 pub(super) fn extract(source: &Path, expected: &str, dest: &Path) -> Result<Package> {
-    #[cfg(unix)]
-    let format = &LINUX;
-    #[cfg(windows)]
-    let format = &WINDOWS;
-    extract_using(source, expected, dest, format)
+    extract_using(source, expected, dest, NATIVE)
+}
+
+pub(super) fn matches_manifest_inventory(entries: &[Value]) -> bool {
+    let mut expected = SHARED
+        .iter()
+        .chain(NATIVE.files)
+        .map(|&(path, _)| path)
+        .filter(|path| !matches!(*path, "manifest.json" | "SHA256SUMS"));
+    entries.len() == expected.clone().count()
+        && expected.all(|path| entries.iter().filter(|entry| entry["path"] == path).count() == 1)
 }
 
 fn extract_using(source: &Path, expected: &str, dest: &Path, format: &Format) -> Result<Package> {

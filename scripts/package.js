@@ -288,11 +288,11 @@ function packagedFileList(platform, staging) {
   const windowsScript = (name) =>
     push(name, path.join(REPO_ROOT, "packaging", "windows", name), 0o755);
   if (platform === "linux") {
-    for (const name of ["common.sh", "install.sh", "uninstall.sh", "nexcab-service.sh", "diagnose.sh", "upgrade.sh"]) {
+    for (const name of ["common.sh", "install.sh", "uninstall.sh", "nexcab-service.sh", "diagnose.sh"]) {
       linuxScript(name);
     }
   } else {
-    for (const name of ["install.ps1", "uninstall.ps1", "nexcab-service.ps1", "diagnose.ps1", "common.ps1", "upgrade.ps1"]) {
+    for (const name of ["install.ps1", "uninstall.ps1", "nexcab-service.ps1", "diagnose.ps1", "common.ps1"]) {
       windowsScript(name);
     }
     push("NexCabService.cs", path.join(REPO_ROOT, "packaging", "windows", "NexCabService.cs"), 0o644);
@@ -313,7 +313,7 @@ function readmeText(version, channel, platform, arch) {
   return `# NexCab ${version} 离线安装包（${platform}/${arch}）
 
 构建渠道为 ${channel}。bin/ 内含配套的 nexcab 命令行程序与 nexcabd 守护进程；
-另附安装、卸载、服务控制、诊断与兼容升级入口。依赖与许可证见 DEPENDENCIES.md。
+另附安装、卸载、服务控制和诊断脚本。依赖与许可证见 DEPENDENCIES.md。
 
 ## 安装
 
@@ -340,7 +340,7 @@ Set-Location -LiteralPath '${name}' -ErrorAction Stop
 命令时，用 \`-Credential (Get-Credential)\` 替换 \`-NoService\`。凭据必须是当前安装
 用户，且该用户须拥有“作为服务登录”权限；内置系统账户与专用跨账户服务账户均拒绝。
 程序与 home 默认分别位于 \`%LOCALAPPDATA%\\Programs\\nexcab\` 和
-\`%LOCALAPPDATA%\\nexcab\\home\`。可用 \`-Prefix\`、\`-Home\` 选择位置。` : `
+\`%LOCALAPPDATA%\\nexcab\\home\`。可用 \`-Prefix\`、\`-HomeDir\` 选择位置。` : `
 用普通用户执行，prefix 与 NexCab home 必须位于该用户的主目录下：
 
 \`\`\`sh
@@ -355,7 +355,7 @@ printf '%s  %s\\n' "$expected" "$archive" | sha256sum -c - &&
 
 默认 prefix 为 \`$HOME/.local\`，程序位于 \`<prefix>/lib/nexcab\`，NexCab home
 为 \`<prefix>/share/nexcab\`。可用 \`--prefix\`、\`--home\` 选择位置。安装与卸载
-需要 \`flock\`。需要 systemd 用户服务时省略 \`--no-service\`；可加 \`--start\`
+需要 \`flock\`。需要 systemd 用户服务时省略 \`--no-service\`；可加 \`--enable-now\`
 启用并启动本工具管理的单元。`}
 
 上例的安装入口将归档复制到全新受控临时目录，对该副本核对摘要和成员后解包，
@@ -407,9 +407,9 @@ ${windows ? `
 ./bin/nexcab update --status
 \`\`\`
 `}
-可加 \`--dry-run\` 先做预检。调用同包的 ${windows ? "`& .\\upgrade.ps1 --archive <ZIP> --expected-sha256 <SHA256>`" : "`./upgrade.sh --archive <TAR.GZ> --expected-sha256 <SHA256>`"} 也使用相同的参数与校验。
+可加 \`--dry-run\` 先做预检。
 \`--recover\` 只按现场证据处理受支持的中断状态，无法安全续作时转人工；
-升级不会自动回滚。备份恢复使用 \`--restore-backup\`，必须同时指定两个全新、
+升级不会自动回滚。备份恢复使用 \`--restore\`，必须同时指定两个全新、
 互不重叠且与现有安装隔离的 \`--restore-prefix\` 和 \`--restore-home\`。
 ${windows ? "" : `Linux 无服务升级和隔离恢复使用临时管理端点。执行前可用 \`TMPDIR\` 指定较短的私有临时目录，使完整端点路径不超过 107 字节。\n`}首发没有受支持的正式前版。原型数据目录须保持隔离，首发包不支持原地升级或接管。
 首发支持 Linux 和 Windows 的 x86_64 分发包。

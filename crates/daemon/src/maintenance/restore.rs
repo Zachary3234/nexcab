@@ -13,7 +13,7 @@ impl Roots {
     fn targets(opts: &Options) -> Result<Self> {
         let (Some(prefix), Some(home)) = (&opts.restore_prefix, &opts.restore_home) else {
             return Err(rejected(
-                "restore-backup only supports an isolated new root: both --restore-prefix and --restore-home with fresh paths are required; the existing installation is not modified",
+                "restore only supports an isolated new root: both --restore-prefix and --restore-home with fresh paths are required; the existing installation is not modified",
             ));
         };
         if [prefix, home]

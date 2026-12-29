@@ -286,7 +286,7 @@ test("post-verification unconfirmed stop records needs-manual with the manual re
     saved.failure.manual_path && saved.failure.manual_path.includes(f.backupDir),
     "the manual recovery path names the backup directory",
   );
-  assert.match(saved.failure.manual_path, /--restore-backup/);
+  assert.match(saved.failure.manual_path, /--restore\s/);
   // No rollback under an unconfirmed stop: the live database is untouched
   // (still at the baseline), the staged old database was NOT restored, and
   // the backup is kept.

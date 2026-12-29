@@ -3,7 +3,7 @@
 // Run with:  node --test scripts/test-upgrade.js
 //
 // The suite builds a real installed scene (A) from the same prebuilt debug
-// binaries, then drives the in-package upgrade entry (B's upgrade.sh) through
+// binaries, then drives the target package's bin/nexcab update through
 // the fault matrix: preflight rejections, consistent-backup and migration
 // failures, stop confirmation after a failed cutover, interruption +
 // re-entry, and offline restore. A test-only successor package B (built with
@@ -32,7 +32,7 @@
 //     --service positive flow uses the packaged entry and launches a real
 //     daemon through the stub systemctl. Real systemd user-manager
 //     behaviour remains later real-host/S5 acceptance scope and is not claimed
-//     here. --restore-backup tests only cover the isolated new-root path with
+//     here. --restore tests only cover the isolated new-root path with
 //     stub daemons for stop-confirmation scenarios and a real daemon for the
 //     CLI end-to-end path.
 //   * Windows real-host behaviour is verified in later real-host acceptance,

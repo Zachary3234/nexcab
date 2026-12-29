@@ -108,12 +108,14 @@ fn help_and_missing_operation_need_no_home_or_package() {
         assert!(help.stderr.is_empty());
         let text = String::from_utf8(help.stdout).unwrap();
         assert!(text.contains("verified, extracted target package"));
+        assert!(!text.contains("--restore-backup"), "{text}");
         for option in [
             "--archive",
             "--expected-sha256",
             "--status",
             "--recover",
-            "--restore-backup",
+            "--restore <DIR>",
+            "--restore-prefix <NEW_DIR> --restore-home <NEW_DIR>",
         ] {
             assert!(text.contains(option), "{text}");
         }

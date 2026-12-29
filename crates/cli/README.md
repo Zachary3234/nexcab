@@ -157,7 +157,7 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 & .\bin\nexcab.exe update --archive '..\nexcab-0.1.0-windows-x86_64.zip' --expected-sha256 $expected --prefix $prefix --dry-run
 ```
 
-也可以从其他目录通过包内 CLI 的路径调用，相对路径参数以当前工作目录为基准。`--prefix` 与 `--home` 指向原安装和数据目录。CLI 校验同包程序后，转交参数并保留维护进程的输出和退出码。`--status`、`--recover`、`--restore-backup` 及服务选项的适用条件见[升级、迁移与恢复指南](../../docs/deployment/2026-12-24-升级迁移与恢复指南.md)。
+也可以从其他目录通过包内 CLI 的路径调用，相对路径参数以当前工作目录为基准。`--prefix` 与 `--home` 指向原安装和数据目录。CLI 校验同包程序后，转交参数并保留维护进程的输出和退出码。`--status`、`--recover`、`--restore` 及服务选项的适用条件见[升级、迁移与恢复指南](../../docs/deployment/2026-12-24-升级迁移与恢复指南.md)。
 
 独立安装使用目标包的 `nexcab update`。原有 `upgrade.sh` 和 `upgrade.ps1` 可以接收相同参数并转发。由包管理器安装时，使用原渠道管理程序文件。安装来源不明时先确认来源。
 

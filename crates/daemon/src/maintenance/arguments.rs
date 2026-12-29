@@ -23,7 +23,7 @@ impl Options {
         } else if self.recover {
             "recover"
         } else if self.restore_backup.is_some() {
-            "restore-backup"
+            "restore"
         } else {
             "upgrade"
         }
@@ -55,7 +55,7 @@ impl Options {
                 "--prefix" => opts.prefix = Some(value()?.into()),
                 "--home" => opts.home = Some(value()?.into()),
                 "--backup-dir" => opts.backup_dir = Some(value()?.into()),
-                "--restore-backup" => opts.restore_backup = Some(value()?.into()),
+                "--restore" => opts.restore_backup = Some(value()?.into()),
                 "--restore-prefix" => opts.restore_prefix = Some(value()?.into()),
                 "--restore-home" => opts.restore_home = Some(value()?.into()),
                 _ if inline.is_some() => {
@@ -88,7 +88,7 @@ impl Options {
                     || opts.dry_run))
         {
             return Err(rejected(
-                "conflicting operation arguments; --restore-prefix and --restore-home require --restore-backup",
+                "conflicting operation arguments; --restore-prefix and --restore-home require --restore",
             ));
         }
         if modes == 0 {

@@ -19,12 +19,12 @@ test("Upgrade help identifies the platform package, source installation and isol
     const help = run(cli, ["update", flag]);
     assert.equal(help.status, 0);
     const output = help.stdout.replace(/\s+/g, " ");
-    for (const mode of ["--archive", "--status", "--recover", "--restore-backup"]) {
+    for (const mode of ["--archive", "--status", "--recover", "--restore"]) {
       const line = output.split("nexcab update ").find((text) => text.startsWith(mode));
       assert.ok(line, "missing " + mode);
       assert.match(line, /--prefix <DIR>.*--home <DIR>/);
       if (mode === "--archive") assert.match(line, /--archive <FILE> --expected-sha256 <SHA256>/);
-      if (mode === "--restore-backup") assert.match(line, /--restore-prefix <NEW_DIR> --restore-home <NEW_DIR>/);
+      if (mode === "--restore") assert.match(line, /--restore-prefix <NEW_DIR> --restore-home <NEW_DIR>/);
     }
     assert.match(output, /verified, extracted target package/);
     assert.match(output, /original package manager/);
@@ -41,7 +41,7 @@ test("Upgrade status lists only checked default backup names and preserves the l
   fs.mkdirSync(state, { recursive: true });
   const status = (expected, readError = false, data = path.join(home, "data")) => {
     const ledger = JSON.stringify({
-      tool: "upgrade.js", opid: "names", home: data, prefix, phase: "in-progress",
+      tool: "nexcab update", opid: "names", home: data, prefix, phase: "in-progress",
       steps: {}, artifacts: {}, source: {}, target: {}, backup_dir: "custom",
     });
     fs.writeFileSync(file, ledger, { mode: 0o600 });
@@ -138,24 +138,24 @@ test("CLI missing or empty option values exit 2 through the packaged upgrade ent
   const work = makeTempDir("cli-missing-values");
   const archive = buildLinuxPackage(path.join(work, "dist"), "0.1.0");
   const extract = extractArchive(archive, path.join(work, "extract"));
-  const upgradeSh = path.join(extract, "upgrade.sh");
+  const cli = path.join(extract, "bin", "nexcab");
   const cases = [
     ["--archive"],
     ["--expected-sha256"],
     ["--prefix"],
     ["--home"],
     ["--backup-dir"],
-    ["--restore-backup"],
+    ["--restore"],
     ["--restore-prefix"],
     ["--restore-home"],
     ["--archive", ""],
     ["--home="],
     ["--prefix", "--status"],
-    ["--restore-backup", ""],
+    ["--restore", ""],
     ["--restore-prefix", ""],
   ];
   for (const args of cases) {
-    const result = run("bash", [upgradeSh, ...args], { env: { ...process.env, HOME: work } });
+    const result = run(cli, ["update", ...args], { env: { ...process.env, HOME: work } });
     assert.equal(
       result.status,
       ENGINE.EXIT_REJECTED,
@@ -163,8 +163,8 @@ test("CLI missing or empty option values exit 2 through the packaged upgrade ent
     );
     assert.match(combinedOutput(result), /requires a (non-empty )?value|non-empty string path/i);
   }
-  for (const args of [["--status", "--recover"], ["--restore-home", work], ["--restore-backup", work, "--dry-run"]]) {
-    const result = run("bash", [upgradeSh, ...args], { env: { ...process.env, HOME: work } });
+  for (const args of [["--status", "--recover"], ["--restore-home", work], ["--restore", work, "--dry-run"]]) {
+    const result = run(cli, ["update", ...args], { env: { ...process.env, HOME: work } });
     assert.equal(result.status, ENGINE.EXIT_REJECTED);
     assert.match(combinedOutput(result), /conflicting operation arguments/);
   }
@@ -181,6 +181,7 @@ test("nexcab update uses the extracted target package for offline upgrade and re
       assert.equal(result.status, 0, result.stderr || result.stdout);
       const report = JSON.parse(result.stdout);
       assert.equal(report.exit_class, 0);
+      assert.equal(report.tool, "nexcab update");
       return report;
     }
 
@@ -199,17 +200,34 @@ test("nexcab update uses the extracted target package for offline upgrade and re
     const rejection = JSON.parse(bad.stdout);
     assert.equal(rejection.exit_class, 2);
     assert.match(rejection.message, /SHA-256 mismatch/);
+    const manifestPath = path.join(scene.installDir, "manifest.json");
+    const originalManifest = fs.readFileSync(manifestPath);
+    const prototypeManifest = JSON.parse(originalManifest);
+    prototypeManifest.files.push({ path: "upgrade.sh" });
+    try {
+      fs.writeFileSync(manifestPath, JSON.stringify(prototypeManifest));
+      const invalidSource = update(...upgrade, "--dry-run");
+      assert.equal(invalidSource.status, 2, invalidSource.stderr || invalidSource.stdout);
+      assert.match(JSON.parse(invalidSource.stdout).message, /unrecognized installation channel/i);
+      assert.equal(fileSha256(scene.dbPath), original);
+      assert.equal(readLedger(scene), null);
+    } finally {
+      fs.writeFileSync(manifestPath, originalManifest);
+    }
     const preview = success(update(...upgrade, "--dry-run"));
     assert.equal(preview.path_kind, "replacement");
     assert.doesNotMatch(JSON.stringify(preview), /maintenance|upgrade[- ]worker/i);
     const config = fs.readFileSync(scene.configPath);
     try {
-      fs.writeFileSync(scene.configPath, "broken = [\n");
-      const invalid = update(...upgrade, "--dry-run");
-      assert.equal(invalid.status, 2);
-      const { message } = JSON.parse(invalid.stdout);
-      assert.match(message, /configuration parsing failed/i);
-      assert.doesNotMatch(message, /maintenance|upgrade[- ]worker|parse-config/i);
+      for (const unsupported of ["broken = [\n", "# Old placeholder\n", "[node]\n", "[daemon]\n[gateway]\n"]) {
+        fs.writeFileSync(scene.configPath, unsupported);
+        const invalid = update(...upgrade, "--dry-run");
+        assert.equal(invalid.status, 2);
+        const { message } = JSON.parse(invalid.stdout);
+        assert.match(message, /configuration parsing failed/i);
+        assert.doesNotMatch(message, /maintenance|upgrade[- ]worker|parse-config/i);
+        assert.equal(fs.readFileSync(scene.configPath, "utf8"), unsupported);
+      }
     } finally {
       fs.writeFileSync(scene.configPath, config);
     }
@@ -219,13 +237,21 @@ test("nexcab update uses the extracted target package for offline upgrade and re
     assert.equal(success(update(...upgrade)).path_kind, "replacement");
     const ledger = readLedger(scene);
     assert.equal(ledger.phase, "completed");
+    assert.equal(ledger.tool, "nexcab update");
     assert.equal(success(update("--status")).ledger.phase, "completed");
     assert.equal(success(update("--recover")).opid, ledger.opid);
 
     const beforeRestore = fileSha256(scene.dbPath);
     const home = path.join(scene.homeRoot, "restored data");
     const prefix = path.join(scene.homeRoot, "restored programs");
-    success(update("--restore-backup", ledger.backup_dir, "--restore-home", home, "--restore-prefix", prefix));
+    const restoreTargets = ["--restore-home", home, "--restore-prefix", prefix];
+    const oldRestore = update("--restore-backup", ledger.backup_dir, ...restoreTargets);
+    assert.equal(oldRestore.status, 1, oldRestore.stderr || oldRestore.stdout);
+    assert.equal(JSON.parse(oldRestore.stdout).message, "unknown argument: --restore-backup");
+    assert.equal(fs.existsSync(home), false);
+    assert.equal(fs.existsSync(prefix), false);
+    const restored = success(update("--restore", ledger.backup_dir, ...restoreTargets));
+    assert.equal(restored.mode, "restore");
     assert.equal(dbSnapshot(path.join(home, "data", "nexcab.sqlite")).node_id, scene.before.nodeId);
     assert.ok(fs.existsSync(path.join(prefix, "lib", "nexcab", "bin", "nexcabd")));
     assert.equal(fileSha256(scene.dbPath), beforeRestore);

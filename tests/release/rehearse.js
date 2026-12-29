@@ -70,8 +70,8 @@ function parseCli(args, { options = {}, positionals = 0 } = {}) {
 }
 
 const PLATFORM_SCRIPTS = {
-  linux: ["common.sh", "diagnose.sh", "install.sh", "nexcab-service.sh", "uninstall.sh", "upgrade.sh"],
-  windows: ["common.ps1", "diagnose.ps1", "install.ps1", "nexcab-service.ps1", "uninstall.ps1", "upgrade.ps1"],
+  linux: ["common.sh", "diagnose.sh", "install.sh", "nexcab-service.sh", "uninstall.sh"],
+  windows: ["common.ps1", "diagnose.ps1", "install.ps1", "nexcab-service.ps1", "uninstall.ps1"],
 };
 
 function expectedDependencies(platform) {

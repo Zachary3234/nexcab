@@ -17,7 +17,7 @@
 [CmdletBinding()]
 param(
     [string]$Prefix,
-    [Alias('Home')][string]$HomeDir
+    [string]$HomeDir
 )
 
 $ErrorActionPreference = 'Stop'

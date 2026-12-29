@@ -614,7 +614,7 @@ test("shared upgrade lock: stale takeover, non-terminal ledger guard, rotation a
       const restore = runUpgradeTool(
         bExtract,
         [
-          "--restore-backup", backupDir,
+          "--restore", backupDir,
           "--prefix", scene.prefix,
           "--home", scene.home,
           "--restore-prefix", path.join(scene.homeRoot, "lock-restore-prefix"),

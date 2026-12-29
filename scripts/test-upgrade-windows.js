@@ -115,7 +115,7 @@ test("Windows installation and removal protect the recorded home from overlappin
   const unpacked = extract(sha256(original));
   assert.equal(unpacked.status, 0, unpacked.stderr);
   const shell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
-  // The default home would be nested in this prefix. Omitted -Home must
+  // The default home would be nested in this prefix. Omitted -HomeDir must
   // resolve to the recorded path instead.
   const prefix = path.join(root, "nexcab");
   const home = prefix + "-data";
@@ -123,7 +123,7 @@ test("Windows installation and removal protect the recorded home from overlappin
     "-NoProfile", "-NonInteractive", "-File", path.join(destination, script),
     "-Prefix", prefix, ...args,
   ]);
-  const install = (target) => call("install.ps1", "-Home", target, "-NoService");
+  const install = (target) => call("install.ps1", "-HomeDir", target, "-NoService");
   const uninstall = () => call("uninstall.ps1");
   const expect = (result, status) => assert.equal(result.status, status, result.stdout + result.stderr);
   for (const unsafe of [root, prefix, path.join(prefix.toUpperCase(), "home"),

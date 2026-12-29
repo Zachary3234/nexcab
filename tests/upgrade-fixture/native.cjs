@@ -84,7 +84,7 @@ function verifyDb(file) {
 
 const ENGINE = Object.freeze({
   EXIT_OK: 0, EXIT_INTERNAL: 1, EXIT_REJECTED: 2, EXIT_BLOCKED: 3, EXIT_MANUAL: 4,
-  TOOL: "upgrade.js", UPGRADE_LOCK: ".upgrade-lock", READY_TIMEOUT_MS: 30000,
+  TOOL: "nexcab update", UPGRADE_LOCK: ".upgrade-lock", READY_TIMEOUT_MS: 30000,
   APPLICATION_ID: 0x4e584342, probeInstanceLock, dbInfo, verifyDb,
   PROTECTED_TABLES: [
     "directory_snapshots", "peers", "relations", "invites", "enrollment_operations",

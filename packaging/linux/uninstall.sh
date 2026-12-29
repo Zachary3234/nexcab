@@ -65,7 +65,7 @@ while [ $# -gt 0 ]; do
         --help | -h)
             printf 'Usage: %s [--prefix <dir>] [--home <dir>] [--no-service]\n' "$PROGRAM"
             printf 'Removes the nexcab program directory and its installer-generated unit; the home is preserved.\n'
-            printf '--no-service only removes a pure program installation; it refuses to remove a registered service unit.\n'
+            printf '%s\n' '--no-service only removes a pure program installation; it refuses to remove a registered service unit.'
             exit 0
             ;;
         *)

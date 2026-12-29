@@ -82,8 +82,8 @@ test("preflight rejects a wrong external digest", async () => {
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
 
     // A wrong --expected-sha256 must be refused before anything is written.
-    const result = run("bash", [
-      path.join(bExtract, "upgrade.sh"),
+    const result = run(path.join(bExtract, "bin", "nexcab"), [
+      "update",
       "--archive", bArchive,
       "--expected-sha256", "0".repeat(64),
       "--prefix", scene.prefix,
@@ -111,8 +111,8 @@ test("preflight rejects a tampered archive", async () => {
     const tampered = path.join(scene.work, "tampered.tar.gz");
     fs.writeFileSync(tampered, flipped);
 
-    const result = run("bash", [
-      path.join(bExtract, "upgrade.sh"),
+    const result = run(path.join(bExtract, "bin", "nexcab"), [
+      "update",
       "--archive", tampered,
       "--expected-sha256", fileSha256(tampered), // digest of the tampered bytes: in-package check must still fail
       "--prefix", scene.prefix,
@@ -184,8 +184,8 @@ test("preflight rejects a package built for the wrong platform without changing 
       manifest.platform = "windows";
     });
     const dbBefore = fileSha256(scene.dbPath);
-    const result = run("bash", [
-      path.join(bExtract, "upgrade.sh"),
+    const result = run(path.join(bExtract, "bin", "nexcab"), [
+      "update",
       "--archive", tampered,
       "--expected-sha256", fileSha256(tampered),
       "--prefix", scene.prefix,
@@ -215,7 +215,7 @@ test("backup truncation or lost directory mode is rejected by new-root restore",
       const targetHome = path.join(scene.homeRoot, `restore-home-${label}`);
       const result = runUpgradeTool(
         bExtract,
-        ["--restore-backup", backupDir, "--prefix", scene.prefix, "--home", scene.home, "--restore-prefix", targetPrefix, "--restore-home", targetHome, "--json"],
+        ["--restore", backupDir, "--prefix", scene.prefix, "--home", scene.home, "--restore-prefix", targetPrefix, "--restore-home", targetHome, "--json"],
         scene,
       );
       assert.ok(!fs.existsSync(targetPrefix) && !fs.existsSync(targetHome), `${label}: no target created`);

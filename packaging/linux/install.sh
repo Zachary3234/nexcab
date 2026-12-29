@@ -13,7 +13,7 @@
 #   .sha256 file) before installation.
 # - The cutover never deletes or overwrites a pre-existing <program>.old; a
 #   failed cutover restores the previous installation and preserves the scene.
-# - A unit file not marked by this installer is left untouched, and --start
+# - A unit file not marked by this installer is left untouched, and --enable-now
 #   refuses to enable or start it (or any unit this run did not write).
 # - A symlinked unit path is refused with an explicit -L check before any
 #   write: the installer never writes through or follows a link, and the
@@ -37,7 +37,7 @@ home_override=""
 archive=""
 expected_sha256=""
 no_service=0
-start_service=0
+enable_now=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -81,16 +81,17 @@ while [ $# -gt 0 ]; do
             no_service=1
             shift
             ;;
-        --start)
-            start_service=1
+        --enable-now)
+            enable_now=1
             shift
             ;;
         --help | -h)
-            printf 'Usage: %s [--prefix <dir>] [--home <dir>] [--no-service] [--start]\n' "$PROGRAM"
+            printf 'Usage: %s [--prefix <dir>] [--home <dir>] [--no-service|--enable-now]\n' "$PROGRAM"
             printf '         [--archive <path> --expected-sha256 <64 hex chars>]\n'
             printf 'Installs the bundled NexCab programs into <prefix>/lib/nexcab (default prefix: $HOME/.local).\n'
             printf 'Home defaults to <prefix>/share/nexcab and is only created by the daemon on first start.\n'
-            printf '--archive/--expected-sha256 verify a trusted external archive digest before installing.\n'
+            printf '%s\n' '--no-service skips unit registration. --enable-now enables and starts the user service.'
+            printf '%s\n' '--archive and --expected-sha256 verify a trusted external archive digest before installing.'
             exit 0
             ;;
         *)
@@ -217,11 +218,11 @@ package_arch=$(sed -n 's/.*"arch"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$
 # shellcheck source=packaging/linux/common.sh
 . "$package_dir/common.sh"
 
-# --start requires a unit this installer writes: refuse the combination with
+# --enable-now requires a unit this installer writes: refuse the combination with
 # --no-service, and refuse a pre-existing foreign unit before any write.
-if [ "$start_service" -eq 1 ]; then
+if [ "$enable_now" -eq 1 ]; then
     if [ "$no_service" -eq 1 ]; then
-        die "--start was requested but --no-service skips writing the unit; drop --no-service or drop --start"
+        die "--enable-now was requested but --no-service skips writing the unit; drop --no-service or drop --enable-now"
     fi
 fi
 
@@ -271,8 +272,8 @@ service_dir=$program_dir/service
 # the concurrent operation. The native maintenance process takes the same lock.
 nexcab_acquire_upgrade_lock "$prefix" "install" "$package_dir/bin/nexcabd"
 nexcab_check_home "$home"
-if [ "$start_service" -eq 1 ] && [ -e "$unit_gate" ] && ! nexcab_unit_is_owned "$unit_gate" "$program_dir" "$home"; then
-    die "--start was requested but $unit_gate is not managed by the nexcab installer; refusing to enable or start a foreign unit"
+if [ "$enable_now" -eq 1 ] && [ -e "$unit_gate" ] && ! nexcab_unit_is_owned "$unit_gate" "$program_dir" "$home"; then
+    die "--enable-now was requested but $unit_gate is not managed by the nexcab installer; refusing to enable or start a foreign unit"
 fi
 
 # Reject a pre-existing program directory that is not provably ours.
@@ -297,7 +298,7 @@ fi
 # Hold the same-home instance write lock (when the home already has its data
 # lock file or data directory) for the whole write/unit critical section, so a
 # daemon cannot start between the check and the cutover. The lock is released
-# before --start (the daemon itself must acquire it). A missing home/data is
+# before --enable-now (the daemon itself must acquire it). A missing home/data is
 # left untouched: the installer never creates or modifies home data.
 home_lock_file=$home/data/nexcab.lock
 home_lock_held=0
@@ -443,15 +444,15 @@ if [ -n "$unit_path" ]; then
     service_enabled_note="unit written: $unit_path"
 fi
 
-if [ "$start_service" -eq 1 ]; then
+if [ "$enable_now" -eq 1 ]; then
     # Release the home instance mutex before systemd starts the daemon; the
     # daemon acquires the same home lock itself.
     release_home_lock
     # Belt-and-braces: the early argument checks above already refused
     # --no-service and foreign units; this guard also covers a unit that
     # appeared as foreign between those checks and the unit write.
-    [ -n "$unit_path" ] || die "--start was requested but no installer-managed unit was written this run; refusing to enable or start nexcab.service"
-    command -v systemctl >/dev/null 2>&1 || die "systemctl is not available; the programs are installed but the service was not started (install without --start and start later with $service_dir/nexcab-service.sh start)"
+    [ -n "$unit_path" ] || die "--enable-now was requested but no installer-managed unit was written this run; refusing to enable or start nexcab.service"
+    command -v systemctl >/dev/null 2>&1 || die "systemctl is not available; the programs are installed but the service was not started (install without --enable-now and start later with $service_dir/nexcab-service.sh start)"
     systemctl --user daemon-reload || die "systemctl --user daemon-reload failed"
     systemctl --user enable --now nexcab.service || die "systemctl --user enable --now nexcab.service failed"
     note "service enabled and started via systemd user"
@@ -462,7 +463,7 @@ cat <<SUMMARY
 NexCab $package_version installed.
 
   programs:  $bin_dir/nexcab, $bin_dir/nexcabd
-  service:   $service_dir/nexcab-service.sh <start|stop|status|enable|disable|diagnose>
+  service:   $service_dir/nexcab-service.sh <start|stop|status|enable|disable>
   diagnose:  $service_dir/diagnose.sh
   home:      $home (created by the daemon on first start; not touched by this installer)
 $([ -n "$service_enabled_note" ] && printf '  %s\n' "$service_enabled_note")

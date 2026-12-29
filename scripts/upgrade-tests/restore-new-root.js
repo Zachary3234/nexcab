@@ -103,7 +103,7 @@ exit 0
       currentDigest: fileSha256(scene.dbPath),
       runtimeRoot,
       args: [
-        "--restore-backup", backupDir,
+        "--restore", backupDir,
         "--prefix", scene.prefix,
         "--home", scene.home,
         "--restore-prefix", newPrefix,
@@ -169,7 +169,7 @@ async function interruptRestoration(f, afterHomePublished) {
   }
 }
 
-test("restore-backup requires both fresh isolated-root targets and rejects in-place or overlapping requests", async () => {
+test("restore requires both fresh isolated-root targets and rejects in-place or overlapping requests", async () => {
   await withScene("restore-targets", "0.1.0", async (scene) => {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
@@ -182,13 +182,13 @@ test("restore-backup requires both fresh isolated-root targets and rejects in-pl
     const freshPrefix = path.join(scene.homeRoot, "restore-prefix");
     const freshHome = path.join(scene.homeRoot, "restore-home");
     const variants = [
-      ["no targets", ["--restore-backup", backupDir]],
-      ["only prefix", ["--restore-backup", backupDir, "--restore-prefix", freshPrefix]],
-      ["only home", ["--restore-backup", backupDir, "--restore-home", freshHome]],
-      ["blank prefix", ["--restore-backup", backupDir, "--restore-prefix", "   ", "--restore-home", freshHome]],
-      ["blank home", ["--restore-backup", backupDir, "--restore-prefix", freshPrefix, "--restore-home", "   "]],
-      ["overlapping targets", ["--restore-backup", backupDir, "--restore-prefix", freshPrefix, "--restore-home", path.join(freshPrefix, "nested")]],
-      ["target is current prefix", ["--restore-backup", backupDir, "--restore-prefix", scene.prefix, "--restore-home", freshHome]],
+      ["no targets", ["--restore", backupDir]],
+      ["only prefix", ["--restore", backupDir, "--restore-prefix", freshPrefix]],
+      ["only home", ["--restore", backupDir, "--restore-home", freshHome]],
+      ["blank prefix", ["--restore", backupDir, "--restore-prefix", "   ", "--restore-home", freshHome]],
+      ["blank home", ["--restore", backupDir, "--restore-prefix", freshPrefix, "--restore-home", "   "]],
+      ["overlapping targets", ["--restore", backupDir, "--restore-prefix", freshPrefix, "--restore-home", path.join(freshPrefix, "nested")]],
+      ["target is current prefix", ["--restore", backupDir, "--restore-prefix", scene.prefix, "--restore-home", freshHome]],
     ];
     for (const [label, args] of variants) {
       const result = runUpgradeTool(bExtract, [...args, "--prefix", scene.prefix, "--home", scene.home, "--json"], scene);
@@ -201,7 +201,7 @@ test("restore-backup requires both fresh isolated-root targets and rejects in-pl
   });
 });
 
-test("restore-backup CLI builds an isolated new root and preserves the current installation", async () => {
+test("restore CLI builds an isolated new root and preserves the current installation", async () => {
   await withScene("restore-newroot-cli", "0.1.0", async (scene) => {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
@@ -224,7 +224,7 @@ test("restore-backup CLI builds an isolated new root and preserves the current i
     const result = runUpgradeTool(
       bExtract,
       [
-        "--restore-backup", backupDir,
+        "--restore", backupDir,
         "--prefix", scene.prefix,
         "--home", scene.home,
         "--restore-prefix", newPrefix,
@@ -259,7 +259,7 @@ test("restore-backup CLI builds an isolated new root and preserves the current i
   });
 });
 
-test("restore-backup rejects tampered backup evidence and leaves the current installation untouched", async () => {
+test("restore rejects tampered backup evidence and leaves the current installation untouched", async () => {
   await withScene("restore-evidence-tamper", "0.1.0", async (scene) => {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
@@ -276,7 +276,7 @@ test("restore-backup rejects tampered backup evidence and leaves the current ins
       const newHome = path.join(scene.homeRoot, `restore-home-${label}`);
       const result = runUpgradeTool(
         bExtract,
-        ["--restore-backup", backupDir, "--prefix", scene.prefix, "--home", scene.home, "--restore-prefix", newPrefix, "--restore-home", newHome, "--json"],
+        ["--restore", backupDir, "--prefix", scene.prefix, "--home", scene.home, "--restore-prefix", newPrefix, "--restore-home", newHome, "--json"],
         scene,
       );
       assert.equal(result.status, ENGINE.EXIT_REJECTED, `${label}: expected exit 2, got ${result.status}: ${combinedOutput(result)}`);
@@ -448,7 +448,7 @@ test("restore-to-new-root kill between the two atomic renames leaves identifiabl
   });
 });
 
-test("restore-backup succeeds from a needs-manual current ledger without modifying it", async () => {
+test("restore succeeds from a needs-manual current ledger without modifying it", async () => {
   await withScene("restore-from-needs-manual", "0.1.0", async (scene) => {
     const successorArchive = buildSuccessorPackage(scene.work, "restore-needs-manual", CRASH_SUCCESSOR_SPEC);
     const successorExtract = extractArchive(successorArchive, path.join(scene.work, "extract-successor"));
@@ -458,10 +458,10 @@ test("restore-backup succeeds from a needs-manual current ledger without modifyi
     const ledgerBefore = fs.readFileSync(stateFile);
     const ledger = JSON.parse(ledgerBefore.toString("utf8"));
     assert.equal(ledger.phase, "needs-manual");
-    assert.ok(ledger.failure && /--restore-backup/.test(ledger.failure.manual_path || ""));
+    assert.ok(ledger.failure && /--restore\s/.test(ledger.failure.manual_path || ""));
     const manualPath = ledger.failure.manual_path || "";
     assert.match(manualPath, /without modifying or clearing the current ledger/i);
-    const entry = "./bin/nexcab update --restore-backup";
+    const entry = "./bin/nexcab update --restore";
     const commandLine = manualPath.split("\n").find((line) => line.includes(entry));
     assert.ok(commandLine, `manual path includes the executable shell command line: ${manualPath}`);
     const shellCommand = commandLine.slice(commandLine.indexOf(entry));
@@ -472,7 +472,7 @@ test("restore-backup succeeds from a needs-manual current ledger without modifyi
       return shellArgs[index + 1];
     };
     const backupDir = ledger.backup_dir;
-    assert.equal(path.resolve(argValue("--restore-backup")), path.resolve(backupDir), "manual command names the recorded backup");
+    assert.equal(path.resolve(argValue("--restore")), path.resolve(backupDir), "manual command names the recorded backup");
     assert.equal(path.resolve(argValue("--prefix")), path.resolve(scene.prefix), "manual command names the current prefix");
     assert.equal(path.resolve(argValue("--home")), path.resolve(scene.home), "manual command names the current home");
     const newPrefix = argValue("--restore-prefix");
@@ -539,7 +539,7 @@ test("new-root restore rejects targets overlapping an external source backup wit
       const result = runUpgradeTool(
         bExtract,
         [
-          "--restore-backup", backupDir,
+          "--restore", backupDir,
           "--prefix", scene.prefix,
           "--home", scene.home,
           "--restore-prefix", targets.restorePrefix,
@@ -600,7 +600,7 @@ test("new-root restore rejects a source backup overlapping the upgrade state/loc
       const result = runUpgradeTool(
         bExtract,
         [
-          "--restore-backup", backupPath,
+          "--restore", backupPath,
           "--prefix", scene.prefix,
           "--home", scene.home,
           "--restore-prefix", targetPrefix,

@@ -404,7 +404,7 @@ fn fail_verification(
         let problem = stop.detail.as_deref().unwrap_or("stop could not be confirmed");
         format!("stop unconfirmed ({problem}): the service may still be running and its stop is not confirmed; the new database and the backup are preserved for manual recovery")
     });
-    detail.push("automatic rollback and old-service start are not performed; the pre-upgrade backup is restored only by an explicit isolated new-root restore: --restore-backup <backup> --restore-prefix <prefix> --restore-home <home>; see the ledger failure.manual_path or --status for the manual recovery path".to_owned());
+    detail.push("automatic rollback and old-service start are not performed; the pre-upgrade backup is restored only by an explicit isolated new-root restore: --restore <backup> --restore-prefix <prefix> --restore-home <home>; see the ledger failure.manual_path or --status for the manual recovery path".to_owned());
     let detail = detail.join("; ");
     if save_failed {
         // A write can fail before publication or after the atomic rename.

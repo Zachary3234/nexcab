@@ -4,7 +4,7 @@ Linux 升级故障矩阵由 [scripts/test-upgrade.js](../../scripts/test-upgrade
 
 ## 被测入口与夹具
 
-- 常规端到端用例使用真实安装包、`nexcab update` 和配套的原生守护进程，覆盖预检、一致性备份、暂存、同卷切换、验证与隔离恢复。兼容入口有相应回归。
+- 常规端到端用例使用真实安装包、`nexcab update` 和配套的原生守护进程，覆盖预检、一致性备份、暂存、同卷切换、验证与隔离恢复。命令行用例验证 `--recover` 续做及 `--restore` 恢复到独立目录。
 - 确定性中断用例通过 `native.cjs` 启动 Linux 上用 Cargo 生成的 `nexcabd` 单测二进制。该二进制执行相同的 Rust 维护流程，在指定步骤保存前后暂停或结束。发布包只包含普通构建的两个程序。
 - `database.cjs` 和 `journal.cjs` 构造并读取 SQLite 业务状态，模拟保留待提交写事务的进程。验证备份和暂存时也通过文件、账本和退出码观察结果。
 - `network.cjs` 提供测试回环地址上的 HTTP 与套接字进程。Linux 的 `flock --no-fork` 可让测试进程同时持有真实实例锁和网关监听，供归属核对。
