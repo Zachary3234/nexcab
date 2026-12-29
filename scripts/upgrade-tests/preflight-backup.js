@@ -2,7 +2,6 @@
 
 // preflight-backup domain tests for the NexCab upgrade tool. Run through scripts/test-upgrade.js.
 
-const { spawn } = require("node:child_process");
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -10,7 +9,7 @@ const { test } = require("node:test");
 
 const {
   ENGINE,
-  OPS,
+  spawnNative,
   sha256,
   fileSha256,
   run,
@@ -201,21 +200,7 @@ test("preflight rejects a package built for the wrong platform without changing 
 });
 
 
-test("preflight space budget helper rejects insufficient prefix, home and backup space", () => {
-  const volumes = ["prefix", "home", "backup"].map((name, dev) => ({ name, dev, bytes: 10, free: 32 }));
-  const budget = (items) => OPS.__test.evaluateSpaceBudget(items, 4);
-  assert.ok(budget(volumes).every((item) => item.ok));
-  for (const volume of volumes) {
-    const checks = budget(volumes.map((item) => item === volume ? { ...item, free: 13 } : item));
-    assert.deepEqual(checks.filter((c) => !c.ok).map((c) => c.name), [`space-${volume.name}`]);
-  }
-  const shared = budget(volumes.map((item) => ({ ...item, dev: 1 })));
-  assert.equal(shared.length, 1);
-  assert.equal(shared[0].need, 34);
-  assert.equal(shared[0].ok, false);
-});
-
-
+// The native volume arithmetic has direct tests in maintenance/preflight/space.rs.
 test("backup truncation or lost directory mode is rejected by new-root restore", async () => {
   await withScene("backup-damaged", "0.1.0", async (scene) => {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
@@ -292,40 +277,14 @@ test("two independent prefixes sharing one custom backup directory allow only on
   try {
     sceneB = await setupScene("backup-race-b", "0.1.0");
     const bArchive = buildLinuxPackage(path.join(sceneA.work, "dist-b"), "0.1.0");
-    const bExtract = extractArchive(bArchive, path.join(sceneA.work, "extract-b"));
     const archiveDigest = fileSha256(bArchive);
     const backupParent = path.join(sceneA.work, "shared-backup-parent");
     fs.mkdirSync(backupParent, { recursive: true, mode: 0o700 });
     const backupTarget = path.join(backupParent, "shared-backup");
     const readyDir = path.join(sceneA.work, "race-ready");
     fs.mkdirSync(readyDir, { recursive: true, mode: 0o700 });
-    const hookPath = path.join(sceneA.work, "barrier-hook.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const path = require("node:path");
-const originalMkdir = fs.mkdirSync.bind(fs);
-let waited = false;
-fs.mkdirSync = function (target, options) {
-  if (!waited && String(target) === process.env.RACE_BACKUP_TARGET) {
-    waited = true;
-    fs.writeFileSync(path.join(process.env.RACE_READY_DIR, process.env.RACE_ID), "ready");
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-      try {
-        if (fs.readdirSync(process.env.RACE_READY_DIR).length >= 2) break;
-      } catch {}
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  return originalMkdir(target, options);
-};
-`,
-      { mode: 0o600 },
-    );
     const spawnRacer = (scene, readyId) => {
       const args = [
-        path.join(bExtract, "upgrade.sh"),
         "--archive", bArchive,
         "--expected-sha256", archiveDigest,
         "--prefix", scene.prefix,
@@ -334,14 +293,13 @@ fs.mkdirSync = function (target, options) {
         "--backup-dir", backupTarget,
         "--json",
       ];
-      const child = spawn("bash", args, {
+      const child = spawnNative(args, {
         env: {
           ...process.env,
           HOME: scene.homeRoot,
-          NODE_OPTIONS: `--require ${hookPath}`,
+          NEXCAB_FIXTURE_POINT: "before-backup-create",
           RACE_READY_DIR: readyDir,
           RACE_ID: readyId,
-          RACE_BACKUP_TARGET: backupTarget,
         },
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,

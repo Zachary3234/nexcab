@@ -84,6 +84,7 @@ done
 [ -f "$src_dir/SHA256SUMS" ] && [ ! -L "$src_dir/SHA256SUMS" ] \
     || die "SHA256SUMS is missing or unsafe in the package directory"
 common_listed=0
+daemon_listed=0
 while IFS= read -r line; do
     [ -n "$line" ] || die "malformed empty line in SHA256SUMS"
     digest=${line%% *}
@@ -101,13 +102,15 @@ while IFS= read -r line; do
     [ -f "$target" ] && [ ! -L "$target" ] || die "packaged file missing or unsafe: $relpath"
     actual=$(sha256sum -- "$target" | cut -d' ' -f1)
     [ "$actual" = "$digest" ] || die "digest mismatch for $relpath"
-    if [ "$relpath" = "common.sh" ]; then
-        common_listed=1
-    fi
+    case "$relpath" in
+        common.sh) common_listed=1 ;;
+        bin/nexcabd) daemon_listed=1 ;;
+    esac
 done <"$src_dir/SHA256SUMS"
 [ "$common_listed" -eq 1 ] || die "SHA256SUMS does not list common.sh; refusing to load package helpers"
 [ -f "$src_dir/common.sh" ] && [ ! -L "$src_dir/common.sh" ] \
     || die "common.sh is missing or unsafe in the package directory"
+[ "$daemon_listed" -eq 1 ] || die "SHA256SUMS does not list bin/nexcabd"
 
 # Only after the package and common.sh digest have been verified may the
 # helper be sourced (it is the first package-provided code that runs).
@@ -124,8 +127,8 @@ prefix=$(cd -- "$prefix" 2>/dev/null && pwd) || die "prefix directory does not e
 # the same <prefix>/lib/nexcab-upgrade-state/.upgrade-lock file held with an
 # exclusive flock for the whole stop/check/delete critical section (never
 # unlinked; stale takeover is atomic through the kernel flock, live holders
-# reject the operation). Bash and Node use the same flock protocol.
-nexcab_acquire_upgrade_lock "$prefix" "uninstall"
+# reject the operation). The native maintenance process takes the same lock.
+nexcab_acquire_upgrade_lock "$prefix" "uninstall" "$src_dir/bin/nexcabd"
 
 program_dir=$prefix/lib/nexcab
 record=$program_dir/.nexcab-install.env

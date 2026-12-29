@@ -14,7 +14,8 @@
     "test-docs": "node --test scripts/test-docs.js",
     "test-versions": "node --test scripts/test-versions.js",
     "test-prepare": "node --test scripts/test-prepare-russh.js",
-    "test-archives": "node --test scripts/test-archive.js",
+    "test-archives": "node --test scripts/test-archive.js scripts/test-upgrade-windows.js",
+    "test-release": "node --test tests/release/test_first.js tests/release/test_rehearse.js",
     "test-packaging": "node --test scripts/test-packaging.js",
     "test-upgrade": "node --test scripts/test-upgrade.js"
   },

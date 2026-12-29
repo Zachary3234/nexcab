@@ -3,23 +3,21 @@
 //
 // Builds one archive per platform from a whitelist of packaged files:
 //   node scripts/package.js --platform linux|windows [--arch x86_64]
-//        [--out <dir>] [--bin-dir <dir>] [--skip-build] [--version <x.y.z>]
+//        [--out <dir>] [--bin-dir <dir>] [--skip-build] [--version <x.y.z>] [--upgrade <descriptor.json>]
 //   node scripts/package.js --verify <archive> [--platform linux|windows]
 //        [--arch x86_64]
 //
-// Only Node.js built-in modules are used; python3 is spawned for the Windows
-// zip container. No npm dependencies are added.
 "use strict";
 
-const { execFileSync, spawnSync } = require("node:child_process");
+const { spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const zlib = require("node:zlib");
+const { readTarGz, readZip, validateZipEntries, writeTarGz, writeZip } = require("./archive");
+const { parseStrictJson } = require("./metadata");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
-const FIXED_MTIME = 1735689600; // 2025-01-01T00:00:00Z; deterministic archives.
 const VALID_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
 
 class PackageError extends Error {}
@@ -74,7 +72,6 @@ function parseArgs(argv) {
     version: null,
     verify: null,
     upgrade: null,
-    windowsUpgradeArchives: null,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -105,22 +102,14 @@ function parseArgs(argv) {
       case "--verify":
         options.verify = needValue();
         break;
-      case "--windows-upgrade-archives":
-        options.windowsUpgradeArchives = needValue();
-        break;
       case "--upgrade":
-        // Optional successor-upgrade declaration (JSON descriptor). Adds an
-        // "upgrade" section to the manifest and stages the descriptor's extra
-        // files (migration driver / config transform) into the package. A
-        // production build that does not pass this flag is unaffected, so
-        // test-only fixtures never enter a default package.
         options.upgrade = needValue();
         break;
       case "--help":
       case "-h":
         console.log(
           "Usage: node scripts/package.js --platform linux|windows [--arch <arch>] " +
-            "[--out <dir>] [--bin-dir <dir>] [--skip-build] [--version <x.y.z>] [--windows-upgrade-archives <dir>]\n" +
+            "[--out <dir>] [--bin-dir <dir>] [--skip-build] [--version <x.y.z>] [--upgrade <descriptor.json>]\n" +
             "       node scripts/package.js --verify <archive> [--platform <platform>] [--arch <arch>]",
         );
         process.exit(0);
@@ -205,68 +194,68 @@ function locateBinaries(options, platform, arch) {
   return { binaries, versions };
 }
 
-// Validate a package-relative destination path (no absolute paths, no "..",
-// no empty/"."/leading-or-trailing slashes, no backslashes).
-function isSafePackageRelative(value) {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    !value.startsWith("/") &&
-    !value.endsWith("/") &&
-    !value.includes("\\") &&
-    value.split("/").every((part) => part.length > 0 && part !== "." && part !== "..")
-  );
+function isSafePackageRelative(name) {
+  if (typeof name !== "string" || !name || name.includes("\0") || name.includes("\\") || /^[A-Za-z]:/.test(name)) return false;
+  return name.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
-// Load an optional successor-upgrade descriptor (JSON file). Shape:
-//   { "upgrade": { ...manifest.upgrade... },
-//     "files": [ { "src": "<repo-relative>", "dest": "<package-relative>", "mode": "0755" } ] }
-// "src" is resolved inside the repository (escapes are refused); "dest" must be
-// a safe package-relative path; "mode" is an octal value. Returns null when no
-// descriptor is requested, so a default production build is unaffected.
+function hasOnlyFields(value, fields) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).every((key) => fields.includes(key));
+}
+
+// Successor upgrades can declare native migration and configuration steps.
+// No declaration can add members to the distribution inventory.
 function loadUpgradeDescriptor(descriptorPath) {
   if (!descriptorPath) return null;
-  if (!fs.existsSync(descriptorPath) || fs.lstatSync(descriptorPath).isSymbolicLink()) {
+  if (!fs.lstatSync(descriptorPath, { throwIfNoEntry: false })?.isFile()) {
     fail(`upgrade descriptor not found or unsafe: ${descriptorPath}`);
   }
   let descriptor;
   try {
-    descriptor = JSON.parse(fs.readFileSync(descriptorPath, "utf8"));
+    descriptor = parseStrictJson(fs.readFileSync(descriptorPath));
   } catch (error) {
     fail(`upgrade descriptor is not valid JSON: ${error.message}`);
   }
-  if (!descriptor || typeof descriptor !== "object" || !descriptor.upgrade || typeof descriptor.upgrade !== "object") {
-    fail("upgrade descriptor must carry an 'upgrade' object");
+  if (!hasOnlyFields(descriptor, ["upgrade", "files"])) {
+    fail("upgrade descriptor must be an object with only 'upgrade' and optional empty 'files'");
   }
-  const files = descriptor.files || [];
-  if (!Array.isArray(files)) fail("upgrade descriptor 'files' must be an array");
-  const normalized = [];
-  for (const entry of files) {
-    if (!entry || typeof entry !== "object") fail("upgrade descriptor file entry must be an object");
-    const { src, dest, mode } = entry;
-    if (typeof src !== "string" || typeof dest !== "string") {
-      fail("upgrade descriptor file entry needs string src and dest");
-    }
-    const srcAbs = path.resolve(REPO_ROOT, src);
-    if (srcAbs !== REPO_ROOT && !srcAbs.startsWith(REPO_ROOT + path.sep)) {
-      fail(`upgrade descriptor src escapes the repository: ${src}`);
-    }
-    if (!fs.existsSync(srcAbs) || fs.lstatSync(srcAbs).isSymbolicLink()) {
-      fail(`upgrade descriptor src missing or unsafe: ${src}`);
-    }
-    if (!isSafePackageRelative(dest)) {
-      fail(`upgrade descriptor dest is not a safe package path: ${dest}`);
-    }
-    const modeNum = typeof mode === "string" ? parseInt(mode, 8) : Number(mode);
-    if (!Number.isInteger(modeNum) || modeNum < 0 || modeNum > 0o7777) {
-      fail(`upgrade descriptor file mode is invalid: ${entry.mode}`);
-    }
-    normalized.push({ src: srcAbs, dest, mode: modeNum });
+  if (Object.hasOwn(descriptor, "files") && (!Array.isArray(descriptor.files) || descriptor.files.length !== 0)) {
+    fail("upgrade descriptor cannot add package files");
   }
-  return { upgrade: descriptor.upgrade, files: normalized };
+  const { upgrade } = descriptor;
+  if (!hasOnlyFields(upgrade, ["from_versions", "schema", "migration", "config"])
+      || !Array.isArray(upgrade.from_versions) || !upgrade.from_versions.every((version) => typeof version === "string")
+      || !hasOnlyFields(upgrade.schema, ["from", "to"])
+      || !Number.isInteger(upgrade.schema.from) || !Number.isInteger(upgrade.schema.to)) {
+    fail("upgrade descriptor requires an 'upgrade' object with from_versions and schema {from, to}");
+  }
+  if (Object.hasOwn(upgrade, "migration")) {
+    const { migration } = upgrade;
+    if (!hasOnlyFields(migration, ["driver", "plan"]) || migration.driver !== "builtin"
+        || !Array.isArray(migration.plan) || !migration.plan.every((step) => (
+          hasOnlyFields(step, ["version", "name", "sql"]) && Number.isInteger(step.version)
+          && typeof step.name === "string" && typeof step.sql === "string"
+        ))) {
+      fail("upgrade migration requires driver 'builtin' and a declarative plan");
+    }
+  }
+  if (Object.hasOwn(upgrade, "config")) {
+    const { config } = upgrade;
+    const daemonKeys = ["name", "port", "listen", "mode", "gateway", "tcp_pool"].map((key) => `daemon.${key}`);
+    if (!hasOnlyFields(config, ["transform", "expect"]) || !hasOnlyFields(config.transform, ["set"])
+        || !hasOnlyFields(config.transform.set, daemonKeys)) {
+      fail("upgrade config requires a declarative transform {set} with daemon configuration keys");
+    }
+    if (Object.hasOwn(config, "expect") && (!hasOnlyFields(config.expect, ["root_keys"])
+        || !Array.isArray(config.expect.root_keys) || !config.expect.root_keys.every((key) => typeof key === "string"))) {
+      fail("upgrade config expect requires a root_keys array of strings");
+    }
+  }
+  return upgrade;
 }
 
-function packagedFileList(platform, staging, manifest, upgradeDescriptor, windowsUpgradeArchives) {
+function packagedFileList(platform, staging) {
   const files = [];
   const record = (relative, mode) => {
     const target = path.join(staging, relative);
@@ -303,46 +292,10 @@ function packagedFileList(platform, staging, manifest, upgradeDescriptor, window
       linuxScript(name);
     }
   } else {
-    for (const name of ["install.ps1", "uninstall.ps1", "nexcab-service.ps1", "diagnose.ps1", "common.ps1"]) {
+    for (const name of ["install.ps1", "uninstall.ps1", "nexcab-service.ps1", "diagnose.ps1", "common.ps1", "upgrade.ps1"]) {
       windowsScript(name);
     }
     push("NexCabService.cs", path.join(REPO_ROOT, "packaging", "windows", "NexCabService.cs"), 0o644);
-  }
-  if (platform === "windows" && windowsUpgradeArchives) {
-    if (manifest.arch !== "x86_64") fail("Windows offline upgrade requires an x86_64 package");
-    windowsScript("upgrade.ps1");
-    for (const name of ["upgrade_windows.js", "upgrade_windows.py"]) {
-      push(`upgrade/${name}`, path.join(REPO_ROOT, "scripts", name), 0o644);
-    }
-    const dependencies = path.join(REPO_ROOT, "packaging", "windows", "upgrade-dependencies");
-    const destination = path.join(staging, "upgrade", "node_modules");
-    run("python3", [path.join(dependencies, "prepare.py"), path.resolve(windowsUpgradeArchives), destination]);
-    const lockPath = path.join(dependencies, "lock.json");
-    const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-    for (const [packageName, entry] of Object.entries(lock)) {
-      for (const file of entry.files) record(`upgrade/node_modules/${packageName}/${file}`, 0o644);
-    }
-    push("upgrade/dependencies.json", lockPath, 0o644);
-  }
-  if (platform === "linux" || windowsUpgradeArchives) {
-    // The offline upgrade engine ships in-package (upgrade/upgrade.sh runs
-    // it); it is self-contained Node + python3 stdlib and never reads the
-    // source repository. upgrade_ops.js orchestrates the sibling
-    // upgrade_*.js domain modules shipped beside it.
-    for (const name of [
-      "upgrade.js",
-      "upgrade_ops.js",
-      "upgrade_common.js",
-      "upgrade_lock.js",
-      "upgrade_service.js",
-      "upgrade_evidence.js",
-      "upgrade_backup.js",
-      "upgrade_stage.js",
-      "upgrade_switch.js",
-      "upgrade_restore.js",
-    ]) {
-      push(`upgrade/${name}`, path.join(REPO_ROOT, "scripts", name), 0o644);
-    }
   }
   push("LICENSE", path.join(REPO_ROOT, "LICENSE"), 0o644);
   push("README.md", path.join(staging, "README.md"), 0o644);
@@ -351,13 +304,6 @@ function packagedFileList(platform, staging, manifest, upgradeDescriptor, window
   const suffix = platform === "windows" ? ".exe" : "";
   record(`bin/nexcab${suffix}`, 0o755);
   record(`bin/nexcabd${suffix}`, 0o755);
-  // Optional successor-upgrade extra files (migration driver / config
-  // transform) declared by the descriptor. Only present when --upgrade is used.
-  if (upgradeDescriptor) {
-    for (const entry of upgradeDescriptor.files) {
-      push(entry.dest, entry.src, entry.mode);
-    }
-  }
   return files;
 }
 
@@ -367,7 +313,7 @@ function readmeText(version, channel, platform, arch) {
   return `# NexCab ${version} 离线安装包（${platform}/${arch}）
 
 构建渠道为 ${channel}。bin/ 内含配套的 nexcab 命令行程序与 nexcabd 守护进程；
-另附安装、卸载、服务控制、诊断和升级脚本。依赖与许可证见 DEPENDENCIES.md。
+另附安装、卸载、服务控制、诊断与兼容升级入口。依赖与许可证见 DEPENDENCIES.md。
 
 ## 安装
 
@@ -446,19 +392,22 @@ ${windows ? `
 
 ## 显式升级与隔离恢复
 
-先验证目标版本的归档摘要，再在受信的目标版本解包目录调用其升级入口。
-下面的升级示例用于已停止的纯程序实例，使用该目标包对应的 archive 与 expected 值。
+先验证目标版本的归档摘要，再使用解包目录中随包提供的 \`nexcab update\`。
+请保留目标包与原归档，供预检、查询和恢复使用。离线升级由包内原生程序执行。
+下面的升级示例用于已停止的纯程序实例，使用上节校验的归档与摘要。
+若安装时指定了自定义前缀，每次操作都须用 \`--prefix\` 传入原值。显式指定 \`--home\` 时，须与安装记录一致。
 ${windows ? `
 \`\`\`powershell
-& .\\upgrade.ps1 --archive "..\\$archive" --expected-sha256 $expected --no-service
-& .\\upgrade.ps1 --status
+& .\\bin\\nexcab.exe update --archive "..\\$archive" --expected-sha256 $expected --no-service
+& .\\bin\\nexcab.exe update --status
 \`\`\`
 ` : `
 \`\`\`sh
-./upgrade.sh --archive "../$archive" --expected-sha256 "$expected" --no-service
-./upgrade.sh --status
+./bin/nexcab update --archive "../$archive" --expected-sha256 "$expected" --no-service
+./bin/nexcab update --status
 \`\`\`
 `}
+可加 \`--dry-run\` 先做预检。调用同包的 ${windows ? "`& .\\upgrade.ps1 --archive <ZIP> --expected-sha256 <SHA256>`" : "`./upgrade.sh --archive <TAR.GZ> --expected-sha256 <SHA256>`"} 也使用相同的参数与校验。
 \`--recover\` 只按现场证据处理受支持的中断状态，无法安全续作时转人工；
 升级不会自动回滚。备份恢复使用 \`--restore-backup\`，必须同时指定两个全新、
 互不重叠且与现有安装隔离的 \`--restore-prefix\` 和 \`--restore-home\`。
@@ -471,28 +420,22 @@ ${windows ? "" : `Linux 无服务升级和隔离恢复使用临时管理端点�
 
 function dependenciesText(metadata, lockSha256, platform) {
   const members = metadata.members.map((member) => `- \`${member}\``).join("\n");
-  const folders = platform === "windows" ? ["", "windows"] : [""];
-  const notices = folders.map((folder) => {
-    const source = path.join(REPO_ROOT, "packaging", folder, "THIRD-PARTY-NOTICES.txt");
-    if (!fs.lstatSync(source).isFile()) fail("third-party notices must be a regular file");
-    const text = fs.readFileSync(source, "utf8");
-    if (!text.trim() || !text.endsWith("\n") || text.includes("~~~~")) {
-      fail("invalid third-party notices");
-    }
-    return text;
-  });
+  const source = path.join(REPO_ROOT, "packaging", "THIRD-PARTY-NOTICES.txt");
+  if (!fs.lstatSync(source).isFile()) fail("third-party notices must be a regular file");
+  const notices = fs.readFileSync(source, "utf8");
+  if (!notices.trim() || !notices.endsWith("\n") || notices.includes("~~~~")) {
+    fail("invalid third-party notices");
+  }
   return `# NexCab 依赖说明
 
 nexcab 与 nexcabd 由 Rust workspace 构建。构建依赖（含补丁 crate）以
 \`Cargo.lock\` 为准，生成本包时其 SHA-256 为 \`${lockSha256}\`。
 ${platform === "windows" ? `
-Windows 安装使用 PowerShell（含 Expand-Archive）；仅注册服务时需要系统
-.NET Framework v4 的 csc.exe。升级需要本机 NTFS、Node.js 22 与 Python 3.12
-标准库，并随包提供 Koffi 3.5.1 的 Win32 x64 原生模块与运行文件；MIT 许可见
-\`upgrade/node_modules/koffi/LICENSE.txt\`。` : `
-Linux 可执行文件的系统库要求取决于实际构建目标及链接方式。安装和卸载需要
-\`flock\`；存在升级账本时，安装、卸载和服务启动/启用还需 Python 3 检查账本。
-离线升级需要 \`flock\`、Node.js ≥ 20 与 Python ≥ 3.11（标准库 sqlite3/tomllib）。`}
+Windows 安装使用 PowerShell（含 Expand-Archive），程序目录与 home 使用
+本机固定 NTFS 卷。注册服务另需系统 .NET Framework v4 的 csc.exe。` : `
+Linux 可执行文件的系统库要求取决于实际构建目标及链接方式。安装与卸载使用 \`flock\`。`}
+
+两平台的安装、运行、离线升级和恢复均无需安装 Node.js、npm、Python 或 Rust 工具链。
 
 workspace 成员（版本统一继承根 \`Cargo.toml\`）：
 
@@ -503,27 +446,26 @@ NexCab 的 MIT 许可证全文见包内 \`LICENSE\`。第三方依赖适用各�
 ## 第三方声明与许可文本
 
 ~~~~text
-${notices.join("\n")}~~~~
+${notices}~~~~
 `;
 }
 
-function buildArchive(options) {
+async function buildArchive(options) {
   if (!["linux", "windows"].includes(options.platform || "")) {
     fail("--platform must be linux or windows");
   }
   const platform = options.platform;
-  if (options.windowsUpgradeArchives && platform !== "windows") fail("--windows-upgrade-archives requires Windows packaging");
-  if (platform === "windows" && !options.windowsUpgradeArchives) {
-    fail("Windows packaging requires --windows-upgrade-archives pointing to the two locked Koffi tarballs");
-  }
-  const arch = options.arch || (platform === "windows" ? "x86_64" : "x86_64");
+  const arch = options.arch || "x86_64";
   if (!/^[A-Za-z0-9_-]+$/.test(arch)) fail(`invalid architecture: ${arch}`);
+  if (platform === "windows" && arch !== "x86_64") {
+    fail("Windows offline upgrade requires an x86_64 package");
+  }
   const outDir = path.resolve(options.out || path.join(REPO_ROOT, "dist"));
   const metadata = workspaceMetadata();
   const version = options.version || metadata.version;
   if (!VALID_VERSION.test(version)) fail(`invalid version: ${version}`);
   // Optional successor-upgrade declaration; null for a default build.
-  const upgradeDescriptor = loadUpgradeDescriptor(options.upgrade);
+  const upgrade = loadUpgradeDescriptor(options.upgrade);
   const channel = channelInfo();
   const { binaries, versions } = locateBinaries(options, platform, arch);
   const lockPath = path.join(REPO_ROOT, "Cargo.lock");
@@ -578,46 +520,31 @@ function buildArchive(options) {
       path.join(staging, "DEPENDENCIES.md"),
       dependenciesText(metadata, lockSha256, platform),
     );
-    // Attach the successor-upgrade declaration (if any) before the manifest is
-    // serialized; the extra descriptor files are staged by packagedFileList.
-    if (upgradeDescriptor) {
-      manifest.upgrade = upgradeDescriptor.upgrade;
-    }
-    manifest.files = packagedFileList(platform, staging, manifest, upgradeDescriptor, options.windowsUpgradeArchives);
+    if (upgrade) manifest.upgrade = upgrade;
+    manifest.files = packagedFileList(platform, staging);
     fs.writeFileSync(
       path.join(staging, "manifest.json"),
       `${JSON.stringify(manifest, null, 2)}\n`,
     );
 
+    const entries = collectStagedEntries(staging, manifest.files, platform === "linux");
     // SHA256SUMS covers every packaged file including manifest.json.
-    const sumLines = [];
-    const walkStaging = (dir, prefix) => {
-      for (const entry of fs
-        .readdirSync(dir, { withFileTypes: true })
-        .sort((a, b) => a.name.localeCompare(b.name))) {
-        const full = path.join(dir, entry.name);
-        const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (entry.isDirectory()) {
-          walkStaging(full, relative);
-        } else if (entry.isFile() && entry.name !== "SHA256SUMS") {
-          sumLines.push(`${fileSha256(full)}  ${relative}`);
-        }
-      }
-    };
-    walkStaging(staging, "");
-    sumLines.sort();
-    fs.writeFileSync(path.join(staging, "SHA256SUMS"), `${sumLines.join("\n")}\n`);
+    const sumLines = entries
+      .filter((entry) => entry.type === "file" && path.posix.basename(entry.name) !== "SHA256SUMS")
+      .map((entry) => `${sha256(entry.data)}  ${entry.name}`)
+      .sort();
+    entries.push({
+      name: "SHA256SUMS",
+      type: "file",
+      mode: 0o644,
+      data: Buffer.from(`${sumLines.join("\n")}\n`),
+    });
 
-    fs.mkdirSync(outDir, { recursive: true });
     const baseName = `nexcab-${version}-${platform}-${arch}`;
-    let archivePath;
-    if (platform === "linux") {
-      archivePath = path.join(outDir, `${baseName}.tar.gz`);
-      fs.writeFileSync(archivePath, createTarGz(staging));
-    } else {
-      archivePath = path.join(outDir, `${baseName}.zip`);
-      createZip(staging, archivePath, manifest.files);
-    }
+    const archivePath = path.join(outDir, `${baseName}${platform === "linux" ? ".tar.gz" : ".zip"}`);
+    const archive = platform === "linux" ? await writeTarGz(entries) : await writeZip(entries);
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(archivePath, archive);
     const digest = fileSha256(archivePath);
     fs.writeFileSync(path.join(outDir, `${path.basename(archivePath)}.sha256`), `${digest}  ${path.basename(archivePath)}\n`);
     console.log(`packaged ${archivePath}`);
@@ -627,192 +554,35 @@ function buildArchive(options) {
   }
 }
 
-// --- Minimal deterministic tar (ustar) + gzip writer ----------------------
-
-function tarHeader(name, size, mode, typeflag = "0") {
-  const header = Buffer.alloc(512);
-  const writeString = (offset, value) => {
-    Buffer.from(value, "utf8").copy(header, offset);
-  };
-  const writeOctal = (offset, value, digits) => {
-    const text = value.toString(8).padStart(digits - 1, "0");
-    writeString(offset, text);
-    header[offset + digits - 1] = 0;
-  };
-  writeString(0, name); // name
-  writeOctal(100, mode, 8); // mode
-  writeOctal(108, 0, 8); // uid
-  writeOctal(116, 0, 8); // gid
-  writeOctal(124, size, 12); // size
-  writeOctal(136, FIXED_MTIME, 12); // mtime
-  header.write("        ", 148, 8, "ascii"); // checksum placeholder (spaces)
-  header[156] = Buffer.from(typeflag, "ascii")[0];
-  writeString(157, ""); // linkname
-  writeString(257, "ustar\0"); // magic
-  writeString(263, "00"); // version
-  writeString(265, "nexcab"); // uname
-  writeString(277, "nexcab"); // gname
-  let checksum = 0;
-  for (const byte of header) checksum += byte;
-  writeOctal(148, checksum, 8);
-  return header;
-}
-
-function createTarGz(staging) {
+function collectStagedEntries(staging, manifestFiles, includeDirectories) {
+  const modes = new Map(manifestFiles.map((file) => [file.path, parseInt(file.mode, 8)]));
   const entries = [];
   const walk = (dir, prefix) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const full = path.join(dir, entry.name);
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        entries.push({ name: `${relative}/`, dir: true });
+        if (includeDirectories) entries.push({ name: `${relative}/`, type: "directory", mode: 0o755 });
         walk(full, relative);
       } else if (entry.isFile()) {
-        entries.push({ name: relative, data: fs.readFileSync(full), mode: fs.statSync(full).mode & 0o7777 });
+        entries.push({
+          name: relative,
+          type: "file",
+          mode: modes.get(relative) ?? 0o644,
+          data: fs.readFileSync(full),
+        });
       } else {
         fail(`refusing to package a non-regular file: ${full}`);
       }
     }
   };
   walk(staging, "");
-  const parts = [];
-  for (const entry of entries) {
-    if (entry.dir) {
-      const header = tarHeader(entry.name, 0, 0o755, "5");
-      parts.push(header);
-      continue;
-    }
-    const padded = Math.ceil(entry.data.length / 512) * 512;
-    const block = Buffer.alloc(padded);
-    entry.data.copy(block);
-    parts.push(tarHeader(entry.name, entry.data.length, entry.mode));
-    parts.push(block);
-  }
-  parts.push(Buffer.alloc(1024)); // end-of-archive marker
-  return zlib.gzipSync(Buffer.concat(parts), { level: 9, mtime: 0 });
-}
-
-// --- Windows zip via python3 (fixed timestamps and permissions) -----------
-
-function createZip(staging, archivePath, files) {
-  const script = `
-import json, sys, zipfile
-staging, out, entries_path = sys.argv[1], sys.argv[2], sys.argv[3]
-entries = json.load(open(entries_path, "r", encoding="utf-8"))
-with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-    for entry in entries:
-        info = zipfile.ZipInfo(entry["path"], date_time=(1980, 1, 1, 0, 0, 0))
-        info.external_attr = (int(entry["mode"], 8) & 0xFFFF) << 16
-        info.compress_type = zipfile.ZIP_DEFLATED
-        with open(entry["source"], "rb") as source:
-            archive.writestr(info, source.read())
-`;
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexcab-zip-"));
-  try {
-    // Zip every staged file (manifest.json and SHA256SUMS included); modes
-    // come from the manifest record where available.
-    const modes = new Map(files.map((entry) => [entry.path, entry.mode]));
-    const entries = [];
-    const walk = (dir, prefix) => {
-      for (const entry of fs
-        .readdirSync(dir, { withFileTypes: true })
-        .sort((a, b) => a.name.localeCompare(b.name))) {
-        const full = path.join(dir, entry.name);
-        const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (entry.isDirectory()) {
-          walk(full, relative);
-        } else if (entry.isFile()) {
-          entries.push({
-            path: relative,
-            mode: modes.get(relative) || "0644",
-            source: full,
-          });
-        }
-      }
-    };
-    walk(staging, "");
-    const entriesPath = path.join(workDir, "entries.json");
-    fs.writeFileSync(entriesPath, JSON.stringify(entries));
-    run("python3", ["-c", script, staging, archivePath, entriesPath]);
-  } finally {
-    fs.rmSync(workDir, { recursive: true, force: true });
-  }
+  return entries;
 }
 
 // --- Package verification --------------------------------------------------
 
-function readTarEntries(archivePath) {
-  const compressed = fs.readFileSync(archivePath);
-  const tar = zlib.gunzipSync(compressed);
-  const entries = [];
-  let offset = 0;
-  while (offset + 512 <= tar.length) {
-    const header = tar.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) break; // end marker
-    const readString = (start, length) =>
-      header.subarray(start, start + length).toString("utf8").replace(/\0.*$/s, "");
-    const readOctal = (start, length) => {
-      const text = readString(start, length).trim();
-      return text ? parseInt(text, 8) : 0;
-    };
-    const name = readString(0, 100);
-    const mode = readOctal(100, 8);
-    const size = readOctal(124, 12);
-    const typeflag = String.fromCharCode(header[156]);
-    const dataStart = offset + 512;
-    const data = tar.subarray(dataStart, dataStart + size);
-    if (data.length !== size) fail(`archive ${archivePath} is truncated at ${name}`);
-    entries.push({ name, mode, typeflag, data: Buffer.from(data) });
-    offset = dataStart + Math.ceil(size / 512) * 512;
-  }
-  return entries;
-}
-
-function zipEntryInfo(archivePath) {
-  const script = `
-import json, sys, zipfile
-info = []
-with zipfile.ZipFile(sys.argv[1], "r") as archive:
-    for entry in archive.infolist():
-        info.append({
-            "filename": entry.filename,
-            "mode": (entry.external_attr >> 16) & 0xFFFF,
-            "size": entry.file_size,
-            "symlink": (entry.external_attr >> 16) & 0o170000 == 0o120000,
-        })
-print(json.dumps(info))
-`;
-  const result = spawnSync("python3", ["-c", script, archivePath], {
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  if (result.status !== 0) {
-    fail(`python3 zip inspection failed: ${(result.stderr || "").trim().slice(0, 500)}`);
-  }
-  return JSON.parse(result.stdout);
-}
-
-function extractZip(archivePath, destination) {
-  const script = `
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1], "r") as archive:
-    archive.extractall(sys.argv[2])
-`;
-  const result = spawnSync("python3", ["-c", script, archivePath, destination], {
-    encoding: "utf8",
-  });
-  if (result.status !== 0) {
-    fail(`python3 zip extraction failed: ${(result.stderr || "").trim().slice(0, 500)}`);
-  }
-}
-
-function safeRelative(name) {
-  if (!name || name.startsWith("/") || name.includes("\\") || /^[A-Za-z]:/.test(name)) return false;
-  const parts = name.split("/");
-  return !parts.includes("..") && !parts.includes("");
-}
-
-function verifyPackage(archivePath, expected) {
+async function verifyPackage(archivePath, expected) {
   if (!fs.existsSync(archivePath)) fail(`archive not found: ${archivePath}`);
   const summaryPath = `${archivePath}.sha256`;
   if (!fs.existsSync(summaryPath)) {
@@ -824,7 +594,8 @@ function verifyPackage(archivePath, expected) {
   if (listedName && listedName !== path.basename(archivePath)) {
     fail(`external digest names a different file: ${listedName}`);
   }
-  const actualDigest = fileSha256(archivePath);
+  const archive = fs.readFileSync(archivePath);
+  const actualDigest = sha256(archive);
   if (actualDigest !== expectedDigest) {
     fail(`external SHA-256 mismatch: expected ${expectedDigest}, got ${actualDigest}`);
   }
@@ -833,150 +604,101 @@ function verifyPackage(archivePath, expected) {
   const isTar = archivePath.endsWith(".tar.gz") || archivePath.endsWith(".tgz");
   if (!isZip && !isTar) fail(`unsupported archive format: ${archivePath}`);
 
-  // Collect normalized entries; reject symlinks. Every entry — directory
-  // entries included — is then path-checked before anything is extracted.
   let entries;
-  const entryModes = {};
-  if (isTar) {
-    const raw = readTarEntries(archivePath);
-    for (const entry of raw) {
-      if (entry.typeflag === "2") fail(`archive contains a symlink: ${entry.name}`);
-    }
-    entries = raw.map((entry) => ({
-      name: entry.name,
-      typeflag: entry.typeflag,
-      isDir: entry.typeflag === "5" || entry.name.endsWith("/"),
-      mode: entry.mode,
-      data: entry.data,
-    }));
-  } else {
-    entries = zipEntryInfo(archivePath).map((meta) => ({
-      name: meta.filename,
-      isDir: meta.filename.endsWith("/"),
-      mode: meta.mode,
-      symlink: meta.symlink,
-    }));
-    for (const entry of entries) {
-      if (entry.symlink) fail(`archive contains a symlink: ${entry.name}`);
-    }
-  }
-  for (const entry of entries) {
-    if (!entry.isDir) entryModes[entry.name] = entry.mode;
-  }
-
-  // Every entry — directory entries included — must be a safe relative path
-  // before anything is extracted, so extraction can never create paths
-  // outside the temporary directory. Duplicates and unexpected (stray or
-  // empty) directory entries are rejected as well.
-  const fileNames = new Set();
-  const dirNames = new Set();
-  for (const entry of entries) {
-    const base = entry.name.endsWith("/") ? entry.name.slice(0, -1) : entry.name;
-    if (!safeRelative(base)) fail(`archive contains an unsafe path: ${entry.name}`);
-    if (entry.isDir) {
-      if (dirNames.has(base)) fail(`archive contains a duplicate directory entry: ${entry.name}`);
-      dirNames.add(base);
-    } else {
-      if (fileNames.has(base)) fail(`archive contains a duplicate entry: ${entry.name}`);
-      fileNames.add(base);
-    }
-  }
-  for (const dir of dirNames) {
-    let expected = false;
-    for (const file of fileNames) {
-      if (file.startsWith(`${dir}/`)) {
-        expected = true;
-        break;
-      }
-    }
-    if (!expected) fail(`archive contains an unexpected directory entry: ${dir}/`);
-  }
-
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexcab-verify-"));
   try {
-    let manifestData;
-    if (isTar) {
-      for (const entry of entries) {
-        if (entry.typeflag !== "0" && entry.typeflag !== "5") {
-          fail(`archive contains an unsupported entry type: ${entry.name}`);
-        }
-        const target = path.join(workDir, entry.name);
-        if (entry.isDir) {
-          fs.mkdirSync(target, { recursive: true });
-          continue;
-        }
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, entry.data);
-        fs.chmodSync(target, entry.mode & 0o7777);
-      }
-      const manifestPath = path.join(workDir, "manifest.json");
-      if (!fs.existsSync(manifestPath)) fail("archive is missing manifest.json");
-      manifestData = fs.readFileSync(manifestPath);
-    } else {
-      extractZip(archivePath, workDir);
-      const manifestPath = path.join(workDir, "manifest.json");
-      if (!fs.existsSync(manifestPath)) fail("archive is missing manifest.json");
-      manifestData = fs.readFileSync(manifestPath);
-    }
-
-    const manifest = JSON.parse(manifestData.toString("utf8"));
-    if (expected.platform && manifest.platform !== expected.platform) {
-      fail(`archive platform ${manifest.platform} does not match expected ${expected.platform}`);
-    }
-    if (expected.arch && manifest.arch !== expected.arch) {
-      fail(`archive arch ${manifest.arch} does not match expected ${expected.arch}`);
-    }
-    if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
-      fail("manifest.json does not list packaged files");
-    }
-    const listed = new Set();
-    for (const entry of manifest.files) {
-      if (!safeRelative(entry.path)) fail(`manifest lists an unsafe path: ${entry.path}`);
-      if (listed.has(entry.path)) fail(`manifest lists a duplicate path: ${entry.path}`);
-      listed.add(entry.path);
-      const target = path.join(workDir, entry.path);
-      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-        fail(`manifest file missing from archive: ${entry.path}`);
-      }
-      const data = fs.readFileSync(target);
-      if (data.length !== entry.size) {
-        fail(`manifest size mismatch for ${entry.path}: ${data.length} != ${entry.size}`);
-      }
-      if (sha256(data) !== entry.sha256) {
-        fail(`manifest digest mismatch for ${entry.path}`);
-      }
-      const mode = entryModes[entry.path];
-      if (mode === undefined) fail(`archive has no mode for manifest file ${entry.path}`);
-      if ((mode & 0o7777).toString(8).padStart(4, "0") !== entry.mode) {
-        fail(`manifest mode mismatch for ${entry.path}: archive ${(mode & 0o7777).toString(8)} != ${entry.mode}`);
-      }
-    }
-    // Reject unexpected files in the archive beyond the manifest and the
-    // fixed companions (manifest.json itself and SHA256SUMS).
-    for (const name of fileNames) {
-      if (listed.has(name)) continue;
-      if (name === "SHA256SUMS" || name === "manifest.json") continue;
-      fail(`archive contains a file that is not in the manifest: ${name}`);
-    }
-    console.log(`verified ${archivePath}`);
-    console.log(`  version ${manifest.version}, platform ${manifest.platform}, arch ${manifest.arch}`);
-    console.log(`  ${manifest.files.length} manifest files verified`);
-    return manifest;
-  } finally {
-    fs.rmSync(workDir, { recursive: true, force: true });
+    entries = isTar ? await readTarGz(archive, { distribution: true }) : await readZip(archive);
+  } catch (error) {
+    fail(`cannot read archive ${archivePath}: ${error.message}`);
   }
+
+  const files = new Map();
+  const directories = new Set();
+  for (const entry of entries) {
+    if (entry.type === "symlink") fail(`archive contains a symlink: ${entry.name}`);
+    const directory = entry.type === "directory";
+    const name = directory && entry.name.endsWith("/") ? entry.name.slice(0, -1) : entry.name;
+    if (!isSafePackageRelative(name)) fail(`archive contains an unsafe path: ${entry.name}`);
+    if (directory) {
+      if (directories.has(name)) fail(`archive contains a duplicate directory entry: ${entry.name}`);
+      directories.add(name);
+    } else {
+      if (entry.type !== "file") fail(`archive contains an unsupported entry type: ${entry.name}`);
+      if (files.has(name)) fail(`archive contains a duplicate entry: ${entry.name}`);
+      files.set(name, entry);
+    }
+  }
+
+  // Apply the same case, alias and directory rules as the Windows installer.
+  if (isZip) {
+    try {
+      validateZipEntries(entries);
+    } catch (error) {
+      fail(error.message);
+    }
+  }
+
+  // Account for implicit directories as well. A file may not also be a directory.
+  const parents = new Set();
+  for (const name of files.keys()) {
+    for (let parent = path.posix.dirname(name); parent !== "."; parent = path.posix.dirname(parent)) {
+      parents.add(parent);
+      if (files.has(parent)) fail(`archive contains a file used as a directory: ${parent}`);
+    }
+  }
+  for (const directory of directories) {
+    if (!parents.has(directory)) fail(`archive contains an unexpected directory entry: ${directory}/`);
+  }
+
+  // Verify the original entry bytes and permission bits without extraction.
+  const manifestEntry = files.get("manifest.json");
+  if (!manifestEntry) fail("archive is missing manifest.json");
+  const manifest = JSON.parse(manifestEntry.data.toString("utf8"));
+  if (expected.platform && manifest.platform !== expected.platform) {
+    fail(`archive platform ${manifest.platform} does not match expected ${expected.platform}`);
+  }
+  if (expected.arch && manifest.arch !== expected.arch) {
+    fail(`archive arch ${manifest.arch} does not match expected ${expected.arch}`);
+  }
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+    fail("manifest.json does not list packaged files");
+  }
+  const listed = new Set();
+  for (const entry of manifest.files) {
+    if (!isSafePackageRelative(entry.path)) fail(`manifest lists an unsafe path: ${entry.path}`);
+    if (listed.has(entry.path)) fail(`manifest lists a duplicate path: ${entry.path}`);
+    listed.add(entry.path);
+    const file = files.get(entry.path);
+    if (!file) fail(`manifest file missing from archive: ${entry.path}`);
+    if (file.data.length !== entry.size) {
+      fail(`manifest size mismatch for ${entry.path}: ${file.data.length} != ${entry.size}`);
+    }
+    if (sha256(file.data) !== entry.sha256) {
+      fail(`manifest digest mismatch for ${entry.path}`);
+    }
+    if (file.mode.toString(8).padStart(4, "0") !== entry.mode) {
+      fail(`manifest mode mismatch for ${entry.path}: archive ${file.mode.toString(8)} != ${entry.mode}`);
+    }
+  }
+  for (const name of files.keys()) {
+    if (listed.has(name) || name === "SHA256SUMS" || name === "manifest.json") continue;
+    fail(`archive contains a file that is not in the manifest: ${name}`);
+  }
+  console.log(`verified ${archivePath}`);
+  console.log(`  version ${manifest.version}, platform ${manifest.platform}, arch ${manifest.arch}`);
+  console.log(`  ${manifest.files.length} manifest files verified`);
+  return manifest;
 }
 
-function main() {
+async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.verify) {
-    verifyPackage(path.resolve(options.verify), {
+    await verifyPackage(path.resolve(options.verify), {
       platform: options.platform,
       arch: options.arch,
     });
     return;
   }
-  buildArchive(options);
+  await buildArchive(options);
 }
 
 // The offline checker renders the canonical document from trusted source
@@ -984,11 +706,9 @@ function main() {
 module.exports = { dependenciesText };
 
 if (require.main === module) {
-  try {
-    main();
-  } catch (error) {
+  main().catch((error) => {
     if (!(error instanceof PackageError)) throw error;
     console.error(`package.js: error: ${error.message}`);
-    process.exit(1);
-  }
+    process.exitCode = 1;
+  });
 }

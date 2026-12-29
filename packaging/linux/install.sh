@@ -148,46 +148,26 @@ if [ -n "$archive" ] || [ -n "$expected_sha256" ]; then
     [ "$archive_sha_lower" = "$expected_lower" ] || die "external archive SHA-256 mismatch: expected $expected_lower, got $archive_sha_lower; nothing was installed"
     note "external archive digest verified: $archive_sha_lower"
 
-    if ! tar -tzf "$archive_copy" >/dev/null 2>&1; then
-        die "cannot list archive contents: $archive; nothing was installed"
-    fi
-    archive_entries=$(tar -tzf "$archive_copy")
-    while IFS= read -r entry; do
-        [ -n "$entry" ] || die "archive contains an empty member name; nothing was installed"
-        case "$entry" in
-            /* | *..* | *\\* | *[[:cntrl:]]*) die "unsafe archive member path: $entry; nothing was installed" ;;
-        esac
-    done <<EOF
-$archive_entries
-EOF
-    if ! tar -tvzf "$archive_copy" | awk 'substr($0, 1, 1) != "-" && substr($0, 1, 1) != "d" { exit 1 }'; then
-        die "archive contains a symlink, hard link or special file; refusing to extract; nothing was installed"
-    fi
-
+    # The external digest authenticates the one executable extracted here.
+    # The native verifier checks the entire archive before creating its output tree.
+    bootstrap=$archive_tmp/nexcabd
+    (set -o noclobber; umask 077; tar -xOzf "$archive_copy" --occurrence=1 -- bin/nexcabd >"$bootstrap") \
+        || die "cannot read bin/nexcabd from the verified archive; nothing was installed"
+    chmod 0700 "$bootstrap"
     package_dir=$archive_tmp/package
-    mkdir -m 0700 -- "$package_dir" \
-        || die "cannot create the controlled extraction directory; nothing was installed"
-    tar -xzf "$archive_copy" -C "$package_dir" --no-same-owner --no-same-permissions \
-        || die "cannot extract the verified archive into a temporary directory; nothing was installed"
-    unsafe_extract=$(find "$package_dir" -mindepth 1 ! -type f ! -type d -print 2>/dev/null || true)
-    if [ -n "$unsafe_extract" ]; then
-        die "archive extraction produced a symlink or special file: $unsafe_extract; nothing was installed"
-    fi
-    escape_check=$(find "$package_dir" -mindepth 1 -print0 | while IFS= read -r -d '' path; do
-        case "$path" in
-            "$package_dir"/*) ;;
-            *) printf '%s\n' "$path" ;;
+    if ! extraction_error=$("$bootstrap" --extract-package "$archive_copy" "$expected_lower" "$package_dir" 2>&1); then
+        case "$extraction_error" in
+            *"archive contains an unsafe path:"*) die "unsafe archive member path: $extraction_error; nothing was installed" ;;
+            *"Permission denied"*) die "cannot run the verifier or read the archive; check permissions and use a private TMPDIR that allows execution: $extraction_error; nothing was installed" ;;
+            *) die "cannot verify and extract the controlled archive: $extraction_error; nothing was installed" ;;
         esac
-    done)
-    if [ -n "$escape_check" ]; then
-        die "archive member escaped the temporary extraction directory: $escape_check; nothing was installed"
     fi
     note "controlled archive copy extracted and verified"
 fi
 
 # Pre-load integrity gate: verify the package manifest, SHA256SUMS and the
 # helper itself BEFORE sourcing any package-provided shell code. Only system
-# commands and basic shell parsing are used here; no archive code runs first.
+# commands and basic shell parsing are used here.
 [ -f "$package_dir/manifest.json" ] && [ ! -L "$package_dir/manifest.json" ] \
     || die "manifest.json is missing or unsafe in the package directory"
 [ -f "$package_dir/SHA256SUMS" ] && [ ! -L "$package_dir/SHA256SUMS" ] \
@@ -197,6 +177,7 @@ fi
 # unsafe entries (absolute paths, parent references, backslashes, symlinks)
 # and require the helper we are about to source to be covered.
 common_listed=0
+daemon_listed=0
 while IFS= read -r line; do
     [ -n "$line" ] || die "malformed empty line in SHA256SUMS"
     digest=${line%% *}
@@ -214,13 +195,15 @@ while IFS= read -r line; do
     [ -f "$target" ] && [ ! -L "$target" ] || die "packaged file missing or unsafe: $relpath"
     actual=$(sha256sum -- "$target" | cut -d' ' -f1)
     [ "$actual" = "$digest" ] || die "digest mismatch for $relpath"
-    if [ "$relpath" = "common.sh" ]; then
-        common_listed=1
-    fi
+    case "$relpath" in
+        common.sh) common_listed=1 ;;
+        bin/nexcabd) daemon_listed=1 ;;
+    esac
 done <"$package_dir/SHA256SUMS"
 [ "$common_listed" -eq 1 ] || die "SHA256SUMS does not list common.sh; refusing to load package helpers"
 [ -f "$package_dir/common.sh" ] && [ ! -L "$package_dir/common.sh" ] \
     || die "common.sh is missing or unsafe in the package directory"
+[ "$daemon_listed" -eq 1 ] || die "SHA256SUMS does not list bin/nexcabd"
 
 package_version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$package_dir/manifest.json" | head -n 1)
 package_platform=$(sed -n 's/.*"platform"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$package_dir/manifest.json" | head -n 1)
@@ -230,7 +213,7 @@ package_arch=$(sed -n 's/.*"arch"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$
 [ "$package_arch" = "$(uname -m)" ] || die "package architecture '$package_arch' does not match $(uname -m)"
 
 # Only after the package and common.sh digest have been verified may the
-# helper be sourced (it is the first package-provided code that runs).
+# helper be sourced.
 # shellcheck source=packaging/linux/common.sh
 . "$package_dir/common.sh"
 
@@ -285,8 +268,8 @@ service_dir=$program_dir/service
 # exclusive flock for the whole stop/check/write/delete critical section. The
 # lock file is never unlinked; a dead holder's kernel flock is released
 # automatically, so stale-lock takeover is atomic while a live holder rejects
-# the concurrent operation. Bash and Node use the same flock protocol.
-nexcab_acquire_upgrade_lock "$prefix" "install"
+# the concurrent operation. The native maintenance process takes the same lock.
+nexcab_acquire_upgrade_lock "$prefix" "install" "$package_dir/bin/nexcabd"
 nexcab_check_home "$home"
 if [ "$start_service" -eq 1 ] && [ -e "$unit_gate" ] && ! nexcab_unit_is_owned "$unit_gate" "$program_dir" "$home"; then
     die "--start was requested but $unit_gate is not managed by the nexcab installer; refusing to enable or start a foreign unit"

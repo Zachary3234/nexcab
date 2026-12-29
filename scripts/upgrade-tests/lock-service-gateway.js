@@ -9,18 +9,17 @@ const path = require("node:path");
 const { test } = require("node:test");
 
 const {
-  REPO_ROOT,
   ENGINE,
-  OPS,
+  callNative,
   fileSha256,
   run,
   makeTempDir,
   buildLinuxPackage,
   extractArchive,
   freeGatewayPort,
-  install,
   runUpgrade,
   readLedger,
+  parseUpgradeJson,
   waitFor,
   combinedOutput,
   runUpgradeTool,
@@ -46,11 +45,36 @@ const {
   listenOn,
   closedPort,
   makeSystemdVerifyFixture,
-  runSystemdVerify,
-  stubDaemonListenPython,
+  stubVerificationDaemon,
+  NETWORK_FIXTURE,
 } = require("../upgrade-test-fixture.js");
 
-const { stopTransientDaemon, processExited } = require("../upgrade_service.js");
+function stopUserService(ctx, timeout_ms) {
+  return callNative({ op: "service-stop", ctx, timeout_ms });
+}
+
+function verifyUpgrade(ctx, ledger, preflight, env) {
+  try {
+    callNative({ op: "service-verify", ctx, ledger, preflight }, env);
+  } finally {
+    const saved = readFileIfExists(ctx.stateFile);
+    if (saved) Object.assign(ledger, JSON.parse(saved));
+  }
+}
+
+function runSystemdVerify(f) {
+  try {
+    const result = verifyUpgrade(f.ctx, f.ledger, f.preflight, { PATH: f.stub.binDir + ":" + process.env.PATH });
+    return { result, thrown: null };
+  } catch (thrown) {
+    return { thrown, result: null };
+  }
+}
+
+function listenerMatches(port, host, pid) {
+  const address = host.includes(":") ? "[" + host + "]:" + port : host + ":" + port;
+  return callNative({ op: "service-listener", address, pid });
+}
 
 
 test("stopUserService confirms only stop rc 0, a not-running unit and a free lock", async () => {
@@ -64,9 +88,9 @@ test("stopUserService confirms only stop rc 0, a not-running unit and a free loc
     const ctx = serviceTestContext(dir);
     process.env.PATH = `${stub.binDir}:${realPath}`;
     try {
-      const result = OPS.__test.stopUserService(ctx, 2000);
+      const result = stopUserService(ctx, 2000);
       assert.equal(result.confirmed, false);
-      assert.match(result.detail || "", /exited 3/);
+      assert.match(result.detail || "", /exited (?:exit status: )?3/);
     } finally {
       process.env.PATH = realPath;
     }
@@ -81,7 +105,7 @@ test("stopUserService confirms only stop rc 0, a not-running unit and a free loc
     const ctx = serviceTestContext(dir);
     process.env.PATH = `${stub.binDir}:${realPath}`;
     try {
-      const result = OPS.__test.stopUserService(ctx, 2000);
+      const result = stopUserService(ctx, 2000);
       assert.equal(result.confirmed, false);
       assert.match(result.detail || "", /is-active: active/);
     } finally {
@@ -101,7 +125,7 @@ test("stopUserService confirms only stop rc 0, a not-running unit and a free loc
     process.env.PATH = `${stub.binDir}:${realPath}`;
     try {
       await waitFor(() => ENGINE.probeInstanceLock(ctx.lockPath) === "held", 15000, "the test lock holder did not take the lock");
-      const result = OPS.__test.stopUserService(ctx, 2000);
+      const result = stopUserService(ctx, 2000);
       assert.equal(result.confirmed, false);
       assert.match(result.detail || "", /instance lock: held/);
     } finally {
@@ -110,81 +134,25 @@ test("stopUserService confirms only stop rc 0, a not-running unit and a free loc
     }
   }
 
-  // Case 4: an "unavailable" lock probe (flock not observable) is never a
-  // confirmation, even when the unit reports inactive.
+  // Unsafe lock evidence cannot confirm a stop. Removing flock from PATH
+  // alone has no effect on the native lock probe.
   {
     const dir = path.join(base, "lock-unavailable");
     const stub = makeSystemctlStub(dir, { stop: 0, active: "inactive" });
     const ctx = serviceTestContext(dir);
-    fs.writeFileSync(ctx.lockPath, "", { mode: 0o600, flag: "wx" });
-    // Minimal PATH: only the stub systemctl. `sh`/`flock` are unresolvable,
-    // so probeInstanceLock reports "unavailable" (hasCommand degrades to false).
+    const actualLock = path.join(dir, "actual.lock");
+    fs.writeFileSync(actualLock, "", { mode: 0o600, flag: "wx" });
+    fs.symlinkSync(actualLock, ctx.lockPath);
     process.env.PATH = stub.binDir;
     try {
-      const result = OPS.__test.stopUserService(ctx, 2000);
+      const result = stopUserService(ctx, 2000);
       assert.equal(result.confirmed, false);
       assert.match(result.detail || "", /instance lock: unavailable/);
+      fs.unlinkSync(ctx.lockPath);
+      fs.renameSync(actualLock, ctx.lockPath);
+      assert.equal(stopUserService(ctx, 2000).confirmed, true);
     } finally {
       process.env.PATH = realPath;
-    }
-  }
-});
-
-
-test("stopTransientDaemon confirms child exit and a free lock; processExited probes live processes", async () => {
-  const base = makeTempDir("stop-transient");
-  const hardKill = (child) => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // already gone
-    }
-  };
-
-  // Case 1: a TERM-ignoring Node child is escalated to SIGKILL and confirmed
-  // once it is observably gone and the lock is free. The finally block kills
-  // it again on any assertion failure so no orphan survives the test.
-  {
-    const ctx = { lockPath: path.join(base, "c1.lock") };
-    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });
-    try {
-      const result = stopTransientDaemon(child, ctx, 3000);
-      assert.equal(result.confirmed, true, `expected a confirmed stop, got: ${JSON.stringify(result)}`);
-      assert.equal(processExited(child), true);
-    } finally {
-      hardKill(child);
-    }
-  }
-
-  // Case 2: the child exits, but a foreign holder keeps the instance lock
-  // held -> the stop is NOT confirmed (a live writer is not excluded).
-  {
-    const ctx = { lockPath: path.join(base, "c2.lock") };
-    const holder = holdInstanceLock(ctx.lockPath);
-    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], { stdio: "ignore" });
-    try {
-      await waitFor(() => ENGINE.probeInstanceLock(ctx.lockPath) === "held", 15000, "the test lock holder did not take the lock");
-      const result = stopTransientDaemon(child, ctx, 1500);
-      assert.equal(result.confirmed, false);
-      assert.match(result.detail || "", /process exited: yes/);
-      assert.match(result.detail || "", /instance lock: held/);
-    } finally {
-      hardKill(child);
-      killHolder(holder);
-    }
-  }
-
-  // Case 3: processExited answers for a live child (false) and for a killed
-  // child (true; an unreaped zombie counts as exited via its /proc state).
-  {
-    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], { stdio: "ignore" });
-    try {
-      assert.equal(processExited(child), false, "a live child is not exited");
-      child.kill("SIGKILL");
-      await waitFor(() => processExited(child), 5000, "the killed child was not observed as exited");
-    } finally {
-      hardKill(child);
     }
   }
 });
@@ -220,6 +188,7 @@ test("systemd verification failure never rolls back while the stop is unconfirme
       programDir: scene.installDir,
       unitPath,
       dbPath: scene.dbPath,
+      configPath: scene.configPath,
       dataDir: path.join(scene.home, "data"),
       lockPath: scene.lockPath,
       stateDir,
@@ -258,14 +227,14 @@ test("systemd verification failure never rolls back while the stop is unconfirme
     try {
       await waitFor(() => ENGINE.probeInstanceLock(scene.lockPath) === "held", 15000, "the test lock holder did not take the lock");
       process.env.PATH = `${stub.binDir}:${realPath}`;
-      OPS.__test.verifyUpgrade(ctx, ledger, preflight);
+      verifyUpgrade(ctx, ledger, preflight);
     } catch (error) {
       thrown = error;
     } finally {
       process.env.PATH = realPath;
       killHolder(holder);
     }
-    assert.ok(thrown instanceof ENGINE.UpgradeError, `verifyUpgrade must fail, got: ${thrown}`);
+    assert.ok(thrown instanceof Error, `verifyUpgrade must fail, got: ${thrown}`);
     assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL, `unconfirmed stop must exit 4, got ${thrown.exitClass}: ${thrown.message}`);
     assert.match(thrown.message, /stop unconfirmed/);
     assert.match(thrown.message, /instance lock: held/);
@@ -298,20 +267,20 @@ test("systemd verification failure after a confirmed stop keeps manual state and
     upgradeDeclaration: null,
     service: { managed_by_systemd: true, active: "active" },
     targetVersion: "0.1.0",
-    nodeId: "test-node",
+    nodeId: "fixture-node-id",
     config: { daemon: { gateway: "127.0.0.1:0" } },
   };
   const realPath = process.env.PATH;
   let thrown = null;
   try {
     process.env.PATH = `${stub.binDir}:${realPath}`;
-    OPS.__test.verifyUpgrade(f.ctx, f.ledger, preflight);
+    verifyUpgrade(f.ctx, f.ledger, preflight);
   } catch (error) {
     thrown = error;
   } finally {
     process.env.PATH = realPath;
   }
-  assert.ok(thrown instanceof ENGINE.UpgradeError, `verifyUpgrade must fail, got: ${thrown}`);
+  assert.ok(thrown instanceof Error, `verifyUpgrade must fail, got: ${thrown}`);
   assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL, `confirmed stop must go to manual recovery, got ${thrown.exitClass}: ${thrown.message}`);
   assert.match(thrown.message, /confirmed stopped/i);
   assert.equal(f.ledger.phase, "needs-manual");
@@ -332,14 +301,14 @@ test("a daemon that exits during the readiness wait fails promptly (no full-time
   let thrown = null;
   const startedAt = Date.now();
   try {
-    OPS.__test.verifyUpgrade(f.ctx, f.ledger, preflight);
+    verifyUpgrade(f.ctx, f.ledger, preflight);
   } catch (error) {
     thrown = error;
   } finally {
     cleanupVerifyRuntime(f.ledger);
   }
   const elapsed = Date.now() - startedAt;
-  assert.ok(thrown instanceof ENGINE.UpgradeError, `verifyUpgrade must fail, got: ${thrown}`);
+  assert.ok(thrown instanceof Error, `verifyUpgrade must fail, got: ${thrown}`);
   assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL);
   // The readiness timeout is 30s; the early exit must abort the wait far
   // before it. The old code relied on the child "exit" event flag, which
@@ -433,11 +402,80 @@ test("systemd verification path checks status identity/schema, service list and 
   for (const item of failureCases) {
     const f = await item.fixture();
     const { thrown, result } = runSystemdVerify(f);
-    assert.ok(thrown instanceof ENGINE.UpgradeError, `${item.label}: expected an UpgradeError, got result=${result} thrown=${thrown}`);
+    assert.ok(thrown instanceof Error, `${item.label}: expected an UpgradeError, got result=${result} thrown=${thrown}`);
     assert.match(thrown.message, item.expect, `${item.label}: unexpected message: ${thrown.message}`);
     assert.equal(f.ledger.phase, "needs-manual", `${item.label}: failure must keep the scene stopped for manual recovery`);
     assert.ok(f.ledger.failure && f.ledger.failure.manual_path, `${item.label}: manual recovery path recorded`);
     assert.match(f.stub.readLog(), /stop nexcab\.service/, `${item.label}: stop attempted before evidence decision`);
+  }
+});
+
+
+test("the database gate rejects a managed start without requesting a stop", () => {
+  const f = makeSystemdVerifyFixture("sysd-db-before-start", {
+    statusFields: { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" },
+  });
+  f.stub = makeSystemctlStub(path.join(f.dir, "observe-only"), { active: "active" });
+  const companion = f.dbPath + "-journal";
+  const bytes = Buffer.from("pre-start companion evidence");
+  fs.writeFileSync(companion, bytes);
+  const { thrown } = runSystemdVerify(f);
+  assert.equal(thrown?.exitClass, ENGINE.EXIT_MANUAL, thrown?.message);
+  assert.match(thrown.message, /pre-start database companion file.*-journal/);
+  assert.match(thrown.message, /stop unconfirmed/);
+  assert.doesNotMatch(f.stub.readLog(), /(?:start|stop) nexcab\.service/);
+  assert.equal(f.ledger.phase, "needs-manual");
+  assert.equal(f.ledger.steps.verified?.result_at, undefined);
+  assert.equal(f.ledger.post_verified_db_sha256, null);
+  assert.deepEqual(fs.readFileSync(companion), bytes);
+});
+
+
+test("managed readiness cannot publish verification with invalid database evidence", async () => {
+  const statusFields = { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" };
+  const { server, port } = await listenEphemeral();
+  try {
+    for (const { name, code, problem } of [
+      {
+        name: "foreign-key",
+        code: [
+          'const { DatabaseSync } = require("node:sqlite");',
+          'const db = new DatabaseSync(process.argv[1], { enableForeignKeyConstraints: false });',
+          'db.exec("INSERT INTO tcp_mappings VALUES (12001, \'missing-identity\')");',
+          'db.close();',
+        ].join("\n"),
+        problem: /post-verification database failed foreign_key_check/,
+      },
+      {
+        name: "companion",
+        code: 'require("node:fs").writeFileSync(process.argv[1] + "-journal", "post-start companion evidence");',
+        problem: /post-verification database companion file.*-journal/,
+      },
+    ]) {
+      const f = makeSystemdVerifyFixture("sysd-db-after-start-" + name, {
+        statusFields,
+        gateway: "127.0.0.1:" + port,
+        serviceListCommand: (scene) => [process.execPath, "-e", code, scene.dbPath],
+      });
+      const { thrown } = runSystemdVerify(f);
+      assert.equal(thrown?.exitClass, ENGINE.EXIT_MANUAL, thrown?.message);
+      assert.match(thrown.message, problem);
+      assert.match(f.stub.readLog(), /start nexcab\.service/);
+      assert.match(f.stub.readLog(), /stop nexcab\.service/);
+      assert.equal(f.ledger.phase, "needs-manual");
+      assert.equal(f.ledger.failure.step, "verified");
+      assert.equal(f.ledger.steps.verified?.result_at, undefined);
+      assert.equal(f.ledger.post_verified_db_sha256, null);
+      assert.ok(fs.existsSync(f.oldDbPath) && fs.existsSync(f.backupDir));
+      if (name === "companion") {
+        assert.equal(fs.readFileSync(f.dbPath + "-journal", "utf8"), "post-start companion evidence");
+        assert.equal(fileSha256(f.dbPath), f.liveDigest);
+      } else {
+        assert.notEqual(fileSha256(f.dbPath), f.liveDigest, "persisted database failure evidence survives");
+      }
+    }
+  } finally {
+    await closeServer(server);
   }
 });
 
@@ -478,6 +516,29 @@ test("shared upgrade lock: stale takeover, non-terminal ledger guard, rotation a
       assert.match(combinedOutput(blocked), /unfinished upgrade/);
       assert.equal(fs.readFileSync(stateFile, "utf8"), blockedText);
       assert.ok(fs.existsSync(scene.installDir));
+    }
+
+    // Do not discard a leading BOM or replace malformed UTF-8 with U+FFFD.
+    // Neither kind of invalid evidence can authorize actions on this install.
+    const service = path.join(scene.installDir, "service", "nexcab-service.sh");
+    const gates = [
+      ...["install.sh", "uninstall.sh"].map((script) => [
+        path.join(bExtract, script), "--prefix", scene.prefix, "--home", scene.home, "--no-service",
+      ]),
+      [service, "start"], [service, "enable"],
+    ];
+    const invalidUtf8 = Buffer.concat([Buffer.from('{"invalid":"'), Buffer.from([0xff]), Buffer.from('",' + completedBytes.slice(1))]);
+    for (const bad of [Buffer.from("\uFEFF" + completedBytes), invalidUtf8]) {
+      fs.writeFileSync(stateFile, bad);
+      for (const args of gates) {
+        const blocked = run("bash", args, { env: {
+          ...process.env, HOME: scene.homeRoot, XDG_CONFIG_HOME: path.join(scene.work, "no-units"),
+        } });
+        assert.notEqual(blocked.status, 0);
+        assert.match(combinedOutput(blocked), /unfinished upgrade or invalid ledger/);
+        assert.deepEqual(fs.readFileSync(stateFile), bad);
+        assert.ok(fs.existsSync(scene.installDir));
+      }
     }
 
     // Restore the completed ledger and start a new operation: the terminal
@@ -581,34 +642,23 @@ test("active managed service holding the instance lock is allowed into the stop 
   await withScene("active-service-lock", "0.1.0", async (scene) => {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    const workDir = makeTempDir("active-service-lock-bpkg");
-    const bpkg = ENGINE.extractVerifiedPackage(bArchive, workDir);
-    const realHomeEnv = process.env.HOME;
-    let ctx;
-    try {
-      process.env.HOME = scene.homeRoot;
-      ctx = OPS.__test.resolveContext({ prefix: scene.prefix, home: scene.home, service: false, json: true });
-    } finally {
-      process.env.HOME = realHomeEnv;
-    }
-    const originalConfig = fs.readFileSync(ctx.configPath);
+    const configHome = path.join(scene.work, "systemd-config");
+    const unitPath = path.join(configHome, "systemd", "user", "nexcab.service");
+    const configPath = scene.configPath;
+    const managerEnv = { XDG_CONFIG_HOME: configHome };
+    const originalConfig = fs.readFileSync(configPath);
 
     // Preflight rejects an occupied gateway on an explicit IPv4 address,
     // IPv6 loopback and the default 5080 (never skipped).
     const checkRejected = (expected) => {
-      assert.throws(
-        () => OPS.__test.preflightChecks(ctx, bpkg, "preflight-gateway-test"),
-        (error) => {
-          assert.ok(error instanceof ENGINE.UpgradeError);
-          assert.equal(error.exitClass, ENGINE.EXIT_REJECTED);
-          assert.match(error.message, expected);
-          return true;
-        },
-      );
+      const result = runUpgrade(bExtract, bArchive, scene, ["--dry-run"], managerEnv);
+      assert.equal(result.status, ENGINE.EXIT_REJECTED, combinedOutput(result));
+      assert.match(combinedOutput(result), expected);
+      assert.equal(readLedger(scene), null, "a rejected dry run does not start a ledger");
     };
     const v4 = await listenOn("127.0.0.1", 0);
     try {
-      fs.writeFileSync(ctx.configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${v4.port}"\n`);
+      fs.writeFileSync(configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${v4.port}"\n`);
       checkRejected(/gateway port/);
     } finally {
       await closeServer(v4.server);
@@ -621,7 +671,7 @@ test("active managed service holding the instance lock is allowed into the stop 
     }
     if (v6) {
       try {
-        fs.writeFileSync(ctx.configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "[::1]:${v6.port}"\n`);
+        fs.writeFileSync(configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "[::1]:${v6.port}"\n`);
         checkRejected(/gateway port/);
       } finally {
         await closeServer(v6.server);
@@ -634,28 +684,22 @@ test("active managed service holding the instance lock is allowed into the stop 
       defaultListener = null;
     }
     try {
-      fs.writeFileSync(ctx.configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\n`);
-      checkRejected(/gateway port 5080/);
+      fs.writeFileSync(configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\n`);
+      checkRejected(/gateway port.*5080/);
     } finally {
       if (defaultListener) await closeServer(defaultListener.server);
-      fs.writeFileSync(ctx.configPath, originalConfig);
+      fs.writeFileSync(configPath, originalConfig);
     }
 
     // Only the managed-service phase has a unit; gateway checks must not query the host manager.
-    writeOwnedUnit(ctx.unitPath, scene.installDir, scene.home);
+    writeOwnedUnit(unitPath, scene.installDir, scene.home);
     // A real flock holder with the active managed unit's MainPID is allowed.
     const holderDir = path.join(scene.work, "active-holder");
     fs.mkdirSync(holderDir, { recursive: true });
     const pidFile = path.join(holderDir, "daemon.pid");
     const stateFile = path.join(holderDir, "active");
     fs.writeFileSync(stateFile, "active\n");
-    const holderScript = `import fcntl, os, sys, time
-handle = open(sys.argv[1], "a+")
-fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-open(sys.argv[2], "w").write(str(os.getpid()))
-time.sleep(60)
-`;
-    const holder = spawn("python3", ["-c", holderScript, scene.lockPath, pidFile], { stdio: "ignore" });
+    const holder = spawn("flock", ["-xnF", scene.lockPath, process.execPath, NETWORK_FIXTURE, "hold", pidFile], { stdio: "ignore" });
     let sleepHolder = null;
     try {
       await waitFor(() => fs.existsSync(pidFile) && ENGINE.probeInstanceLock(scene.lockPath) === "held", 15000, "active holder did not take the lock");
@@ -688,31 +732,25 @@ time.sleep(60)
       const mismatched = spawn("sleep", ["30"], { stdio: "ignore" });
       sleepHolder = mismatched;
       const mismatchStubDir = makeActiveStub(path.join(scene.work, "stub-mismatch"), mismatched.pid, false);
-      try {
-        process.env.PATH = `${mismatchStubDir}:${realPath}`;
-        assert.throws(
-          () => OPS.__test.preflightChecks(ctx, bpkg, "preflight-mismatch"),
-          (error) => {
-            assert.ok(error instanceof ENGINE.UpgradeError && error.exitClass === ENGINE.EXIT_REJECTED);
-            assert.match(error.message, /instance lock/);
-            return true;
-          },
-        );
-        process.env.PATH = `${matchStubDir}:${realPath}`;
-        // Matching MainPID: preflight accepts the active service's lock owner.
-        const preflight = OPS.__test.preflightChecks(ctx, bpkg, "preflight-match");
-        assert.equal(preflight.service.active, "active");
-        assert.ok(
-          preflight.checks.find((c) => c.name === "instance-lock" && c.status === "ok"),
-          "active managed service lock holder is accepted",
-        );
-      } finally {
-        process.env.PATH = realPath;
-      }
+      const rejected = runUpgrade(bExtract, bArchive, scene, ["--dry-run"], {
+        ...managerEnv, PATH: mismatchStubDir + ":" + realPath,
+      });
+      assert.equal(rejected.status, ENGINE.EXIT_REJECTED, combinedOutput(rejected));
+      assert.match(combinedOutput(rejected), /instance lock/);
+
+      const matched = runUpgrade(bExtract, bArchive, scene, ["--dry-run"], {
+        ...managerEnv, PATH: matchStubDir + ":" + realPath,
+      });
+      assert.equal(matched.status, ENGINE.EXIT_OK, combinedOutput(matched));
+      assert.ok(parseUpgradeJson(matched.stdout).checks.some(
+        (check) => check.name === "instance-lock" && check.status === "ok",
+      ), "active managed service lock holder is accepted");
+      assert.equal(readLedger(scene), null, "a successful dry run does not start a ledger");
       // Full upgrade with --no-service through the active-service stop path:
       // preflight accepts, systemctl stop runs (killing the holder), the
       // instance lock becomes free and the transient verification completes.
       const upgrade = runUpgrade(bExtract, bArchive, scene, [], {
+        ...managerEnv,
         PATH: `${matchStubDir}:${realPath}`,
       });
       assert.equal(upgrade.status, ENGINE.EXIT_OK, `active-service upgrade failed: ${combinedOutput(upgrade)}`);
@@ -721,7 +759,6 @@ time.sleep(60)
     } finally {
       killHolder(holder);
       if (sleepHolder) killHolder(sleepHolder);
-      fs.rmSync(workDir, { recursive: true, force: true });
     }
   });
 });
@@ -729,14 +766,6 @@ time.sleep(60)
 
 test("gateway verification supports default 5080, IPv6, explicit addresses and rejects unrelated listeners", async () => {
   const statusFields = { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" };
-  const defaultGw = OPS.__test.parseGatewayAddress({});
-  assert.equal(defaultGw.host, "127.0.0.1");
-  assert.equal(defaultGw.port, 5080, "default gateway port must not be skipped");
-  assert.equal(OPS.__test.parseGatewayAddress({ daemon: { gateway: "[::1]:5099" } }).probeHost, "::1");
-  const wildcard = OPS.__test.parseGatewayAddress({ daemon: { gateway: "0.0.0.0:5099" } });
-  assert.equal(wildcard.host, "0.0.0.0");
-  assert.equal(wildcard.probeHost, "127.0.0.1");
-  assert.equal(OPS.__test.parseGatewayAddress({ daemon: { gateway: "localhost:5080" } }).ok, false);
 
   const runSuccessWithListener = async ({ host, port, gateway, config }) => {
     const f = makeSystemdVerifyFixture(`gw-${host.replace(/[^a-z0-9]/gi, "")}-${port}`, {
@@ -805,7 +834,7 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
       mainPid: process.pid,
     });
     const { thrown } = runSystemdVerify(f);
-    assert.ok(thrown instanceof ENGINE.UpgradeError, "missing default 5080 listener must fail verification");
+    assert.ok(thrown instanceof Error, "missing default 5080 listener must fail verification");
     assert.match(thrown.message, /gateway port 5080|gateway port .* not listening/);
   }
   // Unrelated listener on the configured port: the listener PID does not
@@ -820,83 +849,12 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
         mainPid: unrelated.pid,
       });
       const { thrown } = runSystemdVerify(f);
-      assert.ok(thrown instanceof ENGINE.UpgradeError, "unrelated listener must not pass verification");
+      assert.ok(thrown instanceof Error, "unrelated listener must not pass verification");
       assert.match(thrown.message, /unrelated process|not listening/);
     } finally {
       unrelated.kill("SIGKILL");
       await closeServer(server);
     }
-  }
-});
-
-
-test("shared lock inherited fd: concurrent Node contenders and kernel stale-lock release", async () => {
-  const work = makeTempDir("lock-contenders");
-  const lockPath = path.join(work, "contend.lock");
-  const runner = `
-const fs = require("node:fs");
-const E = require(${JSON.stringify(path.join(REPO_ROOT, "scripts", "upgrade.js"))});
-const [lockPath, readyFile, goFile] = process.argv.slice(1);
-fs.writeFileSync(readyFile, "ready");
-const waitArray = new Int32Array(new SharedArrayBuffer(4));
-while (!fs.existsSync(goFile)) Atomics.wait(waitArray, 0, 0, 5);
-try {
-  const holder = E.acquireFlock(lockPath, { busyExitClass: 2 });
-  process.stdout.write("ACQUIRED\\n");
-  Atomics.wait(waitArray, 0, 0, 2500);
-  E.releaseFlock(holder);
-  process.stdout.write("RELEASED\\n");
-  process.exit(0);
-} catch (error) {
-  process.stdout.write("REJECTED:" + error.exitClass + "\\n");
-  process.exit(0);
-}
-`;
-  const goFile = path.join(work, "go");
-  const children = Array.from({ length: 6 }, (_, index) => {
-    const readyFile = path.join(work, `ready-${index}`);
-    const child = spawn(
-      process.execPath,
-      ["-e", runner, lockPath, readyFile, goFile],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
-    child.stdout.resume();
-    let output = "";
-    child.stdout.on("data", (chunk) => { output += chunk; });
-    child.stderr.resume();
-    return { child, readyFile, getOutput: () => output };
-  });
-  try {
-    await waitFor(() => children.every((item) => fs.existsSync(item.readyFile)), 20000, "contenders did not become ready");
-    fs.writeFileSync(goFile, "go");
-    const results = await Promise.all(
-      children.map((item) => new Promise((resolve) => {
-        item.child.once("exit", (code) => resolve({ code, output: item.getOutput() }));
-      })),
-    );
-    const acquired = results.filter((item) => item.output.includes("ACQUIRED"));
-    const rejected = results.filter((item) => item.output.includes("REJECTED"));
-    assert.equal(acquired.length, 1, `exactly one contender must enter the critical section: ${JSON.stringify(results)}`);
-    assert.equal(rejected.length, 5, `the other contenders must be rejected: ${JSON.stringify(results)}`);
-    assert.ok(acquired[0].output.includes("RELEASED"), "the winner was not observed to release the lock");
-  } finally {
-    for (const { child } of children) if (child.exitCode === null) child.kill("SIGKILL");
-  }
-
-  // A killed holder releases the kernel flock without changing the inode.
-  const staleLock = path.join(work, "stale.lock");
-  fs.writeFileSync(staleLock, "", { mode: 0o600 });
-  const inode = fs.statSync(staleLock).ino;
-  const staleHolder = spawn("flock", ["-xn", staleLock, "-c", "sleep 30"], { stdio: "ignore", detached: true });
-  try {
-    await waitFor(() => spawnSync("flock", ["-xn", staleLock, "true"]).status !== 0, 15000, "stale holder did not take the lock");
-    killHolder(staleHolder);
-    await waitFor(() => spawnSync("flock", ["-xn", staleLock, "true"]).status === 0, 15000, "kernel did not release the dead holder's lock");
-    const holder = ENGINE.acquireFlock(staleLock, { busyExitClass: 2 });
-    ENGINE.releaseFlock(holder);
-    assert.equal(fs.statSync(staleLock).ino, inode, "the lock file is never unlinked/recreated");
-  } finally {
-    killHolder(staleHolder);
   }
 });
 
@@ -1050,40 +1008,19 @@ test("active managed service holding the instance lock and listening on configur
   await withScene("active-listening-service", "0.1.0", async (scene) => {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    const workDir = makeTempDir("active-listening-bpkg");
-    const bpkg = ENGINE.extractVerifiedPackage(bArchive, workDir);
-    const realHomeEnv = process.env.HOME;
-    let ctx;
-    try {
-      process.env.HOME = scene.homeRoot;
-      ctx = OPS.__test.resolveContext({ prefix: scene.prefix, home: scene.home, service: false, json: true });
-    } finally {
-      process.env.HOME = realHomeEnv;
-    }
-    writeOwnedUnit(ctx.unitPath, scene.installDir, scene.home);
-    const originalConfig = fs.readFileSync(ctx.configPath);
-    const holderScript = `import fcntl, json, os, socket, sys, time
-lock, pid_file, ready_file, ports = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
-socks = []
-for port in ports:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("127.0.0.1", int(port)))
-    sock.listen(8)
-    socks.append(sock)
-handle = open(lock, "a+")
-fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-open(pid_file, "w").write(str(os.getpid()))
-open(ready_file, "w").write("ready")
-time.sleep(120)
-`;
+    const configHome = path.join(scene.work, "systemd-config");
+    const unitPath = path.join(configHome, "systemd", "user", "nexcab.service");
+    const configPath = scene.configPath;
+    const managerEnv = { XDG_CONFIG_HOME: configHome };
+    writeOwnedUnit(unitPath, scene.installDir, scene.home);
+    const originalConfig = fs.readFileSync(configPath);
     const startHolder = async (dir, ports) => {
       fs.mkdirSync(dir, { recursive: true });
       const pidFile = path.join(dir, "holder.pid");
       const readyFile = path.join(dir, "ready");
       const stateFile = path.join(dir, "active");
       fs.writeFileSync(stateFile, "active\n");
-      const holder = spawn("python3", ["-c", holderScript, scene.lockPath, pidFile, readyFile, JSON.stringify(ports)], { stdio: "ignore" });
+      const holder = spawn("flock", ["-xnF", scene.lockPath, process.execPath, NETWORK_FIXTURE, "hold", pidFile, readyFile, JSON.stringify(ports)], { stdio: "ignore" });
       try {
         await waitFor(() => fs.existsSync(readyFile) && ENGINE.probeInstanceLock(scene.lockPath) === "held",
           15000, "active holder did not acquire the lock/bind ports");
@@ -1123,24 +1060,29 @@ time.sleep(120)
     const realPath = process.env.PATH;
     const holders = [];
     try {
-      // Active managed service holds the instance lock AND listens on the
-      // default node/gateway ports 5022/5080: preflight defers port checks,
-      // stops the service, confirms lock release, re-checks ports, upgrades.
+      // Use two separate loopback ports so the managed-service fixture can
+      // coexist with any instance on the default ports.
+      const nodePort = scene.gatewayPort;
+      let gatewayPort = await freeGatewayPort();
+      while (gatewayPort === nodePort) gatewayPort = await freeGatewayPort();
       fs.writeFileSync(
-        ctx.configPath,
-        '[daemon]\nport = 5022\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:5080"\n',
+        configPath,
+        "[daemon]\nport = " + nodePort + '\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:' + gatewayPort + '"\n',
       );
-      const active = await startHolder(path.join(scene.work, "holder-listen"), [5022, 5080]);
+      const active = await startHolder(path.join(scene.work, "holder-listen"), [nodePort, gatewayPort]);
       holders.push(active);
       const stubDir = active.makeStub(path.join(scene.work, "stub-listen"), { killOnStop: true });
-      process.env.PATH = `${stubDir}:${realPath}`;
-      const preflight = OPS.__test.preflightChecks(ctx, bpkg, "preflight-active-listening");
-      assert.equal(preflight.service.active, "active");
-      assert.ok(
-        preflight.checks.some((check) => check.name === "gateway-port-free" && check.status === "deferred"),
-        "active-service listening ports are deferred until the confirmed stop",
-      );
-      const upgrade = runUpgrade(bExtract, bArchive, scene, [], { PATH: `${stubDir}:${realPath}` });
+      const dryRun = runUpgrade(bExtract, bArchive, scene, ["--dry-run"], {
+        ...managerEnv, PATH: stubDir + ":" + realPath,
+      });
+      assert.equal(dryRun.status, ENGINE.EXIT_OK, combinedOutput(dryRun));
+      const preflight = parseUpgradeJson(dryRun.stdout);
+      assert.equal(readLedger(scene), null, "a successful dry run does not start a ledger");
+      for (const name of ["node-port-free", "gateway-port-free"]) {
+        assert.ok(preflight.checks.some((check) => check.name === name && check.status === "deferred"),
+          name + " is deferred until the managed service stop is confirmed");
+      }
+      const upgrade = runUpgrade(bExtract, bArchive, scene, [], { ...managerEnv, PATH: `${stubDir}:${realPath}` });
       assert.equal(upgrade.status, ENGINE.EXIT_OK, `active listening service upgrade failed: ${combinedOutput(upgrade)}`);
       assert.equal(readLedger(scene).phase, "completed");
       assert.equal(ENGINE.probeInstanceLock(scene.lockPath), "free", "transient verification stopped after upgrade");
@@ -1153,22 +1095,21 @@ time.sleep(120)
       const foreignPort = foreign.port;
       try {
         fs.writeFileSync(
-          ctx.configPath,
+          configPath,
           `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${foreignPort}"\n`,
         );
         const programBefore = fileSha256(path.join(scene.installDir, "bin", "nexcabd"));
         const dbBefore = fileSha256(scene.dbPath);
-        const configBefore = fileSha256(ctx.configPath);
+        const configBefore = fileSha256(configPath);
         const active2 = await startHolder(path.join(scene.work, "holder-foreign"), []);
         holders.push(active2);
         const stubDir2 = active2.makeStub(path.join(scene.work, "stub-foreign-port"), { killOnStop: true });
-        process.env.PATH = `${stubDir2}:${realPath}`;
-        const rejected = runUpgrade(bExtract, bArchive, scene, [], { PATH: `${stubDir2}:${realPath}` });
+        const rejected = runUpgrade(bExtract, bArchive, scene, [], { ...managerEnv, PATH: `${stubDir2}:${realPath}` });
         assert.equal(rejected.status, ENGINE.EXIT_REJECTED, `post-stop foreign port occupancy must reject: ${combinedOutput(rejected)}`);
         assert.match(combinedOutput(rejected), /foreign process|occupied/i);
         assert.equal(fileSha256(path.join(scene.installDir, "bin", "nexcabd")), programBefore, "program unchanged after post-stop port rejection");
         assert.equal(fileSha256(scene.dbPath), dbBefore, "database unchanged after post-stop port rejection");
-        assert.equal(fileSha256(ctx.configPath), configBefore, "config unchanged after post-stop port rejection");
+        assert.equal(fileSha256(configPath), configBefore, "config unchanged after post-stop port rejection");
         await waitFree([active2]);
         fs.rmSync(path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json"), { force: true });
 
@@ -1177,8 +1118,7 @@ time.sleep(120)
         const active3 = await startHolder(path.join(scene.work, "holder-stopfail"), []);
         holders.push(active3);
         const stubDir3 = active3.makeStub(path.join(scene.work, "stub-stopfail"), { killOnStop: false, stopRc: 1 });
-        process.env.PATH = `${stubDir3}:${realPath}`;
-        const rejectedStop = runUpgrade(bExtract, bArchive, scene, [], { PATH: `${stubDir3}:${realPath}` });
+        const rejectedStop = runUpgrade(bExtract, bArchive, scene, [], { ...managerEnv, PATH: `${stubDir3}:${realPath}` });
         assert.notEqual(rejectedStop.status, ENGINE.EXIT_OK, `unconfirmed stop must reject: ${combinedOutput(rejectedStop)}`);
         assert.match(combinedOutput(rejectedStop), /confirmed stopped|stop unconfirmed|failed/i);
         assert.equal(fileSha256(path.join(scene.installDir, "bin", "nexcabd")), programBefore, "program unchanged when stop is unconfirmed");
@@ -1186,12 +1126,10 @@ time.sleep(120)
         await waitFree([active3]);
       } finally {
         await closeServer(foreign.server);
-        fs.writeFileSync(ctx.configPath, originalConfig);
+        fs.writeFileSync(configPath, originalConfig);
       }
     } finally {
-      process.env.PATH = realPath;
       for (const item of holders) killHolder(item.holder);
-      fs.rmSync(workDir, { recursive: true, force: true });
     }
   });
 });
@@ -1199,107 +1137,87 @@ time.sleep(120)
 
 test("gateway socket ownership matches the configured bind address across same-port addresses", async () => {
   const statusFields = { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" };
-  const foreignListenerScript = `import socket, sys, time
-host, port = sys.argv[1], int(sys.argv[2])
-sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-if ":" in host:
-    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-sock.bind((host, port))
-sock.listen(8)
-sys.stdout.write("ready\\n")
-sys.stdout.flush()
-time.sleep(60)
-`;
-  const spawnForeign = async (host, port) => {
-    const child = spawn("python3", ["-c", foreignListenerScript, host, String(port)], { stdio: ["ignore", "pipe", "ignore"] });
+  const spawnListener = async (host, port) => {
+    const child = spawn(process.execPath, [NETWORK_FIXTURE, "listen", host, String(port)], { stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
     child.stdout.on("data", (chunk) => { out += chunk; });
     try {
       await waitFor(
-        () => out.includes("ready") && OPS.__test.listenerPids(port, host).includes(child.pid),
+        () => out.includes("ready") && listenerMatches(port, host, child.pid),
         15000,
-        `foreign listener ${host}:${port} did not become ready`,
+        "listener " + host + ":" + port + " did not become ready",
       );
       return child;
     } catch (error) {
-      child.kill("SIGKILL");
+      killHolder(child);
       throw error;
     }
   };
-  // Same port on different IPv4 addresses: only the exact configured
-  // address belongs to each PID.
+  // Sibling processes on the same port cannot satisfy each other's address proof.
   {
-    const { server, port } = await listenOn("127.0.0.1", 0);
+    const port = await freeGatewayPort();
+    const configured = await spawnListener("127.0.0.1", port);
     let foreign;
     try {
-      foreign = await spawnForeign("127.0.0.2", port);
-      const onConfigured = OPS.__test.listenerPids(port, "127.0.0.1");
-      const onForeign = OPS.__test.listenerPids(port, "127.0.0.2");
-      assert.ok(onConfigured.includes(process.pid), "configured address listener matched");
-      assert.ok(!onConfigured.includes(foreign.pid), "different IPv4 address on the same port must not match");
-      assert.ok(onForeign.includes(foreign.pid), "foreign address matched on its own address");
-      assert.ok(!onForeign.includes(process.pid), "configured listener is not attributed to the foreign address");
-      // A daemon PID on a different address must not satisfy verification
-      // even though the old port-only lookup would have matched it.
+      foreign = await spawnListener("127.0.0.2", port);
+      assert.ok(listenerMatches(port, "127.0.0.1", configured.pid), "configured address listener matched");
+      assert.ok(!listenerMatches(port, "127.0.0.1", foreign.pid), "different IPv4 address on the same port must not match");
+      assert.ok(listenerMatches(port, "127.0.0.2", foreign.pid), "foreign address matched on its own address");
+      assert.ok(!listenerMatches(port, "127.0.0.2", configured.pid), "configured listener is not attributed to the foreign address");
+      const gateway = "127.0.0.1:" + port;
       const f = makeSystemdVerifyFixture("gw-diff-address-fail", {
-        statusFields,
-        gateway: `127.0.0.1:${port}`,
-        mainPid: foreign.pid,
+        statusFields, gateway, mainPid: foreign.pid,
       });
       const { thrown } = runSystemdVerify(f);
-      assert.ok(thrown instanceof ENGINE.UpgradeError, "different-address listener must not pass ownership verification");
+      assert.ok(thrown instanceof Error, "different-address listener must not pass ownership verification");
+      assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL);
       assert.match(thrown.message, /different local address|unrelated process/i);
       const ok = makeSystemdVerifyFixture("gw-diff-address-ok", {
-        statusFields,
-        gateway: `127.0.0.1:${port}`,
-        mainPid: process.pid,
+        statusFields, gateway, mainPid: configured.pid,
       });
       const success = runSystemdVerify(ok);
-      assert.ok(!success.thrown, `configured-address listener should verify: ${success.thrown && success.thrown.message}`);
+      assert.ok(!success.thrown, "configured-address listener should verify: " + (success.thrown && success.thrown.message));
     } finally {
+      killHolder(configured);
       killHolder(foreign);
-      await closeServer(server);
     }
   }
   // Same port across IPv4 127.0.0.1 and IPv6 ::1.
-  let v6 = null;
+  let availableV6;
   try {
-    v6 = await listenOn("::1", 0);
+    availableV6 = await listenOn("::1", 0);
   } catch {
-    v6 = null;
+    availableV6 = null;
   }
-  if (v6) {
-    let foreign4;
+  if (availableV6) {
+    const port = availableV6.port;
+    await closeServer(availableV6.server);
+    const v6 = await spawnListener("::1", port);
+    let v4;
     try {
-      foreign4 = await spawnForeign("127.0.0.1", v6.port);
-      const onV6 = OPS.__test.listenerPids(v6.port, "::1");
-      const onV4 = OPS.__test.listenerPids(v6.port, "127.0.0.1");
-      assert.ok(onV6.includes(process.pid), "IPv6 loopback listener matched for ::1");
-      assert.ok(!onV6.includes(foreign4.pid), "IPv4 listener on the same port is not attributed to ::1");
-      assert.ok(onV4.includes(foreign4.pid), "IPv4 listener matched for 127.0.0.1");
-      assert.ok(!onV4.includes(process.pid), "IPv6 listener is not attributed to 127.0.0.1");
+      v4 = await spawnListener("127.0.0.1", port);
+      assert.ok(listenerMatches(port, "::1", v6.pid), "IPv6 loopback listener matched for ::1");
+      assert.ok(!listenerMatches(port, "::1", v4.pid), "IPv4 listener on the same port is not attributed to ::1");
+      assert.ok(listenerMatches(port, "127.0.0.1", v4.pid), "IPv4 listener matched for 127.0.0.1");
+      assert.ok(!listenerMatches(port, "127.0.0.1", v6.pid), "IPv6 listener is not attributed to 127.0.0.1");
     } finally {
-      killHolder(foreign4);
-      await closeServer(v6.server);
+      killHolder(v6);
+      killHolder(v4);
     }
   }
-  // Wildcard mapping: a wildcard listener matches configured 0.0.0.0 but
-  // not a specific address; configured 0.0.0.0 maps to the loopback probe
-  // address while a specific configured 127.0.0.1 does not match a wildcard
-  // bind on the same port.
+  // A wildcard listener matches its configured wildcard, and an unspecified
+  // bind address uses the loopback target for the connection probe.
   {
     const { server, port } = await listenOn("0.0.0.0", 0);
     try {
-      const wildcard = OPS.__test.listenerPids(port, "0.0.0.0");
-      assert.ok(wildcard.includes(process.pid), "wildcard socket matched for 0.0.0.0");
-      assert.ok(!OPS.__test.listenerPids(port, "127.0.0.1").includes(process.pid), "a specific address does not match a wildcard bind");
+      assert.ok(listenerMatches(port, "0.0.0.0", process.pid), "wildcard socket matched for 0.0.0.0");
+      assert.ok(!listenerMatches(port, "127.0.0.1", process.pid), "a specific address does not match a wildcard bind");
     } finally {
       await closeServer(server);
     }
     const loop = await listenOn("127.0.0.1", 0);
     try {
-      assert.ok(OPS.__test.listenerPids(loop.port, "0.0.0.0").includes(process.pid), "configured wildcard maps to the loopback probe address");
+      assert.ok(listenerMatches(loop.port, "0.0.0.0", process.pid), "configured wildcard maps to the loopback probe address");
     } finally {
       await closeServer(loop.server);
     }
@@ -1309,9 +1227,13 @@ time.sleep(60)
 
 test("ledger no-service policy is honored on re-entry even when --service is passed", async () => {
   const port = await freeGatewayPort();
+  const daemonScript = stubVerificationDaemon(port).replace(
+    ".listen({ host, port, backlog: 16 });",
+    '.listen({ host, port, backlog: 16 }, () => fs.writeFileSync(path.join(process.env.XDG_RUNTIME_DIR, "verification-ready"), ""));',
+  );
   const f = makeTransientVerifyFixture("policy-no-service", {
-    daemonScript: stubDaemonListenPython(port),
-    cliScript: STUB_CLI_READY,
+    daemonScript,
+    cliScript: STUB_CLI_READY.replace("  status)", '  status)\n    [ -e "$XDG_RUNTIME_DIR/verification-ready" ] || exit 1'),
     gateway: `127.0.0.1:${port}`,
   });
   const stubDir = path.join(makeTempDir("policy-no-service-stub"), "sysd");
@@ -1330,7 +1252,7 @@ test("ledger no-service policy is honored on re-entry even when --service is pas
   let thrown = null;
   try {
     process.env.PATH = `${stub.binDir}:${realPath}`;
-    OPS.__test.verifyUpgrade(f.ctx, f.ledger, preflight);
+    verifyUpgrade(f.ctx, f.ledger, preflight);
   } catch (error) {
     thrown = error;
   } finally {
@@ -1351,7 +1273,7 @@ test("gateway port 0 is a configuration failure and never skipped during verific
     mainPid: process.pid,
   });
   const { thrown } = runSystemdVerify(f);
-  assert.ok(thrown instanceof ENGINE.UpgradeError, `gateway port 0 must fail verification, got ${thrown}`);
+  assert.ok(thrown instanceof Error, `gateway port 0 must fail verification, got ${thrown}`);
   assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL, `config verification failure exits manual: ${thrown.message}`);
   assert.match(thrown.message, /gateway configuration error|port is 0/i);
   assert.match(f.stub.readLog(), /stop nexcab\.service/, "service stopped after the config verification failure");

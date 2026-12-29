@@ -109,11 +109,24 @@ if ($ArchivePath -or $ExpectedSha256) {
     if (($archiveItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
         Die "archive is a symlink or reparse point; refusing: $ArchivePath"
     }
-    $script:ArchiveTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('nexcab-install-' + [guid]::NewGuid().ToString('N'))
+    $archiveTempPath = Join-Path ([System.IO.Path]::GetTempPath()) ('nexcab-install-' + [guid]::NewGuid().ToString('N'))
     try {
-        New-Item -ItemType Directory -Force -Path $script:ArchiveTempDir | Out-Null
+        if (Test-Path -LiteralPath $archiveTempPath) {
+            throw 'The controlled archive directory already exists'
+        }
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetOwner($sid)
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [IO.FileSystemAclExtensions]::CreateDirectory([IO.DirectoryInfo]::new($archiveTempPath), $acl)
+        } else {
+            [IO.Directory]::CreateDirectory($archiveTempPath, $acl) | Out-Null
+        }
+        $script:ArchiveTempDir = $archiveTempPath
         $tempRootFull = [System.IO.Path]::GetFullPath($script:ArchiveTempDir).TrimEnd('\')
-        $tempPrefix = $tempRootFull + '\'
         $archiveCopy = Join-Path $tempRootFull 'archive.zip'
         Copy-Item -LiteralPath $ArchivePath -Destination $archiveCopy -Force
         $archiveCopyItem = Get-Item -LiteralPath $archiveCopy -Force
@@ -126,43 +139,37 @@ if ($ArchivePath -or $ExpectedSha256) {
             Die "external archive SHA-256 mismatch: expected $expectedLower, got $archiveSha; nothing was installed"
         }
         Write-Host "external archive digest verified: $archiveSha"
-        $extractDir = Join-Path $tempRootFull 'package'
-        $extractRootFull = [System.IO.Path]::GetFullPath($extractDir).TrimEnd('\')
-        $extractPrefix = $extractRootFull + '\'
+        $extractRootFull = Join-Path $tempRootFull 'package'
+        $bootstrap = Join-Path $tempRootFull 'nexcabd.exe'
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [System.IO.Compression.ZipFile]::OpenRead($archiveCopy)
         try {
-            foreach ($entry in $zip.Entries) {
-                $name = $entry.FullName
-                if ([string]::IsNullOrEmpty($name)) {
-                    Die 'archive contains an empty member name; nothing was installed'
-                }
-                if ($name.Contains('\') -or $name.StartsWith('/') -or $name -match '^[A-Za-z]:' -or $name -match '(^|/)\.\.(/|$)' -or $name -match '(^|/)\.(/|$)' -or $name -match '[\x00-\x1f]') {
-                    Die "unsafe archive member path: $name; nothing was installed"
-                }
-                $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000
-                if ($unixMode -eq 0xA000) {
-                    Die "archive contains a symbolic link entry: $name; nothing was installed"
-                }
-                $entryPath = [System.IO.Path]::GetFullPath((Join-Path $extractRootFull ($name -replace '/', '\')))
-                if (-not $entryPath.StartsWith($extractPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    Die "archive member escapes the temporary extraction directory: $name; nothing was installed"
-                }
+            # The external digest authenticates the one executable streamed
+            # into the private directory. No ZIP path controls its destination.
+            $bootstrapEntries = @($zip.Entries | Where-Object {
+                [string]::Equals($_.FullName, 'bin/nexcabd.exe', [StringComparison]::Ordinal)
+            })
+            if ($bootstrapEntries.Count -ne 1) { throw 'Expected exactly one bin/nexcabd.exe in the verified archive' }
+            $entry = $bootstrapEntries[0]
+            $unixType = ($entry.ExternalAttributes -shr 16) -band 0xF000
+            if (($unixType -ne 0 -and $unixType -ne 0x8000) -or ($entry.ExternalAttributes -band 0x410)) {
+                throw 'The archive bootstrap executable is not a plain file'
             }
-        }
-        finally {
+            $inputStream = $entry.Open()
+            try {
+                $outputStream = [IO.File]::Open($bootstrap, 'CreateNew', 'Write', 'None')
+                try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
+            } finally {
+                $inputStream.Dispose()
+            }
+            if ((Get-Item -LiteralPath $bootstrap).Length -ne $entry.Length) {
+                throw 'Archive bootstrap executable length mismatch'
+            }
+        } finally {
             $zip.Dispose()
         }
-        Expand-Archive -LiteralPath $archiveCopy -DestinationPath $extractRootFull -Force
-        foreach ($item in (Get-ChildItem -LiteralPath $extractRootFull -Recurse -Force)) {
-            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                Die "archive extraction produced a symlink or reparse point: $($item.FullName); nothing was installed"
-            }
-            $itemFull = [System.IO.Path]::GetFullPath($item.FullName)
-            if (-not $itemFull.StartsWith($extractPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                Die "archive extraction escaped the temporary directory: $($item.FullName); nothing was installed"
-            }
-        }
+        & $bootstrap --extract-package $archiveCopy $expectedLower $extractRootFull
+        if ($LASTEXITCODE -ne 0) { throw 'Native archive verification or extraction failed' }
         $packageDir = $extractRootFull
         Write-Host 'controlled archive copy extracted and verified'
     }
@@ -197,6 +204,7 @@ $sumsPath = Join-Path $packageDir 'SHA256SUMS'
 Assert-PlainFile $sumsPath 'SHA256SUMS'
 $sums = @{}
 $commonListed = $false
+$daemonListed = $false
 $lineNumber = 0
 foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
     $lineNumber += 1
@@ -217,8 +225,10 @@ foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
     if ($actual -ne $digest) { Die "digest mismatch for $relPath" }
     $sums[$relPath] = $digest
     if ($relPath -ceq 'common.ps1') { $commonListed = $true }
+    if ($relPath -ceq 'bin/nexcabd.exe') { $daemonListed = $true }
 }
 if (-not $commonListed) { Die 'SHA256SUMS does not list common.ps1; refusing to load package helpers' }
+if (-not $daemonListed) { Die 'SHA256SUMS does not list bin/nexcabd.exe' }
 Assert-PlainFile $commonPath 'common.ps1'
 $commonDigest = (Get-FileHash -LiteralPath $commonPath -Algorithm SHA256).Hash.ToLowerInvariant()
 if (-not $sums.ContainsKey('common.ps1') -or $sums['common.ps1'] -ne $commonDigest) {
@@ -226,7 +236,7 @@ if (-not $sums.ContainsKey('common.ps1') -or $sums['common.ps1'] -ne $commonDige
 }
 
 # Only after manifest, SHA256SUMS and common.ps1 digests were verified may
-# the package helper be dot-sourced (the first package code that executes).
+# the package helper be dot-sourced.
 . $commonPath
 
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -234,36 +244,20 @@ if ($manifest.platform -ne 'windows') { Die "package platform is '$($manifest.pl
 $packageVersion = $manifest.version
 
 # Refuse to overwrite a program directory that is not provably ours.
-$installedVersion = $null
 $Prefix = Assert-NexcabCanonicalWindowsPath $Prefix
 $HomeDir = Assert-NexcabCanonicalWindowsPath $HomeDir
-$prefixLease = Open-NexcabPrefixLease $Prefix
+Assert-NexcabInstallLayout $Prefix $HomeDir
+if (Test-Path -LiteralPath $Prefix) { $null = Read-NexcabInstallRecord $Prefix }
+$packageDaemon = Join-Path $packageDir 'bin\nexcabd.exe'
+$prefixLease = Open-NexcabPrefixLease $Prefix $packageDaemon $sums['bin/nexcabd.exe']
 $homeLease = $null
 try {
-$recordPath = Join-Path $Prefix '.nexcab-install.env'
 if (Test-Path -LiteralPath $Prefix) {
-    if (-not (Test-Path -LiteralPath $recordPath -PathType Leaf)) {
-        Die "$Prefix exists but was not installed by the nexcab installer; refusing to overwrite"
+    $record = Read-NexcabInstallRecord $Prefix
+    if ($record.Version -ne $packageVersion) {
+        Die "a different version ($($record.Version)) is already installed; this installer refuses cross-version replacement, use the upgrade tool"
     }
-    $record = @{}
-    foreach ($line in [System.IO.File]::ReadAllLines($recordPath, [System.Text.Encoding]::UTF8)) {
-        if ($line -match '^([A-Z0-9_]+)=(.*)$') { $record[$Matches[1]] = $Matches[2] }
-    }
-    # Older records quoted the value; strip surrounding quotes so a
-    # pre-existing install is still recognised as the same version.
-    $installedVersion = ([string]$record['NEXCAB_VERSION']).Trim("'")
-    if ($installedVersion -and $installedVersion -ne $packageVersion) {
-        Die "a different version ($installedVersion) is already installed; this installer refuses cross-version replacement, use the upgrade tool"
-    }
-}
-
-if ($record -and $record['NEXCAB_PREFIX_B64']) {
-    $recordPrefix = Assert-NexcabCanonicalWindowsPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($record['NEXCAB_PREFIX_B64'])))
-    if (![string]::Equals($recordPrefix,$Prefix,[StringComparison]::OrdinalIgnoreCase)) { Die 'the recorded prefix differs from the installed prefix' }
-}
-if ($record -and $record['NEXCAB_HOME_B64']) {
-    $existingHome = Assert-NexcabCanonicalWindowsPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($record['NEXCAB_HOME_B64'])))
-    if (-not (Test-ExactPath $existingHome $HomeDir)) { Die 'the recorded home must match the requested home' }
+    if (-not (Test-ExactPath $record.HomeDir $HomeDir)) { Die 'the recorded home must match the requested home' }
 }
 $homeLease = Open-NexcabExistingHomeLease $HomeDir
 

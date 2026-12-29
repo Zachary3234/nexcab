@@ -71,11 +71,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
@@ -121,14 +116,9 @@ jobs:
         if: runner.os == 'Linux'
         run: node --test scripts/test-versions.js
 
-      - name: Prepare the pinned Windows package inputs
+      - name: Test offline release checks
         if: runner.os == 'Linux'
-        run: |
-          cache="$RUNNER_TEMP/nexcab-windows-upgrade-archives"
-          mkdir -p "$cache"
-          curl --fail --silent --show-error -o "$cache/koffi-3.5.1.tgz" https://registry.npmjs.org/koffi/-/koffi-3.5.1.tgz
-          curl --fail --silent --show-error -o "$cache/koffi-win32-x64-3.5.1.tgz" https://registry.npmjs.org/@koromix/koffi-win32-x64/-/koffi-win32-x64-3.5.1.tgz
-          echo "NEXCAB_WINDOWS_UPGRADE_ARCHIVES=$cache" >> "$GITHUB_ENV"
+        run: npm run test-release
 
       - name: Test offline packaging pipeline
         if: runner.os == 'Linux'

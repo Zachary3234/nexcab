@@ -51,6 +51,7 @@ $sumsPath = Join-Path $srcDir 'SHA256SUMS'
 Assert-PlainFile $sumsPath 'SHA256SUMS'
 $sums = @{}
 $commonListed = $false
+$daemonListed = $false
 $lineNumber = 0
 foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
     $lineNumber += 1
@@ -71,8 +72,10 @@ foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
     if ($actual -ne $digest) { Die "digest mismatch for $relPath" }
     $sums[$relPath] = $digest
     if ($relPath -ceq 'common.ps1') { $commonListed = $true }
+    if ($relPath -ceq 'bin/nexcabd.exe') { $daemonListed = $true }
 }
 if (-not $commonListed) { Die 'SHA256SUMS does not list common.ps1; refusing to load package helpers' }
+if (-not $daemonListed) { Die 'SHA256SUMS does not list bin/nexcabd.exe' }
 Assert-PlainFile $commonPath 'common.ps1'
 $commonDigest = (Get-FileHash -LiteralPath $commonPath -Algorithm SHA256).Hash.ToLowerInvariant()
 if (-not $sums.ContainsKey('common.ps1') -or $sums['common.ps1'] -ne $commonDigest) {
@@ -87,40 +90,19 @@ if (-not $Prefix) {
     $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
     $Prefix = Join-Path $base 'Programs\nexcab'
 }
-if (-not $HomeDir) {
-    $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
-    $HomeDir = Join-Path $base 'nexcab\home'
-}
 $Prefix = Assert-NexcabCanonicalWindowsPath $Prefix
-$HomeDir = Assert-NexcabCanonicalWindowsPath $HomeDir
+if ($HomeDir) {
+    $HomeDir = Assert-NexcabCanonicalWindowsPath $HomeDir
+    Assert-NexcabInstallLayout $Prefix $HomeDir
+}
+if (Test-Path -LiteralPath $Prefix) { $null = Read-NexcabInstallRecord $Prefix }
 
-$prefixLease = Open-NexcabPrefixLease $Prefix
+$packageDaemon = Join-Path $srcDir 'bin\nexcabd.exe'
+$prefixLease = Open-NexcabPrefixLease $Prefix $packageDaemon $sums['bin/nexcabd.exe']
 $homeLease = $null
 try {
-$recordPath = Join-Path $Prefix '.nexcab-install.env'
 if (Test-Path -LiteralPath $Prefix) {
-    if (-not (Test-Path -LiteralPath $recordPath -PathType Leaf)) {
-        Die "$Prefix exists but has no nexcab install record; refusing to remove it"
-    }
-    $record = @{}
-    foreach ($line in [System.IO.File]::ReadAllLines($recordPath, [System.Text.Encoding]::UTF8)) {
-        if ($line -match '^([A-Z0-9_]+)=(.*)$') { $record[$Matches[1]] = $Matches[2] }
-    }
-    if ($record['NEXCAB_PREFIX_B64']) {
-        $recordPrefix = Assert-NexcabCanonicalWindowsPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($record['NEXCAB_PREFIX_B64'])))
-        if (![string]::Equals($recordPrefix,$Prefix,[StringComparison]::OrdinalIgnoreCase)) { Die 'the recorded prefix differs from the installed prefix' }
-    }
-    $recordHome = $null
-    if ($record['NEXCAB_HOME_B64']) {
-        try {
-            $recordHome = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($record['NEXCAB_HOME_B64']))
-        }
-        catch {
-            Die 'the install record home value could not be decoded; refusing to remove anything'
-        }
-    }
-    if (-not $recordHome) { Die 'install record does not name a home directory' }
-    $HomeDir = Assert-NexcabCanonicalWindowsPath $recordHome
+    $HomeDir = (Read-NexcabInstallRecord $Prefix).HomeDir
 
     $service = Get-Service -Name 'NexCabDaemon' -ErrorAction SilentlyContinue
     if ($service) {
@@ -208,7 +190,10 @@ else {
     Write-Host "no program directory at $Prefix; nothing to remove"
 }
 
-if (Test-Path -LiteralPath $HomeDir) {
+if (-not $HomeDir) {
+    Write-Host 'no install record remains to identify the home directory; no home was removed'
+}
+elseif (Test-Path -LiteralPath $HomeDir) {
     Write-Host @"
 Preserved (never removed by this uninstaller):
   home: $HomeDir

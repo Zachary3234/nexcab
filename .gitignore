@@ -9,7 +9,6 @@
 
 # Validation output; source and fixtures remain tracked.
 *.log
-__pycache__/
 /tests/windows-validation/**/target/
 /tests/windows-validation/output/
 /tests/hyper-adapter/target/

@@ -11,7 +11,7 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 | HTTP 网关 | 按路径访问本机和远端的 Web 服务。支持 WebSocket，连接 HTTPS 服务时使用系统信任的证书。 |
 | 服务共享 | 邀请其他设备加入，选择要共享的服务，查看连接状态或撤销授权。 |
 | TCP 端口映射 | 通过 SSH 把远端服务转发到本机，自动分配端口或手动指定。用 `nexcab service list` 查看映射。 |
-| 安装与维护 | 离线安装、升级、备份和恢复。卸载时默认保留身份、配置和数据。 |
+| 安装与维护 | 离线安装，用已校验目标包中的 `nexcab update` 预检、升级或恢复备份。卸载时默认保留身份、配置和数据。 |
 
 ### 规划中的功能
 
@@ -21,7 +21,7 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 
 ## 快速开始
 
-按[安装指南](docs/deployment/2026-12-24-首次部署与安装指南.md#离线分发包)用独立可信渠道提供的 SHA-256 校验离线包，再解压。只有源码时，请看[从源码构建与运行](docs/development/2026-12-19-依赖与工具链选型.md#从源码构建与运行)。
+按[安装指南](docs/deployment/2026-12-24-首次部署与安装指南.md#离线分发包)用独立可信渠道提供的 SHA-256 校验离线包，再解压。使用离线包无需安装 Node.js、npm、Python 或 Rust 工具链。只有源码时，请看[从源码构建与运行](docs/development/2026-12-19-依赖与工具链选型.md#从源码构建与运行)。
 
 **请在可信网络中试用。** 网关默认只监听本机，使用明文 HTTP。局域网访问和令牌认证需分别开启。节点默认在所有网络接口监听 TCP `5022`。
 
@@ -43,6 +43,8 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 
 回到终端按 Ctrl+C 停止。要添加第一个服务，在试用目录里按[配置示例](crates/daemon/README.md#服务文件示例)创建 `services/web.toml`，填入服务地址，再次启动并刷新目录即可。
 
+维护独立安装时，使用已验证目标包解压目录中 `bin` 下的 CLI 执行 `nexcab update`。先用 `--status` 查看状态，或加 `--dry-run` 做升级预检。首发 v0.1.0 尚无正式后继版本。
+
 [命令行用法](crates/cli/README.md) · [网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约) · [升级、迁移与恢复](docs/deployment/2026-12-24-升级迁移与恢复指南.md)
 
 ## 使用限制
@@ -57,4 +59,4 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 
 ## 许可证
 
-NexCab 自有代码采用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可和署名。可查看 [Rust 依赖与 russh 补丁声明](packaging/THIRD-PARTY-NOTICES.txt)和 [Windows 升级组件声明](packaging/windows/THIRD-PARTY-NOTICES.txt)。离线安装包在 DEPENDENCIES.md 中附带对应文本。
+NexCab 自有代码采用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可和署名。可查看 [Rust 依赖与 russh 补丁声明](packaging/THIRD-PARTY-NOTICES.txt)。离线安装包在 DEPENDENCIES.md 中附带对应文本。

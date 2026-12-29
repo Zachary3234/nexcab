@@ -98,7 +98,11 @@ function New-NexcabPrivateDirectory([string]$Directory) {
     $acl.SetAccessRuleProtection($true, $false)
     $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
         $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-    [IO.Directory]::CreateDirectory($Directory, $acl) | Out-Null
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        [IO.FileSystemAclExtensions]::CreateDirectory([IO.DirectoryInfo]::new($Directory), $acl)
+    } else {
+        [IO.Directory]::CreateDirectory($Directory, $acl) | Out-Null
+    }
 }
 function Assert-NexcabAncestorAcl([string]$Directory) {
     $descriptor = Get-Acl -LiteralPath $Directory
@@ -202,7 +206,73 @@ public static class NexCabCanonicalPath {
     return $full
 }
 
-function Open-NexcabPrefixLease([string]$Prefix) {
+# Both arguments must already be canonical. Compare complete directory components.
+function Assert-NexcabInstallLayout([string]$Prefix, [string]$HomeDir) {
+    $comparison = [StringComparison]::OrdinalIgnoreCase
+    foreach ($suffix in @('', '.old', '.nexcab-upgrade-state', '.nexcab-backups')) {
+        $root = $Prefix + $suffix
+        if ([string]::Equals($root, $HomeDir, $comparison) -or
+            $HomeDir.StartsWith($root + '\', $comparison) -or
+            $root.StartsWith($HomeDir + '\', $comparison)) {
+            throw 'The home directory must not overlap the program, replacement, state or backup directories'
+        }
+    }
+}
+
+# Reject an unsafe existing layout before creating the state directory. Read
+# it again while holding the prefix lease before acting on the installation.
+function Read-NexcabInstallRecord([string]$Prefix) {
+    $path = Join-Path $Prefix '.nexcab-install.env'
+    Assert-PlainFile $path 'install record'
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $record = @{}
+    foreach ($line in [IO.File]::ReadAllLines($path, $utf8)) {
+        if (!$line) { continue }
+        if (!($line -cmatch '^NEXCAB_(VERSION|PREFIX_B64|HOME_B64|SERVICE)=(.+)$') -or
+            $record.ContainsKey($Matches[1])) {
+            throw 'Invalid or duplicate field in the install record'
+        }
+        $record[$Matches[1]] = $Matches[2]
+    }
+    if ($record.Count -ne 4 -or $record.SERVICE -cnotin @('none', 'NexCabDaemon')) {
+        throw 'Incomplete or invalid install record'
+    }
+    foreach ($field in @('PREFIX_B64', 'HOME_B64')) {
+        $bytes = [Convert]::FromBase64String($record[$field])
+        $value = $utf8.GetString($bytes)
+        if ([Convert]::ToBase64String($bytes) -cne $record[$field] -or $value -notmatch '^[a-z]:\\') {
+            throw 'Invalid encoded path in the install record'
+        }
+        $record[$field] = Assert-NexcabCanonicalWindowsPath $value
+        if (![string]::Equals($record[$field], $value, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Non-canonical path in the install record'
+        }
+    }
+    if (!(Test-ExactPath $record.PREFIX_B64 $Prefix)) {
+        throw 'The recorded prefix differs from the installed prefix'
+    }
+    Assert-NexcabInstallLayout $Prefix $record.HOME_B64
+    # Older records quoted the version field.
+    $version = $record.VERSION.Trim("'")
+    if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$') {
+        throw 'Invalid version in the install record'
+    }
+    return @{ Version = $version; HomeDir = $record.HOME_B64 }
+}
+
+function Assert-NexcabCompletedLedger([string]$Prefix, [string]$Daemon, [string]$ExpectedDigest) {
+    $ledger = Assert-NexcabCanonicalWindowsPath (Join-Path ($Prefix + '.nexcab-upgrade-state') '.upgrade-state.json')
+    if ([NexCabCanonicalPath]::Inspect($ledger) -lt 0) { return }
+    $Daemon = Assert-NexcabCanonicalWindowsPath $Daemon
+    if ($ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$' -or
+        (Get-FileHash -LiteralPath $Daemon -Algorithm SHA256).Hash -ne $ExpectedDigest) {
+        throw 'The trusted ledger checker digest differs from the package'
+    }
+    & $Daemon --check-upgrade-ledger $ledger $Prefix
+    if ($LASTEXITCODE -ne 0) { throw "The upgrade ledger requires recovery: $ledger" }
+}
+
+function Open-NexcabPrefixLease([string]$Prefix, [string]$Daemon, [string]$ExpectedDigest) {
     $Prefix = Assert-NexcabCanonicalWindowsPath $Prefix
     $state = $Prefix + '.nexcab-upgrade-state'
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -226,11 +296,7 @@ function Open-NexcabPrefixLease([string]$Prefix) {
     }
     $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
     try {
-        $ledger = Join-Path $state '.upgrade-state.json'
-        if ([NexCabCanonicalPath]::Inspect($ledger) -ge 0) {
-            $record = Get-Content -LiteralPath $ledger -Raw | ConvertFrom-Json
-            if ($record.phase -cne 'completed') { throw "The upgrade ledger requires recovery: $ledger" }
-        }
+        Assert-NexcabCompletedLedger $Prefix $Daemon $ExpectedDigest
         return $lock
     } catch {
         $lock.Dispose()

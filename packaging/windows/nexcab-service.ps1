@@ -61,6 +61,23 @@ function Require-Admin {
     }
 }
 
+function Assert-StartAllowed([string[]]$Segments) {
+    $prefix = Assert-NexcabCanonicalWindowsPath $programDir
+    $homeDir = (Read-NexcabInstallRecord $prefix).HomeDir
+    $daemon = Join-Path $prefix 'bin\nexcabd.exe'
+    if ($Segments.Count -ne 3 -or -not (Test-ExactPath $Segments[1] $daemon) -or
+        -not (Test-ExactPath $Segments[2] $homeDir)) {
+        throw 'The registered daemon and home must match the install record'
+    }
+    $guard = Assert-NexcabCanonicalWindowsPath (Join-Path $homeDir 'data\.nexcab-upgrade-incomplete')
+    if ([NexCabCanonicalPath]::Inspect($guard) -ge 0) {
+        throw "An incomplete upgrade prevents starting or enabling the service: $guard"
+    }
+    $daemonEntries = @($manifest.files | Where-Object { $_.path -ceq 'bin/nexcabd.exe' })
+    if ($daemonEntries.Count -ne 1) { throw 'The install manifest does not identify a unique ledger checker' }
+    Assert-NexcabCompletedLedger $prefix $daemon $daemonEntries[0].sha256
+}
+
 function Assert-OwnedService {
     # Only a service whose image path provably is this installation's
     # wrapper may be started, stopped, enabled or disabled.
@@ -81,6 +98,7 @@ function Assert-OwnedService {
         Write-Error "$Program`: error: the NexCabDaemon service does not point at this installation ($expectedWrapper); refusing to control a foreign service"
         exit 1
     }
+    if ($Action -in @('start', 'enable')) { Assert-StartAllowed $segments }
 }
 
 switch ($Action) {

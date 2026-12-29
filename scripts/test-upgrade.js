@@ -7,8 +7,7 @@
 // the fault matrix: preflight rejections, consistent-backup and migration
 // failures, stop confirmation after a failed cutover, interruption +
 // re-entry, and offline restore. A test-only successor package B (built with
-// `package.js --upgrade <descriptor>` and the python migration driver in
-// tests/upgrade-fixture/) exercises the migration/cutover/verification machinery.
+// `package.js --upgrade <descriptor>` and a declarative migration plan) exercises the migration/cutover/verification machinery.
 //
 // Documented gaps (see docs/deployment/2026-12-24-升级迁移与恢复指南.md):
 //   * The production daemon is FullV1 (user_version must be 1, extra objects
@@ -28,10 +27,10 @@
 //     through a PATH-stubbed systemctl with real flock lock holders and real
 //     daemons launched by the stub (the --service positive upgrade flow and
 //     stop-confirmation/verification-failure paths), not a real systemd user
-//     manager. The active-listening fixture still holds the lock and ports from
-//     Python and the packaged upgrade entry runs with --no-service there; the
-//     --service positive flow is exercised through the packaged entry with the
-//     stub systemctl launching a real daemon. Real systemd user-manager
+//     manager. The active-listening fixture owns a real flock lock and
+//     loopback listeners. It exercises the packaged --no-service entry. The
+//     --service positive flow uses the packaged entry and launches a real
+//     daemon through the stub systemctl. Real systemd user-manager
 //     behaviour remains later real-host/S5 acceptance scope and is not claimed
 //     here. --restore-backup tests only cover the isolated new-root path with
 //     stub daemons for stop-confirmation scenarios and a real daemon for the

@@ -9,6 +9,8 @@ use std::process::ExitCode;
 
 use nexcab_daemon::app::run_daemon;
 
+mod maintenance;
+
 const EXIT_OK: u8 = 0;
 const EXIT_USAGE: u8 = 2;
 
@@ -66,6 +68,14 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some((command, args)) = args.split_first() {
+        match command.to_str() {
+            Some("--upgrade-worker") => return maintenance::run(args),
+            Some("--check-upgrade-ledger") => return maintenance::check_ledger(args),
+            Some("--extract-package") => return maintenance::extract(args),
+            _ => {}
+        }
+    }
     match parse_args(&args) {
         Ok(Command::Version) => {
             println!("{}", nexcab_platform::version_line("nexcabd"));

@@ -14,7 +14,8 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 
 - `crates/`：Rust workspace 的功能 crate。
 - `tests/`：可复用测试与隔离验证 package；独立 package 的运行方式见其 README。
-- `scripts/`：文档与提交信息检查；`.githooks/`：本地校验钩子。
+- `scripts/`：构建准备、检查、打包与升级工具。`.githooks/` 存放本地校验钩子。
+- 项目语言工具链限 Rust 和 Node.js，测试、发布与内嵌脚本也遵守此约束。沿用 Bash、PowerShell 及系统原生构建工具作为平台入口。npm 开发依赖锁定精确版本，安装用 `npm ci --ignore-scripts --no-audit --no-fund`，不得让离线升级依赖开发环境。
 - `.agents/skills/`：按需加载的项目技能。
 
 Rust 最低版本以 `Cargo.toml` 的 `rust-version` 为准，Node.js 要求以 `package.json` 为准。使用已有工具链，宿主依赖与临时目录遵守上级规范。

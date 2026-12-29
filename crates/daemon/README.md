@@ -20,7 +20,7 @@
 
 - **TCP 生产后端**：运行时强持有 `TcpCoordinator`，在 peer 启动前接齐准入与撤销；生产节点声明节点协议 1.0 与 `websocket:[1]`，装配 TCP 后端时追加 `tcp:[1]`、`tcp.complete:[1]`，通用 `HandshakeConfig::new` 默认声明 1.0 且能力为空。已提交的授权目录驱动回环端口自动分配、重启恢复与监听，拨号和既有连接使用独立的受限任务；映射 SQLite 操作在专属线程执行，监听 I/O、连接任务和宽限定时器由节点 runtime 管理。撤权同时删除对应投影及端口记录、保留目录水位，新连接立即拒绝，捕获的既有连接按原宽限截止关闭；删除或隐藏条目会释放映射，名称与上游变更保留既有连接。SQL 繁忙只做有界重试，映射或 SSH 监听致命退出会触发整个 daemon 失败收尾。映射管理（管理协议 1.0）经有界命令通道（容量 16，`tcp::management::TcpMappingHandle`）进入同一映射 worker：查询命令只读 SQLite，不触发刷新/分配/监听器变更；手动指定端口与恢复自动执行绑定先于事务的映射操作（`tcp::mapping::set_manual_port`/`restore_auto`），提交后先装新监听器再停旧监听器并等待释放，随后对已知 `unallocated` 行执行一次有界重试；worker 主循环按 stop > command > refresh 有序选择：停止请求总是优先，管理命令先于下一次目录刷新应答，且命令处理后若已合并刷新则立即执行，持续就绪的查询队列不饿死目录更新——持续查询下目录撤权/条目移除仍回收端口与映射，停止沿用既有 T0+200ms 共享停止预算；运行时在节点服务启动前创建命令通道并持有句柄（`DaemonRuntime::tcp_mappings()`），停止时关闭通道使未回复的管理/网关请求立即失败。网关 `/tcp/node:` 跳转由 `services::gateway` 的 `DaemonTcpEntryResolver` 经同一通道查询映射并复用 `TcpCoordinator::redirect_gate`（`entry_ready` 入口门禁的时点复用），只读、不创建监听器。真实双 daemon 用例见 `tests/tcp_daemon_e2e.rs`，平台范围为 Unix；Windows 与跨机阶段验收尚未完成。
 
-边界之外：被动转发健康更新（仅主动探针）、升级/发布未实现；离线分发包打包与 Linux/Windows 安装、服务控制、诊断入口已提供（`scripts/package.js` 与 `packaging/`，见[首次部署与安装指南](../../docs/deployment/2026-12-24-首次部署与安装指南.md)）；TCP 映射管理（管理协议 1.0）、CLI 端口命令与网关 `/tcp/` 跳转入口已接入；撤销协调、`relation.revoke` 通知与在途宽限期已由 CAB-015 实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
+边界之外：被动转发健康更新（仅主动探针）；离线分发包打包与 Linux/Windows 安装、服务控制、诊断由 `scripts/package.js` 与 `packaging/` 提供，见[首次部署与安装指南](../../docs/deployment/2026-12-24-首次部署与安装指南.md)。TCP 映射管理（管理协议 1.0）、CLI 端口命令与网关 `/tcp/` 跳转入口已接入；撤销协调、`relation.revoke` 通知与在途宽限期已由 CAB-015 实现。管理协议消息类型与节点消息编解码在 `nexcab-protocol`，HTTP 数据面在 `nexcab-gateway`，SSH 传输与认证身份在 `nexcab-transport`。
 
 ## 二进制入口与用法
 
@@ -39,6 +39,12 @@ Options:
 - 无参数启动常驻守护进程：初始化运行时 → 绑定本机管理端点 → 启动网关线程并绑定回环监听 → 写并刷新启动日志 → 服务管理连接；Unix 上收到 SIGINT/SIGTERM、Windows 控制台模式下收到 `CTRL_BREAK_EVENT` 或 `CTRL_C_EVENT` 后执行分阶段关闭。
 - **Windows 使用与运行条件**：`nexcabd.exe` 必须附加到控制台后启动并监听控制台事件（SSH 等无控制台会话需先创建控制台，例如 `AllocConsole` 或由控制台驱动程序启动）。**没有控制台时启动会输出明确诊断并以非零退出码（1）退出**。收到 `CTRL_BREAK_EVENT`（可由 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 子进程PID)` 定向下发）或 `CTRL_C_EVENT` 后，进程执行与 Unix 相同的停止协调、预算和资源回收，正常收尾退出 0；启动就绪分界前观察到停止属于启动取消，会清理已取得资源并退出 1；重复事件保持单 T0、单次收尾，收尾中的后续事件仍由控制台处理器确认且不会强制终止进程。
 - 未提供 `nexcabd` 运行中配置热加载命令；服务文件需通过 `nexcab reload` 或启停/更新操作生效，网关监听地址在启动时读取 `config.toml`。
+
+### 升级工具内部接口
+
+已校验的解包目录中，`nexcab update` 启动同包 `nexcabd` 的短时维护进程。进程负责校验并提取归档、核对安装来源、锁定实例、备份、迁移、同卷切换和验证，也提供状态查询、有限续作与全新隔离根恢复。维护入口在常驻服务初始化前分流。用户参数、JSON 报告和退出码见[升级、迁移与恢复指南](../../docs/deployment/2026-12-24-升级迁移与恢复指南.md)。
+
+维护进程在持实例锁时只读打开源库，通过 SQLite 备份 API 写入排他创建的目标文件。后继迁移使用内置 SQLite 驱动，在暂存副本中按版本顺序执行声明的 SQL 计划。配置转换使用与守护进程配置解析共用的 `toml_edit`，按清单修改允许的键。安装器和服务入口也通过原生程序核验受控归档或升级账本。
 
 ### 运行目录布局
 
@@ -232,6 +238,7 @@ shutdown: closing storage and log
 | 文件 | 职责 |
 |---|---|
 | [`src/main.rs`](src/main.rs) | `nexcabd` 参数解析（`--home`、`--version`、`--help`）并委托 `app::run_daemon` |
+| [`src/maintenance.rs`](src/maintenance.rs) | 随包原生维护入口，协调归档校验、独立安装预检、备份、迁移、切换、验证、查询及恢复 |
 | [`src/app.rs`](src/app.rs) | 应用模块声明与常量、`run_daemon` 重导出；启动、信号、服务循环、收尾和测试分别位于 `src/app/` |
 | [`src/app/startup.rs`](src/app/startup.rs) | 启动顺序、管理端点绑定（`with_tcp_mappings(runtime.tcp_mappings())`）、网关线程握手（`/tcp/` 解析器接入）与启动日志刷新 |
 | [`src/app/signals.rs`](src/app/signals.rs) | Unix 信号与 Windows 控制台事件处理、停止请求原子量与事件统计 |
@@ -306,7 +313,7 @@ shutdown: closing storage and log
 | [`src/tcp/runtime.rs`](src/tcp/runtime.rs) | 映射 worker 主循环（stop > command > refresh 有序选择，命令处理后合并刷新使持续就绪队列不饿死目录更新）、管理命令执行与提交后有界重试、监听器准入门禁更新 |
 | [`src/tcp/listener.rs`](src/tcp/listener.rs) · [`src/tcp/listener/directory.rs`](src/tcp/listener/directory.rs) | 回环监听器目录：known 端口与待清理集合、`replace_listener`（先装新再停旧并等待释放，更新 known 端口）、`retry_listener_less` 有界重试与 `shutdown` |
 | [`tests/`](tests) | 集成测试，覆盖管理 IPC、服务注册、身份、运行时生命周期、SQLite 迁移、目录存储、关闭资源、网关服务、入网/会话与真实进程 E2E；`peer_lifecycle` 覆盖 CAB-011 双平台对端状态机（真实 SSH 传输、回环端口、可注入目录与短间隔） |
-| [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.44`（`bundled`）、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.25.22`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
+| [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-core`、`nexcab-gateway`、`nexcab-platform`、`nexcab-protocol`、`nexcab-transport`、`rusqlite 0.44.0`（`bundled`/`backup`）、`serde_json 1.0.157`、`socket2 0.6.7`、`tokio 1.54`（`rt`/`net`/`sync`/`time`）、`toml_edit 0.25.22`（`default-features = false`，`parse`/`display`）；Unix `libc 0.2`；开发依赖 `nexcab-client`、`tempfile 3.27`、tokio 扩展特性 |
 
 ## 上下游依赖关系
 
@@ -316,8 +323,8 @@ shutdown: closing storage and log
   - `nexcab-protocol`：管理协议 1.0、管理帧、节点消息与目录快照编解码；
   - `nexcab-transport`：`NodeKeypair` 身份密钥编码与 node_id 派生、`ClientConfig`/`dial`（公钥/指纹 pin）、`TransportSession`/`TransportStream`；
   - `nexcab-gateway`：HTTP 数据面、`GatewayListener`/`GatewayServer`、`StopCoordinator`；
-  - 外部依赖：`rusqlite`（bundled SQLite）、`tokio`、`toml_edit`、Unix `libc`。
-- **上游调用方**：`nexcab` CLI 连接其管理端点；`nexcab-client` 被 daemon 开发测试使用；真实进程测试由本 crate 集成测试驱动。
+  - 外部依赖：`rusqlite`（bundled SQLite）、`serde_json`、`sha2`、`socket2`、`tokio`、`toml_edit`、Unix `libc`。随包维护复用这些依赖，并用 `flate2`、Linux 的 `tar` 和 Windows 的 `rawzip` 读取归档。依赖版本与 Rust 最低版本沿用工作区锁定配置。
+- **上游调用方**：`nexcab` 的管理命令连接常驻实例的管理端点，包内 `nexcab update` 启动短时维护进程。`nexcab-client` 被 daemon 开发测试使用，真实进程测试由本 crate 集成测试驱动。
 - **不依赖**：`nexcab-cli`（生产依赖中没有 CLI，避免循环）。节点监听与主动拨号均由本 crate 的 `node`/`peer` 模块驱动 `nexcab-transport` 完成。
 
 ## 已实现功能
@@ -351,7 +358,7 @@ shutdown: closing storage and log
 - **Windows**：控制台信号驱动的优雅停止依赖已附加的控制台；无控制台启动明确报错并非零退出，需附加控制台运行；关闭窗口/注销/关机事件不提供优雅停止保证；部分 Unix 专属集成测试在 Windows 为空测试，管理/停止矩阵由原生探针覆盖；Windows 目录/密钥 DACL 校验对已存在的宽权限对象只拒绝不修复，`SYSTEM`/`Administrators` 视为可信受托人。
 - **故障注入边界**：真实 OS accept 错误注入、真实进程阻塞残帧+线程 panic 端到端（生产核心组合已有 `cfg(test)` 子进程测试，非真实 OS 故障注入）、OS 线程创建失败、tokio runtime 构建失败、绑定握手后日志刷新失败、真实墙钟延迟/超限注入、真实双顺序竞态、人为永久阻塞同步 I/O/DNS/日志/SQLite/join、panic=abort/双 panic/强杀不保证优雅退出。
 - **持久性边界**：文件安装是提交点，安装后进程在回复前退出可能已生效但未回复；临时清理与 Unix 目录同步尽力而为、错误忽略，Windows 无目录同步；不保证断电原子性；外部直接编辑文件不自动热加载，`enable/disable`、`update`、`remove` 检测目标文件外部变化并返回 `reload_required`，不锁外部编辑器；快照版本为进程内序号，重启归零；文件安装/读取存在固有竞态。
-- 不包含安装、升级、回滚、服务化（systemd/Windows service）或发布部署逻辑（CAB-020+）。
+- 安装、卸载与服务控制由随包平台入口和系统组件协调。显式离线升级与隔离恢复由随包原生维护进程执行。
 
 ## 测试
 

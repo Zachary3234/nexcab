@@ -1,10 +1,10 @@
 # 首发包离线核对
 
-在 Linux 上用 Python 3.11+ 标准库、Node.js 20+ 和已有的 `python3` 运行。工具只读输入，为包副本创建临时目录，调用 [S3 包检查](../../scripts/package.js)，退出时清理。不会执行包内程序、安装服务、创建 Git 引用或联系发布端点。夹具测试无需网络和构建环境。
+在 Linux 上使用 Node.js 20+，从源码根目录执行 `npm ci --ignore-scripts --no-audit --no-fund` 安装锁定的工具依赖。离线使用时请提前准备覆盖 `package-lock.json` 的 npm 缓存。工具只读输入，为包副本创建临时目录，调用 [S3 包检查](../../scripts/package.js)，退出时清理。不会执行包内程序、安装服务、创建 Git 引用或联系发布端点。夹具测试无需网络或 Rust 构建环境。
 
 ```sh
-python3 -B tests/release/test_rehearse.py
-python3 -B tests/release/rehearse.py --manifest "$MANIFEST" \
+node --test tests/release/test_rehearse.js
+node tests/release/rehearse.js --manifest "$MANIFEST" \
   --trust "$RECEIPT" --trust-sha256 "$PIN" --tag v0.1.0
 ```
 
@@ -19,27 +19,27 @@ python3 -B tests/release/rehearse.py --manifest "$MANIFEST" \
 - 独立验收人从受信渠道交付验收记录及其外部摘要 `PIN`。记录含 `manifest_sha256`、`source_tree`、`baseline_commit`、已用标签列表 `used_tags` 和同树的完整 `version_check` 对象。后者取自有 Git 历史的候选工作树运行 `node scripts/check-versions.js --mode pr --baseline … --frozen … --declaration … --json` 的成功输出。缺少受信基准或审批时停止。工具检查报告字段，报告与候选的绑定及审批人权限须由独立验收人核实。
 - 记录的 `accepted.linux`、`accepted.windows` 各含验收包 `sha256`、独立干净复构包 `rebuild_sha256`、原生 `native_versions`（键为 nexcab、nexcabd，值为各自 `--version` 完整去尾换行输出）。复构须从同一树、同一锁及工具链按原步骤向新目录构建，保留两份包。摘要有差异即阻断，逐文件核实清单、程序与归档元数据，禁止覆盖原验收包或补填相同值。
 
-[测试夹具](test_rehearse.py) 展示字段结构，使用合成数据验证两种归档及异常路径，不能证明实机通过。敏感扫描只覆盖常见私钥头、个人路径与测试哨兵，须另做人工内容审查。核对包清单声明 MIT 许可证，且包内 LICENSE 与仓库许可全文一致。正式发布还需确认最终提交、运行正式标签检查、核验远端保护策略和签发授权。
+[测试夹具](fixtures.js) 展示字段结构，使用合成数据验证两种归档及异常路径，不能证明实机通过。敏感扫描只覆盖常见私钥头、个人路径与测试哨兵，须另做人工内容审查。核对包清单声明 MIT 许可证，且包内 LICENSE 与仓库许可全文一致。正式发布还需确认最终提交、运行正式标签检查、核验远端保护策略和签发授权。
 
 若发现坏包，先停止分发，保全原包、验收记录和摘要，按平台与版本通知受影响用户。首发无正式前版，原型数据目录须隔离。无已证实的恢复路径时停服保留数据，等待修复。修复后使用新版本和新标签重新构建、双平台验收并复核审批，不覆盖旧制品。
 
 ## 第三方声明
 
-两平台的 DEPENDENCIES.md 都附有[Rust 组件声明](../../packaging/THIRD-PARTY-NOTICES.txt)。Windows 另附[升级组件声明](../../packaging/windows/THIRD-PARTY-NOTICES.txt)，原始 Koffi 许可仍位于 `upgrade/node_modules/koffi/LICENSE.txt`。离线核对从受控源码和锁文件重新生成整份依赖说明，与归档内的文件逐字节比对，并核对 Koffi 原始许可的固定摘要。普通 `package.js --verify` 只验证归档自身的一致性。
+两平台的 DEPENDENCIES.md 均附有 [Rust 组件声明](../../packaging/THIRD-PARTY-NOTICES.txt)。离线核对按两平台的原生包清单逐项检查文件和权限，并从受控源码和锁文件生成依赖说明，与包内副本逐字节核对。普通 `package.js --verify` 检查归档自身的一致性。
 
-更换工具链、依赖、特性、目标或补丁时，在 Linux 上用固定 Rust 工具链及其 `rust-docs` 组件复核声明。预先准备三个 x86_64 目标的 Cargo 缓存，按[工程说明](../../docs/README.md)离线准备 russh，再将 `NEXCAB_WINDOWS_UPGRADE_ARCHIVES` 指向[构建锁](../../packaging/windows/upgrade-dependencies/lock.json)指定的两个归档所在目录。
+更换工具链、依赖、特性、目标或补丁时，在 Linux 上用固定 Rust 工具链及其 `rust-docs` 组件复核声明。预先准备三个 x86_64 目标的 Cargo 缓存，并按[工程说明](../../docs/README.md)离线准备 russh。
 
 ```sh
-python3 -B tests/release/notices.py
+node tests/release/notices.js
 ```
 
-[核对工具](notices.py)按 `cargo tree --locked --offline --edges normal` 读取 CLI 与守护进程在 Linux GNU、Linux musl 和 Windows MSVC 下的依赖并集。它按锁中摘要核对归档，补丁使用固定的上游 SHA-256。需要更新时，分别用 `--print rust` 和 `--print windows` 输出到独立临时文件。复核差异与归属后再替换源文件，重新执行上面的检查并重打受影响的包。
+[核对工具](notices.js)按 `cargo tree --locked --offline --edges normal` 读取 CLI 与守护进程在 Linux GNU、Linux musl 和 Windows MSVC 下的依赖并集。它按锁中摘要核对归档，补丁使用固定的上游 SHA-256。需要更新时，用 `--print rust` 输出到独立临时文件。复核差异和归属后再替换源文件，重新执行上面的检查并重打受影响的包。
 
 该清单包含过程宏，不等同于最终链接清单。发布前仍需按实际工具链和制品复核标准库、静态链接内容、嵌入的外部代码、原生模块和系统库。归档中的独立声明文件可能无法覆盖源码内的所有署名及例外条款。若识别到未覆盖的许可或新的上游修改，先补齐并复核材料。
 
 ## 正式首发核对
 
-[首发操作指南](../../docs/development/2026-12-28-首发操作指南.md)说明执行顺序与责任。[first.py](first.py) 只核对首次 `v0.1.0` 建标前和建标后的材料。它复用 [rehearse.py](rehearse.py) 检查两个正式包，用[版本检查器](../../scripts/check-versions.js)重新验证受信输入。运行环境为 Linux、Python 3.11+、Node.js 20+、Git 完整历史和已准备好离线依赖的项目 Rust 工具链。检查脚本自身须经独立核准。它不会写真实台账、创建引用、上传或公开制品。
+[首发操作指南](../../docs/development/2026-12-28-首发操作指南.md)说明执行顺序与责任。[first.js](first.js) 只核对首次 `v0.1.0` 建标前和建标后的材料。它复用 [rehearse.js](rehearse.js) 检查两个正式包，用[版本检查器](../../scripts/check-versions.js)重新验证受信输入。运行环境为 Linux、Node.js 20+、Git 完整历史和已准备好离线依赖的项目 Rust 工具链。检查脚本自身须经独立核准。它不会写真实台账、创建引用、上传或公开制品。
 
 ### 输入文件
 
@@ -82,7 +82,7 @@ node scripts/check-versions.js --mode pr --check-ci --json \
 建标前从外部保管方取得原始 `inputs.json` 的独立摘要 `INPUTS_PIN` 和本次 `state.json` 的独立摘要 `STATE_PIN`。首次检查只受理 `none` 与 `reset-available`，已完成预检的同组续办只受理 `preflight-verified` 与 `reset-reserved`。续办必须取原始预检记录中的 `INPUTS_PIN`。
 
 ```sh
-python3 -B tests/release/first.py release-preflight \
+node tests/release/first.js release-preflight \
   --manifest "$MANIFEST" --state "$TRUST/state.json" \
   --state-sha256 "$STATE_PIN" --inputs-sha256 "$INPUTS_PIN" \
   --dev-bin-dir "$DEV_BIN"
@@ -91,7 +91,7 @@ python3 -B tests/release/first.py release-preflight \
 仅在外部负责人完成首次预检登记、单独获准建标、核实本地和远端标签指向并记下 `tag-created` 后，才执行下一条。使用**新的状态导出和对应的独立摘要**，仍从原预检记录取得同一个 `INPUTS_PIN`，不从新状态文件自行推导。脚本要求 `reset-reserved` 并额外运行 `--mode tag`。本地缺少引用、远端与本地不一致、标签已建但台账尚未补记时，停止并按指南核实现场。
 
 ```sh
-python3 -B tests/release/first.py release-verify \
+node tests/release/first.js release-verify \
   --manifest "$MANIFEST" --state "$TRUST/state.json" \
   --state-sha256 "$STATE_PIN" --inputs-sha256 "$INPUTS_PIN" \
   --dev-bin-dir "$DEV_BIN" --release-bin-dir "$RELEASE_BIN"
@@ -99,7 +99,7 @@ python3 -B tests/release/first.py release-verify \
 
 仅将退出 0 且 `checks_passed=true` 解释为本地检查通过。`release_authorized` 始终为假。脚本不连接远端，不判断外部权限、台账的真实性和时效性，也不负责已验证后的续传、发布、激活、撤回或恢复。后续状态沿用[发布规则](../../docs/development/2026-12-24-版本与发布规则.md)。
 
-在项目根目录运行 `python3 -B -m unittest discover -s tests/release -p 'test_*.py' -v` 可复验[合成材料](test_first.py)。测试中 Git 现场和版本结果为模拟输入，两种格式的归档由真实检查器核对，不能据此申请真实发布。
+在项目根目录运行 `node --test tests/release/test_*.js` 可复验[合成材料](test_first.js)。测试中 Git 现场和版本结果为模拟输入，两种格式的归档由真实检查器核对，不能据此申请真实发布。
 
 ## Linux 快照单包预检
 
@@ -109,15 +109,16 @@ python3 -B tests/release/first.py release-verify \
 (
   set -eu
   umask 022
+  npm ci --offline --ignore-scripts --no-audit --no-fund
   export NEXCAB_RELEASE_CHANNEL=dev
   export CARGO_NET_OFFLINE=true
   export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:?}=/cargo"$'\x1f'"--remap-path-prefix=$PWD=/src"
   node scripts/package.js --platform linux --arch x86_64 --out "${OUT:?}"
 )
-python3 -B tests/release/preflight.py "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$SHA256"
+node tests/release/preflight.js "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$SHA256"
 ```
 
-`--remap-path-prefix` 用于避免 Rust 程序包含源码或依赖缓存中的个人路径。仍有敏感路径时检查其他构建输入并重新构建。Linux tar 记录生成文件的实际权限，Windows zip 为两个元数据文件写入固定权限。两种包的 `manifest.json` 和 `SHA256SUMS` 均须为 0644。
+`--remap-path-prefix` 用于避免 Rust 程序包含源码或依赖缓存中的个人路径。仍有敏感路径时检查其他构建输入并重新构建。打包器在 Linux tar 与 Windows zip 内写入统一的文件权限。两种包的 `manifest.json` 和 `SHA256SUMS` 均须为 0644。
 
 `SHA256` 从独立可信记录取得。预检复用完整核对中的包检查，仅核对单个 Linux 开发快照及清单内版本，不运行包内程序，也不检查原生验收、复构、Windows、审批及标签。`linux_preflight=true` 仅表示单包通过，`offline_checks` 和 `release_authorized` 始终为假。
 
@@ -125,7 +126,7 @@ python3 -B tests/release/preflight.py "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$
 
 在 Windows x64 的独立 x64 MSVC PowerShell 会话运行。首发快照配方使用
 `x86_64-pc-windows-msvc`、Rust/Cargo 1.100.0、MSVC 14.44.35207、Windows SDK
-10.0.26100.0、Node.js 22.14.0 和 Python 3.12.10。`node`、`python3`、`cl.exe`、
+10.0.26100.0 和 Node.js 22.14.0。`node`、`npm`、`cl.exe`、
 `link.exe`、`tar.exe` 和构建依赖所需的 `cmake` 须在该会话的 `PATH` 中。两轮使用相同的
 工具安装、依赖归档与编译环境。进入会话前清除额外的 `CL`、`_CL_`、Cargo 编译器、
 目标和编译参数覆盖，并检查源码、祖先目录及 `CARGO_HOME` 没有额外的 Cargo 配置。
@@ -138,8 +139,8 @@ python3 -B tests/release/preflight.py "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$
 - `russh-0.66.2.crate`：原始 russh 归档，由[准备脚本](../../scripts/prepare-russh.js)
   离线校验并应用项目补丁。
 - `rt`：独立的 Rust 1.100.0 MSVC 工具链目录，包含 `bin/rustc.exe`、`bin/cargo.exe`。
-- `cargo`：已按 `Cargo.lock` 准备的离线 Cargo 缓存。`upgrade-archives` 放入
-  [依赖锁](../../packaging/windows/upgrade-dependencies/lock.json)指定的两个 Koffi tarball。
+- `cargo`：已按 `Cargo.lock` 准备的离线 Cargo 缓存。
+- `npm-cache`：从受信来源准备的离线 npm 缓存，须覆盖 `package-lock.json` 中的依赖。
 
 填入实际的 `$buildRoot` 和冻结记录中的 `$sourceSha256`。两轮分别校验并解开同一份
 归档到新目录，再用各自的目标、输出和临时目录调用同一个打包入口。
@@ -156,15 +157,13 @@ $rustRoot = Join-Path $buildRoot 'rt'
 $env:PATH = "$rustRoot\bin;$env:PATH"
 if ((& rustc --version) -notmatch '^rustc 1\.100\.0 ' -or
     (& cargo --version) -notmatch '^cargo 1\.100\.0 ' -or
-    (& node --version) -ne 'v22.14.0' -or
-    (& python3 --version) -ne 'Python 3.12.10') { throw 'Unexpected build tool version' }
+    (& node --version) -ne 'v22.14.0') { throw 'Unexpected build tool version' }
 if ((& rustc -vV) -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Unexpected Rust host' }
 
 $env:CARGO_HOME = "$buildRoot\cargo"
 $env:CARGO_NET_OFFLINE = 'true'
 $env:CARGO_BUILD_JOBS = '8'
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
-$env:PYTHONDONTWRITEBYTECODE = '1'
 $env:NEXCAB_RELEASE_CHANNEL = 'dev'
 $shortRoot = (& $env:ComSpec /d /c "for %I in ($buildRoot) do @echo %~sI").Trim()
 if ($LASTEXITCODE -ne 0 -or !$shortRoot -or !(Test-Path -LiteralPath "$shortRoot\source.tar")) {
@@ -174,21 +173,27 @@ $env:CL = "/experimental:deterministic /pathmap:$buildRoot=C:\build"
 if ($shortRoot -ne $buildRoot) { $env:CL += " /pathmap:$shortRoot=C:\build" }
 
 $checkPaths = @'
-import sys
-import zipfile
-
-archive, *roots = sys.argv[1:]
-paths = {
-    variant.lower()
-    for root in roots
-    for variant in (root.replace("\\", "/"), root.replace("/", "\\"))
-}
-needles = [path.encode(codec) for path in paths for codec in ("ascii", "utf-16le")]
-with zipfile.ZipFile(archive) as package:
-    for member in ("bin/nexcab.exe", "bin/nexcabd.exe"):
-        contents = package.read(member).lower()
-        if any(needle in contents for needle in needles):
-            raise SystemExit(f"Build path retained in {member}")
+const fs = require("node:fs");
+const { readZip } = require("./scripts/archive.js");
+const [archive, ...roots] = process.argv.slice(2);
+const needles = roots.flatMap((root) => {
+  const value = root.toLowerCase();
+  return [value.replaceAll("\\", "/"), value.replaceAll("/", "\\")]
+    .flatMap((variant) => ["ascii", "utf16le"].map((encoding) => Buffer.from(variant, encoding)));
+});
+readZip(fs.readFileSync(archive)).then((entries) => {
+  for (const member of ["bin/nexcab.exe", "bin/nexcabd.exe"]) {
+    const { data } = entries.find((entry) => entry.name === member);
+    const contents = Buffer.from(data);
+    for (let index = 0; index < contents.length; index++) {
+      if (contents[index] >= 65 && contents[index] <= 90) contents[index] += 32;
+    }
+    if (needles.some((needle) => contents.includes(needle))) throw new Error("Build path retained in " + member);
+  }
+}).catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
 '@
 
 foreach ($lane in 'a', 'b') {
@@ -221,9 +226,11 @@ foreach ($lane in 'a', 'b') {
     ) -join [char]31
     Push-Location -LiteralPath $source
     try {
+        & npm ci --offline --ignore-scripts --no-audit --no-fund --cache "$buildRoot\npm-cache"
+        if ($LASTEXITCODE) { throw 'Locked Node.js dependencies unavailable' }
         & node scripts/prepare-russh.js --offline
         if ($LASTEXITCODE) { throw 'russh preparation failed' }
-        & node scripts/package.js --platform windows --arch x86_64 --out $out --windows-upgrade-archives "$buildRoot\upgrade-archives"
+        & node scripts/package.js --platform windows --arch x86_64 --out $out
         if ($LASTEXITCODE) { throw 'Windows packaging failed' }
         $archive = Get-ChildItem -LiteralPath $out -Filter 'nexcab-*-windows-x86_64.zip' -File
         if (@($archive).Count -ne 1) { throw 'Expected one Windows package' }
@@ -236,7 +243,7 @@ foreach ($lane in 'a', 'b') {
             }
             Write-Output "$lane $version"
         }
-        $checkPaths | & python3 -B - $archive.FullName $buildRoot $shortRoot
+        $checkPaths | & node - $archive.FullName $buildRoot $shortRoot
         if ($LASTEXITCODE) { throw 'Packaged binary path check failed' }
         if ((Get-FileHash -LiteralPath $lockPath).Hash -ne $lockSha256) { throw 'Cargo.lock changed during build' }
     } finally {
@@ -251,12 +258,12 @@ if ((Get-FileHash -LiteralPath $first.FullName).Hash -ne (Get-FileHash -LiteralP
 ```
 
 MSVC 同时映射构建根和可用的 8.3 路径别名。Rust 映射从宽到窄排列，链接使用
-`/Brepro`。路径检查直接读取 ZIP 中的两个程序，检查长短构建根的正斜杠和反斜杠
-写法，包括 ASCII 字节和 UTF-16LE。PowerShell 5.1 将 Python 源码经标准输入传入，
+`/Brepro`。路径检查直接读取 ZIP 中的 CLI 和守护进程，检查长短构建根的
+正斜杠和反斜杠写法，包括 ASCII 字节和 UTF-16LE。PowerShell 5.1 将 Node.js 源码经标准输入传入，
 归档与构建根各自作为参数传递。选择与虚拟前缀 `C:\build` 不相同且互不包含的构建根。
 
 另行保留双轮构建记录，绑定冻结源码归档 SHA-256、树指纹和 `Cargo.lock`，逐轮记录
-实际 MSVC/SDK、Rust/Cargo、Node.js、Python、CMake 版本与目标三元组。记录完整构建
+实际 MSVC/SDK、Rust/Cargo、Node.js、npm、CMake 版本与目标三元组。记录完整构建
 命令、`CL`/`_CL_`、按序解码的 `CARGO_ENCODED_RUSTFLAGS` 及影响构建的环境，
 包括工具及头文件和库搜索路径、离线设置、并行数、缓存与临时目录及 NASM 设置。
 这些来源证明和有效参数不会由打包器自动写全。保留两份原始 ZIP、各自的 `.sha256`

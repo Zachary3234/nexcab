@@ -6,80 +6,62 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
-const vm = require("node:vm");
+const { extractArchive, buildLinuxPackage, makeTempDir, run } = require("../upgrade-test-fixture.js");
 
-// Exercise both platform branches without changing the host process or calling native services.
+function packageCli(work) {
+  const archive = buildLinuxPackage(path.join(work, "dist"), "0.1.0");
+  return path.join(extractArchive(archive, path.join(work, "package")), "bin", "nexcab");
+}
+
 test("Upgrade help identifies the platform package, source installation and isolated targets", () => {
-  const source = fs.readFileSync(require.resolve("../upgrade.js"), "utf8");
-  for (const [platform, flag, entry, archive] of [
-    ["linux", "-h", "./upgrade.sh", "B.tar.gz"],
-    ["win32", "--help", "& .\\upgrade.ps1", "B.zip"],
-  ]) {
-    const module = {};
-    const exit = new Error("exit");
-    let output;
-    assert.throws(() => vm.runInNewContext(source, {
-      module,
-      require: Object.assign(() => ({}), { main: module }),
-      console: { log: (text) => { output = text; } },
-      process: { platform, argv: ["node", "upgrade.js", flag], exit(code) { assert.strictEqual(code, 0); throw exit; } },
-    }), (error) => error === exit);
-    const lines = output.split("\n");
+  const cli = packageCli(makeTempDir("update-help"));
+  for (const flag of ["-h", "--help"]) {
+    const help = run(cli, ["update", flag]);
+    assert.equal(help.status, 0);
+    const output = help.stdout.replace(/\s+/g, " ");
     for (const mode of ["--archive", "--status", "--recover", "--restore-backup"]) {
-      const line = lines.find((text) => text.includes(`${entry} ${mode}`));
-      assert.ok(line, `missing ${entry} ${mode}`);
-      assert.match(line, /--prefix <dir>.*--home <dir>/);
-      if (mode === "--archive") assert.ok(line.includes(`<${archive}> --expected-sha256`));
-      if (mode === "--restore-backup") assert.match(line, /--restore-prefix <new-prefix> --restore-home <new-home>/);
+      const line = output.split("nexcab update ").find((text) => text.startsWith(mode));
+      assert.ok(line, "missing " + mode);
+      assert.match(line, /--prefix <DIR>.*--home <DIR>/);
+      if (mode === "--archive") assert.match(line, /--archive <FILE> --expected-sha256 <SHA256>/);
+      if (mode === "--restore-backup") assert.match(line, /--restore-prefix <NEW_DIR> --restore-home <NEW_DIR>/);
     }
+    assert.match(output, /verified, extracted target package/);
+    assert.match(output, /original package manager/);
   }
 });
 
 test("Upgrade status lists only checked default backup names and preserves the ledger result", () => {
-  const source = fs.readFileSync(require.resolve("../upgrade_ops.js"), "utf8");
-  const prefix = "C:\\Apps\\Example";
-  const root = "C:\\Apps\\Example.nexcab-backups";
-  function status(windows, { home = null, missing = false, denied = false, blocked = false } = {}) {
-    const calls = [];
-    const module = {};
-    const stubs = {
-      "node:path": windows ? path.win32 : path.posix,
-      "node:fs": {
-        existsSync(dir) { calls.push(["exists", dir]); return !missing; },
-        lstatSync(dir) { calls.push(["lstat", dir]); return missing ? undefined : {}; },
-        readdirSync(dir) { calls.push(["list", dir]); return ["nexcab-z", "other", "nexcab-a"]; },
-      },
-      "./upgrade.js": { WINDOWS: windows, STEP_NAMES: [] },
-      "./upgrade_common.js": {
-        EXIT_OK: 0,
-        resolveContext: () => ({ prefix: windows ? prefix : "/app", home }),
-        loadLedger: () => ({ phase: "in-progress", backup_dir: "custom" }),
-        checkWindowsAncestors(dir) {
-          calls.push(["check", dir]);
-          if (denied) throw new Error("unsafe path");
-        },
-        emit: (_, report, code) => ({ ...report, code }),
-      },
-      "./upgrade_service.js": { unitState: () => ({ ownership: "absent" }) },
-    };
-    vm.runInNewContext(source, { module, require: (name) => stubs[name] || {} });
-    const { facts, ledger, code } = module.exports.runStatus({ json: true });
-    assert.strictEqual(code, 0);
-    assert.strictEqual(ledger.backup_dir, "custom");
-    assert.strictEqual(ledger.phase, "in-progress");
-    assert.deepStrictEqual([...facts.backup_dirs], missing || denied || blocked ? [] : ["nexcab-a", "nexcab-z"]);
-    assert.strictEqual(Boolean(facts.read_error), denied || blocked);
-    return calls;
-  }
-  assert.deepStrictEqual(status(false), [["exists", "/app/backups"], ["list", "/app/backups"]]);
-  for (const home of [null, `${root}\\data`]) {
-    assert.deepStrictEqual(status(true, { home }), [["lstat", root], ["check", root], ["list", root]]);
-  }
-  assert.deepStrictEqual(status(true, { missing: true }), [["lstat", root]]);
-  assert.deepStrictEqual(status(true, { denied: true }), [["lstat", root], ["check", root]]);
-  for (const home of [root.toUpperCase(), "C:\\Apps"]) {
-    assert.ok(!status(true, { home, blocked: true }).some(([action]) => action === "list"));
-  }
+  const home = makeTempDir("status-names");
+  const cli = packageCli(home);
+  const prefix = path.join(home, "prefix");
+  const state = path.join(prefix, "lib/nexcab-upgrade-state");
+  const backup = path.join(prefix, "backups");
+  const file = path.join(state, ".upgrade-state.json");
+  fs.mkdirSync(state, { recursive: true });
+  const status = (expected, readError = false, data = path.join(home, "data")) => {
+    const ledger = JSON.stringify({
+      tool: "upgrade.js", opid: "names", home: data, prefix, phase: "in-progress",
+      steps: {}, artifacts: {}, source: {}, target: {}, backup_dir: "custom",
+    });
+    fs.writeFileSync(file, ledger, { mode: 0o600 });
+    const result = run(cli, ["update", "--status", "--prefix", prefix, "--json"], { env: { ...process.env, HOME: home } });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const { facts, ledger: saved } = JSON.parse(result.stdout);
+    assert.equal(saved.backup_dir, "custom");
+    assert.equal(saved.phase, "in-progress");
+    assert.deepEqual(facts.backup_dirs, expected);
+    assert.equal(Boolean(facts.read_error), readError);
+    assert.equal(fs.readFileSync(file, "utf8"), ledger);
+  };
+  status([]);
+  fs.mkdirSync(backup);
+  for (const label of ["nexcab-z", "other", "nexcab-a"]) fs.mkdirSync(path.join(backup, label));
+  status(["nexcab-a", "nexcab-z"]);
+  status([], true, backup);
+  fs.renameSync(backup, backup + "-other");
+  fs.symlinkSync(backup + "-other", backup);
+  status([], true);
 });
 
 test("Upgrade status writes complete JSON to a Linux pipe", { skip: process.platform !== "linux" }, (t) => {
@@ -92,46 +74,56 @@ test("Upgrade status writes complete JSON to a Linux pipe", { skip: process.plat
   fs.mkdirSync(home);
   fs.mkdirSync(config);
 
-  // Use a real one-page pipe so the report exceeds its capacity even on large-page hosts.
-  const probe = String.raw`
-import json, os, subprocess, sys
-from pathlib import Path
+  const probe = path.join(work, "status-pipe");
+  const source = path.join(__dirname, "../../tests/upgrade-fixture/status-pipe.rs");
+  const built = spawnSync("rustc", ["--edition=2024", source, "-o", probe], { cwd: work, timeout: 20000, encoding: "utf8" });
+  assert.ifError(built.error);
+  assert.equal(built.status, 0, built.stderr);
+  const pageSize = spawnSync(probe, ["--page-size"], { timeout: 20000, encoding: "utf8" });
+  assert.ifError(pageSize.error);
+  assert.equal(pageSize.status, 0, pageSize.stderr);
+  const page = Number(pageSize.stdout.trim());
+  assert.ok(Number.isInteger(page) && page > 0, "Linux page size is available");
 
-page = os.sysconf("SC_PAGE_SIZE")
-prefix = Path.home() / "prefix"
-backups = prefix / "backups"
-backups.mkdir(parents=True)
-names = [f"nexcab-sample-backup-{i:06d}" for i in range(page // 32)]
-for name in reversed(names):
-    (backups / name).mkdir()
-(backups / "unrelated").mkdir()
+  const prefix = path.join(home, "prefix");
+  const backups = path.join(prefix, "backups");
+  fs.mkdirSync(backups, { recursive: true });
+  const names = Array.from({ length: Math.floor(page / 32) }, (_, i) =>
+    `nexcab-sample-backup-${String(i).padStart(6, "0")}`);
+  for (const name of [...names].reverse()) fs.mkdirSync(path.join(backups, name));
+  fs.mkdirSync(path.join(backups, "unrelated"));
 
-cmd = [*sys.argv[1:], "--status", "--prefix", str(prefix), "--json"]
-output = Path("status.json")
-with output.open("xb") as stream:
-    file = subprocess.run(cmd, stdout=stream, stderr=subprocess.PIPE, timeout=20)
-assert file.returncode == 0 and not file.stderr, (file.returncode, file.stderr)
-expected = output.read_bytes()
-assert len(expected) > page and expected.endswith(b"\n")
-report = json.loads(expected)
-assert report["mode"] == "status" and report["ledger"] == "none" and report["exit_class"] == 0
-assert report["facts"]["prefix"] == str(prefix) and "read_error" not in report["facts"]
-assert report["facts"]["backup_dirs"] == names
+  const cli = packageCli(work);
+  const args = ["update", "--status", "--prefix", prefix, "--json"];
+  const options = { cwd: work, timeout: 20000, env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: config, TMPDIR: work } };
+  const outputPath = path.join(work, "status.json");
+  const output = fs.openSync(outputPath, "wx");
+  try {
+    const result = spawnSync(cli, args, { ...options, stdio: ["ignore", output, "pipe"] });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    assert.equal(result.status, 0, result.stderr.toString());
+    assert.equal(result.stderr.toString(), "");
+  } finally {
+    fs.closeSync(output);
+  }
+  const expected = fs.readFileSync(outputPath);
+  assert.ok(expected.length > page && expected.at(-1) === 0x0a, "complete report is larger than a page");
+  const report = JSON.parse(expected.toString("utf8"));
+  assert.equal(report.mode, "status");
+  assert.equal(report.ledger, "none");
+  assert.equal(report.exit_class, 0);
+  assert.equal(report.facts.prefix, prefix);
+  assert.ok(!Object.hasOwn(report.facts, "read_error"));
+  assert.deepEqual(report.facts.backup_dirs, names);
 
-pipe = subprocess.run(cmd, capture_output=True, pipesize=page, timeout=20)
-assert pipe.returncode == 0 and not pipe.stderr, (pipe.returncode, pipe.stderr)
-assert pipe.stdout == expected, f"status pipe received {len(pipe.stdout)} of {len(expected)} bytes"
-`;
-  const result = spawnSync("python3", ["-I", "-B", "-c", probe, process.execPath, require.resolve("../upgrade.js")], {
-    cwd: work,
-    encoding: "utf8",
-    timeout: 60000,
-    env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: config, TMPDIR: work },
-  });
-  assert.ifError(result.error);
-  assert.strictEqual(result.signal, null);
-  assert.strictEqual(result.status, 0, result.stderr);
-  assert.strictEqual(result.stderr, "");
+  // Compare with a real one-page pipe, even on Linux hosts with large pages.
+  const piped = spawnSync(probe, [cli, ...args], options);
+  assert.ifError(piped.error);
+  assert.equal(piped.signal, null);
+  assert.equal(piped.status, 0, piped.stderr.toString());
+  assert.equal(piped.stderr.toString(), "");
+  assert.ok(piped.stdout.equals(expected), `status pipe received ${piped.stdout.length} of ${expected.length} bytes`);
 });
 
 test("CLI missing or empty option values exit 2 through the packaged upgrade entry", () => {
@@ -176,4 +168,67 @@ test("CLI missing or empty option values exit 2 through the packaged upgrade ent
     assert.equal(result.status, ENGINE.EXIT_REJECTED);
     assert.match(combinedOutput(result), /conflicting operation arguments/);
   }
+});
+
+test("nexcab update uses the extracted target package for offline upgrade and recovery", async () => {
+  const { withScene, run, fileSha256, readLedger, dbSnapshot } = require("../upgrade-test-fixture.js");
+  await withScene("update-cli", "0.1.0", async (scene) => {
+    const cli = path.join(scene.aExtract, "bin", "nexcab");
+    const options = { cwd: scene.work, env: { ...process.env, HOME: scene.homeRoot } };
+    const roots = ["--prefix", scene.prefix, "--home", scene.home, "--json"];
+    const update = (...args) => run(cli, ["update", ...roots, ...args], options);
+    function success(result) {
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const report = JSON.parse(result.stdout);
+      assert.equal(report.exit_class, 0);
+      return report;
+    }
+
+    const digest = fileSha256(scene.aArchive);
+    const upgrade = ["--archive", path.relative(scene.work, scene.aArchive), "--expected-sha256", digest, "--no-service"];
+    const original = fileSha256(scene.dbPath);
+    const module = path.join(scene.aExtract, "bin", "nexcabd");
+    fs.renameSync(module, module + ".original");
+    const incomplete = update("--status");
+    assert.notEqual(incomplete.status, 0);
+    assert.match(incomplete.stderr, /verified, extracted target package/i);
+    assert.equal(readLedger(scene), null);
+    fs.renameSync(module + ".original", module);
+    const bad = update("--archive", scene.aArchive, "--expected-sha256", "0".repeat(64));
+    assert.equal(bad.status, 2);
+    const rejection = JSON.parse(bad.stdout);
+    assert.equal(rejection.exit_class, 2);
+    assert.match(rejection.message, /SHA-256 mismatch/);
+    const preview = success(update(...upgrade, "--dry-run"));
+    assert.equal(preview.path_kind, "replacement");
+    assert.doesNotMatch(JSON.stringify(preview), /maintenance|upgrade[- ]worker/i);
+    const config = fs.readFileSync(scene.configPath);
+    try {
+      fs.writeFileSync(scene.configPath, "broken = [\n");
+      const invalid = update(...upgrade, "--dry-run");
+      assert.equal(invalid.status, 2);
+      const { message } = JSON.parse(invalid.stdout);
+      assert.match(message, /configuration parsing failed/i);
+      assert.doesNotMatch(message, /maintenance|upgrade[- ]worker|parse-config/i);
+    } finally {
+      fs.writeFileSync(scene.configPath, config);
+    }
+    assert.equal(fileSha256(scene.dbPath), original);
+    assert.equal(readLedger(scene), null);
+
+    assert.equal(success(update(...upgrade)).path_kind, "replacement");
+    const ledger = readLedger(scene);
+    assert.equal(ledger.phase, "completed");
+    assert.equal(success(update("--status")).ledger.phase, "completed");
+    assert.equal(success(update("--recover")).opid, ledger.opid);
+
+    const beforeRestore = fileSha256(scene.dbPath);
+    const home = path.join(scene.homeRoot, "restored data");
+    const prefix = path.join(scene.homeRoot, "restored programs");
+    success(update("--restore-backup", ledger.backup_dir, "--restore-home", home, "--restore-prefix", prefix));
+    assert.equal(dbSnapshot(path.join(home, "data", "nexcab.sqlite")).node_id, scene.before.nodeId);
+    assert.ok(fs.existsSync(path.join(prefix, "lib", "nexcab", "bin", "nexcabd")));
+    assert.equal(fileSha256(scene.dbPath), beforeRestore);
+    assert.deepStrictEqual(readLedger(scene), ledger);
+  });
 });

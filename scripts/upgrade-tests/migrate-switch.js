@@ -8,10 +8,11 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
+const { parse: parseToml } = require("smol-toml");
+const { withDatabase } = require("../../tests/upgrade-fixture/database.cjs");
 
 const {
   ENGINE,
-  OPS,
   fileSha256,
   run,
   buildLinuxPackage,
@@ -36,17 +37,88 @@ const {
   recoverArgs,
   spawnUpgradeChild,
   killProcessGroup,
-  killWhenLedgerMatches,
   waitChildExit,
   programLayout,
   withScene,
   CRASH_SUCCESSOR_SPEC,
   prepareSwitchState,
+  saveLedger,
   tcpConnect,
   businessState,
-  UPSTREAM_HTTP_SCRIPT,
+  NETWORK_FIXTURE,
+  parseShellCommand,
   setupBusinessScene,
 } = require("../upgrade-test-fixture.js");
+
+
+function configTransform(set = {}) {
+  return { set };
+}
+
+
+async function interruptUpgrade(extract, archive, scene, point, envExtra = {}) {
+  const child = spawnUpgradeChild(extract, archive, scene, {
+    ...envExtra,
+    NEXCAB_FIXTURE_POINT: point,
+  });
+  let stderr = "";
+  child.stdout.resume();
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  try {
+    const { code, signal } = await waitChildExit(child, 60000);
+    assert.equal(signal, "SIGKILL", `upgrade did not stop at ${point} (code=${code}, signal=${signal}): ${stderr}`);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      killProcessGroup(child);
+      await waitChildExit(child, 5000);
+    }
+  }
+}
+
+
+function manualRestoreCommand(text) {
+  const entry = "./bin/nexcab update --restore-backup";
+  const commandLine = text.split("\n").find((line) => line.includes(entry));
+  assert.ok(commandLine, `manual path includes the executable restore command: ${text}`);
+  return commandLine.slice(commandLine.indexOf(entry));
+}
+
+
+function loggedExecutions(log) {
+  return fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0;
+}
+
+function snapshotTree(root) {
+  const entries = {};
+  function walk(relative) {
+    const full = relative ? path.join(root, relative) : root;
+    for (const dirent of fs.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const childRelative = relative ? `${relative}/${dirent.name}` : dirent.name;
+      const childFull = path.join(root, childRelative);
+      if (!dirent.isDirectory() && !dirent.isFile()) continue;
+      const mode = (fs.statSync(childFull).mode & 0o7777).toString(8);
+      if (dirent.isDirectory()) {
+        entries[`dir:${childRelative}`] = mode;
+        walk(childRelative);
+      } else if (dirent.isFile()) {
+        entries[`file:${childRelative}`] = `${mode}:${fileSha256(childFull)}`;
+      }
+    }
+  }
+  walk("");
+  return entries;
+}
+
+function consumeFixtureInvite(db, label) {
+  const invite = db.prepare("SELECT rowid FROM invites ORDER BY rowid LIMIT 1").get();
+  if (invite) {
+    db.prepare("UPDATE invites SET state = 'consumed', applicant = ?, operation_id = ? WHERE rowid = ?")
+      .run(label, label, invite.rowid);
+  } else {
+    db.prepare("INSERT INTO invites (nonce_hash, mode, expires_at, state, applicant, operation_id) VALUES (?, 'mutual', 9999999999, 'consumed', ?, ?)")
+      .run(label, label, label);
+  }
+}
 
 
 test("same-version replacement completes and preserves business state", async () => {
@@ -142,13 +214,18 @@ test("config transform failure leaves the original config untouched", async () =
       schemaFrom: 1,
       schemaTo: 2,
       plan: [{ version: 2, name: "fixture_marker", sql: "CREATE TABLE fixture_upgrade_marker (id INTEGER PRIMARY KEY)" }],
-      transform: "import sys\nsys.stderr.write('forced config transform failure\\n')\nsys.exit(7)\n",
+      transform: configTransform({ "daemon.mode": "active" }),
       expectRootKeys: ["daemon", "fixture"],
     });
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
 
     const result = runUpgrade(bExtract, bArchive, scene);
     assert.equal(result.status, ENGINE.EXIT_BLOCKED, `config-transform-fail exit ${result.status}: ${result.stderr}\n${result.stdout}`);
+    assert.match(combinedOutput(result), /missing the declared root key.*fixture/i);
+    const ledger = readLedger(scene);
+    assert.equal(ledger.phase, "failed");
+    const configStage = path.join(scene.home, `.nexcab-upgrade-${ledger.opid}.toml`);
+    assert.match(fs.readFileSync(configStage, "utf8"), /^mode = ["']active["']/m, "edited copy is retained for inspection");
     // Original config and database untouched; no cutover happened.
     assert.equal(configDigest(scene.configPath), configBefore, "original config untouched");
     assert.equal(fileSha256(scene.dbPath), dbBefore, "original database untouched");
@@ -157,6 +234,116 @@ test("config transform failure leaves the original config untouched", async () =
   });
 });
 
+
+const sameSchemaConfig = {
+  version: "0.1.0",
+  fromVersions: ["0.1.0"],
+  schemaFrom: 1,
+  schemaTo: 1,
+  plan: [],
+};
+
+test("daemon config semantics allow valid root and inline tables through cutover", async () => {
+  for (const layout of ["root", "inline"]) {
+    await withScene(`config-valid-${layout}`, "0.1.0", async (scene) => {
+      if (layout === "inline") {
+        fs.writeFileSync(scene.configPath, `daemon = { port = 0, listen = ["127.0.0.1"], mode = "passive", gateway = "127.0.0.1:${scene.gatewayPort}" }\n`);
+      }
+      const archive = buildSuccessorPackage(scene.work, "valid-config", {
+        ...sameSchemaConfig,
+        transform: configTransform({ "daemon.name": "Upgraded node" }),
+        expectRootKeys: ["daemon"],
+      });
+      const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+      const result = runUpgrade(extract, archive, scene);
+      assert.equal(result.status, ENGINE.EXIT_OK, combinedOutput(result));
+      assert.equal(readLedger(scene).phase, "completed");
+      const config = fs.readFileSync(scene.configPath, "utf8");
+      assert.match(config, /name = "Upgraded node"/);
+      assert.match(config, layout === "root" ? /^\[daemon\]/ : /^daemon = \{/);
+      assert.equal(ENGINE.dbInfo(scene.dbPath).user_version, 1);
+    });
+  }
+});
+
+test("daemon config semantics reject invalid transformed and retained config before cutover", async () => {
+  const duplicate = "192.168.1.10";
+  for (const [label, set] of [
+    ["blank-name", { "daemon.name": "  " }],
+    ["duplicate-listen", { "daemon.listen": [duplicate, duplicate] }],
+    ["untransformed", null],
+  ]) {
+    await withScene(`config-invalid-${label}`, "0.1.0", async (scene) => {
+      if (!set) fs.appendFileSync(scene.configPath, 'name = "  "\n');
+      const configBefore = fs.readFileSync(scene.configPath, "utf8");
+      const dbBefore = fileSha256(scene.dbPath);
+      const programBefore = snapshotTree(scene.installDir);
+      const archive = set
+        ? buildSuccessorPackage(scene.work, "invalid-config", {
+          ...sameSchemaConfig,
+          transform: configTransform(set),
+          expectRootKeys: ["daemon"],
+        })
+        : buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+      const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+      const result = runUpgrade(extract, archive, scene);
+      assert.equal(result.status, ENGINE.EXIT_BLOCKED, combinedOutput(result));
+      assert.match(combinedOutput(result), /configuration does not pass daemon validation/i);
+      assert.ok(!combinedOutput(result).includes(duplicate), "config values are redacted in output");
+      const ledger = readLedger(scene);
+      assert.equal(ledger.phase, "failed");
+      assert.ok(!ledger.steps.switched, "cutover did not start");
+      assert.ok(!ledger.failure.reason.includes(duplicate), "config values are redacted in the ledger");
+      assert.ok(fs.existsSync(ledger.backup_dir), "backup retained");
+      assert.ok(!fs.existsSync(path.join(scene.home, "data", ".nexcab-upgrade-incomplete")));
+      assert.deepEqual(snapshotTree(scene.installDir), programBefore);
+      assert.equal(fileSha256(scene.dbPath), dbBefore);
+      assert.equal(fs.readFileSync(scene.configPath, "utf8"), configBefore);
+      if (set) {
+        const staged = fs.readFileSync(path.join(scene.home, `.nexcab-upgrade-${ledger.opid}.toml`), "utf8");
+        const [field, value] = Object.entries(set)[0];
+        assert.deepEqual(parseToml(staged).daemon[field.slice("daemon.".length)], value, "invalid edit retained for inspection");
+      }
+    });
+  }
+});
+
+test("daemon config semantics recheck frozen staging even when the recorded digest matches", async () => {
+  await withScene("config-invalid-frozen-stage", "0.1.0", async (scene) => {
+    const archive = buildSuccessorPackage(scene.work, "frozen-config", {
+      ...sameSchemaConfig,
+      transform: configTransform({ "daemon.name": "Staged node" }),
+      expectRootKeys: ["daemon"],
+    });
+    const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+    const state = prepareSwitchState(scene, archive, extract, "prepared-evidence");
+    const configBefore = fs.readFileSync(scene.configPath, "utf8");
+    const dbBefore = fileSha256(scene.dbPath);
+    const programBefore = snapshotTree(scene.installDir);
+    const backupBefore = snapshotTree(state.ledger.backup_dir);
+    const stagingBefore = fs.readFileSync(state.staging.configStage, "utf8");
+    assert.equal(parseToml(stagingBefore).daemon.name, "Staged node");
+    const staged = stagingBefore.replace('"Staged node"', '"  "');
+    fs.writeFileSync(state.staging.configStage, staged);
+    // Simulate earlier staging that recorded a digest after validating TOML syntax alone.
+    state.ledger.artifacts.config_stage_sha256 = fileSha256(state.staging.configStage);
+    saveLedger(state.ctx, state.ledger);
+
+    const result = runUpgradeTool(extract, recoverArgs(scene), scene);
+    assert.equal(result.status, ENGINE.EXIT_MANUAL, combinedOutput(result));
+    assert.match(combinedOutput(result), /prepared staging evidence is invalid.*daemon validation/i);
+    const ledger = readLedger(scene);
+    assert.equal(ledger.phase, "needs-manual");
+    assert.ok(!ledger.steps.prepared.result_at, "invalid staging did not record a prepared result");
+    assert.ok(!ledger.steps.switched && !fs.existsSync(state.oldProgram), "cutover did not start");
+    assert.equal(ledger.artifacts.config_stage_sha256, state.ledger.artifacts.config_stage_sha256);
+    assert.equal(fs.readFileSync(state.staging.configStage, "utf8"), staged);
+    assert.deepEqual(snapshotTree(state.ledger.backup_dir), backupBefore);
+    assert.deepEqual(snapshotTree(scene.installDir), programBefore);
+    assert.equal(fileSha256(scene.dbPath), dbBefore);
+    assert.equal(fs.readFileSync(scene.configPath, "utf8"), configBefore);
+  });
+});
 
 test("mid-DDL migration failure leaves the original database untouched", async () => {
   await withScene("ddl-fail", "0.1.0", async (scene) => {
@@ -167,7 +354,7 @@ test("mid-DDL migration failure leaves the original database untouched", async (
       schemaFrom: 1,
       schemaTo: 2,
       // The second statement collides with the first, forcing a mid-plan error;
-      // the driver must roll the whole transaction back.
+      // SQLite must roll the whole transaction back.
       plan: [{ version: 2, name: "bad_ddl", sql: "CREATE TABLE ok_table (id INTEGER); CREATE TABLE ok_table (id INTEGER)" }],
     });
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
@@ -189,14 +376,6 @@ test("mid-DDL migration failure leaves the original database untouched", async (
 
 test("post-migration structural and semantic faults block the cutover and keep the original database", async () => {
   await withScene("structure-faults", "0.1.0", async (scene) => {
-    const bArchive = buildSuccessorPackage(scene.work, "structure-faults", {
-      version: "0.2.0",
-      fromVersions: ["0.1.0"],
-      schemaFrom: 1,
-      schemaTo: 2,
-      plan: [{ version: 2, name: "fixture_marker", sql: "CREATE TABLE fixture_upgrade_marker (id INTEGER PRIMARY KEY)" }],
-    });
-    const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const cases = [
       { label: "missing table", sql: "DROP TABLE invites", expect: /table invites is missing/ },
       { label: "missing index", sql: "DROP INDEX tcp_mappings_port_unique", expect: /TCP mapping port index is missing/ },
@@ -207,7 +386,14 @@ test("post-migration structural and semantic faults block the cutover and keep t
     const dbBefore = fileSha256(scene.dbPath);
     const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
     for (const item of cases) {
-      const result = runUpgrade(bExtract, bArchive, scene, [], { NEXCAB_TEST_MIGRATE_EXTRA_SQL: item.sql });
+      const label = item.label.replaceAll(" ", "-");
+      const sql = `CREATE TABLE fixture_upgrade_marker (id INTEGER PRIMARY KEY); ${item.sql}`;
+      const bArchive = buildSuccessorPackage(scene.work, label, {
+        ...CRASH_SUCCESSOR_SPEC,
+        plan: [{ version: 2, name: "fixture_marker", sql }],
+      });
+      const bExtract = extractArchive(bArchive, path.join(scene.work, `extract-${label}`));
+      const result = runUpgrade(bExtract, bArchive, scene);
       assert.equal(result.status, ENGINE.EXIT_BLOCKED, `${item.label}: expected exit 3, got ${result.status}: ${combinedOutput(result)}`);
       assert.match(combinedOutput(result), item.expect, `${item.label}: expected error text not found`);
       assert.equal(fileSha256(scene.dbPath), dbBefore, `${item.label}: original database untouched`);
@@ -249,7 +435,7 @@ test("business state survives upgrade, successor failure keeps it, and the real 
 
     // Post-upgrade real daemon: management, enrollment, HTTP gateway, TCP
     // listener and clean stop.
-    upstream = spawn("python3", ["-c", UPSTREAM_HTTP_SCRIPT, String(scene.upstreamPort)], { stdio: "ignore" });
+    upstream = spawn(process.execPath, [NETWORK_FIXTURE, "upstream", String(scene.upstreamPort)], { stdio: "ignore" });
     await waitFor(() => tcpConnect(scene.upstreamPort), 15000, "upstream fixture server did not listen");
     const runtime2 = fs.mkdtempSync(path.join(os.tmpdir(), "r-"));
     prepareRuntime(runtime2);
@@ -268,16 +454,10 @@ test("business state survives upgrade, successor failure keeps it, and the real 
     assert.match(mappingShow.stdout, /mode: manual/);
     const newInvite = runInstalledCli(scene.installDir, runtime2, ["invite", "--mode", "mutual", "--ttl", "600"]);
     assert.equal(newInvite.status, 0, `post-upgrade enrollment invite failed: ${newInvite.stderr}`);
-    const http = run("python3", ["-c", `
-import sys, urllib.request
-with urllib.request.urlopen(sys.argv[1], timeout=10) as response:
-    print(response.status)
-    print(response.read().decode())
-`, `http://127.0.0.1:${scene.gatewayPort}/api/web/hello`]);
-    assert.equal(http.status, 0, `gateway HTTP request failed: ${http.stderr}`);
-    assert.match(http.stdout, /200/);
-    assert.match(http.stdout, /fixture-upstream-ok/);
-    assert.ok(tcpConnect(scene.fixedPort), "fixed TCP mapping listener is bound by the real daemon");
+    const response = await fetch(`http://127.0.0.1:${scene.gatewayPort}/api/web/hello`, { signal: AbortSignal.timeout(10000) });
+    assert.equal(response.status, 200, "gateway HTTP request succeeded");
+    assert.match(await response.text(), /fixture-upstream-ok/);
+    assert.ok(await tcpConnect(scene.fixedPort), "fixed TCP mapping listener is bound by the real daemon");
     await stopDaemon(daemon, scene.lockPath);
     assert.equal(daemon.exitCode, 0, `real daemon did not stop cleanly with SIGTERM: code=${daemon.exitCode} signal=${daemon.signalCode}`);
     daemon = null;
@@ -325,31 +505,14 @@ with urllib.request.urlopen(sys.argv[1], timeout=10) as response:
 
 test("migration cutover re-entry refuses to replace a newer database committed after a kill", async () => {
   const scene = await setupScene("migration-baseline-reentry", "0.1.0");
-  let child = null;
   try {
     const bArchive = buildSuccessorPackage(scene.work, "migration-baseline-reentry", CRASH_SUCCESSOR_SPEC);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    child = spawnUpgradeChild(bExtract, bArchive, scene, { NEXCAB_TEST_MIGRATE_LOG: path.join(scene.work, "driver.log") });
-    child.stdout.resume();
-    child.stderr.resume();
-    await killWhenLedgerMatches(
-      child,
-      scene,
-      (ledger) => {
-        const s = ledger && ledger.steps;
-        if (!(s && s.migrated && s.migrated.result_at && s.switched && s.switched.intent_at && !s.switched.result_at && !ledger.commit_point_at)) {
-          return false;
-        }
-        if (!ledger.artifacts || !ledger.artifacts.old_program) return true;
-        return !fs.existsSync(ledger.artifacts.old_program) && !ledger.switch_progress;
-      },
-      180000,
-      "migration-baseline-reentry",
-    );
-    const killed = await waitChildExit(child, 30000);
-    assert.equal(killed.signal, "SIGKILL", "upgrade was not force-killed between migration and the cutover");
-    child = null;
+    await interruptUpgrade(bExtract, bArchive, scene, "switch-intent");
     const ledgerAfterKill = readLedger(scene);
+    assert.ok(ledgerAfterKill.steps.migrated.result_at, "migration result was recorded before the kill");
+    assert.ok(ledgerAfterKill.steps.switched.intent_at && !ledgerAfterKill.steps.switched.result_at, "switch intent has no result");
+    assert.ok(!ledgerAfterKill.commit_point_at && !ledgerAfterKill.switch_progress, "no switch checkpoint or commit point");
     assert.ok(ledgerAfterKill.pre_cutover_db_sha256, "backup baseline frozen in the ledger");
     assert.equal(ledgerAfterKill.pre_cutover_db_sha256, fileSha256(scene.dbPath), "precondition: live database equals backup baseline");
     assert.ok(fs.existsSync(path.join(scene.installDir, "bin", "nexcabd")), "program not switched before the kill");
@@ -366,17 +529,18 @@ test("migration cutover re-entry refuses to replace a newer database committed a
     const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "r-"));
     prepareRuntime(runtimeDir);
     const daemon = startDaemon(scene.installDir, scene.home, runtimeDir);
-    let newDbSha;
     try {
       const status = await waitForStatus(scene.installDir, runtimeDir);
       assert.equal(status.status, 0, `post-kill daemon did not start: ${combinedOutput(status)}`);
       const invite = runInstalledCli(scene.installDir, runtimeDir, ["invite", "--mode", "outbound", "--ttl", "600"]);
       assert.equal(invite.status, 0, `post-kill write failed: ${combinedOutput(invite)}`);
-      for (const suffix of ["-wal", "-shm", "-journal"]) fs.rmSync(`${scene.dbPath}${suffix}`, { force: true });
-      newDbSha = fileSha256(scene.dbPath);
     } finally {
       await stopDaemon(daemon, scene.lockPath);
     }
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      assert.ok(!fs.existsSync(`${scene.dbPath}${suffix}`), `clean stop leaves no ${suffix} sidecar`);
+    }
+    const newDbSha = fileSha256(scene.dbPath);
     assert.notEqual(newDbSha, ledgerAfterKill.pre_cutover_db_sha256, "post-kill write changed the live database");
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -401,7 +565,6 @@ test("migration cutover re-entry refuses to replace a newer database committed a
       );
     }
   } finally {
-    killProcessGroup(child);
     fs.rmSync(scene.work, { recursive: true, force: true });
   }
 });
@@ -412,7 +575,7 @@ test("migration config transform moves the gateway and verification probes the p
     const oldPort = scene.gatewayPort;
     let newPort = await freeGatewayPort();
     if (newPort === oldPort) newPort = await freeGatewayPort();
-    const transform = `import pathlib, sys\ntext = pathlib.Path(sys.argv[1]).read_text()\ntext = text.replace("127.0.0.1:${oldPort}", "127.0.0.1:${newPort}")\npathlib.Path(sys.argv[1]).write_text(text)\n`;
+    const transform = configTransform({ "daemon.gateway": `127.0.0.1:${newPort}` });
     const bArchive = buildSuccessorPackage(scene.work, "gateway-transform", {
       version: "0.1.0",
       fromVersions: ["0.1.0"],
@@ -432,36 +595,26 @@ test("migration config transform moves the gateway and verification probes the p
 });
 
 
-// --- review r10: cutover progress=3, service re-entry, active full restore,
-// frozen permission evidence, service policy on restore, CLI --service re-entry ---
-
 test("migration cutover progress=3 re-entry validates pre_db and live database evidence", async () => {
   for (const variant of ["tampered-pre-db", "recreated-live-db", "companion-file"]) {
     await withScene(`cutover-p3-${variant}`, "0.1.0", async (scene) => {
       const bArchive = buildSuccessorPackage(scene.work, `p3-${variant}`, CRASH_SUCCESSOR_SPEC);
       const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-      const state = prepareSwitchState(scene, bArchive, bExtract);
+      const state = prepareSwitchState(scene, bArchive, bExtract, "progress-3");
       try {
-        fs.renameSync(state.ctx.programDir, state.oldProgram);
-        fs.renameSync(state.staging.programStage, state.ctx.programDir);
-        fs.renameSync(state.ctx.dbPath, state.preDb);
-        state.ledger.switch_progress = 3;
-        OPS.__test.saveLedger(state.ctx, state.ledger);
+        assert.equal(state.ledger.switch_progress, 3, "precondition: the live database was moved aside");
+        assert.ok(!fs.existsSync(state.ctx.dbPath), "precondition: no database published yet");
+        assert.ok(fs.existsSync(state.oldProgram) && fs.existsSync(state.ctx.programDir), "precondition: both program trees exist");
         const backupDb = path.join(state.ledger.backup_dir, "home", "data", "nexcab.sqlite");
         const backupDbSha = fileSha256(backupDb);
         const stageDbSha = fileSha256(state.staging.dbStage);
         let expectedPreSha = fileSha256(state.preDb);
         let expectedLiveSha = null;
         if (variant === "tampered-pre-db") {
-          const mutate = run("python3", ["-c", `
-import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
-current = conn.execute("PRAGMA application_id").fetchone()[0]
-conn.execute("PRAGMA application_id = %d" % (current ^ 1))
-conn.commit()
-conn.close()
-`, state.preDb]);
-          assert.equal(mutate.status, 0, `pre-db tamper failed: ${mutate.stderr}`);
+          withDatabase(state.preDb, {}, (db) => {
+            const { application_id: current } = db.prepare("PRAGMA application_id").get();
+            db.exec(`PRAGMA application_id = ${current ^ 1}`);
+          });
           for (const suffix of ["-wal", "-shm", "-journal"]) fs.rmSync(`${state.preDb}${suffix}`, { force: true });
           expectedPreSha = fileSha256(state.preDb);
           assert.notEqual(expectedPreSha, state.ledger.pre_cutover_db_sha256, "precondition: pre_db no longer matches baseline");
@@ -521,13 +674,8 @@ test("pre-switch recovery refuses tampered staged inputs and same-format source 
         ? buildSuccessorPackage(scene.work, label, CRASH_SUCCESSOR_SPEC)
         : buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
-    const state = prepareSwitchState(scene, archive, extract);
-    // Recreate the exact window after the migrated result was recorded but
-    // before any switch intent was recorded.
-    if (state.ledger.steps && state.ledger.steps.switched) delete state.ledger.steps.switched;
-    state.ledger.switch_progress = 0;
-    state.ledger.commit_point_at = null;
-    OPS.__test.saveLedger(state.ctx, state.ledger);
+    const state = prepareSwitchState(scene, archive, extract, "migrated");
+    assert.ok(state.ledger.steps.migrated.result_at && !state.ledger.steps.switched, "precondition: migrated result before switch intent");
     return { scene, archive, extract, state };
   };
   const runNegative = (ctx, scene, extract, tamper, expected) => {
@@ -556,18 +704,7 @@ test("pre-switch recovery refuses tampered staged inputs and same-format source 
         prepared.scene,
         prepared.extract,
         () => {
-          const mutate = run("python3", ["-c", `
-import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
-row = conn.execute("SELECT rowid FROM invites ORDER BY rowid LIMIT 1").fetchone()
-if row:
-    conn.execute("UPDATE invites SET state = 'consumed', applicant = 'staged-tamper', operation_id = 'staged-tamper' WHERE rowid = ?", (row[0],))
-else:
-    conn.execute("INSERT INTO invites (nonce_hash, mode, expires_at, state, applicant, operation_id) VALUES ('staged-tamper', 'mutual', 9999999999, 'consumed', 'staged-tamper', 'staged-tamper')")
-conn.commit()
-conn.close()
-`, prepared.state.staging.dbStage]);
-          assert.equal(mutate.status, 0, `precondition: staged db tamper failed: ${mutate.stderr}`);
+          withDatabase(prepared.state.staging.dbStage, {}, (db) => consumeFixtureInvite(db, "staged-tamper"));
         },
         /staged database|post-migration|content digest|digest/i,
       );
@@ -594,7 +731,7 @@ conn.close()
 
   // 3. Staged transformed config changed after the prepared result.
   {
-    const prepared = await makePrepared("staged-config-tamper", { successor: true, transform: "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[1]).read_text())" });
+    const prepared = await makePrepared("staged-config-tamper", { successor: true, transform: configTransform() });
     try {
       assert.ok(prepared.state.staging.configStage, "precondition: staged config exists");
       runNegative(
@@ -618,19 +755,10 @@ conn.close()
         prepared.scene,
         prepared.extract,
         () => {
-          const mutate = run("python3", ["-c", `
-import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
-conn.execute("PRAGMA journal_mode = DELETE")
-row = conn.execute("SELECT rowid FROM invites ORDER BY rowid LIMIT 1").fetchone()
-if row:
-    conn.execute("UPDATE invites SET state = 'consumed', applicant = 'same-format-write', operation_id = 'same-format-write' WHERE rowid = ?", (row[0],))
-else:
-    conn.execute("INSERT INTO invites (nonce_hash, mode, expires_at, state, applicant, operation_id) VALUES ('same-format-write', 'mutual', 9999999999, 'consumed', 'same-format-write', 'same-format-write')")
-conn.commit()
-conn.close()
-`, prepared.scene.dbPath]);
-          assert.equal(mutate.status, 0, `precondition: source db mutation failed: ${mutate.stderr}`);
+          withDatabase(prepared.scene.dbPath, {}, (db) => {
+            db.exec("PRAGMA journal_mode = DELETE");
+            consumeFixtureInvite(db, "same-format-write");
+          });
         },
         /baseline|changed after/i,
       );
@@ -667,12 +795,9 @@ test("pre-switch recovery rejects a ledger backup digest mismatch without touchi
   try {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    const state = prepareSwitchState(scene, bArchive, bExtract);
-    if (state.ledger.steps && state.ledger.steps.switched) delete state.ledger.steps.switched;
-    state.ledger.switch_progress = 0;
-    state.ledger.commit_point_at = null;
+    const state = prepareSwitchState(scene, bArchive, bExtract, "migrated");
     state.ledger.backup_manifest_sha256 = "0".repeat(64);
-    OPS.__test.saveLedger(state.ctx, state.ledger);
+    saveLedger(state.ctx, state.ledger);
     const backupDir = state.ledger.backup_dir;
     const metadataSha = fileSha256(path.join(backupDir, "metadata.json"));
     const backupDbSha = fileSha256(path.join(backupDir, "home", "data", "nexcab.sqlite"));
@@ -696,35 +821,16 @@ test("upgrade uses the controlled archive copy after the original archive path i
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const originalDigest = fileSha256(bArchive);
-    const hookPath = path.join(scene.work, "mutate-archive-hook.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-let mutated = false;
-function mutate() {
-  if (mutated) return;
-  mutated = true;
-  try { fs.writeFileSync(process.env.NEXCAB_TEST_MUTATE_ARCHIVE, Buffer.from("tampered-after-copy")); } catch {}
-}
-const originalCopy = fs.copyFileSync.bind(fs);
-fs.copyFileSync = function (source, destination, ...rest) {
-  const result = originalCopy(source, destination, ...rest);
-  if (String(source) === process.env.NEXCAB_TEST_MUTATE_ARCHIVE && String(destination).endsWith("archive.tar.gz")) mutate();
-  return result;
-};
-const originalRead = fs.readFileSync.bind(fs);
-fs.readFileSync = function (filePath, ...rest) {
-  const result = originalRead(filePath, ...rest);
-  if (String(filePath) === process.env.NEXCAB_TEST_MUTATE_ARCHIVE) mutate();
-  return result;
-};
-`,
-      { mode: 0o600 },
-    );
+    const replacement = path.join(scene.work, "replacement-archive");
+    const marker = path.join(scene.work, "archive-mutation-recorded");
+    fs.writeFileSync(replacement, "tampered-after-copy", { mode: 0o600 });
     const result = runUpgrade(bExtract, bArchive, scene, [], {
-      NODE_OPTIONS: `--require ${hookPath}`,
-      NEXCAB_TEST_MUTATE_ARCHIVE: bArchive,
+      NEXCAB_FIXTURE_POINT: "archive-copied",
+      TEST_REPLACE_ARCHIVE: bArchive,
+      TEST_REPLACEMENT: replacement,
+      TEST_MUTATION_MARKER: marker,
     });
+    assert.ok(fs.existsSync(marker), "fixture replaced the original archive at the controlled-copy checkpoint");
     assert.equal(result.status, ENGINE.EXIT_OK, `upgrade from controlled archive copy failed: ${combinedOutput(result)}`);
     assert.equal(readLedger(scene).phase, "completed");
     assert.equal(fs.readFileSync(bArchive, "utf8"), "tampered-after-copy", "precondition: original archive path was replaced after the controlled copy");
@@ -738,10 +844,7 @@ test("migrated digest already recorded is never overwritten when the migrated re
   try {
     const bArchive = buildSuccessorPackage(scene.work, "migrated-digest-window", CRASH_SUCCESSOR_SPEC);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    const state = prepareSwitchState(scene, bArchive, bExtract);
-    if (state.ledger.steps.switched) delete state.ledger.steps.switched;
-    state.ledger.switch_progress = 0;
-    state.ledger.commit_point_at = null;
+    const state = prepareSwitchState(scene, bArchive, bExtract, "migrated");
     const migrated = state.ledger.steps.migrated;
     assert.ok(migrated && migrated.intent_at && migrated.result_at, "precondition: migrated result recorded by fixture");
     delete migrated.result_at;
@@ -750,19 +853,14 @@ test("migrated digest already recorded is never overwritten when the migrated re
     const recordedSha = state.ledger.post_migration_db_sha256;
     const recordedDigest = state.ledger.post_migration_db_digest;
     assert.ok(recordedSha && recordedDigest, "precondition: migration digest already recorded");
-    OPS.__test.saveLedger(state.ctx, state.ledger);
+    saveLedger(state.ctx, state.ledger);
 
     // Change rows in a migrated table that is not a protected V1 business
     // table: schema, identity and protected tables still validate, but the
     // recorded digest must catch the change and must never be resampled.
-    const tamper = run("python3", ["-c", `
-import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
-conn.execute("INSERT OR REPLACE INTO fixture_upgrade_marker (id, note) VALUES (1, 'changed-after-migrate')")
-conn.commit()
-conn.close()
-`, state.staging.dbStage]);
-    assert.equal(tamper.status, 0, `precondition: staged marker table mutation failed: ${tamper.stderr}`);
+    withDatabase(state.staging.dbStage, {}, (db) => {
+      db.exec("INSERT OR REPLACE INTO fixture_upgrade_marker (id, note) VALUES (1, 'changed-after-migrate')");
+    });
     const stageSha = fileSha256(state.staging.dbStage);
     const stageBytes = fs.readFileSync(state.staging.dbStage);
     assert.notEqual(stageSha, recordedSha, "precondition: staged database bytes changed");
@@ -802,7 +900,7 @@ conn.close()
 test("config transform recovery refuses operator changes to the live config after prepare", async () => {
   const scene = await setupScene("config-origin-tamper", "0.1.0");
   try {
-    const transform = "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[1]).read_text())";
+    const transform = configTransform();
     const bArchive = buildSuccessorPackage(scene.work, "config-origin-tamper", {
       version: "0.1.0",
       fromVersions: ["0.1.0"],
@@ -813,12 +911,8 @@ test("config transform recovery refuses operator changes to the live config afte
       expectRootKeys: ["daemon"],
     });
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    const state = prepareSwitchState(scene, bArchive, bExtract);
-    if (state.ledger.steps.switched) delete state.ledger.steps.switched;
-    state.ledger.switch_progress = 0;
-    state.ledger.commit_point_at = null;
+    const state = prepareSwitchState(scene, bArchive, bExtract, "migrated");
     assert.ok(state.ledger.artifacts.config_origin_sha256, "precondition: original config digest frozen at prepare");
-    OPS.__test.saveLedger(state.ctx, state.ledger);
     const configStage = state.staging.configStage;
     const stageBytes = fs.readFileSync(configStage);
     fs.appendFileSync(scene.configPath, "\n# operator changed the live config after prepare\n");
@@ -845,36 +939,10 @@ test("config transform recovery refuses operator changes to the live config afte
 
 test("partial switch between program renames recovers via the emitted isolated restore command", async () => {
   const scene = await setupScene("partial-switch-program-rename", "0.1.0");
-  let child = null;
   try {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    const hookPath = path.join(scene.work, "kill-between-program-renames.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const originalRename = fs.renameSync.bind(fs);
-fs.renameSync = function (source, destination, ...rest) {
-  if (
-    String(destination) === process.env.KILL_PROGRAM_DEST &&
-    /\\.nexcab-upgrade-program-/.test(String(source))
-  ) {
-    process.kill(process.pid, "SIGKILL");
-  }
-  return originalRename(source, destination, ...rest);
-};
-`,
-      { mode: 0o600 },
-    );
-    child = spawnUpgradeChild(bExtract, bArchive, scene, {
-      NODE_OPTIONS: `--require ${hookPath}`,
-      KILL_PROGRAM_DEST: scene.installDir,
-    });
-    child.stdout.resume();
-    child.stderr.resume();
-    const killed = await waitChildExit(child, 60000);
-    assert.equal(killed.signal, "SIGKILL", `upgrade was not killed between the two program renames (code=${killed.code}, signal=${killed.signal})`);
-    child = null;
+    await interruptUpgrade(bExtract, bArchive, scene, "progress-1");
     const partialLedger = readLedger(scene);
     assert.equal(partialLedger.phase, "in-progress");
     assert.ok(partialLedger.steps.switched && partialLedger.steps.switched.intent_at, "switch intent recorded");
@@ -893,12 +961,8 @@ fs.renameSync = function (source, destination, ...rest) {
     const manualLedger = readLedger(scene);
     assert.equal(manualLedger.phase, "needs-manual");
     const manualText = (manualLedger.failure && manualLedger.failure.manual_path) || "";
-    const commandLine = manualText.split("\n").find((line) => line.includes("./upgrade.sh --restore-backup"));
-    assert.ok(commandLine, `manual path includes the executable shell command line: ${manualText}`);
-    const shellCommand = commandLine.slice(commandLine.indexOf("./upgrade.sh"));
-    const parsedCommand = run("python3", ["-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", shellCommand]);
-    assert.equal(parsedCommand.status, 0, `manual command is not valid POSIX shell words: ${parsedCommand.stderr}`);
-    const shellArgs = JSON.parse(parsedCommand.stdout);
+    const shellCommand = manualRestoreCommand(manualText);
+    const shellArgs = parseShellCommand(shellCommand);
     const argValue = (flag) => {
       const index = shellArgs.indexOf(flag);
       assert.ok(index >= 0 && index + 1 < shellArgs.length, `manual command has ${flag}`);
@@ -932,16 +996,14 @@ fs.renameSync = function (source, destination, ...rest) {
     assert.ok(!fs.existsSync(scene.installDir), "current program directory remains missing/untouched");
     assert.equal(fileSha256(path.join(oldProgramPath, "manifest.json")), oldProgramManifest, "old program manifest digest stable");
   } finally {
-    killProcessGroup(child);
     fs.rmSync(scene.work, { recursive: true, force: true });
   }
 });
 
 test("prepared evidence gap kill then live-config change exits manual twice without touching config/staging/origin evidence", async () => {
   const scene = await setupScene("prepared-evidence-window", "0.1.0");
-  let child = null;
   try {
-    const transform = "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[1]).read_text())";
+    const transform = configTransform({ "daemon.mode": "active" });
     const descriptorPath = path.join(scene.work, "prepared-evidence-descriptor.json");
     fs.writeFileSync(
       descriptorPath,
@@ -958,41 +1020,10 @@ test("prepared evidence gap kill then live-config change exits manual twice with
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const stateDir = path.join(scene.prefix, "lib", "nexcab-upgrade-state");
     const stateFile = path.join(stateDir, ".upgrade-state.json");
-    const hookPath = path.join(scene.work, "kill-after-prepared-evidence.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const originalRename = fs.renameSync.bind(fs);
-fs.renameSync = function (source, destination, ...rest) {
-  const result = originalRename(source, destination, ...rest);
-  if (String(destination) === process.env.WATCH_STATE) {
-    try {
-      const ledger = JSON.parse(fs.readFileSync(destination, "utf8"));
-      const prepared = ledger.steps && ledger.steps.prepared;
-      if (
-        ledger.phase === "in-progress" &&
-        prepared && prepared.intent_at && !prepared.result_at &&
-        ledger.target && ledger.target.program_files &&
-        ledger.artifacts && ledger.artifacts.config_origin_sha256
-      ) {
-        process.kill(process.pid, "SIGKILL");
-      }
-    } catch {}
-  }
-  return result;
-};
-`,
-      { mode: 0o600 },
-    );
-    child = spawnUpgradeChild(bExtract, bArchive, scene, {
-      NODE_OPTIONS: `--require ${hookPath}`,
-      WATCH_STATE: stateFile,
-    });
-    child.stdout.resume();
-    child.stderr.resume();
-    const killed = await waitChildExit(child, 60000);
-    assert.equal(killed.signal, "SIGKILL", `upgrade was not killed after prepared evidence was saved (code=${killed.code}, signal=${killed.signal})`);
-    child = null;
+    const transformLog = path.join(scene.work, "config-edits.log");
+    await interruptUpgrade(bExtract, bArchive, scene, "prepared-evidence", { TEST_CONFIG_LOG: transformLog });
+    const observeRecovery = { NEXCAB_FIXTURE_POINT: "observe", TEST_CONFIG_LOG: transformLog };
+    assert.equal(loggedExecutions(transformLog), 1, "precondition: declarative config edit ran before evidence was saved");
     const killedLedger = readLedger(scene);
     assert.equal(killedLedger.phase, "in-progress");
     const prepared = killedLedger.steps && killedLedger.steps.prepared;
@@ -1011,7 +1042,7 @@ fs.renameSync = function (source, destination, ...rest) {
 
     fs.appendFileSync(scene.configPath, "\n# operator changed live config after prepared evidence\n");
     const changedConfigBytes = fs.readFileSync(scene.configPath);
-    const first = runUpgradeTool(bExtract, recoverArgs(scene), scene);
+    const first = runUpgradeTool(bExtract, recoverArgs(scene), scene, observeRecovery);
     assert.equal(first.status, ENGINE.EXIT_MANUAL, `prepared evidence gap with live config change must exit 4: ${combinedOutput(first)}`);
     assert.match(combinedOutput(first), /prepared staging evidence is invalid|live config changed|original config/i);
     const ledgerAfterFirst = readLedger(scene);
@@ -1026,69 +1057,34 @@ fs.renameSync = function (source, destination, ...rest) {
     assert.equal(fileSha256(scene.dbPath), liveDbSha, "live database unchanged");
     assert.equal(fileSha256(path.join(killedLedger.backup_dir, "metadata.json")), backupMetaSha, "backup metadata unchanged");
     assert.ok(!fs.existsSync(`${scene.installDir}.old-${killedLedger.opid}`), "no switch occurred");
+    assert.equal(loggedExecutions(transformLog), 1, "the config edit was not repeated");
 
     const ledgerBytes = fs.readFileSync(stateFile);
-    const second = runUpgradeTool(bExtract, recoverArgs(scene), scene);
+    const second = runUpgradeTool(bExtract, recoverArgs(scene), scene, observeRecovery);
     assert.equal(second.status, ENGINE.EXIT_MANUAL, `second re-entry must stay exit 4: ${combinedOutput(second)}`);
     assert.equal(fs.readFileSync(stateFile).equals(ledgerBytes), true, "needs-manual re-entry does not rewrite ledger");
     assert.equal(fs.readFileSync(scene.configPath).equals(changedConfigBytes), true, "changed live config still preserved");
     assert.equal(fs.readFileSync(configStagePath).equals(configStageBytes), true, "staged config still preserved");
     assert.equal(readLedger(scene).artifacts.config_origin_sha256, originSha, "origin digest still unchanged");
+    assert.equal(loggedExecutions(transformLog), 1, "the config edit was still not repeated after second recovery");
   } finally {
-    killProcessGroup(child);
     fs.rmSync(scene.work, { recursive: true, force: true });
   }
 });
 
-test("interrupted migration intent or driver completion without recorded result always goes manual twice", async () => {
+test("interrupted migration intent or completed SQL without recorded result always goes manual twice", async () => {
   const scenarios = [
-    {
-      label: "intent-before-driver",
-      hook: `const fs = require("node:fs");
-const original = fs.writeFileSync.bind(fs);
-fs.writeFileSync = function (filePath, ...rest) {
-  if (String(filePath).includes(".migrate-plan-")) process.kill(process.pid, "SIGKILL");
-  return original(filePath, ...rest);
-};
-`,
-      expectDriverLines: 0,
-      stageSchema: 1,
-    },
-    {
-      label: "driver-done-before-result",
-      // Kill the upgrader after the real driver exits successfully, before validation or ledger publication.
-      hook: `const cp = require("node:child_process");
-const original = cp.spawnSync;
-cp.spawnSync = function (command, args, ...rest) {
-  const result = original(command, args, ...rest);
-  if (args?.[0] === "migrate" && args[1] === "--db" && args[3] === "--plan" && result.status === 0) {
-    process.kill(process.pid, "SIGKILL");
-  }
-  return result;
-};
-`,
-      expectDriverLines: 1,
-      stageSchema: 2,
-    },
+    { label: "intent-before-sql", point: "migration-intent", expectedExecutions: 0, stageSchema: 1 },
+    { label: "sql-committed-before-result", point: "migration-executed", expectedExecutions: 1, stageSchema: 2 },
   ];
   for (const scenario of scenarios) {
     const scene = await setupScene(`migrate-kill-${scenario.label}`, "0.1.0");
-    let child = null;
     try {
       const bArchive = buildSuccessorPackage(scene.work, `migrate-kill-${scenario.label}`, CRASH_SUCCESSOR_SPEC);
       const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-      const driverLog = path.join(scene.work, "driver.log");
-      const hookPath = path.join(scene.work, "kill-migration-hook.js");
-      fs.writeFileSync(hookPath, scenario.hook, { mode: 0o600 });
-      child = spawnUpgradeChild(bExtract, bArchive, scene, {
-        NODE_OPTIONS: `--require ${hookPath}`,
-        NEXCAB_TEST_MIGRATE_LOG: driverLog,
-      });
-      child.stdout.resume();
-      child.stderr.resume();
-      const killed = await waitChildExit(child, 60000);
-      assert.equal(killed.signal, "SIGKILL", `${scenario.label}: migration was not force-killed (code=${killed.code}, signal=${killed.signal})`);
-      child = null;
+      const migrationLog = path.join(scene.work, "migration-executions.log");
+      await interruptUpgrade(bExtract, bArchive, scene, scenario.point, { NEXCAB_TEST_MIGRATE_LOG: migrationLog });
+      const observeRecovery = { NEXCAB_FIXTURE_POINT: "observe", NEXCAB_TEST_MIGRATE_LOG: migrationLog };
       const killedLedger = readLedger(scene);
       assert.equal(killedLedger.phase, "in-progress", `${scenario.label}: killed before terminal state`);
       const migrated = killedLedger.steps && killedLedger.steps.migrated;
@@ -1109,13 +1105,10 @@ cp.spawnSync = function (command, args, ...rest) {
       const backupDbSha = fileSha256(path.join(backupDir, "home", "data", "nexcab.sqlite"));
       const oldProgramPath = `${scene.installDir}.old-${killedLedger.opid}`;
       assert.ok(!fs.existsSync(oldProgramPath), `${scenario.label}: no switch started`);
-      const driverLinesBefore = fs.existsSync(driverLog)
-        ? fs.readFileSync(driverLog, "utf8").split("\n").filter(Boolean).length
-        : 0;
-      assert.equal(driverLinesBefore, scenario.expectDriverLines, `${scenario.label}: precondition migration driver invocation count`);
+      assert.equal(loggedExecutions(migrationLog), scenario.expectedExecutions, `${scenario.label}: precondition migration execution count`);
 
       const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
-      const first = runUpgradeTool(bExtract, recoverArgs(scene), scene, { NEXCAB_TEST_MIGRATE_LOG: driverLog });
+      const first = runUpgradeTool(bExtract, recoverArgs(scene), scene, observeRecovery);
       assert.equal(first.status, ENGINE.EXIT_MANUAL, `${scenario.label}: first recover must exit 4: ${combinedOutput(first)}`);
       assert.match(combinedOutput(first), /migration result is not recorded|does not re-run|manual recovery/i, `${scenario.label}: refusal reason`);
       const ledgerAfterFirst = readLedger(scene);
@@ -1130,23 +1123,16 @@ cp.spawnSync = function (command, args, ...rest) {
       assert.equal(fileSha256(path.join(backupDir, "metadata.json")), backupMetaSha, `${scenario.label}: backup metadata unchanged`);
       assert.equal(fileSha256(path.join(backupDir, "home", "data", "nexcab.sqlite")), backupDbSha, `${scenario.label}: backup db unchanged`);
       assert.ok(!fs.existsSync(oldProgramPath), `${scenario.label}: no switch occurred on first recover`);
-      const driverLinesAfterFirst = fs.existsSync(driverLog)
-        ? fs.readFileSync(driverLog, "utf8").split("\n").filter(Boolean).length
-        : 0;
-      assert.equal(driverLinesAfterFirst, scenario.expectDriverLines, `${scenario.label}: migration driver not re-run`);
+      assert.equal(loggedExecutions(migrationLog), scenario.expectedExecutions, `${scenario.label}: migration SQL was not re-run`);
 
       const ledgerBytes = fs.readFileSync(stateFile);
-      const second = runUpgradeTool(bExtract, recoverArgs(scene), scene, { NEXCAB_TEST_MIGRATE_LOG: driverLog });
+      const second = runUpgradeTool(bExtract, recoverArgs(scene), scene, observeRecovery);
       assert.equal(second.status, ENGINE.EXIT_MANUAL, `${scenario.label}: second recover must stay exit 4: ${combinedOutput(second)}`);
       assert.equal(fs.readFileSync(stateFile).equals(ledgerBytes), true, `${scenario.label}: needs-manual re-entry does not rewrite ledger`);
       assert.equal(fs.readFileSync(dbStage).equals(stageBytes), true, `${scenario.label}: staged copy still unchanged after re-entry`);
       assert.equal(fileSha256(scene.dbPath), liveDbSha, `${scenario.label}: live database still unchanged after re-entry`);
-      const driverLinesAfterSecond = fs.existsSync(driverLog)
-        ? fs.readFileSync(driverLog, "utf8").split("\n").filter(Boolean).length
-        : 0;
-      assert.equal(driverLinesAfterSecond, scenario.expectDriverLines, `${scenario.label}: migration driver still not re-run after second recovery`);
+      assert.equal(loggedExecutions(migrationLog), scenario.expectedExecutions, `${scenario.label}: migration SQL still was not re-run after second recovery`);
     } finally {
-      killProcessGroup(child);
       fs.rmSync(scene.work, { recursive: true, force: true });
     }
   }
@@ -1196,13 +1182,9 @@ test("manual recovery command safely shell-quotes paths with spaces and literal 
     assert.equal(ledger.phase, "needs-manual");
     assert.equal(path.resolve(ledger.backup_dir), path.resolve(backupDir));
     const manualText = (ledger.failure && ledger.failure.manual_path) || "";
-    const commandLine = manualText.split("\n").find((line) => line.includes("./upgrade.sh --restore-backup"));
-    assert.ok(commandLine, `manual path has executable command: ${manualText}`);
-    const shellCommand = commandLine.slice(commandLine.indexOf("./upgrade.sh"));
+    const shellCommand = manualRestoreCommand(manualText);
     assert.ok(shellCommand.includes("'"), "command uses POSIX single-quote quoting");
-    const parsedCommand = run("python3", ["-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", shellCommand]);
-    assert.equal(parsedCommand.status, 0, `shell command parse failed: ${parsedCommand.stderr}`);
-    const shellArgs = JSON.parse(parsedCommand.stdout);
+    const shellArgs = parseShellCommand(shellCommand);
     const argValue = (flag) => shellArgs[shellArgs.indexOf(flag) + 1];
     assert.equal(argValue("--restore-backup"), backupDir, "quoted backup path preserves spaces and literal dollar sign");
     assert.equal(argValue("--prefix"), prefix, "quoted prefix path preserves spaces and literal dollar sign");
@@ -1235,38 +1217,16 @@ test("manual recovery command safely shell-quotes paths with spaces and literal 
 
 test("declared migration without a recorded result refuses before rewriting partial staging", async () => {
   const scene = await setupScene("migration-declared-partial-prepare", "0.1.0");
-  let child = null;
   try {
     const spec = {
       ...CRASH_SUCCESSOR_SPEC,
-      transform: "import pathlib, sys\np = pathlib.Path(sys.argv[1])\np.write_text(p.read_text() + \"\\n# transformed-by-fixture\\n\")",
+      transform: configTransform({ "daemon.mode": "active" }),
       expectRootKeys: ["daemon"],
     };
     const bArchive = buildSuccessorPackage(scene.work, "migration-declared-partial-prepare", spec);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    const hookPath = path.join(scene.work, "kill-during-prepare.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const originalWrite = fs.writeFileSync.bind(fs);
-fs.writeFileSync = function (filePath, ...rest) {
-  const target = String(filePath);
-  if (target.includes(".nexcab-upgrade-program-") && target.endsWith(".nexcab-install.env")) {
-    process.kill(process.pid, "SIGKILL");
-  }
-  return originalWrite(filePath, ...rest);
-};
-`,
-      { mode: 0o600 },
-    );
-    child = spawnUpgradeChild(bExtract, bArchive, scene, {
-      NODE_OPTIONS: `--require ${hookPath}`,
-    });
-    child.stdout.resume();
-    child.stderr.resume();
-    const killed = await waitChildExit(child, 60000);
-    assert.equal(killed.signal, "SIGKILL", `upgrade was not killed during prepare (code=${killed.code}, signal=${killed.signal})`);
-    child = null;
+    const transformLog = path.join(scene.work, "config-edits.log");
+    await interruptUpgrade(bExtract, bArchive, scene, "program-stage-copied", { TEST_CONFIG_LOG: transformLog });
 
     const killedLedger = readLedger(scene);
     assert.equal(killedLedger.phase, "in-progress");
@@ -1276,29 +1236,11 @@ fs.writeFileSync = function (filePath, ...rest) {
     assert.ok(programStage && fs.existsSync(programStage), "precondition: partial staging exists");
     const configStage = killedLedger.artifacts.config_stage || path.join(scene.home, `.nexcab-upgrade-${killedLedger.opid}.toml`);
     assert.ok(!fs.existsSync(configStage), "precondition: config transform not reached before the kill");
-    const transformPath = path.join(scene.prefix, "lib", "nexcab-upgrade-state", `.transform-${killedLedger.opid}.py`);
-    assert.ok(!fs.existsSync(transformPath), "precondition: transform script not written before the kill");
+    assert.equal(loggedExecutions(transformLog), 0, "precondition: no config edit started before the kill");
+    assert.ok(!fs.existsSync(path.join(programStage, ".nexcab-install.env")), "precondition: staged install record not yet written");
     const backupDir = killedLedger.backup_dir;
     assert.ok(backupDir && fs.existsSync(backupDir), "precondition: backup exists");
 
-    const snapshotTree = (root) => {
-      const entries = {};
-      const walk = (relative) => {
-        const full = relative ? path.join(root, relative) : root;
-        for (const dirent of fs.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-          const childRelative = relative ? `${relative}/${dirent.name}` : dirent.name;
-          const childFull = path.join(root, childRelative);
-          if (dirent.isDirectory()) {
-            entries[`dir:${childRelative}`] = (fs.statSync(childFull).mode & 0o7777).toString(8);
-            walk(childRelative);
-          } else if (dirent.isFile()) {
-            entries[`file:${childRelative}`] = `${(fs.statSync(childFull).mode & 0o7777).toString(8)}:${fileSha256(childFull)}`;
-          }
-        }
-      };
-      walk("");
-      return entries;
-    };
     const stageBefore = snapshotTree(programStage);
     const installBefore = snapshotTree(scene.installDir);
     const backupBefore = snapshotTree(backupDir);
@@ -1306,7 +1248,8 @@ fs.writeFileSync = function (filePath, ...rest) {
     const configBytes = fs.readFileSync(scene.configPath);
     const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
 
-    const first = runUpgradeTool(bExtract, recoverArgs(scene), scene);
+    const observeRecovery = { NEXCAB_FIXTURE_POINT: "observe", TEST_CONFIG_LOG: transformLog };
+    const first = runUpgradeTool(bExtract, recoverArgs(scene), scene, observeRecovery);
     assert.equal(first.status, ENGINE.EXIT_MANUAL, `declared migration without result must exit 4: ${combinedOutput(first)}`);
     assert.match(combinedOutput(first), /declares a migration|migrated result is not recorded|does not re-run|manual recovery/i);
     const ledgerAfterFirst = readLedger(scene);
@@ -1316,7 +1259,7 @@ fs.writeFileSync = function (filePath, ...rest) {
     assert.ok(!ledgerAfterFirst.post_migration_db_sha256 && !ledgerAfterFirst.post_migration_db_digest, "recovery did not record migration digests");
     assert.ok(!ledgerAfterFirst.artifacts.config_origin_sha256 && !ledgerAfterFirst.artifacts.config_stage_sha256, "recovery did not freeze config evidence");
     assert.ok(!fs.existsSync(configStage), "config transform was not run during recovery");
-    assert.ok(!fs.existsSync(transformPath), "transform script was not written during recovery");
+    assert.equal(loggedExecutions(transformLog), 0, "no declarative config edit ran during recovery");
     assert.deepEqual(snapshotTree(programStage), stageBefore, "partial staged program tree, modes and digests unchanged");
     assert.deepEqual(snapshotTree(scene.installDir), installBefore, "installed program unchanged");
     assert.deepEqual(snapshotTree(backupDir), backupBefore, "backup tree, modes and digests unchanged");
@@ -1324,17 +1267,17 @@ fs.writeFileSync = function (filePath, ...rest) {
     assert.equal(fs.readFileSync(scene.configPath).equals(configBytes), true, "live config bytes unchanged");
 
     const ledgerBytes = fs.readFileSync(stateFile);
-    const second = runUpgradeTool(bExtract, recoverArgs(scene), scene);
+    const second = runUpgradeTool(bExtract, recoverArgs(scene), scene, observeRecovery);
     assert.equal(second.status, ENGINE.EXIT_MANUAL, `second recover must stay exit 4: ${combinedOutput(second)}`);
     assert.equal(fs.readFileSync(stateFile).equals(ledgerBytes), true, "needs-manual re-entry does not rewrite the ledger");
-    assert.ok(!fs.existsSync(configStage) && !fs.existsSync(transformPath), "second recover did not run prepare or config transform");
+    assert.ok(!fs.existsSync(configStage), "second recover did not prepare a staged config");
+    assert.equal(loggedExecutions(transformLog), 0, "no config edit ran during second recovery");
     assert.deepEqual(snapshotTree(programStage), stageBefore, "partial staged program tree still unchanged after re-entry");
     assert.deepEqual(snapshotTree(scene.installDir), installBefore, "installed program still unchanged after re-entry");
     assert.deepEqual(snapshotTree(backupDir), backupBefore, "backup tree still unchanged after re-entry");
     assert.equal(fs.readFileSync(scene.dbPath).equals(dbBytes), true, "live database still unchanged after re-entry");
     assert.equal(fs.readFileSync(scene.configPath).equals(configBytes), true, "live config still unchanged after re-entry");
   } finally {
-    killProcessGroup(child);
     fs.rmSync(scene.work, { recursive: true, force: true });
   }
 });
@@ -1364,9 +1307,8 @@ test("status never infers a migration executed or a switch completed and stays r
     return { result, report: parseUpgradeJson(result.stdout) };
   };
 
-  // Breakpoint A: same-schema migration intent recorded, driver never started.
+  // Breakpoint A: same-schema migration intent recorded, SQL was never run.
   const migrationScene = await setupScene("status-migration-unverified", "0.1.0");
-  let child = null;
   try {
     const spec = {
       version: "0.2.0",
@@ -1377,26 +1319,7 @@ test("status never infers a migration executed or a switch completed and stays r
     };
     const bArchive = buildSuccessorPackage(migrationScene.work, "status-migration-unverified", spec);
     const bExtract = extractArchive(bArchive, path.join(migrationScene.work, "extract-b"));
-    const hookPath = path.join(migrationScene.work, "kill-before-driver.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const originalWrite = fs.writeFileSync.bind(fs);
-fs.writeFileSync = function (filePath, ...rest) {
-  if (String(filePath).includes(".migrate-plan-")) process.kill(process.pid, "SIGKILL");
-  return originalWrite(filePath, ...rest);
-};
-`,
-      { mode: 0o600 },
-    );
-    child = spawnUpgradeChild(bExtract, bArchive, migrationScene, {
-      NODE_OPTIONS: `--require ${hookPath}`,
-    });
-    child.stdout.resume();
-    child.stderr.resume();
-    const killed = await waitChildExit(child, 60000);
-    assert.equal(killed.signal, "SIGKILL", `migration run was not killed before driver start (code=${killed.code}, signal=${killed.signal})`);
-    child = null;
+    await interruptUpgrade(bExtract, bArchive, migrationScene, "migration-intent");
     const ledger = readLedger(migrationScene);
     assert.equal(ledger.phase, "in-progress");
     assert.ok(ledger.steps.migrated && ledger.steps.migrated.intent_at && !ledger.steps.migrated.result_at, "precondition: migrated intent without result");
@@ -1413,61 +1336,24 @@ fs.writeFileSync = function (filePath, ...rest) {
     assert.equal(result.status, ENGINE.EXIT_OK, `status on migration intent failed: ${combinedOutput(result)}`);
     assert.ok(report && report.ledger && report.ledger.steps, "status report has step states");
     const migratedState = report.ledger.steps.migrated;
-    assert.notEqual(migratedState, "executed-unrecorded", "status must not infer the driver ran from matching staging structure");
+    assert.notEqual(migratedState, "executed-unrecorded", "status must not infer the SQL ran from matching staging structure");
     assert.notEqual(migratedState, "completed", "status must not report the migration completed without a result");
     assert.equal(migratedState, "result-unverified", "status reports intent with unverified result");
     assert.equal(fs.readFileSync(stateFile).equals(ledgerBytes), true, "status did not modify the ledger");
     assert.deepEqual(snapshotStateDir(stateDir), stateBefore, "status wrote no state or lock file");
     assert.ok(!fs.existsSync(path.join(stateDir, ENGINE.UPGRADE_LOCK)), "status did not create the upgrade lock file");
   } finally {
-    killProcessGroup(child);
     fs.rmSync(migrationScene.work, { recursive: true, force: true });
   }
 
   // Breakpoint B: switch intent recorded before the first rename; old program manifest stays in place.
   const switchScene = await setupScene("status-switch-unverified", "0.1.0");
-  child = null;
   try {
     const bArchive = buildLinuxPackage(path.join(switchScene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(switchScene.work, "extract-b"));
     const stateDir = path.join(switchScene.prefix, "lib", "nexcab-upgrade-state");
     const stateFile = path.join(stateDir, ".upgrade-state.json");
-    const hookPath = path.join(switchScene.work, "kill-after-switch-intent.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const originalRename = fs.renameSync.bind(fs);
-fs.renameSync = function (source, destination, ...rest) {
-  const result = originalRename(source, destination, ...rest);
-  if (String(destination) === process.env.WATCH_STATE) {
-    try {
-      const ledger = JSON.parse(fs.readFileSync(destination, "utf8"));
-      const switched = ledger.steps && ledger.steps.switched;
-      if (
-        ledger.phase === "in-progress" &&
-        switched && switched.intent_at && !switched.result_at &&
-        !ledger.commit_point_at && Number(ledger.switch_progress || 0) === 0 &&
-        fs.existsSync(process.env.WATCH_OLD_MANIFEST)
-      ) {
-        process.kill(process.pid, "SIGKILL");
-      }
-    } catch {}
-  }
-  return result;
-};
-`,
-      { mode: 0o600 },
-    );
-    child = spawnUpgradeChild(bExtract, bArchive, switchScene, {
-      NODE_OPTIONS: `--require ${hookPath}`,
-      WATCH_STATE: stateFile,
-      WATCH_OLD_MANIFEST: path.join(switchScene.installDir, "manifest.json"),
-    });
-    child.stdout.resume();
-    child.stderr.resume();
-    const killed = await waitChildExit(child, 60000);
-    assert.equal(killed.signal, "SIGKILL", `upgrade was not killed after switch intent (code=${killed.code}, signal=${killed.signal})`);
-    child = null;
+    await interruptUpgrade(bExtract, bArchive, switchScene, "switch-intent");
     const ledger = readLedger(switchScene);
     assert.equal(ledger.phase, "in-progress");
     assert.ok(ledger.steps.switched && ledger.steps.switched.intent_at && !ledger.steps.switched.result_at, "precondition: switched intent without result");
@@ -1489,7 +1375,6 @@ fs.renameSync = function (source, destination, ...rest) {
     assert.ok(!fs.existsSync(path.join(stateDir, ENGINE.UPGRADE_LOCK)), "status did not create the upgrade lock file");
     assert.ok(fs.existsSync(path.join(switchScene.installDir, "manifest.json")), "status left the old program untouched");
   } finally {
-    killProcessGroup(child);
     fs.rmSync(switchScene.work, { recursive: true, force: true });
   }
 });
@@ -1497,44 +1382,10 @@ fs.renameSync = function (source, destination, ...rest) {
 
 test("interrupted switch at progress 3 blocks service and direct daemon startup from creating an empty database", async () => {
   const scene = await setupScene("switch-guard-startup", "0.1.0");
-  let child = null;
   try {
     const bArchive = buildSuccessorPackage(scene.work, "switch-guard-startup", CRASH_SUCCESSOR_SPEC);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-    const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
-    const hookPath = path.join(scene.work, "kill-at-progress-3.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const originalRename = fs.renameSync.bind(fs);
-fs.renameSync = function (source, destination, ...rest) {
-  const result = originalRename(source, destination, ...rest);
-  if (String(destination) === process.env.WATCH_STATE) {
-    try {
-      const ledger = JSON.parse(fs.readFileSync(destination, "utf8"));
-      if (
-        ledger.phase === "in-progress" &&
-        ledger.switch_progress === 3 &&
-        ledger.steps && ledger.steps.switched && ledger.steps.switched.intent_at && !ledger.steps.switched.result_at
-      ) {
-        process.kill(process.pid, "SIGKILL");
-      }
-    } catch {}
-  }
-  return result;
-};
-`,
-      { mode: 0o600 },
-    );
-    child = spawnUpgradeChild(bExtract, bArchive, scene, {
-      NODE_OPTIONS: `--require ${hookPath}`,
-      WATCH_STATE: stateFile,
-    });
-    child.stdout.resume();
-    child.stderr.resume();
-    const killed = await waitChildExit(child, 60000);
-    assert.equal(killed.signal, "SIGKILL", `upgrade was not killed at progress 3 (code=${killed.code}, signal=${killed.signal})`);
-    child = null;
+    await interruptUpgrade(bExtract, bArchive, scene, "progress-3");
     const ledger = readLedger(scene);
     assert.equal(ledger.phase, "in-progress");
     assert.equal(ledger.switch_progress, 3, "precondition: live database moved aside before publication");
@@ -1585,7 +1436,6 @@ fs.renameSync = function (source, destination, ...rest) {
     assert.equal(fs.readFileSync(scene.configPath).equals(configBytes), true, "live config unchanged");
     assert.ok(fs.existsSync(guardPath), "guard marker preserved after refused startups");
   } finally {
-    killProcessGroup(child);
     fs.rmSync(scene.work, { recursive: true, force: true });
   }
 });
@@ -1593,34 +1443,11 @@ fs.renameSync = function (source, destination, ...rest) {
 
 test("same-format prepared intent with partial staging goes manual twice without rewriting staging", async () => {
   const scene = await setupScene("replacement-partial-prepare", "0.1.0");
-  let child = null;
   try {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
-    const hookPath = path.join(scene.work, "kill-replacement-prepare.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const originalWrite = fs.writeFileSync.bind(fs);
-fs.writeFileSync = function (filePath, ...rest) {
-  const target = String(filePath);
-  if (target.includes(".nexcab-upgrade-program-") && target.endsWith(".nexcab-install.env")) {
-    process.kill(process.pid, "SIGKILL");
-  }
-  return originalWrite(filePath, ...rest);
-};
-`,
-      { mode: 0o600 },
-    );
-    child = spawnUpgradeChild(bExtract, bArchive, scene, {
-      NODE_OPTIONS: `--require ${hookPath}`,
-    });
-    child.stdout.resume();
-    child.stderr.resume();
-    const killed = await waitChildExit(child, 60000);
-    assert.equal(killed.signal, "SIGKILL", `replacement upgrade was not killed during prepare (code=${killed.code}, signal=${killed.signal})`);
-    child = null;
+    await interruptUpgrade(bExtract, bArchive, scene, "program-stage-copied");
     const ledger = readLedger(scene);
     assert.equal(ledger.phase, "in-progress");
     const prepared = ledger.steps && ledger.steps.prepared;
@@ -1629,24 +1456,7 @@ fs.writeFileSync = function (filePath, ...rest) {
     assert.ok(!(ledger.steps.migrated && ledger.steps.migrated.result_at), "precondition: replacement has no migration result");
     const programStage = ledger.artifacts && ledger.artifacts.program_stage;
     assert.ok(programStage && fs.existsSync(programStage), "precondition: partial staging tree exists");
-    const snapshotTree = (root) => {
-      const entries = {};
-      const walk = (relative) => {
-        const full = relative ? path.join(root, relative) : root;
-        for (const dirent of fs.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-          const childRelative = relative ? `${relative}/${dirent.name}` : dirent.name;
-          const childFull = path.join(root, childRelative);
-          if (dirent.isDirectory()) {
-            entries[`dir:${childRelative}`] = (fs.statSync(childFull).mode & 0o7777).toString(8);
-            walk(childRelative);
-          } else if (dirent.isFile()) {
-            entries[`file:${childRelative}`] = `${(fs.statSync(childFull).mode & 0o7777).toString(8)}:${fileSha256(childFull)}`;
-          }
-        }
-      };
-      walk("");
-      return entries;
-    };
+    assert.ok(!fs.existsSync(path.join(programStage, ".nexcab-install.env")), "precondition: staged install record not yet written");
     const backupDir = ledger.backup_dir;
     const stageBefore = snapshotTree(programStage);
     const installBefore = snapshotTree(scene.installDir);
@@ -1681,7 +1491,6 @@ fs.writeFileSync = function (filePath, ...rest) {
     assert.equal(fs.readFileSync(scene.dbPath).equals(dbBytes), true, "live database still unchanged after re-entry");
     assert.equal(fs.readFileSync(scene.configPath).equals(configBytes), true, "live config still unchanged after re-entry");
   } finally {
-    killProcessGroup(child);
     fs.rmSync(scene.work, { recursive: true, force: true });
   }
 });

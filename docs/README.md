@@ -20,10 +20,24 @@
 
 依赖和工具链见[选型说明](development/2026-12-19-依赖与工具链选型.md)。版本与发布规则见[版本与发布规则](development/2026-12-24-版本与发布规则.md)；首次部署目标契约见[首次部署版本契约](architecture/2026-12-24-首次部署版本契约.md)。
 
-## 维护文档
+## 准备构建与测试
 
 首次构建前运行 `node scripts/prepare-russh.js` 校验并准备 russh。已有归档时可使用 `--offline`。仅构建两个 Rust 程序时，准备脚本使用 Node.js 内置模块、Git 和系统 tar。
 
+运行文档检查、打包和发布核验前，在仓库根目录安装锁定的 npm 开发依赖。完整升级测试使用 Node.js 22.14 及以上版本的内置 SQLite，CI 使用 Node.js 24。各工具用途见[依赖与工具链选型](development/2026-12-19-依赖与工具链选型.md)。
+
+测试会复用已有的调试程序。切换分支或修改源码后先更新构建，确保测试运行的是当前版本。Windows 的归档测试使用构建目录中的 `nexcab.exe` 和 `nexcabd.exe` 生成真实 ZIP，检查原生解包、参数传递和退出码。直接运行 `nexcab update` 无需脚本解释器。安装、卸载与兼容入口脚本需要 Windows PowerShell 5.1 允许本地脚本运行。
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+node scripts/prepare-russh.js
+cargo build --workspace --locked
+npm run test-archives
+```
+
+Linux 可继续运行 `npm run test-upgrade`。使用离线依赖时，先准备好锁定的 npm 缓存和 russh 原始归档，再给上述安装和准备命令加上 `--offline`。
+
+## 维护文档
 
 提交前启用[提交前检查](../.githooks/pre-commit)与[提交消息检查](../.githooks/commit-msg)，并运行[引用检查器](../scripts/check-docs.js)（需 Node.js 20 或更高版本，依赖见 [package.json](../package.json)）：
 

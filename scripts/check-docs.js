@@ -472,7 +472,7 @@ for (const record of records) {
 
 for (const [filePath, oid] of files) {
   if (
-    [".rs", ".sh", ".ps1", ".js", ".py", ".toml", ".yml"].some((ext) =>
+    [".rs", ".sh", ".ps1", ".js", ".cjs", ".mjs", ".toml", ".yml"].some((ext) =>
       filePath.endsWith(ext),
     )
   ) {

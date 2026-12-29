@@ -2,7 +2,7 @@
 #
 # Sourced from the package directory by install.sh and uninstall.sh. Sourcing
 # has no side effects; callers define die() and the paths/state they use. The
-# lock protocol is identical to scripts/upgrade.js (an exclusive flock on
+# lock protocol is shared with native upgrades (an exclusive flock on
 # <prefix>/lib/nexcab-upgrade-state/.upgrade-lock, never unlinked).
 
 nexcab_check_lock() {
@@ -11,7 +11,7 @@ nexcab_check_lock() {
 
 # Hold the shared upgrade lock on fd 9 until process exit.
 nexcab_acquire_upgrade_lock() {
-    local prefix=$1 action=$2
+    local prefix=$1 action=$2 daemon=$3
     [ "$(realpath -m -- "$prefix")" = "$prefix" ] && [[ "$prefix/" == "$HOME/"* ]] || die "unsafe prefix: $prefix"
     [ ! -L "$prefix/lib/nexcab" ] || die "program directory is a symlink"
     [ ! -L "$prefix/lib" ] || die "$prefix/lib is a symlink; refusing to lock or $action"
@@ -32,17 +32,16 @@ nexcab_acquire_upgrade_lock() {
         die "another nexcab install, upgrade, restore or uninstall operation is in progress for $prefix (lock $lock_file)"
     fi
     chmod 0600 "$lock_file" 2>/dev/null || true
-    nexcab_require_completed "$state_dir/.upgrade-state.json"
+    nexcab_require_completed "$state_dir/.upgrade-state.json" "$prefix" "$daemon"
 }
 
 nexcab_require_completed() {
-    local file=$1
+    local file=$1 prefix=$2 daemon=$3
     if [ -e "$file" ] || [ -L "$file" ]; then
-        [ ! -L "$file" ] && [ -f "$file" ] && python3 -c '
-import json, sys
-with open(sys.argv[1]) as f: ledger = json.load(f)
-sys.exit(0 if ledger.get("tool") == "upgrade.js" and ledger.get("phase") == "completed" and ledger["steps"]["completed"]["outcome"] == "ok" else 1)
-' "$file" 2>/dev/null || die "unfinished upgrade or invalid ledger: $file; inspect with --status"
+        [ ! -L "$file" ] && [ -f "$file" ] &&
+            [ ! -L "$daemon" ] && [ -f "$daemon" ] && [ -x "$daemon" ] &&
+            "$daemon" --check-upgrade-ledger "$file" "$prefix" 2>/dev/null \
+            || die "unfinished upgrade or invalid ledger: $file; inspect with --status"
     fi
 }
 

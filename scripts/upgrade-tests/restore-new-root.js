@@ -3,16 +3,14 @@
 // restore-new-root domain tests for the NexCab upgrade tool. Run through scripts/test-upgrade.js.
 
 const assert = require("node:assert");
-const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 
 const {
   ENGINE,
-  OPS,
   fileSha256,
+  parseShellCommand,
   run,
   dbSnapshot,
   buildLinuxPackage,
@@ -21,14 +19,16 @@ const {
   buildSuccessorPackage,
   CRASH_SUCCESSOR_SPEC,
   readLedger,
+  parseUpgradeJson,
   combinedOutput,
   runUpgradeTool,
   withScene,
-  makeRestoreNewRootFixture,
-  runRestoreNewRoot,
-  listRestoreRuntimeDirs,
-  cleanupRestoreRuntimes,
+  spawnNative,
+  waitFor,
+  waitChildExit,
+  killProcessGroup,
   releaseStubLockHolder,
+  stubVerificationDaemon,
   STUB_RESTORE_DAEMON_CLEAN,
   STUB_RESTORE_DAEMON_STUCK,
 } = require("../upgrade-test-fixture.js");
@@ -50,12 +50,122 @@ function preservedState(f) {
   };
 }
 
-function cleanupPreserved(f, beforeRuntimes) {
-  const state = preservedState(f);
-  if (state.tempHome) releaseStubLockHolder(state.tempHome);
-  cleanupRestoreRuntimes(beforeRuntimes);
-  for (const target of [state.tempPrefix, state.tempHome]) {
-    if (target && fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
+function restoreRuntimes(f) {
+  return fs.readdirSync(f.runtimeRoot)
+    .filter((name) => name.startsWith("nx-rest-"))
+    .map((name) => path.join(f.runtimeRoot, name));
+}
+
+// Use an actual v1 backup and leave its owner, database, identity, file set
+// and permission binding intact. Substitute just the executable contents so
+// the real restore can observe both verification and shutdown outcomes.
+function withRestoreVerification(label, daemonScript, identityMatches, callback) {
+  return withScene(label, "0.1.0", async (scene) => {
+    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+    const upgrade = runUpgrade(extract, archive, scene);
+    assert.equal(upgrade.status, ENGINE.EXIT_OK, `cannot create restore backup: ${combinedOutput(upgrade)}`);
+    const backupDir = readLedger(scene).backup_dir;
+    const manifest = path.join(backupDir, "metadata.json");
+    const metadata = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    const nodeId = identityMatches ? metadata.node_id : "fixture-other-node";
+    const cli = `#!/bin/bash
+if [ "$1" = status ]; then
+  (: </dev/tcp/127.0.0.1/${scene.gatewayPort}) 2>/dev/null || exit 1
+  printf '%s\\n' ${JSON.stringify(`software_version: ${metadata.source_version}`)} ${JSON.stringify(`node_id: ${nodeId}`)} "schema_version: 1"
+fi
+exit 0
+`;
+    for (const [name, contents] of [
+      ["program/bin/nexcabd", daemonScript],
+      ["program/bin/nexcab", cli],
+    ]) {
+      const executable = path.join(backupDir, name);
+      const record = metadata.files.find((file) => file.path === name);
+      assert.ok(record, `the real backup lists ${name}`);
+      fs.writeFileSync(executable, contents);
+      record.size = fs.statSync(executable).size;
+      record.sha256 = fileSha256(executable);
+    }
+    fs.writeFileSync(manifest, `${JSON.stringify(metadata, null, 2)}\n`);
+
+    const newPrefix = path.join(scene.homeRoot, "prefix-new");
+    const newHome = path.join(scene.homeRoot, "home-new");
+    const runtimeRoot = path.join(scene.work, "restore-runtime");
+    fs.mkdirSync(runtimeRoot, { mode: 0o700 });
+    const fixture = {
+      base: scene.homeRoot,
+      scene,
+      extract,
+      newPrefix,
+      newHome,
+      newProgramDir: path.join(newPrefix, "lib", "nexcab"),
+      currentDigest: fileSha256(scene.dbPath),
+      runtimeRoot,
+      args: [
+        "--restore-backup", backupDir,
+        "--prefix", scene.prefix,
+        "--home", scene.home,
+        "--restore-prefix", newPrefix,
+        "--restore-home", newHome,
+        "--json",
+      ],
+    };
+    try {
+      await callback(fixture);
+    } finally {
+      for (const name of fs.readdirSync(scene.homeRoot)) {
+        if (name === "home-new" || name.startsWith("home-new.nexcab-restore-")) {
+          releaseStubLockHolder(path.join(scene.homeRoot, name));
+        }
+      }
+    }
+  });
+}
+
+function runRestore(f) {
+  return runUpgradeTool(f.extract, f.args, f.scene, { TMPDIR: f.runtimeRoot });
+}
+
+async function interruptRestoration(f, afterHomePublished) {
+  const ready = path.join(f.base, "restore-home-published");
+  const resume = path.join(f.base, "resume-restore");
+  const child = spawnNative(f.args, {
+    env: {
+      ...process.env,
+      HOME: f.scene.homeRoot,
+      TMPDIR: f.runtimeRoot,
+      NEXCAB_FIXTURE_POINT: "restore-home-published",
+      ...(afterHomePublished && { TEST_FIXTURE_READY: ready, TEST_FIXTURE_CONTINUE: resume }),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  const closed = new Promise((resolve) => child.once("close", (status, signal) => {
+    resolve({ status, signal, stdout, stderr });
+  }));
+  try {
+    if (afterHomePublished) {
+      await waitFor(
+        () => fs.existsSync(ready) || child.exitCode !== null || child.signalCode !== null,
+        60000,
+        "restore did not reach the home publication barrier",
+      );
+      assert.ok(fs.existsSync(ready), `restore exited before publishing the home: ${stdout}\n${stderr}`);
+      afterHomePublished();
+      fs.writeFileSync(resume, "continue\n");
+    }
+    await waitChildExit(child, 60000);
+    return await closed;
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      killProcessGroup(child);
+      await waitChildExit(child, 5000);
+    }
   }
 }
 
@@ -75,6 +185,8 @@ test("restore-backup requires both fresh isolated-root targets and rejects in-pl
       ["no targets", ["--restore-backup", backupDir]],
       ["only prefix", ["--restore-backup", backupDir, "--restore-prefix", freshPrefix]],
       ["only home", ["--restore-backup", backupDir, "--restore-home", freshHome]],
+      ["blank prefix", ["--restore-backup", backupDir, "--restore-prefix", "   ", "--restore-home", freshHome]],
+      ["blank home", ["--restore-backup", backupDir, "--restore-prefix", freshPrefix, "--restore-home", "   "]],
       ["overlapping targets", ["--restore-backup", backupDir, "--restore-prefix", freshPrefix, "--restore-home", path.join(freshPrefix, "nested")]],
       ["target is current prefix", ["--restore-backup", backupDir, "--restore-prefix", scene.prefix, "--restore-home", freshHome]],
     ];
@@ -186,219 +298,154 @@ test("restore-backup rejects tampered backup evidence and leaves the current ins
   });
 });
 
-test("restore-to-new-root confirms the verification daemon stop before reporting success", () => {
-  const f = makeRestoreNewRootFixture("restore-newroot-confirmed", {
-    daemonScript: STUB_RESTORE_DAEMON_CLEAN,
-    cliNodeId: "fixture-restored-node",
-  });
-  const before = new Set(listRestoreRuntimeDirs());
-  let thrown = null;
-  let result = null;
-  try {
-    result = runRestoreNewRoot(f);
-  } catch (error) {
-    thrown = error;
-  }
-  const added = listRestoreRuntimeDirs().filter((name) => !before.has(name));
-  const state = preservedState(f);
-  cleanupPreserved(f, before);
 
-  assert.ok(!thrown, `the confirmed-stop path must not throw: ${thrown}`);
-  assert.equal(result, ENGINE.EXIT_OK, "the confirmed stop completes the new-root restore");
-  assert.equal(fileSha256(f.currentDb), f.currentDigest, "the current database is untouched");
-  const record = fs.readFileSync(path.join(f.newProgramDir, ".nexcab-install.env"), "utf8");
-  assert.ok(record.includes(f.newHome), "the install record points at the new home");
-  assert.equal(state.marker, null, "no manual marker on success");
-  assert.equal(state.tempHome, null, "temporary build was renamed into place");
-  assert.deepEqual(added, [], `the verification runtime was not cleaned on success: ${added.join(", ")}`);
+test("restore-to-new-root confirms the verification daemon stop before reporting success", async () => {
+  await withRestoreVerification("restore-newroot-confirmed", STUB_RESTORE_DAEMON_CLEAN, true, (f) => {
+    const result = runRestore(f);
+    assert.equal(result.status, ENGINE.EXIT_OK, `the confirmed stop completes the new-root restore: ${combinedOutput(result)}`);
+    assert.equal(fileSha256(f.scene.dbPath), f.currentDigest, "the current database is untouched");
+    const record = fs.readFileSync(path.join(f.newProgramDir, ".nexcab-install.env"), "utf8");
+    assert.ok(record.includes(f.newHome), "the install record points at the new home");
+    const state = preservedState(f);
+    assert.equal(state.marker, null, "no manual marker on success");
+    assert.ok(!fs.existsSync(path.join(f.newHome, ".restore-manual.json")), "the published home has no manual marker");
+    assert.equal(state.tempHome, null, "temporary build was renamed into place");
+    assert.deepEqual(restoreRuntimes(f), [], "verification runtime was cleaned on success");
+  });
 });
 
-test("restore-to-new-root with an unconfirmed stop preserves the isolated build and exits 4", () => {
-  const f = makeRestoreNewRootFixture("restore-newroot-stuck-verified", {
-    daemonScript: STUB_RESTORE_DAEMON_STUCK,
-    cliNodeId: "fixture-restored-node",
+test("restore refuses publication when the verified daemon leaves a journal at shutdown", async () => {
+  await withRestoreVerification("restore-journal", stubVerificationDaemon(null, false, true), true, (f) => {
+    const result = runRestore(f);
+    assert.equal(result.status, ENGINE.EXIT_MANUAL, combinedOutput(result));
+    assert.match(combinedOutput(result), /post-verification restored database.*companion/);
+    const { marker, tempHome } = preservedState(f);
+    assert.equal(marker.verified, false);
+    assert.equal(marker.stop_confirmed, true);
+    assert.equal(fs.readFileSync(path.join(tempHome, "data/nexcab.sqlite-journal"), "utf8"), "pending journal");
+    assert.ok(!fs.existsSync(f.newHome) && !fs.existsSync(f.newPrefix));
+    assert.equal(fileSha256(f.scene.dbPath), f.currentDigest);
   });
-  const before = new Set(listRestoreRuntimeDirs());
-  let thrown = null;
-  let result = null;
-  const startedAt = Date.now();
-  try {
-    result = runRestoreNewRoot(f);
-  } catch (error) {
-    thrown = error;
-  }
-  const added = listRestoreRuntimeDirs().filter((name) => !before.has(name));
-  const runtimePreserved = added.length > 0 && added.every((name) => fs.existsSync(path.join(os.tmpdir(), name)));
-  const state = preservedState(f);
-  const elapsed = Date.now() - startedAt;
-  cleanupPreserved(f, before);
-
-  assert.ok(thrown instanceof ENGINE.UpgradeError, `unconfirmed stop must fail with UpgradeError, got result=${result} thrown=${thrown}`);
-  assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL, `unconfirmed stop must exit 4, got ${thrown.exitClass}: ${thrown.message}`);
-  assert.match(thrown.message, /stop is not confirmed|instance lock: held/i);
-  assert.match(thrown.message, /service may still be running/i);
-  assert.ok(!fs.existsSync(f.newHome) && !fs.existsSync(f.options.restorePrefix), "targets are not created under an unconfirmed stop");
-  assert.ok(state.marker, "manual marker recorded in the preserved isolated build");
-  assert.equal(state.marker.verified, true);
-  assert.equal(state.marker.stop_confirmed, false);
-  assert.equal(state.marker.new_home, state.tempHome);
-  assert.equal(state.marker.lock_path, path.join(state.tempHome, "data", "nexcab.lock"));
-  assert.equal(added.length, 1, `exactly one verification runtime directory was created, got: ${added.join(", ")}`);
-  assert.equal(state.marker.runtime_dir, path.join(os.tmpdir(), added[0]));
-  assert.ok(runtimePreserved, "verification runtime preserved under an unconfirmed stop");
-  assert.equal(fileSha256(f.currentDb), f.currentDigest, "the current database is untouched");
-  assert.ok(elapsed < 40000, `the bounded stop wait must stay bounded, took ${elapsed}ms`);
 });
 
-test("restore-to-new-root verification failure exits 4 and preserves the isolated build for confirmed and unconfirmed stops", () => {
+test("restore identifies the visible roots if synchronizing a parent fails after rename", async () => {
+  for (const part of ["home", "prefix"]) {
+    await withRestoreVerification("restore-sync-" + part, STUB_RESTORE_DAEMON_CLEAN, true, (f) => {
+      const result = runUpgradeTool(f.extract, f.args, f.scene, {
+        TMPDIR: f.runtimeRoot, NEXCAB_FIXTURE_POINT: "restore-" + part + "-sync",
+      });
+      assert.equal(result.status, ENGINE.EXIT_MANUAL, combinedOutput(result));
+      const message = parseUpgradeJson(result.stdout).message;
+      assert.match(message, /could not be synced/);
+      const { tempHome, tempPrefix } = preservedState(f);
+      assert.equal(tempHome, null);
+      assert.equal(fs.existsSync(f.newPrefix), part === "prefix");
+      const prefix = part === "prefix" ? f.newPrefix : tempPrefix;
+      assert.ok(message.includes("targetHome=" + f.newHome));
+      assert.ok(message.includes((part === "prefix" ? "targetPrefix=" : "tempPrefix=") + prefix));
+      const pending = (root) => JSON.parse(fs.readFileSync(path.join(root, ".nexcab-restore-pending")));
+      const marker = pending(f.newHome);
+      assert.deepEqual(pending(prefix), marker);
+      assert.equal(marker.target_home, f.newHome);
+      assert.equal(marker.target_prefix, f.newPrefix);
+      assert.ok(!message.includes(marker.temp_home));
+      if (part === "prefix") assert.ok(!message.includes(marker.temp_prefix));
+      assert.equal(fileSha256(f.scene.dbPath), f.currentDigest);
+    });
+  }
+});
+
+test("restore-to-new-root with an unconfirmed stop preserves the isolated build and exits 4", async () => {
+  await withRestoreVerification("restore-newroot-stuck-verified", STUB_RESTORE_DAEMON_STUCK, true, (f) => {
+    const startedAt = Date.now();
+    const result = runRestore(f);
+    const elapsed = Date.now() - startedAt;
+    const output = combinedOutput(result);
+    assert.equal(result.status, ENGINE.EXIT_MANUAL, `unconfirmed stop must exit 4: ${output}`);
+    assert.match(output, /stop is not confirmed|instance lock: held/i);
+    assert.match(output, /service may still be running/i);
+    assert.ok(!fs.existsSync(f.newHome) && !fs.existsSync(f.newPrefix), "targets are not created under an unconfirmed stop");
+    const state = preservedState(f);
+    assert.ok(state.marker, "manual marker recorded in the preserved isolated build");
+    assert.equal(state.marker.verified, true);
+    assert.equal(state.marker.stop_confirmed, false);
+    assert.equal(state.marker.new_home, state.tempHome);
+    assert.equal(state.marker.lock_path, path.join(state.tempHome, "data", "nexcab.lock"));
+    const runtimes = restoreRuntimes(f);
+    assert.equal(runtimes.length, 1, `exactly one verification runtime directory was created, got: ${runtimes.join(", ")}`);
+    assert.equal(state.marker.runtime_dir, runtimes[0]);
+    assert.ok(fs.statSync(runtimes[0]).isDirectory(), "verification runtime preserved under an unconfirmed stop");
+    assert.equal(fileSha256(f.scene.dbPath), f.currentDigest, "the current database is untouched");
+    assert.ok(elapsed < 40000, `the bounded stop wait must stay bounded, took ${elapsed}ms`);
+  });
+});
+
+test("restore-to-new-root verification failure exits 4 and preserves the isolated build for confirmed and unconfirmed stops", async () => {
   for (const [label, daemonScript, stopConfirmed] of [
     ["restore-newroot-failed-confirmed", STUB_RESTORE_DAEMON_CLEAN, true],
     ["restore-newroot-failed-stuck", STUB_RESTORE_DAEMON_STUCK, false],
   ]) {
-    const f = makeRestoreNewRootFixture(label, {
-      daemonScript,
-      cliNodeId: "fixture-other-node",
+    await withRestoreVerification(label, daemonScript, false, (f) => {
+      const result = runRestore(f);
+      const output = combinedOutput(result);
+      assert.equal(result.status, ENGINE.EXIT_MANUAL, `${label}: verification failure must exit 4: ${output}`);
+      assert.match(output, /did not verify/i, `${label}: refusal reason`);
+      if (stopConfirmed) {
+        assert.match(output, /confirmed stopped/i, `${label}: stop confirmed reporting`);
+      } else {
+        assert.match(output, /stop is not confirmed|service may still be running/i, `${label}: stop reporting`);
+      }
+      const state = preservedState(f);
+      assert.ok(state.marker, `${label}: manual marker recorded`);
+      assert.equal(state.marker.verified, false);
+      assert.equal(state.marker.stop_confirmed, stopConfirmed);
+      assert.ok(state.tempHome && state.tempPrefix, `${label}: isolated build preserved`);
+      const runtimes = restoreRuntimes(f);
+      assert.equal(runtimes.length, 1, `${label}: verification runtime created`);
+      assert.ok(fs.statSync(runtimes[0]).isDirectory(), `${label}: verification runtime preserved on failure`);
+      assert.equal(fileSha256(f.scene.dbPath), f.currentDigest, `${label}: current database untouched`);
     });
-    const before = new Set(listRestoreRuntimeDirs());
-    let thrown = null;
-    let result = null;
-    try {
-      result = runRestoreNewRoot(f);
-    } catch (error) {
-      thrown = error;
-    }
-    const added = listRestoreRuntimeDirs().filter((name) => !before.has(name));
-    const runtimePreserved = added.length > 0 && added.every((name) => fs.existsSync(path.join(os.tmpdir(), name)));
+  }
+});
+
+test("restore-to-new-root refuses a concurrently appearing prefix target and preserves the pending home", async () => {
+  await withRestoreVerification("restore-newroot-race-prefix", STUB_RESTORE_DAEMON_CLEAN, true, async (f) => {
+    let concurrent;
+    const result = await interruptRestoration(f, () => {
+      fs.mkdirSync(f.newPrefix, { mode: 0o700 });
+      concurrent = fs.statSync(f.newPrefix);
+    });
+    const report = parseUpgradeJson(result.stdout);
+    const message = report?.message || combinedOutput(result);
+    assert.equal(result.status, ENGINE.EXIT_MANUAL, `concurrent target must exit 4: ${message}`);
+    assert.match(message, /EEXIST|atomic|preserved/i);
+    const after = fs.statSync(f.newPrefix);
+    assert.deepEqual([after.dev, after.ino], [concurrent.dev, concurrent.ino], "concurrently appearing target prefix was left untouched");
+    assert.deepEqual(fs.readdirSync(f.newPrefix), [], "the concurrently created directory remains empty");
+    assert.ok(fs.existsSync(f.newHome), "the published home was not moved again");
     const state = preservedState(f);
-    cleanupPreserved(f, before);
-    assert.ok(thrown instanceof ENGINE.UpgradeError, `${label}: verification failure must throw, got result=${result}`);
-    assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL, `${label}: verification failure must exit 4: ${thrown.message}`);
-    assert.match(thrown.message, /did not verify/i, `${label}: refusal reason`);
-    if (stopConfirmed) {
-      assert.match(thrown.message, /confirmed stopped/i, `${label}: stop confirmed reporting`);
-    } else {
-      assert.match(thrown.message, /stop is not confirmed|service may still be running/i, `${label}: stop reporting`);
-    }
-    assert.ok(state.marker, `${label}: manual marker recorded`);
-    assert.equal(state.marker.verified, false);
-    assert.equal(state.marker.stop_confirmed, stopConfirmed);
-    assert.ok(state.tempHome && state.tempPrefix, `${label}: isolated build preserved`);
-    assert.equal(added.length, 1, `${label}: verification runtime created`);
-    assert.ok(runtimePreserved, `${label}: verification runtime preserved on failure`);
-    assert.equal(fileSha256(f.currentDb), f.currentDigest, `${label}: current database untouched`);
-  }
+    assert.ok(state.tempPrefix && fs.existsSync(path.join(state.tempPrefix, ".nexcab-restore-pending")), "pending marker remains in the preserved prefix build");
+    assert.ok(fs.existsSync(path.join(f.newHome, ".nexcab-restore-pending")), "pending marker remains in the published home");
+    assert.ok(message.includes(f.newHome) && message.includes(state.tempPrefix), "both preserved paths are reported");
+    assert.equal(fileSha256(f.scene.dbPath), f.currentDigest, "the current database is untouched");
+    assert.equal(restoreRuntimes(f).length, 1, "verification runtime is preserved on failed publication");
+  });
 });
 
-test("restore-to-new-root refuses a concurrently appearing prefix target and preserves the pending home", () => {
-  const f = makeRestoreNewRootFixture("restore-newroot-race-prefix", {
-    daemonScript: STUB_RESTORE_DAEMON_CLEAN,
-    cliNodeId: "fixture-restored-node",
+test("restore-to-new-root kill between the two atomic renames leaves identifiable pending markers", async () => {
+  await withRestoreVerification("restore-newroot-kill-publish", STUB_RESTORE_DAEMON_CLEAN, true, async (f) => {
+    const result = await interruptRestoration(f);
+    assert.equal(result.signal, "SIGKILL", `restore process was not killed between the renames: status=${result.status} stderr=${result.stderr}`);
+    assert.equal(result.status, null);
+    assert.ok(fs.existsSync(f.newHome), "home rename completed before the kill");
+    assert.ok(fs.existsSync(path.join(f.newHome, ".nexcab-restore-pending")), "published home carries the incomplete-publication pending marker");
+    assert.ok(!fs.existsSync(f.newPrefix), "prefix target was not published");
+    const state = preservedState(f);
+    assert.ok(state.tempPrefix && fs.existsSync(path.join(state.tempPrefix, ".nexcab-restore-pending")), "unpublished prefix build carries the pending marker");
+    assert.equal(state.tempHome, null, "home build was moved to the target before the kill");
+    assert.equal(fileSha256(f.scene.dbPath), f.currentDigest, "the current database is untouched");
+    assert.equal(restoreRuntimes(f).length, 1, "verification runtime is preserved on the interrupted publication");
   });
-  const before = new Set(listRestoreRuntimeDirs());
-  const realPython = run("sh", ["-c", "command -v python3"]).stdout.trim();
-  const stubDir = path.join(f.base, "python-stub");
-  fs.mkdirSync(stubDir, { recursive: true });
-  const countFile = path.join(f.base, "rename-count");
-  fs.writeFileSync(
-    path.join(stubDir, "python3"),
-    `#!/bin/sh\nif printf '%s\\n' "$*" | grep -q renameat2; then\n  n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)\n  n=$((n + 1))\n  printf '%s' "$n" > ${JSON.stringify(countFile)}\n  "$REAL_PYTHON3" "$@"\n  rc=$?\n  if [ "$n" -eq 1 ] && [ "$rc" -eq 0 ]; then\n    mkdir -p "$WRAP_TARGET_PREFIX"\n  fi\n  exit "$rc"\nfi\nexec "$REAL_PYTHON3" "$@"\n`,
-    { mode: 0o755 },
-  );
-  const realPath = process.env.PATH;
-  let thrown = null;
-  try {
-    process.env.PATH = `${stubDir}:${realPath}`;
-    process.env.REAL_PYTHON3 = realPython;
-    process.env.WRAP_TARGET_PREFIX = f.options.restorePrefix;
-    runRestoreNewRoot(f);
-  } catch (error) {
-    thrown = error;
-  } finally {
-    process.env.PATH = realPath;
-    delete process.env.REAL_PYTHON3;
-    delete process.env.WRAP_TARGET_PREFIX;
-  }
-  const state = preservedState(f);
-  const runtimeAdded = listRestoreRuntimeDirs().filter((name) => !before.has(name));
-  const concurrentTargetExists = fs.existsSync(f.options.restorePrefix);
-  const publishedHomeExists = fs.existsSync(f.newHome);
-  const prefixPending = Boolean(state.tempPrefix && fs.existsSync(path.join(state.tempPrefix, ".nexcab-restore-pending")));
-  const homePending = fs.existsSync(path.join(f.newHome, ".nexcab-restore-pending"));
-  cleanupPreserved(f, before);
-  if (fs.existsSync(f.options.restorePrefix)) fs.rmSync(f.options.restorePrefix, { recursive: true, force: true });
-
-  assert.ok(thrown instanceof ENGINE.UpgradeError, `concurrent target must fail with UpgradeError: ${thrown}`);
-  assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL, `concurrent target must exit 4: ${thrown.message}`);
-  assert.match(thrown.message, /EEXIST|atomic|preserved/i);
-  assert.ok(concurrentTargetExists, "the concurrently appearing target prefix is left untouched");
-  assert.ok(publishedHomeExists, "the published home was not moved again");
-  assert.ok(prefixPending, "pending marker remains in the preserved prefix build");
-  assert.ok(homePending, "pending marker remains in the published home");
-  assert.ok(thrown.message.includes(f.newHome) && thrown.message.includes(state.tempPrefix), "both preserved paths are reported");
-  assert.equal(fileSha256(f.currentDb), f.currentDigest, "the current database is untouched");
-  assert.ok(runtimeAdded.length === 1, "verification runtime is preserved on failed publication");
-});
-
-test("restore-to-new-root kill between the two atomic renames leaves identifiable pending markers", () => {
-  const f = makeRestoreNewRootFixture("restore-newroot-kill-publish", {
-    daemonScript: STUB_RESTORE_DAEMON_CLEAN,
-    cliNodeId: "fixture-restored-node",
-  });
-  const before = new Set(listRestoreRuntimeDirs());
-  const realPython = run("sh", ["-c", "command -v python3"]).stdout.trim();
-  const stubDir = path.join(f.base, "python-kill-stub");
-  fs.mkdirSync(stubDir, { recursive: true });
-  const countFile = path.join(f.base, "kill-rename-count");
-  fs.writeFileSync(
-    path.join(stubDir, "python3"),
-    `#!/bin/sh\nif printf '%s\\n' "$*" | grep -q renameat2; then\n  n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)\n  n=$((n + 1))\n  printf '%s' "$n" > ${JSON.stringify(countFile)}\n  "$REAL_PYTHON3" "$@"\n  rc=$?\n  if [ "$n" -eq 1 ] && [ "$rc" -eq 0 ]; then\n    kill -KILL "$PPID"\n  fi\n  exit "$rc"\nfi\nexec "$REAL_PYTHON3" "$@"\n`,
-    { mode: 0o755 },
-  );
-  const metadataPath = path.join(f.backupDir, "metadata.json");
-  const repoRoot = path.resolve(__dirname, "..", "..");
-  const childCode = `
-const fs = require("node:fs");
-const path = require("node:path");
-const [repo, backupDir, metadataPath, prefix, home, restorePrefix, restoreHome] = process.argv.slice(1);
-const OPS = require(path.join(repo, "scripts", "upgrade_ops.js"));
-const metadata = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
-OPS.__test.restoreToNewRoot(
-  { prefix, home, programDir: path.join(prefix, "lib", "nexcab"), homeEnv: path.dirname(home) },
-  { restorePrefix, restoreHome, json: false },
-  backupDir,
-  metadata,
-);
-`;
-  const child = spawnSync(process.execPath, [
-    "-e", childCode, repoRoot, f.backupDir, metadataPath, f.ctx.prefix, f.ctx.home,
-    f.options.restorePrefix, f.options.restoreHome,
-  ], {
-    encoding: "utf8",
-    timeout: 60000,
-    env: {
-      ...process.env,
-      PATH: `${stubDir}:${process.env.PATH}`,
-      REAL_PYTHON3: realPython,
-    },
-  });
-  const runtimeAdded = listRestoreRuntimeDirs().filter((name) => !before.has(name));
-  const state = preservedState(f);
-  const homePublished = fs.existsSync(f.newHome);
-  const homePending = homePublished && fs.existsSync(path.join(f.newHome, ".nexcab-restore-pending"));
-  const prefixPublished = fs.existsSync(f.options.restorePrefix);
-  const tempPrefixPending = Boolean(state.tempPrefix && fs.existsSync(path.join(state.tempPrefix, ".nexcab-restore-pending")));
-  cleanupPreserved(f, before);
-  if (fs.existsSync(f.newHome)) fs.rmSync(f.newHome, { recursive: true, force: true });
-
-  assert.equal(child.signal, "SIGKILL", `restore process was not killed between the renames: status=${child.status} stderr=${child.stderr}`);
-  assert.equal(child.status, null);
-  assert.ok(homePublished, "home rename completed before the kill");
-  assert.ok(homePending, "published home carries the incomplete-publication pending marker");
-  assert.ok(!prefixPublished, "prefix target was not published");
-  assert.ok(tempPrefixPending, "unpublished prefix build carries the pending marker");
-  assert.equal(state.tempHome, null, "home build was moved to the target before the kill");
-  assert.equal(fileSha256(f.currentDb), f.currentDigest, "the current database is untouched");
-  assert.ok(runtimeAdded.length === 1, "verification runtime is preserved on the interrupted publication");
 });
 
 test("restore-backup succeeds from a needs-manual current ledger without modifying it", async () => {
@@ -414,16 +461,11 @@ test("restore-backup succeeds from a needs-manual current ledger without modifyi
     assert.ok(ledger.failure && /--restore-backup/.test(ledger.failure.manual_path || ""));
     const manualPath = ledger.failure.manual_path || "";
     assert.match(manualPath, /without modifying or clearing the current ledger/i);
-    const commandLine = manualPath.split("\n").find((line) => line.includes("./upgrade.sh --restore-backup"));
+    const entry = "./bin/nexcab update --restore-backup";
+    const commandLine = manualPath.split("\n").find((line) => line.includes(entry));
     assert.ok(commandLine, `manual path includes the executable shell command line: ${manualPath}`);
-    const shellCommand = commandLine.slice(commandLine.indexOf("./upgrade.sh"));
-    const parsedCommand = spawnSync(
-      "python3",
-      ["-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", shellCommand],
-      { encoding: "utf8" },
-    );
-    assert.equal(parsedCommand.status, 0, `manual command is not valid POSIX shell words: ${parsedCommand.stderr}`);
-    const shellArgs = JSON.parse(parsedCommand.stdout);
+    const shellCommand = commandLine.slice(commandLine.indexOf(entry));
+    const shellArgs = parseShellCommand(shellCommand);
     const argValue = (flag) => {
       const index = shellArgs.indexOf(flag);
       assert.ok(index >= 0 && index + 1 < shellArgs.length, `manual command has ${flag}`);

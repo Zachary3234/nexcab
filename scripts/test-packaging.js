@@ -19,6 +19,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { test } = require("node:test");
+const { readTarGz, readZip, writeTarGz, writeZip } = require("./archive");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const PACKAGE_JS = path.join(REPO_ROOT, "scripts", "package.js");
@@ -144,105 +145,32 @@ function writeExternalDigest(archive) {
   );
 }
 
-// Build a tampered tar.gz by extracting a good package, mutating the tree,
-// and re-archiving with python3 tarfile (fixed timestamps).
-function rearchiveMutated(archive, extractDir, mutate) {
-  const outArchive = path.join(
-    path.dirname(extractDir),
-    `tampered-${path.basename(archive)}`,
-  );
-  mutate(extractDir);
-  const script = `
-import sys, tarfile, io
-source, out, root = sys.argv[1], sys.argv[2], sys.argv[3]
-with tarfile.open(out, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-    import os
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        for name in sorted(dirnames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root)
-            info = tarfile.TarInfo(rel)
-            info.type = tarfile.DIRTYPE
-            info.mtime = 0
-            archive.addfile(info)
-        for name in sorted(filenames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root)
-            info = tarfile.TarInfo(rel)
-            info.mtime = 0
-            with open(full, "rb") as handle:
-                data = handle.read()
-            info.size = len(data)
-            archive.addfile(info, __import__("io").BytesIO(data))
-`;
-  const result = run("python3", ["-c", script, archive, outArchive, extractDir]);
-  if (result.status !== 0) {
-    throw new Error(`re-archiving failed: ${result.stderr}`);
-  }
+function archiveFixtureEntries(root) {
+  const entries = [];
+  const walk = (dir, prefix) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const source = path.join(dir, entry.name);
+      const name = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const mode = fs.lstatSync(source).mode & 0o7777;
+      if (entry.isDirectory()) {
+        entries.push({ name: `${name}/`, mode, type: "directory" });
+        walk(source, name);
+      } else {
+        assert.ok(entry.isFile(), `unexpected fixture file type: ${source}`);
+        entries.push({ name, mode, data: fs.readFileSync(source) });
+      }
+    }
+  };
+  walk(root, "");
+  return entries;
+}
+
+async function rearchiveFixture(srcDir, outArchive, extraEntries = []) {
+  const entries = [...archiveFixtureEntries(srcDir), ...extraEntries];
+  const archive = outArchive.endsWith(".zip") ? await writeZip(entries) : await writeTarGz(entries);
+  fs.writeFileSync(outArchive, archive);
   writeExternalDigest(outArchive);
   return outArchive;
-}
-
-// Re-archive a tree with an extra directory entry appended (tar or zip),
-// used to exercise verifier path checks on directory entries.
-function rearchiveTarWithExtraDir(srcDir, outArchive, extraName) {
-  const script = `
-import sys, os, io, tarfile
-src, out, extra = sys.argv[1], sys.argv[2], sys.argv[3]
-with tarfile.open(out, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-    for dirpath, dirnames, filenames in os.walk(src):
-        dirnames.sort()
-        for name in sorted(dirnames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, src)
-            info = tarfile.TarInfo(rel)
-            info.type = tarfile.DIRTYPE
-            info.mtime = 0
-            archive.addfile(info)
-        for name in sorted(filenames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, src)
-            info = tarfile.TarInfo(rel)
-            info.mtime = 0
-            with open(full, "rb") as handle:
-                data = handle.read()
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-    info = tarfile.TarInfo(extra)
-    info.type = tarfile.DIRTYPE
-    info.mtime = 0
-    archive.addfile(info)
-`;
-  const result = run("python3", ["-c", script, srcDir, outArchive, extraName]);
-  if (result.status !== 0) {
-    throw new Error(`tar re-archiving failed: ${result.stderr}`);
-  }
-}
-
-function rearchiveZipWithExtraDir(srcDir, outArchive, extraName) {
-  const script = `
-import sys, os, zipfile
-src, out, extra = sys.argv[1], sys.argv[2], sys.argv[3]
-with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-    for dirpath, dirnames, filenames in os.walk(src):
-        dirnames.sort()
-        for name in sorted(dirnames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, src).replace(os.sep, "/") + "/"
-            archive.writestr(zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0)), b"")
-        for name in sorted(filenames):
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, src).replace(os.sep, "/")
-            with open(full, "rb") as handle:
-                data = handle.read()
-            archive.writestr(zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0)), data)
-    archive.writestr(zipfile.ZipInfo(extra, date_time=(1980, 1, 1, 0, 0, 0)), b"")
-`;
-  const result = run("python3", ["-c", script, srcDir, outArchive, extraName]);
-  if (result.status !== 0) {
-    throw new Error(`zip re-archiving failed: ${result.stderr}`);
-  }
 }
 
 function startDaemon(t, installDir, home, runtimeDir) {
@@ -364,7 +292,7 @@ function install(installArgs) {
   });
 }
 
-test("linux package verifies and lists exact file digests, sizes and modes", () => {
+test("linux package verifies and lists exact file digests, sizes and modes", async () => {
   const work = makeTempDir("package-linux");
   const archive = buildLinuxPackage(path.join(work, "dist"));
   const verified = verifyArchive(archive, ["--platform", "linux", "--arch", "x86_64"]);
@@ -373,17 +301,24 @@ test("linux package verifies and lists exact file digests, sizes and modes", () 
   }
   const extract = extractArchive(archive, path.join(work, "extract"));
   const manifest = readManifest(extract);
+  const entries = await readTarGz(fs.readFileSync(archive));
+  assert.ok(entries.length > 0);
+  for (const entry of entries) {
+    assert.equal(entry.mtime.toISOString(), "2025-01-01T00:00:00.000Z", entry.name);
+  }
   const dependencies = fs.readFileSync(path.join(extract, "DEPENDENCIES.md"), "utf8");
   const readme = fs.readFileSync(path.join(extract, "README.md"), "utf8");
   assert.match(readme, /独立受信渠道.*SHA-256[\s\S]*sha256sum -c -[\s\S]*tar -xzf[\s\S]*\.\/install\.sh --archive .*--expected-sha256 .*--no-service/);
   assert.match(readme, /仅使用其解包树校验与安装，不读取或比较执行目录/);
   assert.doesNotMatch(readme, /逐文件比对当前脚本目录|无写入|\.ps1\b/);
+  assert.match(readme, /\.\/bin\/nexcab update --archive .*--expected-sha256[\s\S]*\.\/bin\/nexcab update --status/);
   assert.match(readme, /\.\/upgrade\.sh --archive .*--expected-sha256[\s\S]*--restore-prefix` 和 `--restore-home/);
   assert.match(readme, /\/bin\/nexcab" status[\s\S]*diagnose\.sh[\s\S]*卸载保留 home/);
   assert.match(readme, /相同且非空的 `XDG_RUNTIME_DIR`[\s\S]*`nexcab\/admin\.sock` 的完整路径最多 107 字节/);
   assert.match(readme, /`TMPDIR` 指定较短的私有临时目录/);
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
-  assert.match(dependencies, /取决于实际构建目标及链接方式[\s\S]*flock[\s\S]*Node\.js ≥ 20 与 Python ≥ 3\.11/);
+  assert.match(dependencies, /取决于实际构建目标及链接方式[\s\S]*安装与卸载使用 `flock`/);
+  assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
   assert.doesNotMatch(dependencies, /glibc|Koffi/);
   assert.match(dependencies, /russh 0\.66\.2 .*Apache-2\.0/);
   assert.match(dependencies, /Apache License[\s\S]*END OF TERMS AND CONDITIONS/);
@@ -408,24 +343,16 @@ test("linux package verifies and lists exact file digests, sizes and modes", () 
     "nexcab-service.sh",
     "diagnose.sh",
     "upgrade.sh",
-    "upgrade/upgrade.js",
-    "upgrade/upgrade_ops.js",
-    "upgrade/upgrade_common.js",
-    "upgrade/upgrade_lock.js",
-    "upgrade/upgrade_service.js",
-    "upgrade/upgrade_evidence.js",
-    "upgrade/upgrade_backup.js",
-    "upgrade/upgrade_stage.js",
-    "upgrade/upgrade_switch.js",
-    "upgrade/upgrade_restore.js",
     "README.md",
     "DEPENDENCIES.md",
     "LICENSE",
   ]);
   const listed = new Set(manifest.files.map((entry) => entry.path));
-  for (const name of expectedNames) {
-    if (!listed.has(name)) throw new Error(`manifest is missing ${name}`);
-  }
+  assert.deepEqual(listed, expectedNames);
+  assert.deepEqual(new Set(entries.map((entry) => entry.name)), new Set([
+    ...expectedNames, "bin/", "manifest.json", "SHA256SUMS",
+  ]));
+  assert.equal(entries.length, expectedNames.size + 3);
   for (const entry of manifest.files) {
     const full = path.join(extract, entry.path);
     const data = fs.readFileSync(full);
@@ -454,11 +381,11 @@ test("linux package verifies and lists exact file digests, sizes and modes", () 
   }
 });
 
-test("tampered archives are rejected by the verifier", () => {
+test("tampered archives are rejected by the verifier", async () => {
   const work = makeTempDir("package-tamper");
   const archive = buildLinuxPackage(path.join(work, "dist"));
 
-  // 1. Corrupted bytes: the external digest check fails first.
+  // 1. Corrupted bytes with a recomputed external digest still fail to decode.
   const corrupted = path.join(work, "corrupted.tar.gz");
   const bytes = fs.readFileSync(archive);
   const flipped = Buffer.from(bytes);
@@ -468,51 +395,36 @@ test("tampered archives are rejected by the verifier", () => {
   let result = verifyArchive(corrupted);
   if (result.status === 0) throw new Error("corrupted archive was accepted");
 
-  // 2. Mutated manifest content (digest now disagrees with the file).
+  // 2. Mutated manifest content (the recorded size disagrees with the file).
   const manifestExtract = path.join(work, "manifest-extract");
   extractArchive(archive, manifestExtract);
   const manifestPath = path.join(manifestExtract, "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   manifest.files[0].size += 1;
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
-  const manifestTampered = rearchiveMutated(archive, manifestExtract, () => {});
+  const manifestTampered = await rearchiveFixture(manifestExtract, path.join(work, "tampered-manifest.tar.gz"));
   result = verifyArchive(manifestTampered);
   if (result.status === 0) throw new Error("manifest-tampered archive was accepted");
+  assert.match(result.stderr, /manifest size mismatch/);
 
   // 3. Path escape entry.
   const escapeArchive = path.join(work, "escape.tar.gz");
-  const escapeScript = `
-import sys, tarfile, io
-out = sys.argv[1]
-with tarfile.open(out, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-    info = tarfile.TarInfo("../evil")
-    info.mtime = 0
-    data = b"evil"
-    info.size = len(data)
-    archive.addfile(info, io.BytesIO(data))
-`;
-  run("python3", ["-c", escapeScript, escapeArchive]);
+  fs.writeFileSync(escapeArchive, await writeTarGz([
+    { name: "../evil", mode: 0o644, data: Buffer.from("evil") },
+  ]));
   writeExternalDigest(escapeArchive);
   result = verifyArchive(escapeArchive);
   if (result.status === 0) throw new Error("path-escape archive was accepted");
+  assert.match(result.stderr, /unsafe path/);
 
   // 4. Duplicate entries.
   const dupArchive = path.join(work, "duplicate.tar.gz");
-  const dupScript = `
-import sys, tarfile, io
-out = sys.argv[1]
-with tarfile.open(out, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-    for _ in range(2):
-        info = tarfile.TarInfo("manifest.json")
-        info.mtime = 0
-        data = b"{}"
-        info.size = len(data)
-        archive.addfile(info, io.BytesIO(data))
-`;
-  run("python3", ["-c", dupScript, dupArchive]);
+  const duplicate = { name: "manifest.json", mode: 0o644, data: Buffer.from("{}") };
+  fs.writeFileSync(dupArchive, await writeTarGz([duplicate, duplicate]));
   writeExternalDigest(dupArchive);
   result = verifyArchive(dupArchive);
   if (result.status === 0) throw new Error("duplicate-entry archive was accepted");
+  assert.match(result.stderr, /duplicate entry/);
 
   // 5. Wrong architecture expectation.
   result = verifyArchive(archive, ["--platform", "linux", "--arch", "aarch64"]);
@@ -522,26 +434,20 @@ with tarfile.open(out, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
   const missingExtract = path.join(work, "missing-extract");
   extractArchive(archive, missingExtract);
   fs.rmSync(path.join(missingExtract, "bin", "nexcab"));
-  const missingArchive = rearchiveMutated(archive, missingExtract, () => {});
+  const missingArchive = await rearchiveFixture(missingExtract, path.join(work, "missing-file.tar.gz"));
   result = verifyArchive(missingArchive);
   if (result.status === 0) throw new Error("missing-file archive was accepted");
+  assert.match(result.stderr, /manifest file missing from archive: bin\/nexcab/);
 
   // 7. Unexpected symlink entry.
   const linkArchive = path.join(work, "symlink.tar.gz");
-  const linkScript = `
-import sys, tarfile
-out = sys.argv[1]
-with tarfile.open(out, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-    info = tarfile.TarInfo("escape-link")
-    info.type = tarfile.SYMTYPE
-    info.linkname = "/etc/passwd"
-    info.mtime = 0
-    archive.addfile(info)
-`;
-  run("python3", ["-c", linkScript, linkArchive]);
+  fs.writeFileSync(linkArchive, await writeTarGz([
+    { name: "escape-link", mode: 0o777, type: "symlink", linkname: "/etc/passwd" },
+  ]));
   writeExternalDigest(linkArchive);
   result = verifyArchive(linkArchive);
   if (result.status === 0) throw new Error("symlink archive was accepted");
+  assert.match(result.stderr, /archive contains a symlink/);
 });
 
 test("install, daemon lifecycle, reinstall, version conflict and uninstall", async (t) => {
@@ -1093,7 +999,7 @@ test("external archive digest gates the linux installer", () => {
   }
 });
 
-test("external archive mode uses the controlled extraction tree independent of the executing directory", () => {
+test("external archive mode uses the controlled extraction tree independent of the executing directory", async () => {
   const work = makeTempDir("install-archive-controlled-tree");
   const archive = buildLinuxPackage(path.join(work, "dist"));
   const genuine = extractArchive(archive, path.join(work, "extract-genuine"));
@@ -1179,7 +1085,7 @@ test("external archive mode uses the controlled extraction tree independent of t
   // Unsafe archive contents are rejected by the installer's own extraction
   // checks even when the external digest matches the unsafe archive.
   const escapeArchive = path.join(work, "escape.tar.gz");
-  rearchiveTarWithExtraDir(genuine, escapeArchive, "../escape/");
+  await rearchiveFixture(genuine, escapeArchive, [{ name: "../escape/", mode: 0o755, type: "directory" }]);
   const escapeDigest = sha256(fs.readFileSync(escapeArchive));
   const escapeHomeRoot = path.join(work, "user-escape");
   fs.mkdirSync(escapeHomeRoot, { recursive: true });
@@ -1452,7 +1358,7 @@ test("nexcab-service.sh refuses to control foreign or unowned units", () => {
   }
 });
 
-test("verify rejects escaping and stray directory entries before extraction", () => {
+test("verify rejects escaping and stray directory entries before extraction", async () => {
   const work = makeTempDir("verify-dir-entries");
   const archive = buildLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
@@ -1481,8 +1387,7 @@ test("verify rejects escaping and stray directory entries before extraction", ()
   // 1. tar with otherwise-valid manifest content plus a "../escape/"
   //    directory entry: rejected before extraction, nothing created.
   const escapeTar = path.join(work, "escape-dir.tar.gz");
-  rearchiveTarWithExtraDir(extract, escapeTar, "../escape/");
-  writeExternalDigest(escapeTar);
+  await rearchiveFixture(extract, escapeTar, [{ name: "../escape/", mode: 0o755, type: "directory" }]);
   let before = verifyWorkdirs();
   let result = verifyArchive(escapeTar);
   if (result.status === 0) throw new Error("escaping directory tar entry was accepted");
@@ -1493,8 +1398,7 @@ test("verify rejects escaping and stray directory entries before extraction", ()
 
   // 2. zip with the same escaping directory entry.
   const escapeZip = path.join(work, "escape-dir.zip");
-  rearchiveZipWithExtraDir(extract, escapeZip, "../escape/");
-  writeExternalDigest(escapeZip);
+  await rearchiveFixture(extract, escapeZip, [{ name: "../escape/", mode: 0o755, type: "directory" }]);
   before = verifyWorkdirs();
   result = verifyArchive(escapeZip);
   if (result.status === 0) throw new Error("escaping directory zip entry was accepted");
@@ -1503,10 +1407,19 @@ test("verify rejects escaping and stray directory entries before extraction", ()
   }
   assertNoVerifyFootprint("zip escape", before);
 
+  const collisionZip = path.join(work, "case-collision.zip");
+  await rearchiveFixture(extract, collisionZip, [
+    { name: "doc/A.txt", mode: 0o644, data: Buffer.from("first") },
+    { name: "doc/a.txt", mode: 0o644, data: Buffer.from("second") },
+  ]);
+  result = verifyArchive(collisionZip);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /ZIP member collides/);
+  assertNoVerifyFootprint("zip collision", before);
+
   // 2b. Windows drive-letter absolute directory entry is rejected too.
   const driveZip = path.join(work, "drive-dir.zip");
-  rearchiveZipWithExtraDir(extract, driveZip, "C:/escape-drive/");
-  writeExternalDigest(driveZip);
+  await rearchiveFixture(extract, driveZip, [{ name: "C:/escape-drive/", mode: 0o755, type: "directory" }]);
   result = verifyArchive(driveZip);
   if (result.status === 0 || !result.stderr.includes("unsafe path")) {
     throw new Error("zip drive-letter escape was not rejected with unsafe path");
@@ -1515,8 +1428,7 @@ test("verify rejects escaping and stray directory entries before extraction", ()
 
   // 3. A safe-but-unexpected (stray) directory entry is rejected as well.
   const strayTar = path.join(work, "stray-dir.tar.gz");
-  rearchiveTarWithExtraDir(extract, strayTar, "stray/");
-  writeExternalDigest(strayTar);
+  await rearchiveFixture(extract, strayTar, [{ name: "stray/", mode: 0o755, type: "directory" }]);
   before = verifyWorkdirs();
   result = verifyArchive(strayTar);
   if (result.status === 0) throw new Error("stray directory tar entry was accepted");
@@ -1944,18 +1856,23 @@ test("windows installer scripts verify common.ps1 before dot-sourcing (static; r
       throw new Error(`${name} dot-sources common.ps1 before the SHA256SUMS/digest gate`);
     }
   }
+  const upgrade = readSource("upgrade.ps1");
+  assert.match(upgrade, /& \$cli update @args\s+exit \$LASTEXITCODE/);
   const installPs1Text = readSource("install.ps1");
   for (const fragment of [
     "ArchiveTempDir",
-    "Expand-Archive",
     "System.IO.Compression.ZipFile",
+    "DirectorySecurity",
     "ReparsePoint",
     "Remove-ArchiveTemp",
     "$packageDir = $extractRootFull",
     "Copy-Item -LiteralPath $ArchivePath -Destination $archiveCopy",
     "Get-FileHash -LiteralPath $archiveCopy",
     "OpenRead($archiveCopy)",
-    "Expand-Archive -LiteralPath $archiveCopy",
+    "Expected exactly one bin/nexcabd.exe",
+    "StringComparison]::Ordinal",
+    "'CreateNew', 'Write', 'None'",
+    "& $bootstrap --extract-package $archiveCopy $expectedLower $extractRootFull",
     "$commonPath = Join-Path $packageDir 'common.ps1'",
   ]) {
     if (!installPs1Text.includes(fragment)) {
@@ -1967,16 +1884,28 @@ test("windows installer scripts verify common.ps1 before dot-sourcing (static; r
     "Copy-Item -LiteralPath (Join-Path $srcDir",
     "Get-ChildItem -LiteralPath $srcDir",
     "OpenRead($ArchivePath)",
-    "Expand-Archive -LiteralPath $ArchivePath",
+    "Expand-Archive -LiteralPath",
     "Get-FileHash -LiteralPath $ArchivePath",
   ]) {
     if (installPs1Text.includes(forbidden)) {
       throw new Error(`install.ps1 still reads the original archive or script directory: ${forbidden}`);
     }
   }
-  if (!(installPs1Text.indexOf("$packageDir = $extractRootFull") > installPs1Text.indexOf("Expand-Archive -LiteralPath $archiveCopy"))) {
-    throw new Error("install.ps1 does not switch to the controlled extract tree after extraction");
-  }
+  const gate = [
+    "Copy-Item -LiteralPath $ArchivePath -Destination $archiveCopy",
+    "Get-FileHash -LiteralPath $archiveCopy",
+    "external archive SHA-256 mismatch",
+    "OpenRead($archiveCopy)",
+    "Expected exactly one bin/nexcabd.exe",
+    "'CreateNew', 'Write', 'None'",
+    "& $bootstrap --extract-package $archiveCopy $expectedLower $extractRootFull",
+    "$packageDir = $extractRootFull",
+    ". $commonPath",
+  ].map((fragment) => installPs1Text.indexOf(fragment));
+  assert.ok(gate.every((position, i) => position >= 0 && (i === 0 || position > gate[i - 1])),
+    "archive authentication and native verification must precede use of the controlled tree");
+  const common = readSource("common.ps1");
+  assert.match(common, /Get-FileHash -LiteralPath \$Daemon[\s\S]*& \$Daemon --check-upgrade-ledger \$ledger \$Prefix/);
   const service = readSource("nexcab-service.ps1");
   if (!service.includes("function Assert-PlainFile") || !service.includes("ReparsePoint")) {
     throw new Error("nexcab-service.ps1 lacks the pre-load plain-file check");
@@ -1984,6 +1913,8 @@ test("windows installer scripts verify common.ps1 before dot-sourcing (static; r
   if (!service.includes("common.ps1 digest does not match manifest.json")) {
     throw new Error("nexcab-service.ps1 does not verify common.ps1 against the installed manifest");
   }
+  assert.match(service, /nexcab-upgrade-incomplete[\s\S]*Assert-NexcabCompletedLedger/);
+  assert.match(service, /@\('start', 'enable'\)\) \{ Assert-StartAllowed \$segments \}/);
   const serviceDot = service.indexOf(". $commonPath");
   const serviceDigestGate = service.indexOf("common.ps1 digest does not match manifest.json");
   if (!(serviceDigestGate > 0 && serviceDot > serviceDigestGate)) {
@@ -1991,7 +1922,7 @@ test("windows installer scripts verify common.ps1 before dot-sourcing (static; r
   }
 });
 
-test("windows package builds, verifies and ships the expected entries", () => {
+test("windows package builds, verifies and ships the expected entries", async () => {
   const work = makeTempDir("package-windows");
   // The Windows archive is exercised with placeholder executables; real
   // Windows behaviour is verified on a real host (S5 acceptance).
@@ -2013,67 +1944,75 @@ test("windows package builds, verifies and ships the expected entries", () => {
     "--version",
     "0.1.0",
   ];
-  const missing = run("node", args);
-  assert.notEqual(missing.status, 0);
-  assert.match(missing.stderr, /requires --windows-upgrade-archives/);
+  const obsolete = run("node", [...args, "--windows-upgrade-archives", work]);
+  assert.notEqual(obsolete.status, 0);
+  assert.match(obsolete.stderr, /unknown argument: --windows-upgrade-archives/);
   assert.equal(fs.existsSync(path.join(work, "dist")), false);
-  const cache = process.env.NEXCAB_WINDOWS_UPGRADE_ARCHIVES;
-  assert.ok(cache, "NEXCAB_WINDOWS_UPGRADE_ARCHIVES must point to the independently prepared Windows build inputs");
-  args.push("--windows-upgrade-archives", cache);
+
   const built = run("node", args);
   if (built.status !== 0) throw new Error(`windows packaging failed: ${built.stderr}`);
   const archive = path.join(work, "dist", "nexcab-0.1.0-windows-x86_64.zip");
   const verified = verifyArchive(archive, ["--platform", "windows", "--arch", "x86_64"]);
   if (verified.status !== 0) throw new Error(`windows verify failed: ${verified.stderr}`);
 
-  const listing = run("python3", ["-c", "import sys, zipfile; print('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))", archive]);
-  if (listing.status !== 0) throw new Error("zip listing failed");
-  const [readme, dependencies] = ["README.md", "DEPENDENCIES.md"].map((name) => {
-    const contents = run("python3", ["-c",
-      "import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))",
-      archive, name]);
-    assert.equal(contents.status, 0, contents.stderr);
-    return contents.stdout;
-  });
+  const entries = await readZip(fs.readFileSync(archive));
+  const files = new Map(entries.map((entry) => [entry.name, entry]));
+  assert.equal(files.size, entries.length);
+  for (const entry of entries) {
+    assert.equal(entry.mtime.toISOString(), "1980-01-01T00:00:00.000Z", entry.name);
+  }
+  const readText = (name) => {
+    assert.ok(files.has(name), `windows package is missing ${name}`);
+    return files.get(name).data.toString("utf8");
+  };
+  const readme = readText("README.md");
+  const dependencies = readText("DEPENDENCIES.md");
   assert.match(readme, /独立受信渠道.*SHA-256[\s\S]*Get-FileHash[\s\S]*Expand-Archive[\s\S]*& \.\\install\.ps1 -ArchivePath .* -ExpectedSha256 .* -NoService/);
   assert.match(readme, /仅使用其解包树校验与安装，不读取或比较执行目录/);
   assert.doesNotMatch(readme, /逐文件比对当前脚本目录|无写入|powershell .* -File|\.sh\b/);
+  assert.match(readme, /& \.\\bin\\nexcab\.exe update --archive .*--expected-sha256[\s\S]*\.\\bin\\nexcab\.exe update --status/);
   assert.match(readme, /& \.\\upgrade\.ps1 --archive .*--expected-sha256[\s\S]*--restore-prefix` 和 `--restore-home/);
   assert.match(readme, /\\bin\\nexcab\.exe" status[\s\S]*diagnose\.ps1[\s\S]*卸载保留 home/);
   assert.match(readme, /程序目录与 home 须位于本机固定 NTFS 卷，安装和卸载均适用/);
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
-  assert.match(dependencies, /NTFS、Node\.js 22 与 Python 3\.12[\s\S]*Koffi 3\.5\.1[\s\S]*upgrade\/node_modules\/koffi\/LICENSE\.txt/);
-  assert.doesNotMatch(dependencies, /不随包附带第三方动态库|glibc|flock/);
+  assert.match(dependencies, /Windows 安装使用 PowerShell[\s\S]*本机固定 NTFS 卷[\s\S]*\.NET Framework v4 的 csc\.exe/);
+  assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
+  assert.doesNotMatch(dependencies, /Koffi|glibc|flock/);
   assert.match(dependencies, /pageant .*x86_64-pc-windows-msvc .*Apache-2\.0/);
-  assert.match(dependencies, /@koromix\/koffi-win32-x64 3\.5\.1 \| MIT/);
-  for (const folder of ["", "windows"]) {
-    const source = path.join(REPO_ROOT, "packaging", folder, "THIRD-PARTY-NOTICES.txt");
-    assert.ok(dependencies.includes(fs.readFileSync(source, "utf8")));
-  }
-  for (const name of [
+  assert.ok(dependencies.includes(fs.readFileSync(path.join(REPO_ROOT, "packaging", "THIRD-PARTY-NOTICES.txt"), "utf8")));
+  const expected = new Set([
     "bin/nexcab.exe",
     "bin/nexcabd.exe",
     "upgrade.ps1",
-    "upgrade/upgrade_windows.js",
-    "upgrade/dependencies.json",
-    "upgrade/node_modules/koffi/LICENSE.txt",
-    "upgrade/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node",
     "install.ps1",
     "uninstall.ps1",
     "nexcab-service.ps1",
     "diagnose.ps1",
     "common.ps1",
     "NexCabService.cs",
-    "manifest.json",
     "README.md",
     "DEPENDENCIES.md",
     "LICENSE",
-    "SHA256SUMS",
-  ]) {
-    if (!listing.stdout.split("\n").includes(name)) {
-      throw new Error(`windows package is missing ${name}`);
-    }
+  ]);
+  const manifest = JSON.parse(readText("manifest.json"));
+  assert.equal(Object.hasOwn(manifest, "upgrade"), false);
+  assert.deepEqual(new Set(manifest.files.map((entry) => entry.path)), expected);
+  assert.equal(manifest.files.length, expected.size);
+  assert.deepEqual(new Set(files.keys()), new Set([...expected, "manifest.json", "SHA256SUMS"]));
+  for (const entry of manifest.files) {
+    const archived = files.get(entry.path);
+    assert.equal(archived.type, "file", entry.path);
+    assert.equal(archived.data.length, entry.size, entry.path);
+    assert.equal(sha256(archived.data), entry.sha256, entry.path);
+    const mode = entry.path.startsWith("bin/") || entry.path.endsWith(".ps1") ? "0755" : "0644";
+    assert.equal(entry.mode, mode, entry.path);
+    assert.equal((archived.attributes >>> 16) & 0o7777, parseInt(mode, 8), entry.path);
   }
+  assert.deepEqual(files.get("LICENSE").data, fs.readFileSync(path.join(REPO_ROOT, "LICENSE")));
+  const sums = [...expected, "manifest.json"].map((name) => `${sha256(files.get(name).data)}  ${name}`).sort();
+  assert.equal(readText("SHA256SUMS"), `${sums.join("\n")}\n`);
+  assert.equal(fs.readFileSync(`${archive}.sha256`, "utf8"),
+    `${sha256(fs.readFileSync(archive))}  ${path.basename(archive)}\n`);
 
   // Text sanity of the PowerShell/C# sources (no Windows host here).
   const readSource = (name) =>
@@ -2124,6 +2063,10 @@ test("windows package builds, verifies and ships the expected entries", () => {
     "Split-ServiceCommandLine",
     "Test-ExactPath",
     "Test-BuiltinServiceAccount",
+    "Assert-NexcabInstallLayout",
+    "Read-NexcabInstallRecord",
+    "FromBase64String",
+    "UTF8Encoding",
     "GetFullPath",
     "OrdinalIgnoreCase",
   ]) {
@@ -2139,8 +2082,7 @@ test("windows package builds, verifies and ships the expected entries", () => {
     "NexCabService.exe",
     "Split-ServiceCommandLine",
     "Test-ExactPath",
-    "FromBase64String",
-    "UTF8",
+    "Read-NexcabInstallRecord",
     "common.ps1",
   ]) {
     if (!uninstallPs1.includes(fragment)) {
@@ -2229,6 +2171,144 @@ test("windows package builds, verifies and ships the expected entries", () => {
   }
 });
 
+test("successor package descriptors only declare native upgrades", async () => {
+  const work = makeTempDir("package-successor");
+  const binDir = path.join(work, "bin");
+  const outDir = path.join(work, "dist");
+  const descriptorPath = path.join(work, "descriptor.json");
+  fs.mkdirSync(binDir);
+  for (const name of ["nexcab.exe", "nexcabd.exe"]) {
+    fs.writeFileSync(path.join(binDir, name), "placeholder");
+  }
+  const args = [
+    PACKAGE_JS, "--platform", "windows", "--out", outDir, "--bin-dir", binDir,
+    "--skip-build", "--version", "0.1.1", "--upgrade", descriptorPath,
+  ];
+  const upgrade = {
+    from_versions: ["0.1.0"],
+    schema: { from: 1, to: 2 },
+    migration: { driver: "builtin", plan: [{ version: 2, name: "marker", sql: "CREATE TABLE marker (id INTEGER)" }] },
+    config: { transform: { set: { "daemon.gateway": "127.0.0.1:5080" } }, expect: { root_keys: ["daemon"] } },
+  };
+  for (const [descriptor, error] of [
+    [{ upgrade, files: [{ src: "scripts/package.js", dest: "bin/helper.exe", mode: "0755" }] }, /cannot add package files/],
+    [{ upgrade, files: [{ src: "scripts/package.js", dest: "upgrade/transform.js", mode: "0644" }] }, /cannot add package files/],
+    [{ upgrade: { ...upgrade, migration: { ...upgrade.migration, driver: "migration/migrate.cjs" } } }, /driver 'builtin'/],
+    [{ upgrade: { ...upgrade, config: { transform: "migration/transform.cjs" } } }, /declarative transform/],
+    [{ upgrade: { ...upgrade, config: { transform: { set: { "gateway_auth.tokens": [] } } } } }, /daemon configuration keys/],
+  ]) {
+    fs.writeFileSync(descriptorPath, JSON.stringify(descriptor));
+    const result = run("node", args);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, error);
+    assert.equal(fs.existsSync(outDir), false);
+  }
+
+  // The upgrade engine validates migration semantics such as version continuity.
+  for (const declaration of [
+    upgrade,
+    { ...upgrade, migration: { driver: "builtin", plan: [] }, config: { transform: { set: {} } } },
+  ]) {
+    fs.writeFileSync(descriptorPath, JSON.stringify({ upgrade: declaration, files: [] }));
+    const result = run("node", args);
+    assert.equal(result.status, 0, result.stderr);
+    const archive = path.join(outDir, "nexcab-0.1.1-windows-x86_64.zip");
+    const entries = await readZip(fs.readFileSync(archive));
+    const manifest = JSON.parse(entries.find((entry) => entry.name === "manifest.json").data);
+    assert.deepEqual(manifest.upgrade, declaration);
+    assert.deepEqual(entries.filter((entry) => entry.name.startsWith("bin/")).map((entry) => entry.name).sort(),
+      ["bin/nexcab.exe", "bin/nexcabd.exe"]);
+    assert.ok(!entries.some((entry) => entry.name.startsWith("upgrade/")));
+    assert.equal(verifyArchive(archive).status, 0);
+  }
+});
+
 test.after(() => {
   fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+});
+
+test("Linux package maintenance requires a complete ledger without a language runtime", () => {
+  const work = makeTempDir("native-ledger");
+  const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  const homeRoot = path.join(work, "user");
+  const prefix = path.join(homeRoot, "prefix with spaces");
+  const home = path.join(homeRoot, "home");
+  const config = path.join(work, "config");
+  const runtime = path.join(work, "runtime");
+  prepareHome(home);
+  prepareRuntime(runtime);
+  const log = path.join(work, "systemctl.log");
+  const stubDir = makeSystemctlStub(work, "stubs", log);
+  const runtimeUsed = path.join(work, "runtime-used");
+  fs.writeFileSync(path.join(stubDir, "node"), '#!/bin/sh\n: > "$RUNTIME_USED"\nexit 99\n', { mode: 0o755 });
+  const env = {
+    ...process.env, HOME: homeRoot, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime,
+    PATH: `${stubDir}:${process.env.PATH}`, RUNTIME_USED: runtimeUsed,
+  };
+  const installation = path.join(prefix, "lib", "nexcab");
+  const state = path.join(prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
+  const args = ["--prefix", prefix, "--home", home];
+  const reinstall = () => install({ extractDir: extract, args, env });
+  const uninstall = () => run("bash", [path.join(extract, "uninstall.sh"), ...args], { env });
+  const service = (action) => run("bash", [path.join(installation, "service", "nexcab-service.sh"), action], { env });
+  const first = reinstall();
+  assert.equal(first.status, 0, first.stderr);
+  const direct = run(path.join(extract, "bin", "nexcab"), ["update", "--help"], { env });
+  const compat = run("bash", [path.join(extract, "upgrade.sh"), "--help"], { env });
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.deepEqual(compat, direct);
+
+  const stamp = "2026-12-29T12:00:00Z";
+  const step = { intent_at: stamp, result_at: stamp, outcome: "ok" };
+  const incomplete = {
+    tool: "upgrade.js", prefix, home, opid: "native-ledger-test", phase: "completed",
+    source: {}, target: {}, artifacts: {}, steps: { completed: step },
+  };
+  fs.writeFileSync(state, JSON.stringify(incomplete), { mode: 0o600 });
+  for (const operation of [reinstall, uninstall, () => service("start"), () => service("enable")]) {
+    const refused = operation();
+    assert.notEqual(refused.status, 0, refused.stderr);
+    assert.match(refused.stderr, /unfinished upgrade or invalid ledger/);
+  }
+  assert.equal(readStubLog(log), "");
+  assert.ok(fs.existsSync(path.join(installation, "bin", "nexcabd")));
+
+  const steps = Object.fromEntries(
+    ["preflight", "stopped", "backed-up", "prepared", "migrated", "switched", "verified", "completed"]
+      .map((name) => [name, step]),
+  );
+  fs.writeFileSync(state, JSON.stringify({ ...incomplete, steps }));
+  const data = path.join(home, "data");
+  fs.mkdirSync(data, { recursive: true, mode: 0o700 });
+  const guard = path.join(data, ".nexcab-upgrade-incomplete");
+  fs.writeFileSync(guard, "unfinished switch");
+  for (const operation of [reinstall, uninstall, () => service("start"), () => service("enable")]) {
+    const refused = operation();
+    assert.notEqual(refused.status, 0, refused.stderr);
+    assert.match(refused.stderr, /incomplete/);
+  }
+  assert.equal(readStubLog(log), "");
+  fs.unlinkSync(guard);
+
+  for (const action of ["start", "enable"]) {
+    const result = service(action);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.match(readStubLog(log), /--user start nexcab.service/);
+  assert.match(readStubLog(log), /--user enable nexcab.service/);
+  const reinstalled = reinstall();
+  assert.equal(reinstalled.status, 0, reinstalled.stderr);
+
+  const daemon = path.join(installation, "bin", "nexcabd");
+  const untrustedRan = path.join(work, "untrusted-daemon");
+  fs.writeFileSync(daemon, `#!/bin/sh\n: > "${untrustedRan}"\nexit 0\n`);
+  const tampered = service("start");
+  assert.notEqual(tampered.status, 0);
+  assert.match(tampered.stderr, /installed ledger checker digest differs/);
+  assert.equal(fs.existsSync(untrustedRan), false);
+
+  const removed = uninstall();
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.equal(fs.existsSync(installation), false);
+  assert.equal(fs.existsSync(runtimeUsed), false);
 });

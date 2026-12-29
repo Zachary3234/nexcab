@@ -22,6 +22,7 @@
 
 mod alias;
 mod peer;
+mod update;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -67,6 +68,7 @@ Usage: nexcab status
        nexcab node address list <PEER>
        nexcab node address set <PEER> <ADDRESS>...
        nexcab node address clear <PEER>
+       nexcab update --help
        nexcab --version
        nexcab --help
 
@@ -101,6 +103,9 @@ Commands:
   node address set <PEER> <ADDRESS>...
                                Replace the dial address list of one node
   node address clear <PEER>    Restore the recorded enrollment addresses
+  update                       Run an offline upgrade from the verified,
+                               extracted target package's bin/nexcab (or
+                               bin/nexcab.exe on Windows)
 
 Peer references:
   <PEER> accepts a full 64-character lowercase hex node id, a short id
@@ -117,7 +122,7 @@ Options:
   --version      Print the software version and exit
   --help         Print this help and exit
 
-Exit codes:
+Management exit codes (see `nexcab update --help` for upgrade exit codes):
   0  success
   2  usage error
   3  daemon is not running
@@ -667,6 +672,11 @@ fn group_id_from_path(path: &Path) -> Result<String, String> {
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let [command, rest @ ..] = args.as_slice()
+        && command == "update"
+    {
+        return update::run(rest);
+    }
     #[cfg(windows)]
     if let [flag, rest @ ..] = args.as_slice()
         && flag == "--service-ready"

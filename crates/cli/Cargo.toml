@@ -11,6 +11,9 @@ name = "nexcab"
 path = "src/main.rs"
 
 [dependencies]
+hex = "=0.4.3"
+serde_json = "=1.0.157"
+sha2 = "=0.11.3"
 nexcab-client = { path = "../client" }
 nexcab-platform = { path = "../platform" }
 nexcab-protocol = { path = "../protocol" }

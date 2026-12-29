@@ -10,14 +10,12 @@ const { test } = require("node:test");
 
 const {
   ENGINE,
-  OPS,
-  sha256,
+  callNative,
   fileSha256,
   buildLinuxPackage,
   extractArchive,
   buildSuccessorPackage,
   freeGatewayPort,
-  install,
   runUpgrade,
   setupScene,
   parseUpgradeJson,
@@ -29,25 +27,41 @@ const {
   sampleSceneState,
   spawnUpgradeChild,
   killProcessGroup,
-  killWhenLedgerMatches,
   waitChildExit,
   programLayout,
-  PY_JOURNAL_WRITER,
+  JOURNAL_WRITER,
   readMarker,
   withScene,
-  killHolder,
-  stubDaemonHoldsLockPython,
+  stubVerificationDaemon,
   STUB_CLI_READY,
   makeTransientVerifyFixture,
   makeTransientPreflight,
   releaseStubLockHolder,
   cleanupVerifyRuntime,
   stopTestDaemonPid,
-  spawnLedgerKillWatcher,
   prepareActiveServiceScene,
   spawnServiceUpgradeChild,
 } = require("../upgrade-test-fixture.js");
 
+async function expectInterruption(child, point, timeoutMs = 60000) {
+  let stderr = "";
+  child.stdout.resume();
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  try {
+    const killed = await waitChildExit(child, timeoutMs);
+    assert.equal(killed.signal, "SIGKILL", `upgrade did not stop at ${point}: ${stderr}`);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      killProcessGroup(child);
+      await waitChildExit(child, 5000);
+    }
+  }
+}
+
+function interruptUpgrade(extract, archive, scene, point) {
+  const child = spawnUpgradeChild(extract, archive, scene, { NEXCAB_FIXTURE_POINT: point });
+  return expectInterruption(child, point);
+}
 
 // Regression for the review finding: a write that lives only in a database
 // companion file (-wal/-shm/-journal) while the main database digest stays
@@ -58,12 +72,12 @@ const {
 // Construction (test orchestration only; no production hook): the successor
 // package B rejects the migrated v2 database fail-closed, so verification
 // always fails. The test waits for the cutover commit point, then drives a
-// python writer that opens an explicit write transaction on the live
+// Node.js writer that opens an explicit write transaction on the live
 // database and keeps it open: the pending marker row sits in the companion
 // file while the main database file bytes remain identical to the recorded
 // baseline. The production storage contract enforces rollback-journal mode
-// (the preflight database-journal check, and the fixture driver normalizes
-// to DELETE), so the companion surfaces as -journal; the evidence decision
+// (the preflight database-journal check), so the companion surfaces as
+// -journal; the evidence decision
 // treats -wal/-shm/-journal identically, which is what this test pins down.
 // After the tool exits, the test commits the pending write through the
 // same writer and reads it back with an independent reader, proving the
@@ -81,22 +95,10 @@ test("verification failure with a companion-file-only write keeps the scene stop
 
     // Run the upgrade in the background so the test can interleave the write
     // during the verification window.
-    // Pause only the test process after the verified switch is published.
-    const hook = path.join(scene.work, "wait-for-writer.js");
-    fs.writeFileSync(hook, `const fs = require("node:fs");
-const unlink = fs.unlinkSync;
-fs.unlinkSync = function (file) {
-  const result = unlink(file);
-  if (String(file).endsWith(".nexcab-upgrade-incomplete")) {
-    const deadline = Date.now() + 15000;
-    while (!fs.existsSync(process.env.TEST_JOURNAL) && Date.now() < deadline) {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-  }
-  return result;
-};`);
+    // Synchronize after the switch commits and its guard is removed.
     const upgrade = spawnUpgradeChild(bExtract, bArchive, scene, {
-      NODE_OPTIONS: `--require ${hook}`, TEST_JOURNAL: `${scene.dbPath}-journal`,
+      NEXCAB_FIXTURE_POINT: "guard-removed",
+      TEST_JOURNAL: `${scene.dbPath}-journal`,
     });
     let upgradeOut = "";
     upgrade.stdout.on("data", (chunk) => { upgradeOut += chunk; });
@@ -121,7 +123,7 @@ fs.unlinkSync = function (file) {
       // the pending write lives in the companion file, the main database
       // bytes stay at the baseline digest.
       const marker = `journal-marker-${process.pid}-${Date.now()}`;
-      writer = spawn("python3", ["-c", PY_JOURNAL_WRITER, scene.dbPath, marker], {
+      writer = spawn(process.execPath, [JOURNAL_WRITER, scene.dbPath, marker], {
         stdio: ["pipe", "pipe", "pipe"],
       });
       let writerOut = "";
@@ -185,25 +187,81 @@ fs.unlinkSync = function (file) {
 });
 
 
+test("verification save errors use only results and hashes actually published to the ledger", async () => {
+  for (const when of ["before", "after"]) {
+    await withScene("verify-save-" + when, "0.1.0", async (scene) => {
+      const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+      const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+      const point = "verified-" + when + "-publish";
+      const result = runUpgrade(extract, archive, scene, [], { NEXCAB_FIXTURE_POINT: point });
+      assert.equal(result.status, ENGINE.EXIT_MANUAL, combinedOutput(result));
+      const ledger = readLedger(scene);
+      assert.equal(ledger.phase, "needs-manual");
+      assert.equal(ledger.failure.step, "verified");
+      assert.ok(ledger.failure.reason.includes(point));
+      assert.ok(ledger.steps.verified.intent_at);
+      assert.ok(!ledger.steps.completed && fs.existsSync(ledger.backup_dir));
+      assert.equal(ENGINE.probeInstanceLock(scene.lockPath), "free");
+      if (when === "before") {
+        assert.ok(!ledger.steps.verified.result_at && !ledger.steps.verified.outcome);
+        assert.ok(!ledger.post_verified_db_sha256);
+      } else {
+        assert.ok(ledger.steps.verified.result_at);
+        assert.equal(ledger.steps.verified.outcome, "ok");
+        assert.equal(ledger.post_verified_db_sha256, fileSha256(scene.dbPath));
+      }
+      const before = sampleSceneState(scene);
+      const recovery = runUpgradeTool(extract, recoverArgs(scene), scene);
+      assert.equal(recovery.status, ENGINE.EXIT_MANUAL, combinedOutput(recovery));
+      assert.deepEqual(readLedger(scene), ledger);
+      assert.deepEqual(sampleSceneState(scene), before);
+    });
+  }
+});
+
+test("a transient daemon leaving a journal on a clean stop cannot verify the database", async () => {
+  const port = await freeGatewayPort();
+  const f = makeTransientVerifyFixture("verify-stop-journal", {
+    daemonScript: stubVerificationDaemon(port, false, true),
+    cliScript: STUB_CLI_READY.replace("  status)", `  status)
+    bash -c ': </dev/tcp/127.0.0.1/${port}' 2>/dev/null || exit 1`),
+    gateway: `127.0.0.1:${port}`,
+  });
+  assert.throws(() => callNative({
+    op: "service-verify", ctx: f.ctx, ledger: f.ledger, preflight: makeTransientPreflight(),
+  }), (error) => error.exitClass === 4 && /post-verification database.*companion/.test(error.message));
+  const saved = JSON.parse(fs.readFileSync(f.ctx.stateFile, "utf8"));
+  cleanupVerifyRuntime(saved);
+  assert.equal(saved.phase, "needs-manual");
+  assert.ok(!saved.post_verified_db_sha256 && !saved.steps.verified?.result_at);
+  assert.equal(fileSha256(f.dbPath), f.liveDigest);
+  assert.equal(fs.readFileSync(f.dbPath + "-journal", "utf8"), "pending journal");
+});
+
 test("post-verification unconfirmed stop records needs-manual with the manual recovery path (no rollback)", async () => {
   const port = await freeGatewayPort();
   const f = makeTransientVerifyFixture("transient-stop-unconfirmed", {
-    daemonScript: stubDaemonHoldsLockPython(port),
-    cliScript: STUB_CLI_READY,
+    daemonScript: stubVerificationDaemon(port, true),
+    cliScript: STUB_CLI_READY.replace("  status)", `  status)
+    bash -c ': </dev/tcp/127.0.0.1/${port}' 2>/dev/null || exit 1`),
     gateway: `127.0.0.1:${port}`,
   });
   let thrown = null;
+  let saved;
   const startedAt = Date.now();
   try {
-    OPS.__test.verifyUpgrade(f.ctx, f.ledger, makeTransientPreflight());
+    callNative({ op: "service-verify", ctx: f.ctx, ledger: f.ledger, preflight: makeTransientPreflight() });
   } catch (error) {
     thrown = error;
   } finally {
     releaseStubLockHolder(f.dir);
-    cleanupVerifyRuntime(f.ledger);
+    if (fs.existsSync(f.ctx.stateFile)) {
+      saved = JSON.parse(fs.readFileSync(f.ctx.stateFile, "utf8"));
+      cleanupVerifyRuntime(saved);
+    }
   }
   const elapsed = Date.now() - startedAt;
-  assert.ok(thrown instanceof ENGINE.UpgradeError, `verifyUpgrade must fail, got: ${thrown}`);
+  assert.ok(thrown instanceof Error, `native service verification must fail, got: ${thrown}`);
   assert.equal(
     thrown.exitClass,
     ENGINE.EXIT_MANUAL,
@@ -218,22 +276,17 @@ test("post-verification unconfirmed stop records needs-manual with the manual re
   assert.match(thrown.message, /instance lock: held/);
   assert.match(thrown.message, /stop unconfirmed|remains running|not confirmed/i);
   assert.doesNotMatch(thrown.message, /kept stopped|service is confirmed stopped/i);
-  // The ledger carries the manual recovery state in memory AND on disk
-  // before the throw: --status and --recover locate it from the saved
-  // record (failure { at, step, reason, manual_path }).
-  assert.equal(f.ledger.phase, "needs-manual");
-  assert.ok(f.ledger.failure && f.ledger.failure.at, "the failure timestamp is recorded");
-  assert.equal(f.ledger.failure.step, "verified");
-  assert.match(f.ledger.failure.reason, /did not stop cleanly/);
+  // The worker persists the manual recovery evidence before returning error.
+  assert.ok(saved, "verification wrote the ledger");
+  assert.equal(saved.phase, "needs-manual");
+  assert.ok(saved.failure && saved.failure.at, "the failure timestamp is recorded");
+  assert.equal(saved.failure.step, "verified");
+  assert.match(saved.failure.reason, /did not stop cleanly/);
   assert.ok(
-    f.ledger.failure.manual_path && f.ledger.failure.manual_path.includes(f.backupDir),
+    saved.failure.manual_path && saved.failure.manual_path.includes(f.backupDir),
     "the manual recovery path names the backup directory",
   );
-  assert.match(f.ledger.failure.manual_path, /--restore-backup/);
-  const saved = JSON.parse(fs.readFileSync(f.ctx.stateFile, "utf8"));
-  assert.equal(saved.phase, "needs-manual", "the saved ledger marks the operation needs-manual");
-  assert.equal(saved.failure && saved.failure.step, "verified");
-  assert.ok(saved.failure && saved.failure.manual_path, "the saved ledger records the manual recovery path");
+  assert.match(saved.failure.manual_path, /--restore-backup/);
   // No rollback under an unconfirmed stop: the live database is untouched
   // (still at the baseline), the staged old database was NOT restored, and
   // the backup is kept.
@@ -251,48 +304,12 @@ test("pre-switch crash recovery completes once and preserves old/staging/backup 
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
-    const hookPath = path.join(scene.work, "kill-before-prepare-intent.js");
-    fs.writeFileSync(
-      hookPath,
-      `const fs = require("node:fs");
-const originalRename = fs.renameSync.bind(fs);
-fs.renameSync = function (source, destination, ...rest) {
-  const result = originalRename(source, destination, ...rest);
-  if (String(destination) === process.env.WATCH_STATE) {
-    try {
-      const ledger = JSON.parse(fs.readFileSync(destination, "utf8"));
-      const steps = (ledger && ledger.steps) || {};
-      if (
-        ledger.phase === "in-progress" &&
-        steps["backed-up"] && steps["backed-up"].result_at &&
-        !steps.prepared &&
-        !(steps.switched && steps.switched.intent_at)
-      ) {
-        process.kill(process.pid, "SIGKILL");
-      }
-    } catch {}
-  }
-  return result;
-};
-`,
-      { mode: 0o600 },
-    );
-    const child = spawnUpgradeChild(bExtract, bArchive, scene, {
-      NODE_OPTIONS: `--require ${hookPath}`,
-      WATCH_STATE: stateFile,
-    });
-    child.stdout.resume();
-    child.stderr.resume();
-    try {
-      const killed = await waitChildExit(child, 60000);
-      assert.equal(killed.signal, "SIGKILL", `upgrade was not force-killed before prepare (code=${killed.code}, signal=${killed.signal})`);
-      const killedLedger = readLedger(scene);
-      assert.equal(killedLedger.phase, "in-progress");
-      assert.ok(!(killedLedger.steps.prepared && killedLedger.steps.prepared.intent_at), "prepared intent not recorded before the kill");
-      assert.ok(!(killedLedger.steps.switched && killedLedger.steps.switched.intent_at), "switched intent not recorded before the kill");
-    } finally {
-      killProcessGroup(child);
-    }
+    await interruptUpgrade(bExtract, bArchive, scene, "backed-up");
+    const killedLedger = readLedger(scene);
+    assert.equal(killedLedger.phase, "in-progress");
+    assert.ok(killedLedger.steps["backed-up"].result_at, "backup result recorded");
+    assert.ok(!(killedLedger.steps.prepared && killedLedger.steps.prepared.intent_at), "prepared intent not recorded before the kill");
+    assert.ok(!(killedLedger.steps.switched && killedLedger.steps.switched.intent_at), "switched intent not recorded before the kill");
     const first = runUpgradeTool(bExtract, recoverArgs(scene), scene);
     assert.equal(first.status, ENGINE.EXIT_OK, `pre-switch recover failed: ${combinedOutput(first)}`);
     const completed = readLedger(scene);
@@ -316,22 +333,10 @@ test("recover at switched/post-switch intent goes manual without completion, ver
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
-    const child = spawnUpgradeChild(bExtract, bArchive, scene);
-    child.stdout.resume();
-    child.stderr.resume();
-    try {
-      await killWhenLedgerMatches(
-        child,
-        scene,
-        (ledger) => Boolean(ledger && ledger.steps && ledger.steps.switched && ledger.steps.switched.result_at && !(ledger.steps.verified && ledger.steps.verified.result_at)),
-        180000,
-        "post-switch kill condition",
-      );
-      const killed = await waitChildExit(child, 30000);
-      assert.equal(killed.signal, "SIGKILL", "upgrade was not force-killed after switched");
-    } finally {
-      killProcessGroup(child);
-    }
+    await interruptUpgrade(bExtract, bArchive, scene, "switched");
+    const interrupted = readLedger(scene);
+    assert.ok(interrupted.steps.switched.result_at, "switch result already recorded");
+    assert.ok(!interrupted.steps.verified?.result_at, "verification result not recorded");
     const beforeRecover = sampleSceneState(scene);
     const first = runUpgradeTool(bExtract, recoverArgs(scene), scene);
     assert.equal(first.status, ENGINE.EXIT_MANUAL, `post-switch recover must exit 4: ${combinedOutput(first)}`);
@@ -365,7 +370,6 @@ test("recover completes a verified ledger read-only and tampered verified target
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `upgrade failed: ${combinedOutput(upgrade)}`);
     const completedBytes = fs.readFileSync(stateFile, "utf8");
-    const completed = JSON.parse(completedBytes);
     const stateBefore = sampleSceneState(scene);
 
     // Terminal completed re-entry is strictly read-only: no cleanup, no
@@ -377,14 +381,11 @@ test("recover completes a verified ledger read-only and tampered verified target
       assert.deepEqual(sampleSceneState(scene), stateBefore, `completed re-entry ${attempt}: state unchanged`);
     }
 
-    // Reconstruct the verified-recorded / completed-unrecorded window from
-    // the real ledger and tamper the installed config: read-only completion
-    // must refuse and keep the scene manual without rewriting files.
-    const tampered = JSON.parse(completedBytes);
-    tampered.phase = "in-progress";
-    delete tampered.completed_at;
-    if (tampered.steps) delete tampered.steps.completed;
-    fs.writeFileSync(stateFile, `${JSON.stringify(tampered, null, 2)}\n`, { mode: 0o600 });
+    // Re-enter after verification was persisted but before completion.
+    await interruptUpgrade(bExtract, bArchive, scene, "verified");
+    const verified = readLedger(scene);
+    assert.ok(verified.steps.verified.result_at && !verified.steps.completed, "verification recorded without completion");
+    const verifiedBytes = fs.readFileSync(stateFile);
     const configBytes = fs.readFileSync(scene.configPath);
     fs.appendFileSync(scene.configPath, "# tampered-after-verified\n");
     const tamperedBytes = fs.readFileSync(scene.configPath);
@@ -394,14 +395,9 @@ test("recover completes a verified ledger read-only and tampered verified target
     assert.equal(readLedger(scene).phase, "needs-manual");
     assert.equal(fs.readFileSync(scene.configPath).equals(tamperedBytes), true, "tampered config is untouched by the refusal");
 
-    // Restore config and the verified-in-progress ledger window: read-only
-    // verification records completed without touching any file.
+    // Restore the captured verified scene for the positive branch.
     fs.writeFileSync(scene.configPath, configBytes, { mode: 0o600 });
-    const repairedLedger = JSON.parse(completedBytes);
-    repairedLedger.phase = "in-progress";
-    delete repairedLedger.completed_at;
-    if (repairedLedger.steps) delete repairedLedger.steps.completed;
-    fs.writeFileSync(stateFile, `${JSON.stringify(repairedLedger, null, 2)}\n`, { mode: 0o600 });
+    fs.writeFileSync(stateFile, verifiedBytes, { mode: 0o600 });
     const beforeRepair = sampleSceneState(scene);
     const repaired = runUpgradeTool(bExtract, recoverArgs(scene), scene);
     assert.equal(repaired.status, ENGINE.EXIT_OK, `read-only verified completion failed: ${combinedOutput(repaired)}`);
@@ -418,28 +414,13 @@ test("interrupted backup and missing metadata are preserved and refused, never r
   // rebuild and no baseline resampling.
   {
     const scene = await setupScene("recover-backup-interrupted", "0.1.0");
-    let child = null;
     try {
       const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
       const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-      child = spawnUpgradeChild(bExtract, bArchive, scene);
-      child.stdout.resume();
-      child.stderr.resume();
+      await interruptUpgrade(bExtract, bArchive, scene, "backup-created");
       const backupRoot = path.join(scene.prefix, "backups");
-      await killWhenLedgerMatches(
-        child,
-        scene,
-        (ledger) => {
-          if (!fs.existsSync(backupRoot)) return false;
-          const dirs = fs.readdirSync(backupRoot).filter((name) => name.startsWith("nexcab-"));
-          return dirs.length > 0 && !fs.existsSync(path.join(backupRoot, dirs[0], "metadata.json"));
-        },
-        180000,
-        "backup interruption kill condition",
-      );
-      const killed = await waitChildExit(child, 30000);
-      assert.equal(killed.signal, "SIGKILL");
-      child = null;
+      const incomplete = readLedger(scene);
+      assert.ok(incomplete.steps["backed-up"].intent_at && !incomplete.steps["backed-up"].result_at, "backup intent without a result");
       const dirs = fs.readdirSync(backupRoot).filter((name) => name.startsWith("nexcab-"));
       assert.equal(dirs.length, 1, "one incomplete backup directory exists");
       const partialDir = path.join(backupRoot, dirs[0]);
@@ -456,12 +437,13 @@ test("interrupted backup and missing metadata are preserved and refused, never r
       assert.equal(fileSha256(path.join(partialDir, "partial-garbage")), marker, "partial content unchanged");
       assert.ok(!fs.existsSync(path.join(partialDir, "metadata.json")), "metadata is not fabricated");
       assert.equal(fileSha256(scene.dbPath), before.db, "live database not modified or resampled");
+      assert.equal(ledger.pre_cutover_db_sha256, incomplete.pre_cutover_db_sha256, "source file baseline was not resampled");
+      assert.equal(ledger.pre_cutover_db_digest, incomplete.pre_cutover_db_digest, "source content baseline was not resampled");
       const ledgerBytes = fs.readFileSync(path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json"), "utf8");
       const second = runUpgradeTool(bExtract, recoverArgs(scene), scene);
       assert.equal(second.status, ENGINE.EXIT_MANUAL, `second recover stays manual: ${combinedOutput(second)}`);
       assert.equal(fs.readFileSync(path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json"), "utf8"), ledgerBytes, "manual re-entry does not rewrite ledger");
     } finally {
-      killProcessGroup(child);
       fs.rmSync(scene.work, { recursive: true, force: true });
     }
   }
@@ -470,24 +452,12 @@ test("interrupted backup and missing metadata are preserved and refused, never r
   // was recorded: recovery must refuse and preserve the directory unchanged.
   {
     const scene = await setupScene("recover-backup-metadata-missing", "0.1.0");
-    let child = null;
     try {
       const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
       const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
-      child = spawnUpgradeChild(bExtract, bArchive, scene);
-      child.stdout.resume();
-      child.stderr.resume();
-      await killWhenLedgerMatches(
-        child,
-        scene,
-        (ledger) => Boolean(ledger && ledger.steps && ledger.steps["backed-up"] && ledger.steps["backed-up"].result_at && !(ledger.steps.prepared && ledger.steps.prepared.result_at)),
-        180000,
-        "backed-up kill condition",
-      );
-      const killed = await waitChildExit(child, 30000);
-      assert.equal(killed.signal, "SIGKILL");
-      child = null;
+      await interruptUpgrade(bExtract, bArchive, scene, "backed-up");
       const ledger = readLedger(scene);
+      assert.ok(ledger.steps["backed-up"].result_at && !ledger.steps.prepared?.result_at, "backup result recorded before preparation");
       const backupDir = ledger.backup_dir;
       fs.rmSync(path.join(backupDir, "metadata.json"));
       const marker = path.join(backupDir, "preserve-marker");
@@ -501,7 +471,6 @@ test("interrupted backup and missing metadata are preserved and refused, never r
       assert.ok(!fs.existsSync(path.join(backupDir, "metadata.json")), "metadata not fabricated");
       assert.equal(fileSha256(path.join(backupDir, "home", "data", "nexcab.sqlite")), backupBefore, "backup db unchanged");
     } finally {
-      killProcessGroup(child);
       fs.rmSync(scene.work, { recursive: true, force: true });
     }
   }
@@ -513,26 +482,12 @@ test("active-service verified recovery completes read-only without stopping the 
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const active = await prepareActiveServiceScene(scene, "verified");
-    let child = null;
-    let watcher = null;
     try {
       const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
-      child = spawnServiceUpgradeChild(bExtract, bArchive, scene, true, active.runtimeDir, active.stub);
-      let output = "";
-      child.stdout.on("data", (chunk) => { output += chunk.toString(); });
-      child.stderr.on("data", (chunk) => { output += chunk.toString(); });
-      watcher = spawnLedgerKillWatcher(
-        child.pid,
-        stateFile,
-        "const s = ledger.steps || {}; return Boolean(s.verified && s.verified.result_at && ledger.phase !== 'completed' && !(s.completed && s.completed.result_at));",
-        180000,
-      );
-      const killed = await waitChildExit(child, 190000);
-      killHolder(watcher);
-      watcher = null;
-      assert.equal(killed.signal, "SIGKILL", `not killed after verified: ${output.slice(-500)}`);
-      killProcessGroup(child);
-      child = null;
+      const child = spawnServiceUpgradeChild(bExtract, bArchive, scene, true, active.runtimeDir, active.stub, {
+        NEXCAB_FIXTURE_POINT: "verified",
+      });
+      await expectInterruption(child, "verified", 190000);
       const killedLedger = readLedger(scene);
       assert.ok(killedLedger.steps.verified && killedLedger.steps.verified.result_at, "verified recorded");
       assert.notEqual(killedLedger.phase, "completed", "completed not recorded");
@@ -568,8 +523,6 @@ test("active-service verified recovery completes read-only without stopping the 
       assert.equal(active.stub.readPid(), servicePid, "service still running");
       assert.deepEqual(sampleSceneState(scene), stateBefore, "state unchanged");
     } finally {
-      killHolder(watcher);
-      killProcessGroup(child);
       await active.stub.stopDaemon().catch(() => {});
       stopTestDaemonPid(active.daemon.pid);
       await waitFor(() => ENGINE.probeInstanceLock(scene.lockPath) === "free", 15000, "lock did not free").catch(() => {});
@@ -583,25 +536,13 @@ test("active-service verified recovery refuses an untrusted lock holder as manua
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const active = await prepareActiveServiceScene(scene, "verified-foreign");
-    let child = null;
-    let watcher = null;
     try {
-      const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
-      child = spawnServiceUpgradeChild(bExtract, bArchive, scene, true, active.runtimeDir, active.stub);
-      child.stdout.resume();
-      child.stderr.resume();
-      watcher = spawnLedgerKillWatcher(
-        child.pid,
-        stateFile,
-        "const s = ledger.steps || {}; return Boolean(s.verified && s.verified.result_at && ledger.phase !== 'completed' && !(s.completed && s.completed.result_at));",
-        180000,
-      );
-      const killed = await waitChildExit(child, 190000);
-      killHolder(watcher);
-      watcher = null;
-      assert.equal(killed.signal, "SIGKILL", "not killed after verified");
-      killProcessGroup(child);
-      child = null;
+      const child = spawnServiceUpgradeChild(bExtract, bArchive, scene, true, active.runtimeDir, active.stub, {
+        NEXCAB_FIXTURE_POINT: "verified",
+      });
+      await expectInterruption(child, "verified", 190000);
+      const killedLedger = readLedger(scene);
+      assert.ok(killedLedger.steps.verified.result_at && !killedLedger.steps.completed, "verification recorded before completion");
       assert.ok(active.stub.readPid(), "verified service running");
       fs.writeFileSync(
         active.unitPath,
@@ -625,8 +566,6 @@ test("active-service verified recovery refuses an untrusted lock holder as manua
         "manual refusal must not call systemctl stop",
       );
     } finally {
-      killHolder(watcher);
-      killProcessGroup(child);
       await active.stub.stopDaemon().catch(() => {});
       stopTestDaemonPid(active.daemon.pid);
       await waitFor(() => ENGINE.probeInstanceLock(scene.lockPath) === "free", 15000, "lock did not free").catch(() => {});

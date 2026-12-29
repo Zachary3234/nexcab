@@ -37,11 +37,27 @@ require_start_allowed() {
         die "an upgrade or switch is incomplete (guard marker $guard_file exists); refusing to start or enable the service; do not start the daemon; inspect with --status and follow the manual recovery path"
     fi
     if [ -e "$state_file" ] || [ -L "$state_file" ]; then
-        [ ! -L "$state_file" ] && [ -f "$state_file" ] && python3 -c '
-import json, sys
-with open(sys.argv[1]) as f: ledger = json.load(f)
-sys.exit(0 if ledger.get("tool") == "upgrade.js" and ledger.get("phase") == "completed" and ledger["steps"]["completed"]["outcome"] == "ok" else 1)
-' "$state_file" 2>/dev/null || die "unfinished upgrade or invalid ledger: $state_file; inspect with --status"
+        local daemon=$program_dir/bin/nexcabd manifest=$program_dir/manifest.json
+        local expected actual
+        [ -f "$manifest" ] && [ ! -L "$manifest" ] &&
+            [ -f "$daemon" ] && [ ! -L "$daemon" ] && [ -x "$daemon" ] &&
+            [ "$(realpath -e -- "$daemon")" = "$daemon" ] \
+            || die "cannot verify the installed ledger checker"
+        # The installed manifest retains the packager's one-field-per-line
+        # layout. Require one exact nexcabd record and its digest.
+        expected=$(awk '
+            /^[[:space:]]*"path"[[:space:]]*:[[:space:]]*"bin\/nexcabd",[[:space:]]*$/ { records++; daemon=1; next }
+            /^[[:space:]]*}/ { daemon=0 }
+            daemon && /^[[:space:]]*"sha256"[[:space:]]*:[[:space:]]*"[0-9a-f]+"[[:space:]]*$/ {
+                split($0, fields, "\""); digest=fields[4]; digests++
+            }
+            END { if (records != 1 || digests != 1 || length(digest) != 64) exit 1; print digest }
+        ' "$manifest") || die "cannot verify the installed ledger checker against the manifest"
+        actual=$(sha256sum -- "$daemon" | cut -d' ' -f1)
+        [ "$actual" = "$expected" ] || die "installed ledger checker digest differs from the manifest"
+        [ ! -L "$state_file" ] && [ -f "$state_file" ] &&
+            "$daemon" --check-upgrade-ledger "$state_file" "$NEXCAB_PREFIX" 2>/dev/null \
+            || die "unfinished upgrade or invalid ledger: $state_file; inspect with --status"
     fi
 }
 
