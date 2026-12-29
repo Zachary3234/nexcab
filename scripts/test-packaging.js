@@ -292,6 +292,55 @@ function install(installArgs) {
   });
 }
 
+test("notice indexes resolve to unique matching texts across both files", () => {
+  const texts = new Set();
+  const references = new Set();
+  for (const name of ["THIRD-PARTY-NOTICES.txt", "TOOLCHAIN-NOTICES.txt"]) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, "packaging", name), "utf8");
+    const [index, ...blocks] = content.split(/^=== ([0-9a-f]{12}) ===\n/m);
+    const ids = index.match(/\b[0-9a-f]{12}\b/g);
+    assert.ok(ids?.length && blocks.length, name);
+    for (const id of ids) references.add(id);
+    for (let i = 0; i < blocks.length; i += 2) {
+      const id = blocks[i];
+      assert.ok(!texts.has(id), id);
+      assert.equal(sha256(blocks[i + 1].replace(/\n+$/, "")).slice(0, 12), id);
+      texts.add(id);
+    }
+  }
+  assert.deepEqual(texts, references);
+});
+
+function checkToolchainNotices(dependencies) {
+  const text = fs.readFileSync(path.join(REPO_ROOT, "packaging", "TOOLCHAIN-NOTICES.txt"), "utf8");
+  assert.ok(dependencies.endsWith(`~~~~text\n${text}~~~~\n`));
+  assert.match(dependencies, /适用于按首发工具链核定的分发包/);
+  for (const label of [
+    "addr2line 0.27.1", "gimli 0.34.0", "memchr 2.8.3", "object 0.39.1",
+    "rustc-demangle 0.1.28", "compiler-builtins", "libunwind", "musl 1.2.6",
+  ]) assert.ok(text.includes(label), label);
+}
+
+test("package requires regular UTF-8 notice files with intact fences", (t) => {
+  const { dependenciesText } = require("./package");
+  const generate = () => dependenciesText({ members: [] }, "0".repeat(64), "linux");
+  const lstat = fs.lstatSync;
+  const read = fs.readFileSync;
+  for (const name of ["THIRD-PARTY-NOTICES.txt", "TOOLCHAIN-NOTICES.txt"]) {
+    const file = path.join(REPO_ROOT, "packaging", name);
+    for (const entry of [undefined, { isFile: () => false }]) {
+      const mock = t.mock.method(fs, "lstatSync", (p, ...args) => p === file ? entry : lstat(p, ...args));
+      assert.throws(generate, /missing or non-regular notice file/);
+      mock.mock.restore();
+    }
+    for (const bytes of [Buffer.from(" \n"), Buffer.from("incomplete"), Buffer.from("~~~~\n"), Buffer.of(255, 10)]) {
+      const mock = t.mock.method(fs, "readFileSync", (p, ...args) => p === file ? bytes : read(p, ...args));
+      assert.throws(generate, /invalid notice file|encoded data was not valid/);
+      mock.mock.restore();
+    }
+  }
+});
+
 test("linux package verifies and lists exact file digests, sizes and modes", async () => {
   const work = makeTempDir("package-linux");
   const archive = buildLinuxPackage(path.join(work, "dist"));
@@ -335,7 +384,8 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
   assert.match(readme, /相同且非空的 `XDG_RUNTIME_DIR`[\s\S]*`nexcab\/admin\.sock` 的完整路径最多 107 字节/);
   assert.match(readme, /`TMPDIR` 指定较短的私有临时目录/);
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
-  assert.match(dependencies, /取决于实际构建目标及链接方式[\s\S]*安装与卸载使用 `flock`/);
+  assert.match(dependencies, /取决于实际构建目标及链接方式[\s\S]*musl 静态链接[\s\S]*安装与卸载使用 Bash 和 `flock`/);
+  checkToolchainNotices(dependencies);
   assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
   assert.doesNotMatch(dependencies, /glibc|Koffi/);
   assert.match(dependencies, /russh 0\.66\.2 .*Apache-2\.0/);
@@ -2009,6 +2059,8 @@ test("windows package builds, verifies and ships the expected entries", async ()
   assert.match(readme, /程序目录与 home 须位于本机固定 NTFS 卷，安装和卸载均适用/);
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
   assert.match(dependencies, /Windows 安装使用 PowerShell[\s\S]*本机固定 NTFS 卷[\s\S]*\.NET Framework v4 的 csc\.exe/);
+  assert.match(dependencies, /VCRUNTIME140\.dll[\s\S]*UCRT/);
+  checkToolchainNotices(dependencies);
   assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
   assert.doesNotMatch(dependencies, /Koffi|glibc|flock/);
   assert.match(dependencies, /pageant .*x86_64-pc-windows-msvc .*Apache-2\.0/);

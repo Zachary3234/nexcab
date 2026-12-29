@@ -25,7 +25,7 @@ node tests/release/rehearse.js --manifest "$MANIFEST" \
 
 ## 第三方声明
 
-两平台的 DEPENDENCIES.md 均附有 [Rust 组件声明](../../packaging/THIRD-PARTY-NOTICES.txt)。离线核对按两平台的原生包清单逐项检查文件和权限，并从受控源码和锁文件生成依赖说明，与包内副本逐字节核对。普通 `package.js --verify` 检查归档自身的一致性。
+两平台的 DEPENDENCIES.md 均附有 [Cargo 依赖声明](../../packaging/THIRD-PARTY-NOTICES.txt)和[标准库与原生运行库声明](../../packaging/TOOLCHAIN-NOTICES.txt)。离线核对按两平台的原生包清单逐项检查文件和权限，并从受控源码和锁文件生成依赖说明，与包内副本逐字节核对。普通 `package.js --verify` 检查归档自身的一致性。
 
 更换工具链、依赖、特性、目标或补丁时，在 Linux 上用固定 Rust 工具链及其 `rust-docs` 组件复核声明。预先准备三个 x86_64 目标的 Cargo 缓存，并按[工程说明](../../docs/README.md)离线准备 russh。
 
@@ -35,7 +35,11 @@ node tests/release/notices.js
 
 [核对工具](notices.js)按 `cargo tree --locked --offline --edges normal` 读取 CLI 与守护进程在 Linux GNU、Linux musl 和 Windows MSVC 下的依赖并集。它按锁中摘要核对归档，补丁使用固定的上游 SHA-256。需要更新时，用 `--print rust` 输出到独立临时文件。复核差异和归属后再替换源文件，重新执行上面的检查并重打受影响的包。
 
-该清单包含过程宏，不等同于最终链接清单。发布前仍需按实际工具链和制品复核标准库、静态链接内容、嵌入的外部代码、原生模块和系统库。归档中的独立声明文件可能无法覆盖源码内的所有署名及例外条款。若识别到未覆盖的许可或新的上游修改，先补齐并复核材料。
+上述命令只生成 Cargo 依赖声明，其中包含过程宏。发布负责人还要单独复核并维护 `TOOLCHAIN-NOTICES.txt`。两个文件共用文本编号，正文不得缺失或对应多个版本的内容。
+
+1. 按每个平台的实际编译器、目标和链接选项核对标准库与原生模块。保留链接记录，检查最终二进制的导入表与静态代码来源。Linux 首发的两个程序都应为 x86_64 静态 PIE，确认没有 ELF 解释器或共享库依赖。Windows 须分别核对程序的 DLL 导入以及运行库前置条件。
+2. 根据编译器对应的官方发行清单验证 `rust-src` 的 SHA-256。核对 `library/Cargo.lock`、`library/vendor` 中的具体组件版本与许可文件，以及标准库自身的署名和例外。外部组件可用锁中摘要核实对应的 crates.io 归档。逐项比对原生运行库与启动对象的上游声明。以实际链接来源为准，同一构建环境可能包含多套库。
+3. 复算两份声明的文本索引，核对原始许可、署名和例外条款。归档中的独立声明文件可能无法覆盖源码内的所有署名。发现遗漏或新的上游修改时，先补齐并复核材料，再重新打包、验收和冻结。
 
 ## 正式首发核对
 

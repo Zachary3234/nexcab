@@ -418,22 +418,32 @@ ${windows ? "" : `Linux 无服务升级和隔离恢复使用临时管理端点�
 `;
 }
 
+function noticeText(name) {
+  const source = path.join(REPO_ROOT, "packaging", name);
+  if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isFile()) {
+    fail(`missing or non-regular notice file: ${name}`);
+  }
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(source));
+  if (!text.trim() || !text.endsWith("\n") || text.includes("~~~~")) {
+    fail(`invalid notice file: ${name}`);
+  }
+  return text;
+}
+
 function dependenciesText(metadata, lockSha256, platform) {
   const members = metadata.members.map((member) => `- \`${member}\``).join("\n");
-  const source = path.join(REPO_ROOT, "packaging", "THIRD-PARTY-NOTICES.txt");
-  if (!fs.lstatSync(source).isFile()) fail("third-party notices must be a regular file");
-  const notices = fs.readFileSync(source, "utf8");
-  if (!notices.trim() || !notices.endsWith("\n") || notices.includes("~~~~")) {
-    fail("invalid third-party notices");
-  }
+  const notices = noticeText("THIRD-PARTY-NOTICES.txt");
+  const runtime = noticeText("TOOLCHAIN-NOTICES.txt");
   return `# NexCab 依赖说明
 
 nexcab 与 nexcabd 由 Rust workspace 构建。构建依赖（含补丁 crate）以
 \`Cargo.lock\` 为准，生成本包时其 SHA-256 为 \`${lockSha256}\`。
 ${platform === "windows" ? `
 Windows 安装使用 PowerShell（含 Expand-Archive），程序目录与 home 使用
-本机固定 NTFS 卷。注册服务另需系统 .NET Framework v4 的 csc.exe。` : `
-Linux 可执行文件的系统库要求取决于实际构建目标及链接方式。安装与卸载使用 \`flock\`。`}
+本机固定 NTFS 卷。两个程序需要系统提供 x64 VCRUNTIME140.dll 和通用 C 运行库
+（UCRT），包内不提供这些运行库。注册服务另需系统 .NET Framework v4 的 csc.exe。` : `
+Linux 可执行文件的系统库要求取决于实际构建目标及链接方式。首发 Linux x86_64
+分发包使用 musl 静态链接。安装与卸载使用 Bash 和 \`flock\`。`}
 
 两平台的安装、运行、离线升级和恢复均无需安装 Node.js、npm、Python 或 Rust 工具链。
 
@@ -447,6 +457,14 @@ NexCab 的 MIT 许可证全文见包内 \`LICENSE\`。第三方依赖适用各�
 
 ~~~~text
 ${notices}~~~~
+
+## 标准库与原生运行库声明
+
+以下说明适用于按首发工具链核定的分发包。自行构建或使用外部程序打包时，
+请按实际目标、编译器和链接内容重新核对运行要求与许可。
+
+~~~~text
+${runtime}~~~~
 `;
 }
 
