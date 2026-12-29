@@ -340,7 +340,7 @@ async function setupScene(label, aVersion) {
     if (status.status !== 0) {
       throw new Error(`A daemon did not become ready: ${status.stderr}`);
     }
-    const invite = runInstalledCli(installDir, runtimeDir, ["invite", "--mode", "mutual", "--ttl", "600"]);
+    const invite = runInstalledCli(installDir, runtimeDir, ["node", "invite", "--mode", "mutual", "--ttl", "600"]);
     if (invite.status !== 0) {
       throw new Error(`creating business state failed: ${invite.stderr}`);
     }
@@ -1045,7 +1045,7 @@ async function setupBusinessScene(label) {
   try {
     const status = await waitForStatus(installDir, runtimeDir);
     if (status.status !== 0) throw new Error(`business scene daemon did not become ready: ${status.stderr}`);
-    const invite = runInstalledCli(installDir, runtimeDir, ["invite", "--mode", "mutual", "--ttl", "600"]);
+    const invite = runInstalledCli(installDir, runtimeDir, ["node", "invite", "--mode", "mutual", "--ttl", "600"]);
     if (invite.status !== 0) throw new Error(`business invite failed: ${invite.stderr}`);
   } finally {
     await stopDaemon(daemon, lockPath);

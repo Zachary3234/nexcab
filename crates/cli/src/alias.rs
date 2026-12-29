@@ -1,10 +1,10 @@
 //! Local alias storage for peer references.
 //!
-//! An alias maps a short human-readable name to a full 64-character lowercase
+//! An alias maps an ASCII hostname to a full 64-character lowercase
 //! hex node id. Aliases live in `aliases.toml` under the node home directory
 //! (resolved from `NEXCAB_HOME` or the platform default, because the CLI has
 //! no `--home` option). One node has at most one alias and one alias points to
-//! at most one node.
+//! at most one node. Alias lookup ignores ASCII case and preserves spelling.
 //!
 //! The file layout is:
 //!
@@ -50,8 +50,6 @@ pub const ALIASES_LOCK_FILE_NAME: &str = "aliases.lock";
 pub const ALIAS_LOCK_WAIT: Duration = Duration::from_secs(2);
 /// Poll interval while waiting for the alias lock to become available.
 const ALIAS_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// Maximum accepted alias length in characters.
-pub const MAX_ALIAS_LEN: usize = 64;
 /// Current alias file schema version.
 const ALIASES_VERSION: i64 = 1;
 /// Owner-only file mode applied on Unix when the alias file is written.
@@ -192,28 +190,12 @@ impl std::error::Error for AliasError {
     }
 }
 
-/// Validates an alias name.
-///
-/// Accepted aliases are 1 to [`MAX_ALIAS_LEN`] ASCII letters, digits, `-`,
-/// `_` or `.`. A complete lowercase hex node id shape is rejected so a full
-/// node id, which always takes precedence, cannot also be an alias.
+/// Aliases follow hostname syntax but never denote an IP address.
 pub fn validate_alias(alias: &str) -> Result<(), String> {
-    if alias.is_empty() {
-        return Err("alias must not be empty".to_owned());
+    if alias.parse::<std::net::IpAddr>().is_ok() {
+        return Err("alias must be a hostname, not an IP address".to_owned());
     }
-    if alias.len() > MAX_ALIAS_LEN {
-        return Err(format!("alias must be at most {MAX_ALIAS_LEN} characters"));
-    }
-    if !alias
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err("alias must contain only ASCII letters, digits, '-', '_' and '.'".to_owned());
-    }
-    if is_full_node_id(alias) {
-        return Err("alias must not be a 64-character lowercase hex node id".to_owned());
-    }
-    Ok(())
+    nexcab_core::validate_hostname(alias).map_err(|reason| format!("invalid alias: {reason}"))
 }
 
 /// Exclusive cross-process lock guarding alias read-modify-write sequences.
@@ -557,7 +539,9 @@ impl AliasStore {
 
     /// Returns the node id bound to `alias`, if any.
     pub fn node_id_for_alias(&self, alias: &str) -> Option<&str> {
-        self.aliases.get(alias).map(String::as_str)
+        self.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(alias))
+            .map(|(_, id)| id)
     }
 
     /// Returns the alias bound to `node_id`, if any.
@@ -580,25 +564,27 @@ impl AliasStore {
                 "target must be a 64-character lowercase hex node id".to_owned(),
             ));
         }
-        if let Some(existing) = self.aliases.get(alias) {
-            if existing != node_id {
-                return Err(AliasError::Conflict {
-                    alias: alias.to_owned(),
-                    node_id: existing.clone(),
-                });
-            }
+        if let Some(existing) = self.node_id_for_alias(alias)
+            && existing != node_id
+        {
+            return Err(AliasError::Conflict {
+                alias: alias.to_owned(),
+                node_id: existing.to_owned(),
+            });
+        }
+        if self.alias_for_node(node_id) == Some(alias) {
             return Ok(false);
         }
-        if let Some(previous) = self.alias_for_node(node_id).map(str::to_owned) {
-            self.aliases.remove(&previous);
-        }
+        self.remove_for_node(node_id);
         self.aliases.insert(alias.to_owned(), node_id.to_owned());
         Ok(true)
     }
 
-    /// Removes `alias`; returns `true` when the mapping existed.
-    pub fn remove(&mut self, alias: &str) -> bool {
-        self.aliases.remove(alias).is_some()
+    /// Removes and returns the spelling of the alias assigned to this node.
+    pub fn remove_for_node(&mut self, node_id: &str) -> Option<String> {
+        let name = self.alias_for_node(node_id)?.to_owned();
+        self.aliases.remove(&name);
+        Some(name)
     }
 
     /// Atomically writes the store to the default path.
@@ -699,20 +685,22 @@ impl AliasStore {
 
 fn validate_entries(entries: BTreeMap<String, String>) -> Result<AliasStore, String> {
     let mut seen_nodes = BTreeSet::new();
-    let mut aliases = BTreeMap::new();
-    for (alias, node_id) in entries {
-        validate_alias(&alias)?;
-        if !is_full_node_id(&node_id) {
+    let mut seen_aliases = BTreeSet::new();
+    for (alias, node_id) in &entries {
+        validate_alias(alias)?;
+        if !seen_aliases.insert(alias.to_ascii_lowercase()) {
+            return Err(format!("duplicate alias ignoring case: {alias:?}"));
+        }
+        if !is_full_node_id(node_id) {
             return Err(format!(
                 "alias {alias:?} does not map to a 64-character lowercase hex node id"
             ));
         }
-        if !seen_nodes.insert(node_id.clone()) {
+        if !seen_nodes.insert(node_id) {
             return Err(format!("node {node_id} is assigned to more than one alias"));
         }
-        aliases.insert(alias, node_id);
     }
-    Ok(AliasStore { aliases })
+    Ok(AliasStore { aliases: entries })
 }
 
 fn next_temp_path(parent: &Path) -> PathBuf {
@@ -759,16 +747,59 @@ mod tests {
     }
 
     #[test]
-    fn validate_alias_accepts_readable_names_and_rejects_full_node_ids() {
-        assert!(validate_alias("ai").is_ok());
-        assert!(validate_alias("gpu-01").is_ok());
-        assert!(validate_alias("nas_1.home").is_ok());
-        assert!(validate_alias("deadbeef").is_ok());
-        assert!(validate_alias("").is_err());
-        assert!(validate_alias("bad alias").is_err());
-        assert!(validate_alias("bad/alias").is_err());
-        assert!(validate_alias(&"x".repeat(MAX_ALIAS_LEN + 1)).is_err());
-        assert!(validate_alias(&full('a')).is_err());
+    fn aliases_follow_hostname_syntax_and_exclude_address_literals_and_node_ids() {
+        for name in ["a", "3d-box", "gpu-01", "NAS.home", "deadbeef", "a--b"] {
+            assert!(validate_alias(name).is_ok(), "{name}");
+        }
+        let label = "a".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert!(validate_alias(&longest).is_ok());
+        assert!(validate_alias(&format!("{longest}x")).is_err());
+        for name in [
+            "",
+            "bad alias",
+            "bad/alias",
+            "--edge",
+            "-a",
+            "a-",
+            "nas_1.home",
+            "a..b",
+            ".nas",
+            "nas.",
+            "a.-b",
+            "a-.b",
+            "设备",
+            "127.0.0.1",
+            "::1",
+            &full('a'),
+            &"n".repeat(64),
+        ] {
+            assert!(validate_alias(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn alias_case_is_preserved_while_lookup_and_conflicts_ignore_case() {
+        let mut store = AliasStore::default();
+        assert_eq!(store.assign(&full('a'), "Nas.Home"), Ok(true));
+        assert_eq!(
+            store.node_id_for_alias("NAS.home"),
+            Some(full('a').as_str())
+        );
+        assert_eq!(store.alias_for_node(&full('a')), Some("Nas.Home"));
+        assert!(matches!(
+            store.assign(&full('b'), "nas.home"),
+            Err(AliasError::Conflict { .. })
+        ));
+        assert_eq!(store.assign(&full('a'), "nas.home"), Ok(true));
+        let parsed = AliasStore::parse(&store.render()).expect("round trip");
+        assert_eq!(parsed.alias_for_node(&full('a')), Some("nas.home"));
+        assert_eq!(parsed.iter().count(), 1);
+        assert_eq!(
+            store.remove_for_node(&full('a')).as_deref(),
+            Some("nas.home")
+        );
+        assert_eq!(store.node_id_for_alias("Nas.Home"), None);
     }
 
     #[test]
@@ -818,6 +849,12 @@ mod tests {
     fn parse_rejects_invalid_schema_and_invariants() {
         let contents: Vec<String> = vec![
             "aliases = 1\n".to_owned(),
+            format!(
+                "version = 1\n[aliases]\nNas = \"{}\"\nnas = \"{}\"\n",
+                full('a'),
+                full('b')
+            ),
+            format!("version = 1\n[aliases]\nnas_1 = \"{}\"\n", full('a')),
             format!(
                 "version = 1\n\n[aliases]\n\"bad alias\" = \"{}\"\n",
                 full('a')

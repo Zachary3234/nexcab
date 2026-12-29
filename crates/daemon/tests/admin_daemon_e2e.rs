@@ -912,15 +912,23 @@ fn real_daemon_serves_service_registration_and_restart_recovery() {
         Some("/web/")
     );
 
+    let loose = home_path.join("services/loose.toml");
+    std::fs::write(&loose, SERVICE_WEB).expect("external file");
+    let other = SERVICE_WEB_UPDATED.replace("id = \"api\"", "id = \"other\"");
     match client
-        .service_add("web", SERVICE_WEB)
-        .expect_err("duplicate add")
+        .service_add("loose", &other)
+        .expect_err("unloaded file")
     {
         AdminError::ServerError { code, .. } => {
             assert_eq!(code, AdminErrorCode::ServiceExists);
         }
-        other => panic!("unexpected duplicate result: {other:?}"),
+        other => panic!("unexpected add result: {other:?}"),
     }
+    assert_eq!(
+        std::fs::read_to_string(&loose).expect("preserved file"),
+        SERVICE_WEB
+    );
+    std::fs::remove_file(loose).expect("remove external fixture");
     match client
         .service_add("conflict", SERVICE_CONFLICT)
         .expect_err("conflicting add")
@@ -935,7 +943,7 @@ fn real_daemon_serves_service_registration_and_restart_recovery() {
     assert_eq!(unchanged.groups.len(), 1);
 
     let updated = client
-        .service_update("web", SERVICE_WEB_UPDATED)
+        .service_add("web", SERVICE_WEB_UPDATED)
         .expect("update service");
     assert_eq!(updated.snapshot_version, 2);
     assert_eq!(updated.notification, NotificationStatus::Enqueued);

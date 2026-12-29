@@ -160,7 +160,18 @@ fn service_commands_crud_queries_and_errors_over_admin_connection() {
         assert_eq!(shown.snapshot_version, 1);
         assert_eq!(shown.group, listed.groups[0]);
 
-        let (code, message) = server_error(client.service_add("web", WEB).expect_err("duplicate"));
+        let loose = registry.services_dir().join("loose.toml");
+        fs::write(&loose, WEB_UPDATED).expect("external file");
+        let (code, message) = server_error(
+            client
+                .service_add("loose", OTHER)
+                .expect_err("unloaded file"),
+        );
+        assert_eq!(
+            fs::read_to_string(&loose).expect("preserved file"),
+            WEB_UPDATED
+        );
+        fs::remove_file(loose).expect("remove external fixture");
         requests += 1;
         assert_eq!(code, AdminErrorCode::ServiceExists);
         assert!(message.contains("already exists"));
@@ -190,9 +201,7 @@ fn service_commands_crud_queries_and_errors_over_admin_connection() {
         );
         requests += 1;
 
-        let updated = client
-            .service_update("web", WEB_UPDATED)
-            .expect("update web");
+        let updated = client.service_add("web", WEB_UPDATED).expect("replace web");
         requests += 1;
         assert_eq!(updated.snapshot_version, 2);
         assert_eq!(updated.notification, NotificationStatus::Enqueued);
@@ -392,7 +401,7 @@ fn oversized_and_unloaded_edit_errors_are_structured_over_admin() {
                 .expect_err("unloaded edit must reject disable"),
         );
         assert_eq!(code, AdminErrorCode::ReloadRequired);
-        assert!(message.contains("run reload first"));
+        assert!(message.contains("nexcab service reload first"));
         let shown = client
             .service_show("web")
             .expect("old snapshot still shown");

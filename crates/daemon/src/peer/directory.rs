@@ -75,7 +75,7 @@ pub trait PeerDirectory: Send + Sync {
     }
 }
 
-/// Applies a received protocol 1.1 `relation.revoke` notification to local
+/// Applies a received protocol 1.0 `relation.revoke` notification to local
 /// durable state.
 ///
 /// Returns `Some(deadline)` when local or peer-owned in-flight calls require

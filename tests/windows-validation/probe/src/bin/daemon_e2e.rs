@@ -554,7 +554,7 @@ fn main() {
                     )],
                 ),
             );
-            let update = run(&nexcab, &["service", "update", &prefix.to_string_lossy()]);
+            let update = run(&nexcab, &["service", "add", &prefix.to_string_lossy()]);
             report.case("h1_prefix_update_root", update.code == 0, &format!("exit={} err={:?}", update.code, update.stderr.trim()));
             let response = get(gateway, "/api/ollama/v1/models?k=1&k=2");
             let recorded = upstream.records.lock().unwrap().last().cloned().unwrap_or_default();
@@ -868,7 +868,7 @@ fn main() {
                 disable.code == 5 && disable.stderr.contains("reload_required"),
                 &format!("exit={} stderr={:?}", disable.code, disable.stderr.trim()),
             );
-            let reload = run(&nexcab, &["reload"]);
+            let reload = run(&nexcab, &["service", "reload"]);
             let disable_after = run(&nexcab, &["service", "disable", "web"]);
             report.case(
                 "reload_recovers_after_external_edit",

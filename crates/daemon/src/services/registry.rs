@@ -383,35 +383,9 @@ impl ServiceRegistry {
         self.current_snapshot().version()
     }
 
-    /// Adds a new service group from TOML content.
+    /// Creates a group or replaces the entire loaded group with the same ID.
     pub fn add_group(&self, group_id: &str, content: &str) -> Result<CommitOutcome, ServiceError> {
-        let group = parse_service_group(group_id, content)?;
-        self.commit_with(|state, current| {
-            if current.group(group_id).is_some() {
-                return Err(ServiceError::GroupExists {
-                    group_id: group_id.to_owned(),
-                });
-            }
-            let mut groups = current.groups().to_vec();
-            groups.push(group.clone());
-            let next_version = next_version(state.version)?;
-            let candidate = build_snapshot(next_version, groups)?;
-            super::view::validate_snapshot_commit_responses(&candidate)?;
-            if !self.store.create(group_id, content)? {
-                return Err(ServiceError::GroupExists {
-                    group_id: group_id.to_owned(),
-                });
-            }
-            Ok(PreparedCommit {
-                kind: RouteChangeKind::Add,
-                group_id: Some(group_id.to_owned()),
-                snapshot: candidate,
-                loaded_change: LoadedChange::Upsert {
-                    group_id: group_id.to_owned(),
-                    content: content.to_owned(),
-                },
-            })
-        })
+        self.write_group(group_id, content, true)
     }
 
     /// Replaces an existing service group from TOML content.
@@ -420,31 +394,42 @@ impl ServiceRegistry {
         group_id: &str,
         content: &str,
     ) -> Result<CommitOutcome, ServiceError> {
+        self.write_group(group_id, content, false)
+    }
+
+    fn write_group(
+        &self,
+        group_id: &str,
+        content: &str,
+        allow_create: bool,
+    ) -> Result<CommitOutcome, ServiceError> {
         let group = parse_service_group(group_id, content)?;
         self.commit_with(|state, current| {
-            if current.group(group_id).is_none() {
+            // Decide under the same lock that persists and publishes the group.
+            let mut groups = current.groups().to_vec();
+            let kind = if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group_id) {
+                self.require_loaded_content(state, group_id)?;
+                *existing = group;
+                RouteChangeKind::Update
+            } else if allow_create {
+                groups.push(group);
+                RouteChangeKind::Add
+            } else {
                 return Err(ServiceError::NotFound {
                     group_id: group_id.to_owned(),
                 });
-            }
-            self.require_loaded_content(state, group_id)?;
-            let groups: Vec<ServiceGroup> = current
-                .groups()
-                .iter()
-                .map(|existing| {
-                    if existing.group_id == group_id {
-                        group.clone()
-                    } else {
-                        existing.clone()
-                    }
-                })
-                .collect();
-            let next_version = next_version(state.version)?;
-            let candidate = build_snapshot(next_version, groups)?;
+            };
+            let candidate = build_snapshot(next_version(state.version)?, groups)?;
             super::view::validate_snapshot_commit_responses(&candidate)?;
-            self.store.replace(group_id, content)?;
+            if kind == RouteChangeKind::Update {
+                self.store.replace(group_id, content)?;
+            } else if !self.store.create(group_id, content)? {
+                return Err(ServiceError::GroupExists {
+                    group_id: group_id.to_owned(),
+                });
+            }
             Ok(PreparedCommit {
-                kind: RouteChangeKind::Update,
+                kind,
                 group_id: Some(group_id.to_owned()),
                 snapshot: candidate,
                 loaded_change: LoadedChange::Upsert {

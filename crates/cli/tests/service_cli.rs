@@ -73,10 +73,10 @@ fn run_cli(runtime_dir: &Path, args: &[&str]) -> CliRun {
 fn run_cli_with_server(server: &AdminServer, runtime: &Path, args: &[&str]) -> CliRun {
     // `service list` queries the local snapshot (service_list) and then the
     // remote TCP mapping list (tcp_mapping_list), i.e. two management requests;
-    // every other command sends exactly one. With no mapping handle the real
+    // each detail or mutation sends exactly one. With no mapping handle the real
     // admin server answers the mapping query with an empty list, so the local
     // group output stays byte-identical.
-    let expected_requests = if args == &["service", "list"][..] {
+    let expected_requests = if args == ["service", "list"] || args == ["services"] {
         2
     } else {
         1
@@ -134,18 +134,28 @@ group: web (Web) visibility=shared enabled=true\n  \
 entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.0.0.1:8080/v1/ visibility=shared auth=false\n"
     );
     assert_eq!(listed.stderr, "");
+    let shortcut = run_cli_with_server(&server, runtime.path(), &["services"]);
+    assert_eq!(shortcut.status.code(), Some(0));
+    assert_eq!(shortcut.stdout, listed.stdout);
+    assert_eq!(shortcut.stderr, listed.stderr);
 
-    let shown = run_cli_with_server(&server, runtime.path(), &["service", "show", "web"]);
-    assert_eq!(shown.status.code(), Some(0));
-    assert!(shown.stdout.starts_with("snapshot_version: 1\n"));
-    assert!(shown.stdout.contains("group: web (Web)"));
-    assert!(shown.stdout.contains("upstream=http://127.0.0.1:8080/v1/"));
+    for args in [&["service", "list", "web"][..], &["services", "web"][..]] {
+        let detail = run_cli_with_server(&server, runtime.path(), args);
+        assert_eq!(
+            detail.status.code(),
+            Some(0),
+            "args {args:?}: {}",
+            detail.stderr
+        );
+        assert_eq!(detail.stdout, listed.stdout);
+        assert!(detail.stderr.is_empty());
+    }
 
     fs::write(&web_path, WEB_UPDATED).expect("write updated web file");
     let updated = run_cli_with_server(
         &server,
         runtime.path(),
-        &["service", "update", web_path.to_str().unwrap()],
+        &["service", "add", web_path.to_str().unwrap()],
     );
     assert_eq!(updated.status.code(), Some(0), "stderr: {}", updated.stderr);
     assert_eq!(
@@ -220,7 +230,7 @@ entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.
     assert_eq!(listed.stdout, "snapshot_version: 5\n");
 
     fs::write(services_dir.join("extra.toml"), WEB).expect("write external service file");
-    let reloaded = run_cli_with_server(&server, runtime.path(), &["reload"]);
+    let reloaded = run_cli_with_server(&server, runtime.path(), &["service", "reload"]);
     assert_eq!(
         reloaded.status.code(),
         Some(0),
@@ -242,21 +252,53 @@ fn service_usage_errors_exit_two_without_connecting() {
     let cases = [
         (&["service"][..], "missing service subcommand"),
         (&["service", "add"][..], "requires a TOML file path"),
-        (&["service", "update"][..], "requires a TOML file path"),
+        (
+            &["service", "update", "web.toml"][..],
+            "unknown service subcommand",
+        ),
+        (
+            &["service", "port", "nas:web", "auto"][..],
+            "unknown service subcommand",
+        ),
+        (
+            &["services", "web", "extra"][..],
+            "unexpected extra arguments",
+        ),
+        (
+            &["service", "add", "web.toml", "--update"][..],
+            "requires a TOML file path",
+        ),
+        (
+            &["service", "add", "--update", "web.toml"][..],
+            "requires a TOML file path",
+        ),
         (&["service", "remove"][..], "requires a service group id"),
         (&["service", "enable"][..], "requires a service group id"),
         (&["service", "disable"][..], "requires a service group id"),
-        (&["service", "show"][..], "requires a service group id"),
         (
-            &["service", "list", "extra"][..],
+            &["service", "list", ""][..],
+            "service group id must not be empty",
+        ),
+        (&["services", ""][..], "service group id must not be empty"),
+        (&["service", "show"][..], "unknown service subcommand"),
+        (
+            &["service", "show", "web"][..],
+            "unknown service subcommand",
+        ),
+        (
+            &["service", "list", "web", "extra"][..],
             "unexpected extra arguments",
         ),
-        (&["reload", "extra"][..], "unexpected extra arguments"),
+        (
+            &["service", "reload", "extra"][..],
+            "unexpected extra arguments",
+        ),
+        (&["reload"][..], "unknown command or option"),
         (&["service", "bogus"][..], "unknown service subcommand"),
         (&["service", "add", "not_toml.txt"][..], ".toml extension"),
         (
-            &["service", "update", "not_toml.txt"][..],
-            ".toml extension",
+            &["service", "add", "--update"][..],
+            "unknown service add option",
         ),
     ];
     for (args, expected) in cases {
@@ -323,6 +365,18 @@ fn cli_reports_response_too_large_and_reload_required() {
     let web_file = services_dir.join("web.toml");
     let edited = WEB.replace("endpoint = \"/web/\"", "endpoint = \"/edited/\"");
     fs::write(&web_file, &edited).expect("external edit");
+    let replaced = run_cli_with_server(
+        &server,
+        runtime.path(),
+        &["service", "add", web_path.to_str().unwrap()],
+    );
+    assert_eq!(replaced.status.code(), Some(5));
+    assert!(
+        replaced.stderr.contains("reload_required"),
+        "{}",
+        replaced.stderr
+    );
+    assert_eq!(fs::read_to_string(&web_file).unwrap(), edited);
     let disable = run_cli_with_server(&server, runtime.path(), &["service", "disable", "web"]);
     assert_eq!(disable.status.code(), Some(5));
     assert!(
@@ -334,11 +388,11 @@ fn cli_reports_response_too_large_and_reload_required() {
         fs::read_to_string(&web_file).expect("disk edit preserved"),
         edited
     );
-    let shown = run_cli_with_server(&server, runtime.path(), &["service", "show", "web"]);
+    let shown = run_cli_with_server(&server, runtime.path(), &["service", "list", "web"]);
     assert!(shown.stdout.starts_with("snapshot_version: 1\n"));
     assert!(shown.stdout.contains("endpoint=/web/"));
 
-    let reloaded = run_cli_with_server(&server, runtime.path(), &["reload"]);
+    let reloaded = run_cli_with_server(&server, runtime.path(), &["service", "reload"]);
     assert_eq!(reloaded.status.code(), Some(0));
     assert_eq!(
         reloaded.stdout,
@@ -399,7 +453,7 @@ fn cli_surfaces_oversized_error_fallback_and_recovers_without_side_effects() {
     );
 
     let huge_id = "\"".repeat(35000);
-    let show = run_cli_with_server(&server, runtime.path(), &["service", "show", &huge_id]);
+    let show = run_cli_with_server(&server, runtime.path(), &["service", "list", &huge_id]);
     assert_eq!(show.status.code(), Some(5));
     assert_eq!(show.stdout, "");
     assert!(

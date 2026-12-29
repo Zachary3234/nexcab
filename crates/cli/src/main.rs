@@ -4,15 +4,10 @@
 //! interface and handles command parsing and presentation. `status` reports the
 //! daemon state snapshot and uses distinct exit codes for success, usage
 //! errors, a daemon that is not running, an incompatible management protocol
-//! version, and failed admin requests. The interface supports service registration
-//! commands (`service add|update|remove|enable|disable|show|list`), remote TCP
-//! mapping management (`service show <NODE:SERVICE>`, `service list` mapping
-//! lines and `service port`), and `reload`, node diagnostics, per-peer dial
-//! address maintenance, local peer aliases, and node enrollment commands
-//! (`invite`, `join`, `remove`; `link` and `unlink` remain accepted as
-//! compatibility aliases of `join` and `remove`). Enrollment failures are
-//! reported with fixed text keyed by error code so invitation tokens and
-//! daemon diagnostics never reach the terminal.
+//! version, and failed admin requests. The CLI manages service definitions,
+//! remote TCP mappings, node membership, dial addresses and local aliases.
+//! Enrollment failures use fixed text keyed by error code so invitation
+//! tokens and daemon diagnostics never reach the terminal.
 //!
 //! Commands that address a peer resolve the reference locally before contacting
 //! the daemon: a full 64-character lowercase hex node id is used unchanged,
@@ -48,79 +43,74 @@ const EXIT_BUSY: u8 = 6;
 
 const USAGE: &str = "\
 Usage: nexcab status
+       nexcab nodes [PEER]
+       nexcab services [GROUP|NODE:ENTRY]
+       nexcab node list [PEER]
+       nexcab node invite [--mode <mutual|outbound>] [--ttl <SECONDS>]
+       nexcab node join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
+       nexcab node revoke <PEER> [--direction <outbound|inbound>]
+       nexcab node alias <PEER> [<ALIAS>|--clear]
+       nexcab node address <PEER> [<ADDRESS>...|--clear]
+       nexcab service list [GROUP|NODE:ENTRY]
        nexcab service add <FILE>
-       nexcab service update <FILE>
        nexcab service remove <GROUP>
        nexcab service enable <GROUP>
        nexcab service disable <GROUP>
-       nexcab service show <GROUP|NODE:SERVICE>
-       nexcab service list
-       nexcab service port <NODE:SERVICE> <PORT|auto>
-       nexcab reload
-       nexcab invite [--mode <mutual|outbound>] [--ttl <SECONDS>]
-       nexcab join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
-       nexcab remove <PEER> [--direction <outbound|inbound>]
-       nexcab node list
-       nexcab node show <PEER>
-       nexcab node alias list
-       nexcab node alias set <PEER> <ALIAS>
-       nexcab node alias remove <ALIAS>
-       nexcab node address list <PEER>
-       nexcab node address set <PEER> <ADDRESS>...
-       nexcab node address clear <PEER>
+       nexcab service reload
+       nexcab service tcp <NODE:ENTRY> <PORT|auto>
        nexcab update --help
        nexcab --version
        nexcab --help
 
 Commands:
-  status                       Query the running daemon status
-  service add <FILE>           Import a service group from services/<group>.toml
-  service update <FILE>        Replace a service group from a TOML file
-  service remove <GROUP>       Remove a service group
-  service enable <GROUP>       Enable a service group
-  service disable <GROUP>      Disable a service group
-  service show <GROUP|NODE:SERVICE>
-                               Show a service group or one remote TCP mapping
-  service list                 List service groups and remote TCP mappings
-  service port <NODE:SERVICE> <PORT|auto>
-                               Bind a remote TCP mapping to a fixed port, or
-                               restore pool-driven automatic allocation
-  reload                       Reload service files from disk
-  invite [--mode <MODE>] [--ttl <SECONDS>]
-                               Create a node invitation token
-                               (default mode mutual, ttl 600s, 1..=3600)
-  join <ADDRESS> --token <T> --pin <P>
-                               Join a peer using an invitation token
-  remove <PEER> [--direction D] Revoke one or both directed relation edges
-  link, unlink                 Compatibility aliases of `join` and `remove`
-  node list                    List nodes with an active enrollment relation
-  node show <PEER>             Show diagnostics for one enrolled node
-  node alias list              List locally persisted peer aliases
-  node alias set <PEER> <ALIAS>
-                               Bind a local alias to one node
-  node alias remove <ALIAS>    Remove a local alias
-  node address list <PEER>     List the effective dial addresses of one node
-  node address set <PEER> <ADDRESS>...
-                               Replace the dial address list of one node
-  node address clear <PEER>    Restore the recorded enrollment addresses
-  update                       Run an offline upgrade from the verified,
-                               extracted target package's bin/nexcab (or
-                               bin/nexcab.exe on Windows)
+  status                 Query the running daemon
+  nodes, node list       List enrolled nodes with aliases and state, or
+                         give one peer to see its connection details
+  services, service list List local groups and remote TCP mappings, or
+                         give one group or NODE:ENTRY to see its details
+  update                 Run an offline upgrade or restore from the verified,
+                         extracted target package. See nexcab update --help.
+
+Nodes:
+  node invite            Create a one-time invitation (default mutual, 600s,
+                         range 1..=3600s). Outbound lets the invitee call you.
+  node join              Join using the issuer's IP:port, token and SSH pin
+  node revoke            Revoke both directions or only the specified one
+  node alias             Show the local alias, set a new one or clear it
+  node address           Show dial addresses, replace them in order or clear
+                         the override to use the recorded addresses
+  For alias and address, omit the value to view it. Use --clear or an
+  explicit empty string (\"\") to clear.
+  Aliases use ASCII hostname syntax (e.g. nas-1.home). Labels are 1..63
+  letters or digits with internal hyphens. Up to 253 characters including
+  dots. Matching ignores case. IP address literals are not aliases.
+
+Services:
+  service add            Create or fully replace a group from a TOML file
+                         (the file stem is its ID)
+  service remove         Remove a local service group
+  service enable         Enable a local service group
+  service disable        Disable a local service group
+  service reload         Reload all local service files from disk
+  service tcp            Set a remote mapping's local port (1..=65535) or
+                         use auto to allocate one from the configured pool
 
 Peer references:
   <PEER> accepts a full 64-character lowercase hex node id, a short id
   prefix (4+ lowercase hex characters), a display name from `node list` or
   a local alias. Ambiguous references are refused.
+  For node alias, address and revoke, use a node id or local alias
+  if the display name starts with --.
 
 Service references:
-  `service show`/`service port` accept <NODE_REF>:<ENTRY_ID> (split at the
-  first ':'); <NODE_REF> uses the peer reference rules above and <ENTRY_ID>
-  is the raw remote entry id. A `service show` argument without ':' is a
-  service group id.
+  For `services` and `service list`, a target without ':' is a local group
+  id. Use NODE:ENTRY to select a remote TCP mapping here or in `service tcp`.
+  NODE follows the peer rules above. Everything after the first ':' is
+  the original remote entry id.
 
 Options:
   --version      Print the software version and exit
-  --help         Print this help and exit
+  -h, --help     Print this help and exit
 
 Management exit codes (see `nexcab update --help` for upgrade exit codes):
   0  success
@@ -128,67 +118,67 @@ Management exit codes (see `nexcab update --help` for upgrade exit codes):
   3  daemon is not running
   4  incompatible management protocol version
   5  admin request failed
-  6  alias lock busy (another process holds it); retry the command
+  6  alias lock busy (another process holds it). Retry the command
 ";
 
-/// Port argument of `service port`: a fixed loopback port or automatic
+/// Port argument of `service tcp`: a fixed loopback port or automatic
 /// allocation.
-enum ServicePortArg {
+enum TcpPort {
     /// Bind the mapping to this port (1..=65535).
     Port(u32),
     /// Restore pool-driven automatic port allocation.
     Auto,
 }
 
+enum Setting<T> {
+    Show,
+    Set(T),
+    Clear,
+}
+
 enum Command {
     Status,
-    ServiceAdd(PathBuf),
-    ServiceUpdate(PathBuf),
+    ServiceAdd {
+        path: PathBuf,
+        group_id: String,
+    },
     ServiceRemove(String),
     ServiceEnable(String),
     ServiceDisable(String),
-    ServiceShow(String),
     ServiceList,
-    ServicePort {
+    ServiceGroup(String),
+    ServiceMapping {
         node_ref: String,
         entry_id: String,
-        port: ServicePortArg,
     },
-    Reload,
-    Invite {
+    ServiceTcp {
+        node_ref: String,
+        entry_id: String,
+        port: TcpPort,
+    },
+    ServiceReload,
+    NodeInvite {
         mode: String,
         ttl_secs: u64,
     },
-    Link {
+    NodeJoin {
         address: String,
         token: String,
         pin: String,
     },
-    Unlink {
+    NodeRevoke {
         peer: String,
         direction: Option<String>,
     },
     NodeList,
-    NodeShow {
+    NodeDetail(String),
+    NodeAlias {
         peer: String,
+        alias: Setting<String>,
     },
-    NodeAliasList,
-    NodeAliasSet {
+    NodeAddress {
         peer: String,
-        alias: String,
-    },
-    NodeAliasRemove {
-        alias: String,
-    },
-    NodeAddressList {
-        peer: String,
-    },
-    NodeAddressSet {
-        peer: String,
-        addresses: Vec<String>,
-    },
-    NodeAddressClear {
-        peer: String,
+        addresses: Setting<Vec<String>>,
     },
     Version,
     Help,
@@ -204,16 +194,9 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             Ok(Command::Status)
         }
         "service" => parse_service_args(&args[1..]),
-        "invite" => parse_invite_args(&args[1..]),
-        "join" => parse_join_args("join", &args[1..]),
-        "link" => parse_join_args("link", &args[1..]),
-        "remove" => parse_remove_args("remove", &args[1..]),
-        "unlink" => parse_remove_args("unlink", &args[1..]),
         "node" => parse_node_args(&args[1..]),
-        "reload" => {
-            reject_extra(args)?;
-            Ok(Command::Reload)
-        }
+        "nodes" => parse_node_list(&args[1..]),
+        "services" => parse_service_list(&args[1..]),
         "--version" => {
             reject_extra(args)?;
             Ok(Command::Version)
@@ -249,42 +232,42 @@ fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
         match flag.as_ref() {
             "--mode" => {
                 if mode.is_some() {
-                    return Err("invite --mode may be given only once".to_owned());
+                    return Err("node invite --mode may be given only once".to_owned());
                 }
                 let Some(value) = args.get(index + 1) else {
-                    return Err("invite --mode requires a value".to_owned());
+                    return Err("node invite --mode requires a value".to_owned());
                 };
                 mode = Some(value.to_string_lossy().into_owned());
                 index += 2;
             }
             "--ttl" => {
                 if ttl_secs.is_some() {
-                    return Err("invite --ttl may be given only once".to_owned());
+                    return Err("node invite --ttl may be given only once".to_owned());
                 }
                 let Some(value) = args.get(index + 1) else {
-                    return Err("invite --ttl requires a value".to_owned());
+                    return Err("node invite --ttl requires a value".to_owned());
                 };
                 let parsed = value
                     .to_string_lossy()
                     .parse::<u64>()
-                    .map_err(|_| "invite --ttl must be a positive integer".to_owned())?;
+                    .map_err(|_| "node invite --ttl must be a positive integer".to_owned())?;
                 if !(1..=3600).contains(&parsed) {
-                    return Err("invite --ttl must be between 1 and 3600 seconds".to_owned());
+                    return Err("node invite --ttl must be between 1 and 3600 seconds".to_owned());
                 }
                 ttl_secs = Some(parsed);
                 index += 2;
             }
             // Argument values are never echoed: a mistyped flag must not
             // print a token or other secret to the terminal.
-            _ => return Err("unknown invite argument".to_owned()),
+            _ => return Err("unknown node invite argument".to_owned()),
         }
     }
     // Mutual is the common case: both sides can call each other afterwards.
     let mode = mode.unwrap_or_else(|| "mutual".to_owned());
     if mode != "outbound" && mode != "mutual" {
-        return Err("invite --mode must be outbound or mutual".to_owned());
+        return Err("node invite --mode must be outbound or mutual".to_owned());
     }
-    Ok(Command::Invite {
+    Ok(Command::NodeInvite {
         mode,
         ttl_secs: ttl_secs.unwrap_or(600),
     })
@@ -326,7 +309,7 @@ fn validate_join_pin(pin: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_join_args(verb: &str, args: &[OsString]) -> Result<Command, String> {
+fn parse_join_args(args: &[OsString]) -> Result<Command, String> {
     let mut address: Option<String> = None;
     let mut token: Option<String> = None;
     let mut pin: Option<String> = None;
@@ -336,30 +319,30 @@ fn parse_join_args(verb: &str, args: &[OsString]) -> Result<Command, String> {
         match arg.as_str() {
             "--token" => {
                 if token.is_some() {
-                    return Err(format!("{verb} --token may be given only once"));
+                    return Err("node join --token may be given only once".to_owned());
                 }
                 let Some(value) = args.get(index + 1) else {
-                    return Err(format!("{verb} --token requires a value"));
+                    return Err("node join --token requires a value".to_owned());
                 };
                 token = Some(value.to_string_lossy().into_owned());
                 index += 2;
             }
             "--pin" => {
                 if pin.is_some() {
-                    return Err(format!("{verb} --pin may be given only once"));
+                    return Err("node join --pin may be given only once".to_owned());
                 }
                 let Some(value) = args.get(index + 1) else {
-                    return Err(format!("{verb} --pin requires a value"));
+                    return Err("node join --pin requires a value".to_owned());
                 };
                 pin = Some(value.to_string_lossy().into_owned());
                 index += 2;
             }
             _ if arg.starts_with("--") => {
-                return Err(format!("unknown {verb} argument"));
+                return Err("unknown node join argument".to_owned());
             }
             _ => {
                 if address.is_some() {
-                    return Err(format!("{verb} accepts exactly one address"));
+                    return Err("node join accepts exactly one address".to_owned());
                 }
                 address = Some(arg);
                 index += 1;
@@ -367,21 +350,21 @@ fn parse_join_args(verb: &str, args: &[OsString]) -> Result<Command, String> {
         }
     }
     let (Some(address), Some(token), Some(pin)) = (address, token, pin) else {
-        return Err(format!(
-            "{verb} requires <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>"
-        ));
+        return Err(
+            "node join requires <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>".to_owned(),
+        );
     };
     validate_join_address(&address)?;
     validate_join_token(&token)?;
     validate_join_pin(&pin)?;
-    Ok(Command::Link {
+    Ok(Command::NodeJoin {
         address,
         token,
         pin,
     })
 }
 
-fn parse_remove_args(verb: &str, args: &[OsString]) -> Result<Command, String> {
+fn parse_revoke_args(args: &[OsString]) -> Result<Command, String> {
     let mut peer: Option<String> = None;
     let mut direction: Option<String> = None;
     let mut index = 0;
@@ -390,24 +373,24 @@ fn parse_remove_args(verb: &str, args: &[OsString]) -> Result<Command, String> {
         match arg.as_str() {
             "--direction" => {
                 if direction.is_some() {
-                    return Err(format!("{verb} --direction may be given only once"));
+                    return Err("node revoke --direction may be given only once".to_owned());
                 }
                 let Some(value) = args.get(index + 1) else {
-                    return Err(format!("{verb} --direction requires a value"));
+                    return Err("node revoke --direction requires a value".to_owned());
                 };
                 let value = value.to_string_lossy().into_owned();
                 if value != "outbound" && value != "inbound" {
-                    return Err(format!("{verb} --direction must be outbound or inbound"));
+                    return Err("node revoke --direction must be outbound or inbound".to_owned());
                 }
                 direction = Some(value);
                 index += 2;
             }
             _ if arg.starts_with("--") => {
-                return Err(format!("unknown {verb} argument"));
+                return Err("unknown node revoke argument".to_owned());
             }
             _ => {
                 if peer.is_some() {
-                    return Err(format!("{verb} accepts exactly one peer"));
+                    return Err("node revoke accepts exactly one peer".to_owned());
                 }
                 peer = Some(arg);
                 index += 1;
@@ -415,10 +398,26 @@ fn parse_remove_args(verb: &str, args: &[OsString]) -> Result<Command, String> {
         }
     }
     let Some(peer) = peer else {
-        return Err(format!("{verb} requires <PEER>"));
+        return Err("node revoke requires <PEER>".to_owned());
     };
     validate_peer_reference(&peer)?;
-    Ok(Command::Unlink { peer, direction })
+    Ok(Command::NodeRevoke { peer, direction })
+}
+
+fn list_target(args: &[OsString]) -> Result<Option<String>, String> {
+    match args {
+        [] => Ok(None),
+        [target] => Ok(Some(target.to_string_lossy().into_owned())),
+        _ => Err("unexpected extra arguments".to_owned()),
+    }
+}
+
+fn parse_node_list(args: &[OsString]) -> Result<Command, String> {
+    let Some(peer) = list_target(args)? else {
+        return Ok(Command::NodeList);
+    };
+    validate_peer_reference(&peer)?;
+    Ok(Command::NodeDetail(peer))
 }
 
 fn parse_node_args(args: &[OsString]) -> Result<Command, String> {
@@ -427,114 +426,70 @@ fn parse_node_args(args: &[OsString]) -> Result<Command, String> {
     };
     let rest = &args[1..];
     match subcommand.to_string_lossy().as_ref() {
-        "list" => {
-            if rest.is_empty() {
-                Ok(Command::NodeList)
-            } else {
-                Err("unexpected extra arguments".to_owned())
-            }
+        "list" => parse_node_list(rest),
+        "invite" => parse_invite_args(rest),
+        "join" => parse_join_args(rest),
+        "revoke" => parse_revoke_args(rest),
+        "alias" => {
+            let (peer, alias) = parse_setting(rest, "alias", |values| {
+                let [alias] = values else {
+                    return Err("node alias accepts only one alias".to_owned());
+                };
+                let alias = alias.to_string_lossy().into_owned();
+                validate_alias(&alias)?;
+                Ok(alias)
+            })?;
+            Ok(Command::NodeAlias { peer, alias })
         }
-        "show" => match rest {
-            [peer] => {
-                let peer = peer.to_string_lossy().into_owned();
-                validate_peer_reference(&peer)?;
-                Ok(Command::NodeShow { peer })
-            }
-            [] => Err("node show requires a peer reference".to_owned()),
-            _ => Err("unexpected extra arguments".to_owned()),
-        },
-        "alias" => parse_node_alias_args(rest),
-        "address" => parse_node_address_args(rest),
+        "address" => {
+            let (peer, addresses) = parse_setting(rest, "address", |values| {
+                values
+                    .iter()
+                    .map(|value| {
+                        let address = value.to_string_lossy();
+                        if address.chars().any(char::is_control) {
+                            return Err("address must not contain control characters".to_owned());
+                        }
+                        Ok(address.into_owned())
+                    })
+                    .collect()
+            })?;
+            Ok(Command::NodeAddress { peer, addresses })
+        }
         other => Err(format!("unknown node subcommand: {other}")),
     }
 }
 
-fn parse_node_address_args(args: &[OsString]) -> Result<Command, String> {
-    let Some(subcommand) = args.first() else {
-        return Err("node address requires list, set or clear".to_owned());
+/// Missing values only read. Clearing always requires one explicit argument.
+fn parse_setting<T>(
+    args: &[OsString],
+    field: &str,
+    parse_values: impl FnOnce(&[OsString]) -> Result<T, String>,
+) -> Result<(String, Setting<T>), String> {
+    let Some((peer, values)) = args.split_first() else {
+        return Err(format!("node {field} requires a peer reference"));
     };
-    let rest = &args[1..];
-    match subcommand.to_string_lossy().as_ref() {
-        "list" => match rest {
-            [peer] => {
-                let peer = peer.to_string_lossy().into_owned();
-                validate_peer_reference(&peer)?;
-                Ok(Command::NodeAddressList { peer })
-            }
-            [] => Err("node address list requires a peer reference".to_owned()),
-            _ => Err("unexpected extra arguments".to_owned()),
-        },
-        "set" => {
-            let Some(peer) = rest.first() else {
-                return Err("node address set requires <PEER> <ADDRESS>...".to_owned());
-            };
-            let peer = peer.to_string_lossy().into_owned();
-            validate_peer_reference(&peer)?;
-            let values = &rest[1..];
-            if values.is_empty() {
-                return Err("node address set requires at least one address".to_owned());
-            }
-            let mut addresses = Vec::with_capacity(values.len());
-            for value in values {
-                let address = value.to_string_lossy().into_owned();
-                if address.is_empty() || address.chars().any(char::is_control) {
-                    return Err(
-                        "address must not be empty or contain control characters".to_owned()
-                    );
-                }
-                if address.starts_with("--") {
-                    return Err(format!("unknown node address argument: {address}"));
-                }
-                addresses.push(address);
-            }
-            Ok(Command::NodeAddressSet { peer, addresses })
+    let peer = peer.to_string_lossy().into_owned();
+    if peer.starts_with("--") {
+        return Err(format!(
+            "node {field} requires a peer reference before options"
+        ));
+    }
+    validate_peer_reference(&peer)?;
+    let setting = match values {
+        [] => Setting::Show,
+        [value] if value.is_empty() || value == "--clear" => Setting::Clear,
+        _ if values
+            .iter()
+            .any(|value| value.is_empty() || value.to_string_lossy().starts_with("--")) =>
+        {
+            return Err(format!(
+                "invalid node {field} arguments. Use --clear by itself after the peer"
+            ));
         }
-        "clear" => match rest {
-            [peer] => {
-                let peer = peer.to_string_lossy().into_owned();
-                validate_peer_reference(&peer)?;
-                Ok(Command::NodeAddressClear { peer })
-            }
-            [] => Err("node address clear requires a peer reference".to_owned()),
-            _ => Err("unexpected extra arguments".to_owned()),
-        },
-        other => Err(format!("unknown node address subcommand: {other}")),
-    }
-}
-
-fn parse_node_alias_args(args: &[OsString]) -> Result<Command, String> {
-    match args
-        .first()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .as_deref()
-    {
-        Some("list") => match &args[1..] {
-            [] => Ok(Command::NodeAliasList),
-            _ => Err("unexpected extra arguments".to_owned()),
-        },
-        Some("set") => match &args[1..] {
-            [peer, alias] => {
-                let peer = peer.to_string_lossy().into_owned();
-                let alias = alias.to_string_lossy().into_owned();
-                validate_peer_reference(&peer)?;
-                validate_alias(&alias)?;
-                Ok(Command::NodeAliasSet { peer, alias })
-            }
-            [] | [_] => Err("node alias set requires <PEER> <ALIAS>".to_owned()),
-            _ => Err("unexpected extra arguments".to_owned()),
-        },
-        Some("remove") => match &args[1..] {
-            [alias] => {
-                let alias = alias.to_string_lossy().into_owned();
-                validate_alias(&alias)?;
-                Ok(Command::NodeAliasRemove { alias })
-            }
-            [] => Err("node alias remove requires <ALIAS>".to_owned()),
-            _ => Err("unexpected extra arguments".to_owned()),
-        },
-        Some(other) => Err(format!("unknown node alias subcommand: {other}")),
-        None => Err("node alias requires list, set or remove".to_owned()),
-    }
+        _ => Setting::Set(parse_values(values)?),
+    };
+    Ok((peer, setting))
 }
 
 fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
@@ -543,11 +498,11 @@ fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
     };
     let rest = &args[1..];
     match subcommand.to_string_lossy().as_ref() {
-        "add" => Ok(Command::ServiceAdd(parse_file_arg(rest, "service add")?)),
-        "update" => Ok(Command::ServiceUpdate(parse_file_arg(
-            rest,
-            "service update",
-        )?)),
+        "add" => parse_service_add_args(rest),
+        "reload" => {
+            reject_extra(args)?;
+            Ok(Command::ServiceReload)
+        }
         "remove" => Ok(Command::ServiceRemove(parse_group_arg(
             rest,
             "service remove",
@@ -560,47 +515,53 @@ fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
             rest,
             "service disable",
         )?)),
-        "show" => {
-            let reference = parse_group_arg(rest, "service show")?;
-            // An argument containing ':' is a <NODE_REF>:<ENTRY_ID> service
-            // reference; validate both parts before connecting so a malformed
-            // reference is a usage error. A service group id never contains ':'.
-            if let Some((node_ref, entry_id)) = reference.split_once(':') {
-                validate_peer_reference(node_ref)?;
-                validate_service_entry_id(entry_id)?;
-            }
-            Ok(Command::ServiceShow(reference))
-        }
-        "list" => {
-            if rest.is_empty() {
-                Ok(Command::ServiceList)
-            } else {
-                Err("unexpected extra arguments".to_owned())
-            }
-        }
-        "port" => parse_service_port_args(rest),
+        "list" => parse_service_list(rest),
+        "tcp" => parse_service_tcp_args(rest),
         other => Err(format!("unknown service subcommand: {other}")),
     }
 }
 
-fn parse_service_port_args(args: &[OsString]) -> Result<Command, String> {
+fn parse_service_list(args: &[OsString]) -> Result<Command, String> {
+    let Some(target) = list_target(args)? else {
+        return Ok(Command::ServiceList);
+    };
+    if target.is_empty() {
+        return Err("service group id must not be empty".to_owned());
+    }
+    match mapping_reference(&target)? {
+        Some((node_ref, entry_id)) => Ok(Command::ServiceMapping {
+            node_ref: node_ref.to_owned(),
+            entry_id: entry_id.to_owned(),
+        }),
+        None => Ok(Command::ServiceGroup(target)),
+    }
+}
+
+/// A local group id cannot contain ':'. A remote entry id may contain it.
+fn mapping_reference(target: &str) -> Result<Option<(&str, &str)>, String> {
+    let Some((node_ref, entry_id)) = target.split_once(':') else {
+        return Ok(None);
+    };
+    validate_peer_reference(node_ref)?;
+    validate_service_entry_id(entry_id)?;
+    Ok(Some((node_ref, entry_id)))
+}
+
+fn parse_service_tcp_args(args: &[OsString]) -> Result<Command, String> {
     let Some(reference) = args.first() else {
-        return Err("service port requires <NODE:SERVICE> <PORT|auto>".to_owned());
+        return Err("service tcp requires <NODE:ENTRY> <PORT|auto>".to_owned());
     };
     if args.len() > 2 {
         return Err("unexpected extra arguments".to_owned());
     }
     let Some(port_arg) = args.get(1) else {
-        return Err("service port requires a port or auto".to_owned());
+        return Err("service tcp requires a port or auto".to_owned());
     };
     let reference = reference.to_string_lossy();
-    let (node_ref, entry_id) = reference
-        .split_once(':')
-        .ok_or_else(|| "service port requires a <NODE_REF>:<ENTRY_ID> reference".to_owned())?;
-    validate_peer_reference(node_ref)?;
-    validate_service_entry_id(entry_id)?;
-    let port = parse_service_port_arg(port_arg.to_string_lossy().as_ref())?;
-    Ok(Command::ServicePort {
+    let (node_ref, entry_id) = mapping_reference(&reference)?
+        .ok_or_else(|| "service tcp requires a <NODE_REF>:<ENTRY_ID> reference".to_owned())?;
+    let port = parse_tcp_port(port_arg.to_string_lossy().as_ref())?;
+    Ok(Command::ServiceTcp {
         node_ref: node_ref.to_owned(),
         entry_id: entry_id.to_owned(),
         port,
@@ -623,14 +584,14 @@ fn validate_service_entry_id(entry_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parses the port argument of `service port`: the lowercase literal `auto` or
+/// Parses the port argument of `service tcp`: the lowercase literal `auto` or
 /// an ASCII decimal port in `1..=65535`. Anything else (0, > 65535, non-numeric,
 /// wrong-case `auto`) is a usage error; the value is never echoed.
-fn parse_service_port_arg(arg: &str) -> Result<ServicePortArg, String> {
+fn parse_tcp_port(arg: &str) -> Result<TcpPort, String> {
     if arg == "auto" {
-        return Ok(ServicePortArg::Auto);
+        return Ok(TcpPort::Auto);
     }
-    let invalid = "service port requires a port between 1 and 65535 or auto";
+    let invalid = "service tcp requires a port between 1 and 65535 or auto";
     if arg.is_empty() || !arg.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid.to_owned());
     }
@@ -638,15 +599,19 @@ fn parse_service_port_arg(arg: &str) -> Result<ServicePortArg, String> {
     if port == 0 || port > 65_535 {
         return Err(invalid.to_owned());
     }
-    Ok(ServicePortArg::Port(port))
+    Ok(TcpPort::Port(port))
 }
 
-fn parse_file_arg(args: &[OsString], command: &str) -> Result<PathBuf, String> {
-    match args {
-        [path] => Ok(PathBuf::from(path)),
-        [] => Err(format!("{command} requires a TOML file path")),
-        _ => Err("unexpected extra arguments".to_owned()),
+fn parse_service_add_args(args: &[OsString]) -> Result<Command, String> {
+    let [file] = args else {
+        return Err("service add requires a TOML file path".to_owned());
+    };
+    if file.to_string_lossy().starts_with("--") {
+        return Err("unknown service add option".to_owned());
     }
+    let path = PathBuf::from(file);
+    let group_id = group_id_from_path(&path)?;
+    Ok(Command::ServiceAdd { path, group_id })
 }
 
 fn parse_group_arg(args: &[OsString], command: &str) -> Result<String, String> {
@@ -713,30 +678,23 @@ fn connect() -> Result<AdminClient, ExitCode> {
 }
 
 fn run_command(command: Command) -> ExitCode {
-    if let Command::ServiceAdd(path) | Command::ServiceUpdate(path) = &command
-        && let Err(message) = group_id_from_path(path)
-    {
-        eprintln!("nexcab: {message}");
-        eprint!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
-    }
     match &command {
-        Command::NodeAliasList => return run_alias_list(),
-        Command::NodeAliasRemove { alias } => return run_alias_remove(alias),
-        Command::NodeAliasSet { peer, alias } => return run_alias_set(peer, alias),
-        Command::NodeShow { peer } => return run_node_show(peer),
-        Command::Unlink { peer, direction } => return run_unlink(peer, direction.as_deref()),
-        Command::NodeAddressList { peer } => return run_node_address_list(peer),
-        Command::NodeAddressSet { peer, addresses } => {
-            return run_node_address_set(peer, addresses);
+        Command::NodeAlias { peer, alias } => return run_node_alias(peer, alias),
+        Command::NodeDetail(peer) => return run_with_resolved_peer(peer, show_node),
+        Command::NodeRevoke { peer, direction } => {
+            return run_node_revoke(peer, direction.as_deref());
         }
-        Command::NodeAddressClear { peer } => return run_node_address_clear(peer),
-        Command::ServiceShow(reference) => return run_service_show(reference),
-        Command::ServicePort {
+        Command::NodeAddress { peer, addresses } => return run_node_address(peer, addresses),
+        Command::ServiceMapping { node_ref, entry_id } => {
+            return run_with_resolved_peer(node_ref, |client, node_id| {
+                print_mapping_result(client.tcp_mapping_show(node_id, entry_id))
+            });
+        }
+        Command::ServiceTcp {
             node_ref,
             entry_id,
             port,
-        } => return run_service_port(node_ref, entry_id, port),
+        } => return run_service_tcp(node_ref, entry_id, port),
         _ => {}
     }
     let mut client = match connect() {
@@ -751,41 +709,40 @@ fn run_command(command: Command) -> ExitCode {
             }
             Err(error) => report_error(error),
         },
-        Command::ServiceAdd(path) => run_service_file(&mut client, path, false),
-        Command::ServiceUpdate(path) => run_service_file(&mut client, path, true),
+        Command::ServiceAdd { path, group_id } => run_service_file(&mut client, &path, &group_id),
         Command::ServiceRemove(group_id) => print_change_result(client.service_remove(&group_id)),
         Command::ServiceEnable(group_id) => print_change_result(client.service_enable(&group_id)),
         Command::ServiceDisable(group_id) => print_change_result(client.service_disable(&group_id)),
+        Command::ServiceGroup(group_id) => match client.service_show(&group_id) {
+            Ok(result) => {
+                println!("snapshot_version: {}", result.snapshot_version);
+                print_group(&result.group);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_error(error),
+        },
         Command::ServiceList => {
             let result = match client.service_list() {
                 Ok(result) => result,
                 Err(error) => return report_error(error),
             };
+            let mappings = match client.tcp_mapping_list() {
+                Ok(mappings) => mappings,
+                Err(error) => return report_tcp_mapping_error(error),
+            };
             print_list(&result);
-            match client.tcp_mapping_list() {
-                Ok(mappings) => {
-                    print_tcp_mapping_lines(&mappings);
-                    ExitCode::from(EXIT_OK)
-                }
-                // A 1.4 daemon answers `unsupported_request` for the 1.5
-                // mapping query; treat it as an empty mapping list and keep
-                // the service list successful.
-                Err(AdminError::ServerError {
-                    code: AdminErrorCode::UnsupportedRequest,
-                    ..
-                }) => ExitCode::from(EXIT_OK),
-                Err(error) => report_tcp_mapping_error(error),
-            }
+            print_tcp_mapping_lines(&mappings);
+            ExitCode::from(EXIT_OK)
         }
-        Command::Reload => print_change_result(client.reload()),
-        Command::Invite { mode, ttl_secs } => match client.invite(&mode, ttl_secs) {
+        Command::ServiceReload => print_change_result(client.reload()),
+        Command::NodeInvite { mode, ttl_secs } => match client.invite(&mode, ttl_secs) {
             Ok(invite) => {
                 print_invite(&invite);
                 ExitCode::from(EXIT_OK)
             }
             Err(error) => report_enrollment_error(error),
         },
-        Command::Link {
+        Command::NodeJoin {
             address,
             token,
             pin,
@@ -798,23 +755,25 @@ fn run_command(command: Command) -> ExitCode {
         },
         Command::NodeList => match client.node_list() {
             Ok(nodes) => {
+                let aliases = match AliasStore::load_default() {
+                    Ok(aliases) => aliases,
+                    Err(error) => return report_alias_error(error),
+                };
+                let by_id: std::collections::BTreeMap<_, _> =
+                    aliases.iter().map(|(alias, id)| (id, alias)).collect();
                 for node in &nodes {
-                    print_node_summary(node);
+                    print_node_summary(node, by_id.get(node.node_id.as_str()).copied());
                 }
                 ExitCode::from(EXIT_OK)
             }
             Err(error) => report_node_error(error),
         },
-        Command::NodeAliasList
-        | Command::NodeAliasRemove { .. }
-        | Command::NodeAliasSet { .. }
-        | Command::NodeShow { .. }
-        | Command::Unlink { .. }
-        | Command::NodeAddressList { .. }
-        | Command::NodeAddressSet { .. }
-        | Command::NodeAddressClear { .. }
-        | Command::ServiceShow(_)
-        | Command::ServicePort { .. } => unreachable!("handled before connecting"),
+        Command::NodeAlias { .. }
+        | Command::NodeDetail(_)
+        | Command::NodeRevoke { .. }
+        | Command::NodeAddress { .. }
+        | Command::ServiceMapping { .. }
+        | Command::ServiceTcp { .. } => unreachable!("handled before connecting"),
         Command::Version | Command::Help => unreachable!("handled before connecting"),
     }
 }
@@ -880,10 +839,6 @@ fn run_with_resolved_peer(
     action(&mut client, &node_id)
 }
 
-fn run_node_show(peer: &str) -> ExitCode {
-    run_with_resolved_peer(peer, show_node)
-}
-
 fn show_node(client: &mut AdminClient, node_id: &str) -> ExitCode {
     match client.node_show(node_id) {
         Ok(node) => {
@@ -894,90 +849,33 @@ fn show_node(client: &mut AdminClient, node_id: &str) -> ExitCode {
     }
 }
 
-fn run_unlink(peer: &str, direction: Option<&str>) -> ExitCode {
+fn run_node_revoke(peer: &str, direction: Option<&str>) -> ExitCode {
     run_with_resolved_peer(peer, |client, node_id| {
         unlink_peer(client, node_id, direction)
     })
 }
 
-/// Runs `service show`, which accepts either a service group id or a
-/// `<NODE_REF>:<ENTRY_ID>` remote TCP mapping reference (split at the first
-/// ':'). The group form is unchanged; the mapping form resolves the node
-/// reference with the existing peer rules and prints the six mapping fields.
-fn run_service_show(reference: &str) -> ExitCode {
-    match reference.split_once(':') {
-        Some((node_ref, entry_id)) => run_with_resolved_peer(node_ref, |client, node_id| {
-            match client.tcp_mapping_show(node_id, entry_id) {
-                Ok(mapping) => {
-                    print_tcp_mapping(&mapping);
-                    ExitCode::from(EXIT_OK)
-                }
-                Err(error) => report_tcp_mapping_error(error),
-            }
-        }),
-        None => {
-            let mut client = match connect() {
-                Ok(client) => client,
-                Err(code) => return code,
-            };
-            match client.service_show(reference) {
-                Ok(result) => {
-                    println!("snapshot_version: {}", result.snapshot_version);
-                    print_group(&result.group);
-                    ExitCode::from(EXIT_OK)
-                }
-                Err(error) => report_error(error),
-            }
-        }
-    }
-}
-
-/// Runs `service port <NODE_REF>:<ENTRY_ID> <PORT|auto>`: resolves the node
+/// Runs `service tcp <NODE_REF>:<ENTRY_ID> <PORT|auto>`: resolves the node
 /// reference and binds the mapping to a fixed port or restores automatic
 /// allocation, then prints the six mapping fields.
-fn run_service_port(node_ref: &str, entry_id: &str, port: &ServicePortArg) -> ExitCode {
+fn run_service_tcp(node_ref: &str, entry_id: &str, port: &TcpPort) -> ExitCode {
     run_with_resolved_peer(node_ref, |client, node_id| {
         let result = match port {
-            ServicePortArg::Port(port) => client.tcp_mapping_set_port(node_id, entry_id, *port),
-            ServicePortArg::Auto => client.tcp_mapping_set_auto(node_id, entry_id),
+            TcpPort::Port(port) => client.tcp_mapping_set_port(node_id, entry_id, *port),
+            TcpPort::Auto => client.tcp_mapping_set_auto(node_id, entry_id),
+        };
+        print_mapping_result(result)
+    })
+}
+
+fn run_node_address(peer: &str, addresses: &Setting<Vec<String>>) -> ExitCode {
+    run_with_resolved_peer(peer, |client, node_id| {
+        let result = match addresses {
+            Setting::Show => client.node_address_list(node_id),
+            Setting::Set(values) => client.node_address_set(node_id, values),
+            Setting::Clear => client.node_address_clear(node_id),
         };
         match result {
-            Ok(mapping) => {
-                print_tcp_mapping(&mapping);
-                ExitCode::from(EXIT_OK)
-            }
-            Err(error) => report_tcp_mapping_error(error),
-        }
-    })
-}
-
-fn run_node_address_list(peer: &str) -> ExitCode {
-    run_with_resolved_peer(peer, |client, node_id| {
-        match client.node_address_list(node_id) {
-            Ok(view) => {
-                print_node_address(&view);
-                ExitCode::from(EXIT_OK)
-            }
-            Err(error) => report_node_address_error(error),
-        }
-    })
-}
-
-fn run_node_address_set(peer: &str, addresses: &[String]) -> ExitCode {
-    run_with_resolved_peer(peer, |client, node_id| {
-        match client.node_address_set(node_id, addresses) {
-            Ok(view) => {
-                print_node_address(&view);
-                ExitCode::from(EXIT_OK)
-            }
-            Err(error) => report_node_address_error(error),
-        }
-    })
-}
-
-fn run_node_address_clear(peer: &str) -> ExitCode {
-    run_with_resolved_peer(peer, |client, node_id| {
-        match client.node_address_clear(node_id) {
             Ok(view) => {
                 print_node_address(&view);
                 ExitCode::from(EXIT_OK)
@@ -1016,47 +914,16 @@ fn print_alias(alias: &str, node_id: &str) {
     println!("alias: {alias} node_id: {node_id}");
 }
 
-fn run_alias_list() -> ExitCode {
-    let store = match AliasStore::load_default() {
-        Ok(store) => store,
-        Err(error) => return report_alias_error(error),
-    };
-    for (alias, node_id) in store.iter() {
-        print_alias(alias, node_id);
-    }
-    ExitCode::from(EXIT_OK)
-}
-
-fn run_alias_remove(alias: &str) -> ExitCode {
-    // Hold the cross-process lock across load, decision and save so a
-    // concurrent writer cannot be overwritten by an older snapshot.
-    let _lock = match AliasLock::acquire_default() {
-        Ok(lock) => lock,
-        Err(error) => return report_alias_error(error),
-    };
-    let mut store = match AliasStore::load_default() {
-        Ok(store) => store,
-        Err(error) => return report_alias_error(error),
-    };
-    if !store.remove(alias) {
-        eprintln!("nexcab: alias not found: {alias}");
-        return ExitCode::from(EXIT_REQUEST_FAILED);
-    }
-    if let Err(error) = store.save_default() {
-        return report_alias_error(error);
-    }
-    println!("alias removed: {alias}");
-    ExitCode::from(EXIT_OK)
-}
-
-fn run_alias_set(peer: &str, alias: &str) -> ExitCode {
-    // The exclusive alias lock covers loading the latest store, querying the
-    // read-only node list for a non-full reference, resolving against both
-    // consistent snapshots, checking conflicts and saving. A failure while
-    // querying releases the lock when the guard is dropped.
-    let _lock = match AliasLock::acquire_default() {
-        Ok(lock) => lock,
-        Err(error) => return report_alias_error(error),
+fn run_node_alias(peer: &str, action: &Setting<String>) -> ExitCode {
+    // Only reading a full id can skip the lock. Every writer and every
+    // lookup by name uses the same alias snapshot through resolution and save.
+    let _lock = if is_full_node_id(peer) && matches!(action, Setting::Show) {
+        None
+    } else {
+        match AliasLock::acquire_default() {
+            Ok(lock) => Some(lock),
+            Err(error) => return report_alias_error(error),
+        }
     };
     let mut store = match AliasStore::load_default() {
         Ok(store) => store,
@@ -1074,31 +941,36 @@ fn run_alias_set(peer: &str, alias: &str) -> ExitCode {
             Err(code) => return code,
         }
     };
-    match store.assign(&node_id, alias) {
-        Ok(false) => {
+    match action {
+        Setting::Show => print_alias(store.alias_for_node(&node_id).unwrap_or("-"), &node_id),
+        Setting::Set(alias) => {
+            match store.assign(&node_id, alias) {
+                Ok(true) => {
+                    if let Err(error) = store.save_default() {
+                        return report_alias_error(error);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => return report_alias_error(error),
+            }
             print_alias(alias, &node_id);
-            return ExitCode::from(EXIT_OK);
         }
-        Ok(true) => {}
-        Err(error) => return report_alias_error(error),
+        Setting::Clear => {
+            let Some(alias) = store.remove_for_node(&node_id) else {
+                eprintln!("nexcab: alias not found: {peer}");
+                return ExitCode::from(EXIT_REQUEST_FAILED);
+            };
+            if let Err(error) = store.save_default() {
+                return report_alias_error(error);
+            }
+            println!("alias removed: {alias}");
+        }
     }
-    if let Err(error) = store.save_default() {
-        return report_alias_error(error);
-    }
-    print_alias(alias, &node_id);
     ExitCode::from(EXIT_OK)
 }
 
-fn run_service_file(client: &mut AdminClient, path: PathBuf, update: bool) -> ExitCode {
-    let group_id = match group_id_from_path(&path) {
-        Ok(group_id) => group_id,
-        Err(message) => {
-            eprintln!("nexcab: {message}");
-            eprint!("{USAGE}");
-            return ExitCode::from(EXIT_USAGE);
-        }
-    };
-    let content = match std::fs::read_to_string(&path) {
+fn run_service_file(client: &mut AdminClient, path: &Path, group_id: &str) -> ExitCode {
+    let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) => {
             eprintln!(
@@ -1108,12 +980,7 @@ fn run_service_file(client: &mut AdminClient, path: PathBuf, update: bool) -> Ex
             return ExitCode::from(EXIT_REQUEST_FAILED);
         }
     };
-    let result = if update {
-        client.service_update(&group_id, &content)
-    } else {
-        client.service_add(&group_id, &content)
-    };
-    print_change_result(result)
+    print_change_result(client.service_add(group_id, &content))
 }
 
 fn print_change_result(result: Result<ServiceChange, AdminError>) -> ExitCode {
@@ -1172,8 +1039,18 @@ fn format_health_check(health_check: &ServiceHealthCheck) -> String {
     }
 }
 
-/// Prints one TCP mapping as the six frozen `service show`/`service port`
-/// fields. An absent port and an absent error code render as `-`.
+fn print_mapping_result(result: Result<TcpMappingView, AdminError>) -> ExitCode {
+    match result {
+        Ok(mapping) => {
+            print_tcp_mapping(&mapping);
+            ExitCode::from(EXIT_OK)
+        }
+        Err(error) => report_tcp_mapping_error(error),
+    }
+}
+
+/// Single-mapping queries and port changes print the same six fields.
+/// An absent port and an absent error code render as `-`.
 fn print_tcp_mapping(mapping: &TcpMappingView) {
     println!("source_node_id: {}", mapping.source_node_id);
     println!("entry_id: {}", mapping.entry_id);
@@ -1300,7 +1177,7 @@ fn report_tcp_mapping_error(error: AdminError) -> ExitCode {
     }
 }
 
-/// Reports an enrollment failure (`invite`, `join`/`link`, `remove`/`unlink`)
+/// Reports a node invitation, join or revocation failure
 /// using fixed text keyed by error code.
 ///
 /// Server-provided messages are never echoed: they may carry raw transport or
@@ -1386,11 +1263,12 @@ fn print_relation(relation: &NodeRelationView) {
     );
 }
 
-fn print_node_summary(node: &NodeSummaryView) {
+fn print_node_summary(node: &NodeSummaryView, alias: Option<&str>) {
     println!(
-        "node: {} name={} state={} offline_reason={}",
+        "node: {} name={} alias={} state={} offline_reason={}",
         node.node_id,
         node.name.as_deref().unwrap_or("-"),
+        alias.unwrap_or("-"),
         node.state.as_str(),
         node.offline_reason
             .map(|reason| reason.as_str())

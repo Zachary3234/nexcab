@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 //! CLI tests for remote TCP mapping management: the `service list` mapping
-//! lines, `service show <NODE:SERVICE>` and `service port <NODE:SERVICE>
+//! lines, `service list <NODE:ENTRY>` and `service tcp <NODE:ENTRY>
 //! <PORT|auto>`. The harness spawns the real `nexcab` binary against a fake
 //! Unix-socket management server so request encoding, peer resolution, output
 //! formatting and exit codes are observed end to end.
@@ -230,76 +230,93 @@ entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.
 #[test]
 fn service_mapping_usage_errors_exit_two_without_connecting() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home = tempfile::tempdir().expect("home temp dir");
     let cases = [
-        // `service port` requires both arguments.
+        // `service tcp` requires both arguments.
         (
-            &["service", "port"][..],
-            "service port requires <NODE:SERVICE> <PORT|auto>",
+            &["service", "tcp"][..],
+            "service tcp requires <NODE:ENTRY> <PORT|auto>",
         ),
         (
-            &["service", "port", "node:entry"][..],
-            "service port requires a port or auto",
+            &["service", "tcp", "node:entry"][..],
+            "service tcp requires a port or auto",
         ),
         (
-            &["service", "port", "node:entry", "1", "extra"][..],
+            &["service", "tcp", "node:entry", "1", "extra"][..],
             "unexpected extra arguments",
         ),
         // The reference must carry a NODE_REF:ENTRY_ID split.
         (
-            &["service", "port", "node", "1"][..],
-            "service port requires a <NODE_REF>:<ENTRY_ID> reference",
+            &["service", "tcp", "node", "1"][..],
+            "service tcp requires a <NODE_REF>:<ENTRY_ID> reference",
         ),
         (
-            &["service", "port", ":entry", "1"][..],
+            &["service", "tcp", ":entry", "1"][..],
             "peer reference must not be empty",
         ),
         (
-            &["service", "port", "node:", "1"][..],
+            &["service", "tcp", "node:", "1"][..],
             "service entry id must not be empty",
         ),
         // Port syntax: 0, > 65535, non-numeric and wrong-case `auto` refused.
         (
-            &["service", "port", "node:entry", "0"][..],
-            "service port requires a port between 1 and 65535 or auto",
+            &["service", "tcp", "node:entry", "0"][..],
+            "service tcp requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "port", "node:entry", "65536"][..],
-            "service port requires a port between 1 and 65535 or auto",
+            &["service", "tcp", "node:entry", "65536"][..],
+            "service tcp requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "port", "node:entry", "abc"][..],
-            "service port requires a port between 1 and 65535 or auto",
+            &["service", "tcp", "node:entry", "abc"][..],
+            "service tcp requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "port", "node:entry", "-1"][..],
-            "service port requires a port between 1 and 65535 or auto",
+            &["service", "tcp", "node:entry", "-1"][..],
+            "service tcp requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "port", "node:entry", "AUTO"][..],
-            "service port requires a port between 1 and 65535 or auto",
+            &["service", "tcp", "node:entry", "AUTO"][..],
+            "service tcp requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "port", "node:entry", "Auto"][..],
-            "service port requires a port between 1 and 65535 or auto",
+            &["service", "tcp", "node:entry", "Auto"][..],
+            "service tcp requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "port", "node:entry", ""][..],
-            "service port requires a port between 1 and 65535 or auto",
+            &["service", "tcp", "node:entry", ""][..],
+            "service tcp requires a port between 1 and 65535 or auto",
         ),
-        // `service show` with ':' validates the entry id and node reference.
+        // Both list spellings validate the entry id and node reference.
         (
-            &["service", "show", "node:"][..],
+            &["service", "list", "node:"][..],
             "service entry id must not be empty",
         ),
         (
-            &["service", "show", ":entry"][..],
+            &["service", "list", ":entry"][..],
             "peer reference must not be empty",
+        ),
+        (
+            &["services", "node:"][..],
+            "service entry id must not be empty",
+        ),
+        (
+            &["services", ":entry"][..],
+            "peer reference must not be empty",
+        ),
+        (
+            &["service", "list", "bad\tpeer:entry"][..],
+            "peer reference must not contain control characters",
+        ),
+        (
+            &["services", "peer:bad\tentry"][..],
+            "service entry id must not contain control characters",
         ),
     ];
     for (args, expected) in cases {
         // No server is listening; a usage error exits 2 before any connection,
         // which a daemon-not-running path (exit 3) would contradict.
-        let run = run_cli(runtime.path(), args);
+        let run = run_cli_with_home(runtime.path(), Some(home.path()), args);
         assert_eq!(run.status.code(), Some(2), "args: {args:?}");
         assert_eq!(run.stdout, "", "args: {args:?}");
         assert!(
@@ -308,8 +325,10 @@ fn service_mapping_usage_errors_exit_two_without_connecting() {
             run.stderr
         );
     }
+    assert!(!home.path().join("aliases.lock").exists());
+    assert!(!home.path().join("aliases.toml").exists());
     // A mistyped port value is never echoed back to the terminal.
-    let echo = run_cli(runtime.path(), &["service", "port", "node:entry", "s3cr3t"]);
+    let echo = run_cli(runtime.path(), &["service", "tcp", "node:entry", "s3cr3t"]);
     assert_eq!(echo.status.code(), Some(2));
     assert!(
         !echo.stderr.contains("s3cr3t"),
@@ -319,7 +338,7 @@ fn service_mapping_usage_errors_exit_two_without_connecting() {
 }
 
 #[test]
-fn service_port_boundary_ports_parse_and_reach_connection() {
+fn service_tcp_boundary_ports_parse_and_reach_connection() {
     // Boundary ports and `auto` pass parsing; with a full node id the command
     // connects directly and, with no server, fails as not running (exit 3).
     // A usage error (exit 2) would mean the port was rejected at parse time.
@@ -327,7 +346,7 @@ fn service_port_boundary_ports_parse_and_reach_connection() {
     let id_a = node_id('a');
     let reference = format!("{id_a}:entry");
     for port in ["1", "65535", "auto"] {
-        let run = run_cli(runtime.path(), &["service", "port", &reference, port]);
+        let run = run_cli(runtime.path(), &["service", "tcp", &reference, port]);
         assert_eq!(
             run.status.code(),
             Some(3),
@@ -417,116 +436,144 @@ fn service_list_without_mappings_is_byte_identical_to_local_only_output() {
 }
 
 #[test]
-fn service_list_treats_unsupported_mapping_request_as_empty() {
-    // A daemon that does not implement the optional mapping query answers
-    // `unsupported_request`; the service list still succeeds and prints only
-    // the local groups.
-    let run = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::ServiceList);
-            respond(
-                stream,
-                &service_list_response(ADMIN_PROTOCOL_VERSION, vec![web_group()]),
-            );
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::TcpMappingList);
-            respond(
-                stream,
-                &AdminResponse::error(
-                    ADMIN_PROTOCOL_VERSION,
-                    AdminErrorCode::UnsupportedRequest,
-                    "tcp port management is not supported by the daemon",
-                ),
-            );
-        },
-        &["service", "list"],
-    );
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-    assert_eq!(run.stdout, WEB_GROUP_BLOCK);
-    assert_eq!(run.stderr, "");
+fn service_list_reports_an_unsupported_mapping_query_without_partial_output() {
+    for args in [&["service", "list"][..], &["services"][..]] {
+        let run = run_cli_against(
+            |stream| {
+                let request = read_request(stream);
+                assert_eq!(request.body, AdminRequestBody::ServiceList);
+                respond(
+                    stream,
+                    &service_list_response(ADMIN_PROTOCOL_VERSION, vec![web_group()]),
+                );
+                let request = read_request(stream);
+                assert_eq!(request.body, AdminRequestBody::TcpMappingList);
+                respond(
+                    stream,
+                    &AdminResponse::error(
+                        ADMIN_PROTOCOL_VERSION,
+                        AdminErrorCode::UnsupportedRequest,
+                        "private diagnostic",
+                    ),
+                );
+                expect_no_more_requests(stream);
+            },
+            args,
+        );
+        assert_eq!(run.status.code(), Some(5), "stderr: {}", run.stderr);
+        assert_eq!(run.stdout, "");
+        assert_eq!(
+            run.stderr,
+            "nexcab: tcp port management is not supported by the daemon (unsupported_request)\n"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
-// service show: group form unchanged, mapping form prints the six fields.
+// Service details use a single group or mapping request.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn service_show_group_form_is_unchanged() {
-    let run = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(
-                request.body,
-                AdminRequestBody::ServiceShow {
-                    group_id: "web".to_owned()
-                }
-            );
-            respond(
-                stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::ServiceShow {
-                        snapshot_version: 3,
-                        group: web_group(),
+fn service_detail_requests_only_the_target_group() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["service", "list", "web"], "web"),
+        (&["services", "web"], "web"),
+        (&["service", "list", "list"], "list"),
+        (&["services", "list"], "list"),
+        (&["service", "list", "show"], "show"),
+        (&["services", "show"], "show"),
+    ];
+    for &(args, group_id) in cases {
+        let run = run_cli_against(
+            |stream| {
+                let request = read_request(stream);
+                assert_eq!(
+                    request.body,
+                    AdminRequestBody::ServiceShow {
+                        group_id: group_id.to_owned(),
+                    }
+                );
+                let mut group = web_group();
+                group.group_id = group_id.to_owned();
+                respond(
+                    stream,
+                    &AdminResponse {
+                        protocol: ADMIN_PROTOCOL_VERSION,
+                        body: AdminResponseBody::ServiceShow {
+                            snapshot_version: 3,
+                            group,
+                        },
                     },
-                },
-            );
-        },
-        &["service", "show", "web"],
-    );
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-    assert!(run.stdout.starts_with("snapshot_version: 3\n"));
-    assert!(run.stdout.contains("group: web (Web)"));
-    assert!(run.stdout.contains("upstream=http://127.0.0.1:8080/v1/"));
-    assert!(!run.stdout.contains("source_node_id:"));
+                );
+                expect_no_more_requests(stream);
+            },
+            args,
+        );
+        assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
+        let expected = WEB_GROUP_BLOCK
+            .replacen("snapshot_version: 1", "snapshot_version: 3", 1)
+            .replacen("group: web ", &format!("group: {group_id} "), 1);
+        assert_eq!(run.stdout, expected, "args {args:?}");
+        assert!(run.stderr.is_empty());
+    }
 }
 
 #[test]
-fn service_show_mapping_form_sends_full_node_id_and_prints_six_fields() {
+fn service_detail_mapping_form_sends_full_node_id_and_prints_six_fields() {
     let id_a = node_id('a');
-    let mapping = mapping(
-        &id_a,
-        "webui",
-        Some(50001),
-        MappingMode::Manual,
-        MappingState::Active,
-        None,
-    );
-    let run = run_cli_against(
-        |stream| {
-            // A full node id skips the node list and the alias lock entirely.
-            let request = read_request(stream);
-            assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
-            assert_eq!(
-                request.body,
-                AdminRequestBody::TcpMappingShow {
-                    source_node_id: id_a.clone(),
-                    entry_id: "webui".to_owned(),
-                }
-            );
-            respond(stream, &mapping_show_response(mapping));
-            expect_no_more_requests(stream);
-        },
-        &["service", "show", &format!("{id_a}:webui")],
-    );
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-    assert_eq!(
-        run.stdout,
-        format!(
-            "source_node_id: {id_a}\n\
-entry_id: webui\n\
+    let home = tempfile::tempdir().expect("home temp dir");
+    let plain = format!("{id_a}:webui");
+    let with_colon = format!("{id_a}:webui:admin");
+    let cases: &[(&[&str], &str)] = &[
+        (&["service", "list", &plain], "webui"),
+        (&["services", &with_colon], "webui:admin"),
+    ];
+    for &(args, entry_id) in cases {
+        let mapping = mapping(
+            &id_a,
+            entry_id,
+            Some(50001),
+            MappingMode::Manual,
+            MappingState::Active,
+            None,
+        );
+        let run = run_cli_against_home(
+            |stream| {
+                // A full node id skips the node list and the alias lock entirely.
+                let request = read_request(stream);
+                assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
+                assert_eq!(
+                    request.body,
+                    AdminRequestBody::TcpMappingShow {
+                        source_node_id: id_a.clone(),
+                        entry_id: entry_id.to_owned(),
+                    }
+                );
+                respond(stream, &mapping_show_response(mapping));
+                expect_no_more_requests(stream);
+            },
+            Some(home.path()),
+            args,
+        );
+        assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            format!(
+                "source_node_id: {id_a}\n\
+entry_id: {entry_id}\n\
 assigned_port: 50001\n\
 mode: manual\n\
 state: active\n\
 last_error: -\n"
-        )
-    );
-    assert_eq!(run.stderr, "");
+            )
+        );
+        assert_eq!(run.stderr, "");
+    }
+    assert!(!home.path().join("aliases.lock").exists());
 }
 
 #[test]
-fn service_show_resolves_display_name_short_id_and_alias_to_full_node_id() {
+fn service_detail_resolves_display_name_short_id_and_alias_to_full_node_id() {
     let id_a = node_id('a');
     // A persisted alias plus a node list carrying the display name and the
     // short-id prefix; every reference must resolve to the full node id.
@@ -571,7 +618,7 @@ fn service_show_resolves_display_name_short_id_and_alias_to_full_node_id() {
                 );
             },
             Some(&home),
-            &["service", "show", &format!("{reference}:webui")],
+            &["service", "list", &format!("{reference}:webui")],
         );
         assert_eq!(
             run.status.code(),
@@ -594,7 +641,7 @@ last_error: -\n"
 }
 
 #[test]
-fn service_show_ambiguous_or_missing_reference_sends_no_mapping_request() {
+fn service_detail_ambiguous_or_missing_reference_sends_no_mapping_request() {
     let colliding = vec![
         NodeSummaryView {
             node_id: "abcd".to_owned() + &"1".repeat(60),
@@ -618,7 +665,7 @@ fn service_show_ambiguous_or_missing_reference_sends_no_mapping_request() {
             respond(stream, &node_list_response(colliding.clone()));
             expect_no_more_requests(stream);
         },
-        &["service", "show", "abcd:webui"],
+        &["service", "list", "abcd:webui"],
     );
     assert_eq!(
         ambiguous.status.code(),
@@ -646,7 +693,7 @@ fn service_show_ambiguous_or_missing_reference_sends_no_mapping_request() {
             respond(stream, &node_list_response(Vec::new()));
             expect_no_more_requests(stream);
         },
-        &["service", "show", "ghost:webui"],
+        &["service", "list", "ghost:webui"],
     );
     assert_eq!(missing.status.code(), Some(5), "stderr: {}", missing.stderr);
     assert!(missing.stdout.is_empty());
@@ -654,11 +701,11 @@ fn service_show_ambiguous_or_missing_reference_sends_no_mapping_request() {
 }
 
 // ---------------------------------------------------------------------------
-// service port: manual port and restore-auto send the matching request.
+// service tcp: manual port and restore-auto send the matching request.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn service_port_set_port_sends_request_and_prints_six_fields() {
+fn service_tcp_set_port_sends_request_and_prints_six_fields() {
     let id_a = node_id('a');
     let run = run_cli_against(
         |stream| {
@@ -685,7 +732,7 @@ fn service_port_set_port_sends_request_and_prints_six_fields() {
             );
             expect_no_more_requests(stream);
         },
-        &["service", "port", &format!("{id_a}:webui"), "50001"],
+        &["service", "tcp", &format!("{id_a}:webui"), "50001"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert_eq!(
@@ -703,7 +750,7 @@ last_error: -\n"
 }
 
 #[test]
-fn service_port_auto_sends_set_auto_request() {
+fn service_tcp_auto_sends_set_auto_request() {
     let id_a = node_id('a');
     let run = run_cli_against(
         |stream| {
@@ -728,7 +775,7 @@ fn service_port_auto_sends_set_auto_request() {
             );
             expect_no_more_requests(stream);
         },
-        &["service", "port", &format!("{id_a}:webui"), "auto"],
+        &["service", "tcp", &format!("{id_a}:webui"), "auto"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert_eq!(
@@ -801,7 +848,7 @@ fn tcp_mapping_errors_print_fixed_labels_and_discard_server_messages() {
                     ),
                 );
             },
-            &["service", "show", &format!("{id_a}:webui")],
+            &["service", "list", &format!("{id_a}:webui")],
         );
         assert_eq!(run.status.code(), Some(5), "code {code}: {}", run.stderr);
         assert!(run.stdout.is_empty(), "code {code}");
@@ -824,7 +871,7 @@ fn tcp_mapping_daemon_not_running_exits_three() {
     // No listener at the endpoint: the mapping request fails as not running.
     let run = run_cli(
         runtime.path(),
-        &["service", "show", &format!("{id_a}:webui")],
+        &["service", "list", &format!("{id_a}:webui")],
     );
     assert_eq!(run.status.code(), Some(3), "stderr: {}", run.stderr);
     assert_eq!(run.stderr, "nexcab: daemon is not running\n");
@@ -849,7 +896,7 @@ fn tcp_mapping_incompatible_version_exits_four() {
                 ),
             );
         },
-        &["service", "show", &format!("{id_a}:webui")],
+        &["service", "list", &format!("{id_a}:webui")],
     );
     assert_eq!(run.status.code(), Some(4), "stderr: {}", run.stderr);
     assert!(run.stdout.is_empty());
@@ -899,7 +946,7 @@ impl Drop for HeldAliasLock {
 }
 
 #[test]
-fn service_port_alias_lock_busy_exits_six() {
+fn service_tcp_alias_lock_busy_exits_six() {
     let home_root = tempfile::tempdir().expect("home temp dir");
     let home = home_root.path().join("home");
     // The test holds the exclusive alias lock; the CLI must wait the bounded
@@ -909,7 +956,7 @@ fn service_port_alias_lock_busy_exits_six() {
     let run = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["service", "show", "myalias:webui"],
+        &["service", "list", "myalias:webui"],
     );
     assert_eq!(run.status.code(), Some(6), "stderr: {}", run.stderr);
     assert!(run.stdout.is_empty());

@@ -13,7 +13,7 @@ use crate::peer::RemoteRevocationHandler;
 
 use super::types::now_secs;
 
-/// Applies received protocol 1.1 `relation.revoke` notifications to the
+/// Applies received protocol 1.0 `relation.revoke` notifications to the
 /// enrollment store and coordinates the in-flight grace period.
 pub struct RemoteRevocationApplier {
     local_node_id: String,

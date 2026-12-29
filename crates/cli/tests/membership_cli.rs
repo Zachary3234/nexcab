@@ -1,6 +1,5 @@
-//! CLI tests for simplified invitation and network membership commands:
-//! `invite [--mode] [--ttl]`, `join` (alias `link`) and `remove` (alias
-//! `unlink`), secret-free error output, and zero-change ambiguity refusal.
+//! CLI tests for invitations, joining and revoking peer access, safe error output,
+//! and rejection of ambiguous references without changes.
 
 #![cfg(unix)]
 
@@ -150,7 +149,7 @@ fn invite_defaults_to_mutual_mode_and_600s_ttl() {
             );
             respond(stream, &invite_result("mutual"));
         },
-        &["invite"],
+        &["node", "invite"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert!(run.stderr.is_empty());
@@ -174,7 +173,7 @@ fn invite_accepts_ttl_without_mode_and_keeps_outbound_mode() {
             );
             respond(stream, &invite_result("mutual"));
         },
-        &["invite", "--ttl", "120"],
+        &["node", "invite", "--ttl", "120"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert!(run.stdout.contains("mode: mutual"));
@@ -191,7 +190,7 @@ fn invite_accepts_ttl_without_mode_and_keeps_outbound_mode() {
             );
             respond(stream, &invite_result("outbound"));
         },
-        &["invite", "--mode", "outbound", "--ttl", "3600"],
+        &["node", "invite", "--mode", "outbound", "--ttl", "3600"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert!(run.stdout.contains("mode: outbound"));
@@ -201,7 +200,7 @@ fn invite_accepts_ttl_without_mode_and_keeps_outbound_mode() {
 fn invite_rejects_out_of_range_ttl_before_connecting() {
     for ttl in ["0", "3601", "99999", "-1", "soon"] {
         let runtime = tempfile::tempdir().expect("runtime");
-        let run = run_cli(runtime.path(), None, &["invite", "--ttl", ttl]);
+        let run = run_cli(runtime.path(), None, &["node", "invite", "--ttl", ttl]);
         assert_eq!(
             run.status.code(),
             Some(2),
@@ -224,7 +223,8 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
         // Conflicting values: the later value must not silently win and
         // reverse a direction or widen an outbound invite to mutual.
         vec![
-            "remove",
+            "node",
+            "revoke",
             "prod",
             "--direction",
             "inbound",
@@ -232,7 +232,8 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
             "outbound",
         ],
         vec![
-            "unlink",
+            "node",
+            "revoke",
             "prod",
             "--direction",
             "outbound",
@@ -240,18 +241,20 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
             "inbound",
         ],
         vec![
-            "remove",
+            "node",
+            "revoke",
             &peer_b,
             "--direction",
             "inbound",
             "--direction",
             "inbound",
         ],
-        vec!["invite", "--mode", "outbound", "--mode", "mutual"],
-        vec!["invite", "--mode", "mutual", "--mode", "mutual"],
-        vec!["invite", "--ttl", "60", "--ttl", "120"],
-        vec!["invite", "--ttl", "120", "--ttl", "120"],
+        vec!["node", "invite", "--mode", "outbound", "--mode", "mutual"],
+        vec!["node", "invite", "--mode", "mutual", "--mode", "mutual"],
+        vec!["node", "invite", "--ttl", "60", "--ttl", "120"],
+        vec!["node", "invite", "--ttl", "120", "--ttl", "120"],
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             "--token",
@@ -262,6 +265,7 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
             PIN_A,
         ],
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             "--token",
@@ -272,6 +276,7 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
             PIN_A,
         ],
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             "--token",
@@ -282,6 +287,7 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
             PIN_B,
         ],
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             "--token",
@@ -290,27 +296,6 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
             PIN_A,
             "--pin",
             PIN_A,
-        ],
-        // Compatibility aliases apply the same single-value rule.
-        vec![
-            "link",
-            "127.0.0.1:5022",
-            "--token",
-            TOKEN_A,
-            "--token",
-            TOKEN_B,
-            "--pin",
-            PIN_A,
-        ],
-        vec![
-            "link",
-            "127.0.0.1:5022",
-            "--token",
-            TOKEN_A,
-            "--pin",
-            PIN_A,
-            "--pin",
-            PIN_B,
         ],
     ];
     for args in cases {
@@ -341,61 +326,58 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
 }
 
 #[test]
-fn join_and_link_alias_send_the_same_link_request() {
-    for verb in ["join", "link"] {
-        let run = run_cli_against(
-            |stream| {
-                let request = read_request(stream);
-                assert_eq!(
-                    request.body,
-                    AdminRequestBody::Link {
-                        address: "127.0.0.1:5022".to_owned(),
-                        token: "v1:token".to_owned(),
-                        pin: "SHA256:pin".to_owned(),
-                    }
-                );
-                respond(stream, &operation_result());
-            },
-            &[
-                verb,
-                "127.0.0.1:5022",
-                "--token",
-                "v1:token",
-                "--pin",
-                "SHA256:pin",
-            ],
-        );
-        assert_eq!(run.status.code(), Some(0), "{verb} stderr: {}", run.stderr);
-        assert!(run.stderr.is_empty());
-        assert!(run.stdout.contains("operation_id: op-1"));
-        assert!(run.stdout.contains("state: committed"));
-        assert!(run.stdout.contains("grant: caller="));
-    }
+fn join_sends_the_link_request() {
+    let run = run_cli_against(
+        |stream| {
+            let request = read_request(stream);
+            assert_eq!(
+                request.body,
+                AdminRequestBody::Link {
+                    address: "127.0.0.1:5022".to_owned(),
+                    token: "v1:token".to_owned(),
+                    pin: "SHA256:pin".to_owned(),
+                }
+            );
+            respond(stream, &operation_result());
+        },
+        &[
+            "node",
+            "join",
+            "127.0.0.1:5022",
+            "--token",
+            "v1:token",
+            "--pin",
+            "SHA256:pin",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
+    assert!(run.stderr.is_empty());
+    assert!(run.stdout.contains("operation_id: op-1"));
+    assert!(run.stdout.contains("state: committed"));
+    assert!(run.stdout.contains("grant: caller="));
 }
 
 #[test]
-fn remove_and_unlink_alias_send_the_same_unlink_request() {
-    for verb in ["remove", "unlink"] {
-        let run = run_cli_against(
-            |stream| {
-                let request = read_request(stream);
-                assert_eq!(
-                    request.body,
-                    AdminRequestBody::Unlink {
-                        peer: node_id('b'),
-                        direction: Some("outbound".to_owned()),
-                    }
-                );
-                respond(stream, &revoked_result());
-            },
-            &[verb, &node_id('b'), "--direction", "outbound"],
-        );
-        assert_eq!(run.status.code(), Some(0), "{verb} stderr: {}", run.stderr);
-        assert!(run.stderr.is_empty());
-        assert!(run.stdout.contains("direction=outbound"));
-        assert!(run.stdout.contains("state=revoked"));
-        assert!(run.stdout.contains("epoch=4"));
-    }
+fn revoke_sends_the_unlink_request() {
+    let run = run_cli_against(
+        |stream| {
+            let request = read_request(stream);
+            assert_eq!(
+                request.body,
+                AdminRequestBody::Unlink {
+                    peer: node_id('b'),
+                    direction: Some("outbound".to_owned()),
+                }
+            );
+            respond(stream, &revoked_result());
+        },
+        &["node", "revoke", &node_id('b'), "--direction", "outbound"],
+    );
+    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
+    assert!(run.stderr.is_empty());
+    assert!(run.stdout.contains("direction=outbound"));
+    assert!(run.stdout.contains("state=revoked"));
+    assert!(run.stdout.contains("epoch=4"));
 }
 
 #[test]
@@ -405,6 +387,7 @@ fn join_usage_errors_never_echo_secret_argument_values() {
     let cases: Vec<Vec<&str>> = vec![
         // `--token=value` form is an unknown option, never echoed.
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             "--token=v1:issuer:nonce:mutual:1:SUPERSECRETTOKENVALUE",
@@ -413,6 +396,7 @@ fn join_usage_errors_never_echo_secret_argument_values() {
         ],
         // A stray secret positional after the address is refused without echo.
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             TOKEN,
@@ -423,6 +407,7 @@ fn join_usage_errors_never_echo_secret_argument_values() {
         ],
         // Invalid pin/token shapes report fixed text, never the value.
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             "--token",
@@ -431,6 +416,7 @@ fn join_usage_errors_never_echo_secret_argument_values() {
             "SUPERSECRETPIN",
         ],
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             "--token",
@@ -438,8 +424,9 @@ fn join_usage_errors_never_echo_secret_argument_values() {
             "--pin",
             "SHA256:pin",
         ],
-        vec!["join", "--token", TOKEN, "--pin", "SHA256:pin"],
+        vec!["node", "join", "--token", TOKEN, "--pin", "SHA256:pin"],
         vec![
+            "node",
             "join",
             "127.0.0.1:5022",
             "--token",
@@ -462,14 +449,14 @@ fn join_usage_errors_never_echo_secret_argument_values() {
 }
 
 #[test]
-fn invite_and_remove_usage_errors_never_echo_argument_values() {
+fn invite_and_revoke_usage_errors_never_echo_argument_values() {
     let runtime = tempfile::tempdir().expect("runtime");
     let peer_b = node_id('b');
     for args in [
-        vec!["invite", "--mode=SUPERSECRETMODE"],
-        vec!["invite", "SUPERSECRETPOSITIONAL"],
-        vec!["remove", "--direction=SUPERSECRETDIRECTION"],
-        vec!["remove", &peer_b, "--extra", "SUPERSECRETVALUE"],
+        vec!["node", "invite", "--mode=SUPERSECRETMODE"],
+        vec!["node", "invite", "SUPERSECRETPOSITIONAL"],
+        vec!["node", "revoke", "--direction=SUPERSECRETDIRECTION"],
+        vec!["node", "revoke", &peer_b, "--extra", "SUPERSECRETVALUE"],
     ] {
         let run = run_cli(runtime.path(), None, &args);
         assert_eq!(run.status.code(), Some(2), "args {args:?}: {}", run.stderr);
@@ -491,13 +478,14 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
     let peer_b = node_id('b');
     let cases: Vec<(Vec<&str>, AdminErrorCode, &str, &str)> = vec![
         (
-            vec!["invite"],
+            vec!["node", "invite"],
             AdminErrorCode::NodeConflict,
             "node enrollment conflict",
             "node_conflict",
         ),
         (
             vec![
+                "node",
                 "join",
                 "127.0.0.1:5022",
                 "--token",
@@ -511,6 +499,7 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
         ),
         (
             vec![
+                "node",
                 "join",
                 "127.0.0.1:5022",
                 "--token",
@@ -524,6 +513,7 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
         ),
         (
             vec![
+                "node",
                 "join",
                 "127.0.0.1:5022",
                 "--token",
@@ -537,6 +527,7 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
         ),
         (
             vec![
+                "node",
                 "join",
                 "127.0.0.1:5022",
                 "--token",
@@ -550,6 +541,7 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
         ),
         (
             vec![
+                "node",
                 "join",
                 "127.0.0.1:5022",
                 "--token",
@@ -563,6 +555,7 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
         ),
         (
             vec![
+                "node",
                 "join",
                 "127.0.0.1:5022",
                 "--token",
@@ -576,6 +569,7 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
         ),
         (
             vec![
+                "node",
                 "join",
                 "127.0.0.1:5022",
                 "--token",
@@ -589,6 +583,7 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
         ),
         (
             vec![
+                "node",
                 "join",
                 "127.0.0.1:5022",
                 "--token",
@@ -601,13 +596,13 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
             "internal",
         ),
         (
-            vec!["remove", &peer_b],
+            vec!["node", "revoke", &peer_b],
             AdminErrorCode::NodeNotFound,
             "node not found",
             "node_not_found",
         ),
         (
-            vec!["remove", &peer_b],
+            vec!["node", "revoke", &peer_b],
             AdminErrorCode::NodeConflict,
             "node enrollment conflict",
             "node_conflict",
@@ -654,7 +649,7 @@ fn summary(id: char, name: Option<&str>) -> NodeSummaryView {
 }
 
 #[test]
-fn remove_by_display_name_resolves_to_full_node_id() {
+fn revoke_by_display_name_resolves_to_full_node_id() {
     let run = run_cli_against(
         |stream| {
             let request = read_request(stream);
@@ -694,10 +689,10 @@ fn remove_by_display_name_resolves_to_full_node_id() {
             );
             assert!(
                 read_frame(stream).expect("trailing request").is_none(),
-                "remove must send exactly one unlink request"
+                "revoke must send exactly one unlink request"
             );
         },
-        &["remove", "gpu-01"],
+        &["node", "revoke", "gpu-01"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert!(
@@ -707,7 +702,7 @@ fn remove_by_display_name_resolves_to_full_node_id() {
 }
 
 #[test]
-fn ambiguous_remove_reference_makes_no_change() {
+fn ambiguous_revoke_reference_makes_no_change() {
     let runtime = tempfile::tempdir().expect("runtime");
     let home_root = tempfile::tempdir().expect("home temp dir");
     let home = home_root.path().join("home");
@@ -731,10 +726,10 @@ fn ambiguous_remove_reference_makes_no_change() {
             // No mutation request may follow an ambiguous reference.
             assert!(
                 read_frame(&mut stream).expect("trailing request").is_none(),
-                "ambiguous remove must not send an unlink request"
+                "ambiguous revoke must not send an unlink request"
             );
         });
-        let run = run_cli(runtime.path(), Some(&home), &["remove", "prod"]);
+        let run = run_cli(runtime.path(), Some(&home), &["node", "revoke", "prod"]);
         handle.join().expect("fake server thread");
         run
     });
@@ -754,16 +749,80 @@ fn ambiguous_remove_reference_makes_no_change() {
 }
 
 #[test]
-fn help_lists_simplified_membership_commands() {
+fn help_lists_membership_commands() {
     let runtime = tempfile::tempdir().expect("runtime");
     let run = run_cli(runtime.path(), None, &["--help"]);
     assert_eq!(run.status.code(), Some(0));
     for needle in [
-        "nexcab invite [--mode <mutual|outbound>] [--ttl <SECONDS>]",
-        "nexcab join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>",
-        "nexcab remove <PEER> [--direction <outbound|inbound>]",
-        "Compatibility aliases of `join` and `remove`",
+        "nexcab node invite [--mode <mutual|outbound>] [--ttl <SECONDS>]",
+        "nexcab node join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>",
+        "nexcab node revoke <PEER> [--direction <outbound|inbound>]",
+        "Aliases use ASCII hostname syntax",
+        "if the display name starts with --",
     ] {
         assert!(run.stdout.contains(needle), "help missing {needle:?}");
+    }
+    for usage in [
+        "nexcab invite",
+        "nexcab join",
+        "nexcab remove",
+        "nexcab node remove",
+    ] {
+        assert!(!run.stdout.contains(usage), "unexpected usage {usage}");
+    }
+    for word in run.stdout.split(|ch: char| !ch.is_ascii_alphabetic()) {
+        assert!(
+            !matches!(word, "link" | "unlink"),
+            "unexpected command {word}"
+        );
+    }
+}
+
+#[test]
+fn unknown_membership_commands_fail_before_connecting_or_resolving_peers() {
+    let runtime = tempfile::tempdir().expect("runtime");
+    let root = tempfile::tempdir().expect("home root");
+    let home = root.path().join("home");
+    for args in [
+        &["invite"][..],
+        &[
+            "join",
+            "127.0.0.1:5022",
+            "--token",
+            "SECRET",
+            "--pin",
+            "SHA256:SECRET",
+        ][..],
+        &["remove", "SECRET"][..],
+        &[
+            "link",
+            "127.0.0.1:5022",
+            "--token",
+            "SECRET",
+            "--pin",
+            "SHA256:SECRET",
+        ][..],
+        &["unlink", "SECRET", "--direction", "outbound"][..],
+    ] {
+        let run = run_cli(runtime.path(), Some(&home), args);
+        assert_eq!(run.status.code(), Some(2), "{args:?}: {}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert!(
+            run.stderr
+                .starts_with(&format!("nexcab: unknown command or option: {}\n", args[0]))
+        );
+        assert!(!run.stderr.contains("SECRET"));
+        assert!(
+            !home.exists(),
+            "must not create a home or take the alias lock"
+        );
+    }
+    for command in ["remove", "link", "unlink"] {
+        let run = run_cli(runtime.path(), Some(&home), &["node", command, "SECRET"]);
+        assert_eq!(run.status.code(), Some(2));
+        assert!(run.stderr.contains("unknown node subcommand"));
+        assert!(run.stdout.is_empty());
+        assert!(!run.stderr.contains("SECRET"));
+        assert!(!home.exists());
     }
 }

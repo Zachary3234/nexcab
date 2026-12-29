@@ -485,15 +485,12 @@ fn custom_config_port_zero_cli_flows_h1_h2_and_status_compatibility() {
         Some("/v1/models?k=1&k=2")
     );
 
-    // CLI update to exact endpoint; exact replacement and subpath 404.
+    // Re-add the group with an exact endpoint and verify the subpath returns 404.
     write_private_file(
         &file,
         &service_toml("/ollama/v1/models", &upstream.url("/v1/")),
     );
-    let updated = run_cli(
-        runtime.path(),
-        &["service", "update", file.to_str().unwrap()],
-    );
+    let updated = run_cli(runtime.path(), &["service", "add", file.to_str().unwrap()]);
     assert!(
         updated.status.success(),
         "{}",

@@ -184,7 +184,7 @@ impl AdminClient {
         }
     }
 
-    /// Adds a new service group from TOML content.
+    /// Creates or fully replaces a service group from TOML content.
     pub fn service_add(&mut self, group_id: &str, toml: &str) -> Result<ServiceChange, AdminError> {
         self.service_change(AdminRequestBody::ServiceAdd {
             group_id: group_id.to_owned(),
@@ -255,12 +255,9 @@ impl AdminClient {
         }
     }
 
-    /// Lists the TCP mappings held for remote entries (protocol 1.5).
+    /// Lists the TCP mappings held for remote entries (protocol 1.0).
     ///
     /// The daemon returns the mappings sorted by `(source_node_id, entry_id)`.
-    /// A daemon that negotiated a minor below 5 answers
-    /// [`AdminErrorCode::UnsupportedRequest`], surfaced as
-    /// [`AdminError::ServerError`].
     pub fn tcp_mapping_list(&mut self) -> Result<Vec<TcpMappingView>, AdminError> {
         match self.request(AdminRequestBody::TcpMappingList)? {
             AdminResponseBody::TcpMappingList { mappings } => Ok(mappings),
@@ -268,7 +265,7 @@ impl AdminClient {
         }
     }
 
-    /// Shows one remote TCP mapping (protocol 1.5).
+    /// Shows one remote TCP mapping (protocol 1.0).
     pub fn tcp_mapping_show(
         &mut self,
         source_node_id: &str,
@@ -283,7 +280,7 @@ impl AdminClient {
         }
     }
 
-    /// Binds one remote TCP mapping to a fixed loopback port (protocol 1.5).
+    /// Binds one remote TCP mapping to a fixed loopback port (protocol 1.0).
     ///
     /// `port` is carried as a wire `u32`; the daemon validates the `1..=65535`
     /// range and answers a conflict, an unavailable port or a pool problem with
@@ -305,7 +302,7 @@ impl AdminClient {
     }
 
     /// Restores pool-driven automatic port allocation for one mapping
-    /// (protocol 1.5).
+    /// (protocol 1.0).
     pub fn tcp_mapping_set_auto(
         &mut self,
         source_node_id: &str,

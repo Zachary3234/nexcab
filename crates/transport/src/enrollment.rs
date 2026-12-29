@@ -339,13 +339,10 @@ fn address_family_unavailable(error: &io::Error) -> bool {
 }
 
 impl EnrollmentServer {
-    /// Binds a single listener on `addr` with the operating system default
-    /// socket semantics (legacy `[node] listen` compatibility).
+    /// Binds a single listener on `addr` using the operating system defaults.
     ///
-    /// No explicit `IPV6_V6ONLY` policy is applied, so on hosts where
-    /// `bindv6only=0` an IPv6 wildcard address accepts IPv4-mapped connections
-    /// exactly like the previous single-socket `tokio::net::TcpListener::bind`
-    /// behavior.
+    /// This helper leaves `IPV6_V6ONLY` at its system default. Use
+    /// `bind_addresses` to manage IPv4 and IPv6 listeners separately.
     pub async fn bind(
         addr: SocketAddr,
         config: EnrollmentServerConfig,

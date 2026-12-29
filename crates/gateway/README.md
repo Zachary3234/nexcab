@@ -31,7 +31,7 @@
 
 `nexcab-gateway` 是库 crate，不生成可执行文件。典型使用方式：
 
-- 由 `nexcabd` 在专用 tokio 线程中创建 `GatewayServer` 与 `GatewayListener`，绑定网关监听地址（`[daemon].gateway` 默认 `127.0.0.1:5080`，允许显式非回环并记录启动安全警告；原 legacy `[gateway]` 表已剔除、作为未知表忽略），通过 `RegistryRouteSource` 读取当前路由快照；
+- 由 `nexcabd` 在专用 tokio 线程中创建 `GatewayServer` 与 `GatewayListener`，绑定网关监听地址（`[daemon].gateway` 默认 `127.0.0.1:5080`，允许显式非回环并记录启动安全警告。配置含根级 `[gateway]` 时拒绝启动），通过 `RegistryRouteSource` 读取当前路由快照；
 - 测试或嵌入场景可实现 `SnapshotProvider` 提供固定 `RouteSnapshot`，使用 `GatewayServer::new`/`with_limits` 与 `serve_listener`/`serve_listener_with_policy`/`serve_connection`；
 - 需要纯映射判断时直接调用 `route_request`/`classify_public_path`/`classify_tcp_path`；
 - 需要 `/tcp/node:` 远程跳转时由 daemon 注入 `TcpEntryResolver`（`GatewayServer::with_tcp_entry_resolver`）；未注入时该路径返回 501。

@@ -82,7 +82,10 @@ impl fmt::Display for ServiceError {
                 write!(formatter, "service group {group_id:?} is invalid: {error}")
             }
             Self::GroupExists { group_id } => {
-                write!(formatter, "service group {group_id:?} already exists")
+                write!(
+                    formatter,
+                    "service group {group_id:?} already exists on disk. Run nexcab service reload first"
+                )
             }
             Self::NotFound { group_id } => {
                 write!(formatter, "service group {group_id:?} does not exist")
@@ -94,7 +97,7 @@ impl fmt::Display for ServiceError {
             ),
             Self::ReloadRequired { group_id } => write!(
                 formatter,
-                "service group {group_id:?} has unloaded on-disk changes; run reload first"
+                "service group {group_id:?} has unloaded on-disk changes. Run nexcab service reload first"
             ),
             Self::ResponseTooLarge {
                 response,

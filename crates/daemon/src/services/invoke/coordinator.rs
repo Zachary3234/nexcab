@@ -193,7 +193,7 @@ impl InvocationCoordinator {
     ///
     /// The WebSocket enablement of the current generation is recorded from
     /// the negotiated capabilities: a session enables WS only when the
-    /// frozen predicate holds (protocol 1.x with minor >= 1 and a negotiated
+    /// frozen predicate holds (protocol major 1 and a negotiated
     /// `websocket` capability version of exactly 1).
     pub fn on_session_ready(
         &self,

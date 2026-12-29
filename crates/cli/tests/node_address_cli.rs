@@ -1,4 +1,4 @@
-//! CLI tests for `nexcab node address list|set|clear` (management protocol 1.4).
+//! CLI tests for `nexcab node address` (management protocol 1.0).
 
 #![cfg(unix)]
 
@@ -135,7 +135,7 @@ fn list_full_id_prints_address_view_in_order() {
             );
         },
         None,
-        &["node", "address", "list", &id],
+        &["node", "address", &id],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert_eq!(
@@ -166,7 +166,7 @@ fn list_with_no_addresses_prints_only_identity_and_source() {
             );
         },
         None,
-        &["node", "address", "list", &id],
+        &["node", "address", &id],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert_eq!(run.stdout, format!("node: {id}\nsource: default\n"));
@@ -199,14 +199,7 @@ fn set_sends_every_address_and_prints_override_view() {
             );
         },
         None,
-        &[
-            "node",
-            "address",
-            "set",
-            &id,
-            "127.0.0.1:5023",
-            "[::1]:5024",
-        ],
+        &["node", "address", &id, "127.0.0.1:5023", "[::1]:5024"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert_eq!(
@@ -236,7 +229,7 @@ fn clear_sends_request_and_prints_restored_default_view() {
             );
         },
         None,
-        &["node", "address", "clear", &id],
+        &["node", "address", &id, "--clear"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert_eq!(
@@ -251,21 +244,14 @@ fn non_full_peer_references_resolve_to_full_id_for_address_commands() {
     let home = home_root.path().join("home");
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let id = node_id('a');
-    let set = run_cli_with_home(
-        runtime.path(),
-        Some(&home),
-        &["node", "alias", "set", &id, "alpha"],
-    );
+    let set = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", &id, "list"]);
     assert_eq!(set.status.code(), Some(0), "stderr: {}", set.stderr);
 
     // Alias resolution: node list first, then the address command with the
     // resolved full node id.
     let listed = run_cli_against_home(
         |stream| {
-            respond_node_list(
-                stream,
-                vec![summary('a', Some("alpha-node")), summary('b', None)],
-            );
+            respond_node_list(stream, vec![summary('a', Some("set")), summary('b', None)]);
             let request = read_request(stream);
             assert_eq!(
                 request.body,
@@ -282,7 +268,7 @@ fn non_full_peer_references_resolve_to_full_id_for_address_commands() {
             );
         },
         Some(&home),
-        &["node", "address", "list", "alpha"],
+        &["node", "address", "list"],
     );
     assert_eq!(listed.status.code(), Some(0), "stderr: {}", listed.stderr);
     assert!(listed.stdout.contains("node: aaaa"));
@@ -290,10 +276,7 @@ fn non_full_peer_references_resolve_to_full_id_for_address_commands() {
     // Display name resolution for set.
     let updated = run_cli_against_home(
         |stream| {
-            respond_node_list(
-                stream,
-                vec![summary('a', Some("alpha-node")), summary('b', None)],
-            );
+            respond_node_list(stream, vec![summary('a', Some("set")), summary('b', None)]);
             let request = read_request(stream);
             assert_eq!(
                 request.body,
@@ -313,55 +296,114 @@ fn non_full_peer_references_resolve_to_full_id_for_address_commands() {
             );
         },
         Some(&home),
-        &["node", "address", "set", "alpha-node", "127.0.0.1:5023"],
+        &["node", "address", "set", "127.0.0.1:5023"],
     );
     assert_eq!(updated.status.code(), Some(0), "stderr: {}", updated.stderr);
     assert!(updated.stdout.contains("source: override"));
 
-    // Short id prefix resolution for clear.
-    let cleared = run_cli_against_home(
-        |stream| {
-            respond_node_list(stream, vec![summary('a', None), summary('b', None)]);
-            let request = read_request(stream);
-            assert_eq!(
-                request.body,
-                AdminRequestBody::NodeAddressClear { peer: node_id('a') }
-            );
-            respond(
-                stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::NodeAddressClear {
-                        node: address_view(NodeAddressSource::Default, &["127.0.0.1:5022"]),
+    // Both clear forms use the same full id after resolving a short id or name.
+    for (peer, clear) in [("aaaa", "--clear"), ("clear", "")] {
+        let cleared = run_cli_against_home(
+            |stream| {
+                respond_node_list(
+                    stream,
+                    vec![summary('a', Some("clear")), summary('b', None)],
+                );
+                let request = read_request(stream);
+                assert_eq!(
+                    request.body,
+                    AdminRequestBody::NodeAddressClear { peer: node_id('a') }
+                );
+                respond(
+                    stream,
+                    &AdminResponse {
+                        protocol: ADMIN_PROTOCOL_VERSION,
+                        body: AdminResponseBody::NodeAddressClear {
+                            node: address_view(NodeAddressSource::Default, &["127.0.0.1:5022"]),
+                        },
                     },
-                },
-            );
-        },
+                );
+            },
+            Some(&home),
+            &["node", "address", peer, clear],
+        );
+        assert_eq!(cleared.status.code(), Some(0), "stderr: {}", cleared.stderr);
+        assert_eq!(
+            cleared.stdout,
+            format!("node: {id}\nsource: default\naddress: 127.0.0.1:5022\n")
+        );
+    }
+}
+
+#[test]
+fn ambiguous_address_reference_sends_only_node_list_and_preserves_aliases() {
+    let home_root = tempfile::tempdir().expect("home temp dir");
+    let home = home_root.path().join("home");
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let id_a = node_id('a');
+    let id_b = node_id('b');
+    let set = run_cli_with_home(
+        runtime.path(),
         Some(&home),
-        &["node", "address", "clear", "aaaa"],
+        &["node", "alias", &id_a, "prod"],
     );
-    assert_eq!(cleared.status.code(), Some(0), "stderr: {}", cleared.stderr);
-    assert!(cleared.stdout.contains("source: default"));
+    assert_eq!(set.status.code(), Some(0), "stderr: {}", set.stderr);
+    let alias_path = home.join("aliases.toml");
+    let aliases = std::fs::read_to_string(&alias_path).expect("read alias file");
+
+    let cases: &[&[&str]] = &[
+        &["node", "address", "prod"],
+        &["node", "address", "prod", "127.0.0.1:5023"],
+        &["node", "address", "prod", ""],
+        &["node", "address", "prod", "--clear"],
+    ];
+    for args in cases {
+        let run = run_cli_against_home(
+            |stream| {
+                respond_node_list(stream, vec![summary('a', None), summary('b', Some("prod"))]);
+                assert!(read_frame(stream).expect("read trailing request").is_none());
+            },
+            Some(&home),
+            args,
+        );
+        assert_eq!(run.status.code(), Some(5), "args {args:?}: {}", run.stderr);
+        assert!(run.stdout.is_empty(), "args {args:?}");
+        assert_eq!(
+            run.stderr,
+            format!("nexcab: ambiguous peer reference \"prod\": matches {id_a}, {id_b}\n"),
+            "args {args:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&alias_path).expect("read alias file"),
+            aliases,
+            "args {args:?}"
+        );
+    }
 }
 
 #[test]
 fn usage_errors_exit_two_without_connecting() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let id = node_id('a');
-    let cases: [&[&str]; 10] = [
+    let home = tempfile::tempdir().expect("home temp dir");
+    let cases: &[&[&str]] = &[
         &["node", "address"],
-        &["node", "address", "list"],
-        &["node", "address", "list", &id, "extra"],
-        &["node", "address", "set"],
-        &["node", "address", "set", &id],
-        &["node", "address", "clear"],
-        &["node", "address", "frobnicate", &id],
-        &["node", "address", "set", &id, "--clear"],
-        &["node", "address", "clear", &id, "extra"],
-        &["node", "address", "set", &id, "127.0.0.1:5023\n"],
+        &["node", "address", ""],
+        &["node", "address", "--clear"],
+        &["node", "address", "--unknown"],
+        &["node", "address", "--edge", "--clear"],
+        &["node", "address", &id, "--unknown"],
+        &["node", "address", &id, "--clear", "--clear"],
+        &["node", "address", &id, "", ""],
+        &["node", "address", &id, "", "--clear"],
+        &["node", "address", &id, "--clear", ""],
+        &["node", "address", &id, "--clear", "127.0.0.1:5023"],
+        &["node", "address", &id, "127.0.0.1:5023", "--clear"],
+        &["node", "address", &id, "127.0.0.1:5023", ""],
+        &["node", "address", &id, "127.0.0.1:5023\n"],
     ];
     for args in cases {
-        let run = run_cli_with_home(runtime.path(), None, args);
+        let run = run_cli_with_home(runtime.path(), Some(home.path()), args);
         assert_eq!(
             run.status.code(),
             Some(2),
@@ -372,13 +414,15 @@ fn usage_errors_exit_two_without_connecting() {
         assert!(run.stdout.is_empty(), "args {args:?}");
         assert!(run.stderr.contains("Usage: nexcab"), "args {args:?}");
     }
+    assert!(!home.path().join("aliases.lock").exists());
+    assert!(!home.path().join("aliases.toml").exists());
 }
 
 #[test]
 fn full_id_without_daemon_exits_three() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let id = node_id('a');
-    let run = run_cli_with_home(runtime.path(), None, &["node", "address", "list", &id]);
+    let run = run_cli_with_home(runtime.path(), None, &["node", "address", &id]);
     assert_eq!(run.status.code(), Some(3), "stderr: {}", run.stderr);
     assert_eq!(run.stderr, "nexcab: daemon is not running\n");
 }
@@ -415,7 +459,7 @@ fn server_errors_use_fixed_safe_messages_without_echoing_server_text() {
         ),
     ];
     for (code, server_message, expected) in cases {
-        let args = ["node", "address", "list", &id];
+        let args = ["node", "address", &id];
         let run = run_cli_against_home(
             |stream| {
                 let _request = read_request(stream);
@@ -453,7 +497,7 @@ fn address_commands_send_baseline_protocol_version() {
             );
         },
         None,
-        &["node", "address", "clear", &id],
+        &["node", "address", &id, "--clear"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
 }

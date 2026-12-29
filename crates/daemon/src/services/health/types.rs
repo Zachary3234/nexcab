@@ -77,12 +77,12 @@ pub enum HealthError {
         /// Peer node id.
         peer: String,
     },
-    /// A protocol 1.1 health report is missing `report_seq`.
+    /// A protocol 1.0 health report is missing `report_seq`.
     MissingReportSeq {
         /// Peer node id.
         peer: String,
     },
-    /// A protocol 1.1 health report is missing `grant_id`.
+    /// A protocol 1.0 health report is missing `grant_id`.
     MissingGrantId {
         /// Peer node id.
         peer: String,

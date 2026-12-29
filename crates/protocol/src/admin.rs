@@ -139,7 +139,7 @@ pub enum AdminRequestBody {
     Ping,
     /// Daemon status request.
     Status,
-    /// Add a new service group from TOML content.
+    /// Create or fully replace a service group from TOML content.
     ServiceAdd {
         /// Group id derived from the service file stem.
         group_id: String,
@@ -733,7 +733,7 @@ pub enum AdminErrorCode {
     Internal,
     /// Service TOML or field validation failed.
     InvalidService,
-    /// Adding a service group that already exists.
+    /// The target file exists on disk but is absent from the loaded snapshot.
     ServiceExists,
     /// Requested service group does not exist.
     ServiceNotFound,

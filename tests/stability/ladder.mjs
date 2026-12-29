@@ -38,7 +38,7 @@ export async function staircase(owner, client, root, port, pid, identity, record
       if (e.name !== 'OverflowError' || count !== 500) throw e
       record('list_rejected', {reason: 'response_too_large', count}); active = new Set()
       for (let i = 0; i < count; i++) {
-        const entry = `idle${i}`, output = await client('service', 'show', `${identity}:${entry}`)
+        const entry = `idle${i}`, output = await client('service', 'list', `${identity}:${entry}`)
         const fields = Object.fromEntries(output.trim().split(/\r?\n/).map(line => { const i = line.indexOf(': '); return [line.slice(0, i), line.slice(i + 2)] }))
         if (fields.entry_id !== entry || fields.source_node_id !== identity || fields.state !== 'active') throw Error('incorrect individual mapping')
         active.add(+fields.assigned_port)
@@ -52,7 +52,7 @@ export async function staircase(owner, client, root, port, pid, identity, record
   await sample(0)
   for (const count of [100, 500]) {
     fs.writeFileSync(group, 'visibility = "shared"\n' + Array.from({length: count}, (_, i) => `[[entries]]\nid = "idle${i}"\nendpoint_type = "tcp_port"\nupstream = "127.0.0.1:${port}"\n`).join(''))
-    await owner('service', count === 100 ? 'add' : 'update', group); await sample(count)
+    await owner('service', 'add', group); await sample(count)
   }
   await owner('service', 'remove', 'idle'); await sample(0)
 }

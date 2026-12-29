@@ -448,11 +448,11 @@ test("business state survives upgrade, successor failure keeps it, and the real 
     const serviceList = runInstalledCli(scene.installDir, runtime2, ["service", "list"]);
     assert.equal(serviceList.status, 0, `service list failed: ${serviceList.stderr}`);
     assert.match(serviceList.stdout, /group: web/);
-    const mappingShow = runInstalledCli(scene.installDir, runtime2, ["service", "show", `${scene.peer}:${scene.entry}`]);
-    assert.equal(mappingShow.status, 0, `service show mapping failed: ${mappingShow.stderr}`);
-    assert.match(mappingShow.stdout, new RegExp(`assigned_port: ${scene.fixedPort}`));
-    assert.match(mappingShow.stdout, /mode: manual/);
-    const newInvite = runInstalledCli(scene.installDir, runtime2, ["invite", "--mode", "mutual", "--ttl", "600"]);
+    const mapping = runInstalledCli(scene.installDir, runtime2, ["service", "list", `${scene.peer}:${scene.entry}`]);
+    assert.equal(mapping.status, 0, `service list mapping failed: ${mapping.stderr}`);
+    assert.match(mapping.stdout, new RegExp(`assigned_port: ${scene.fixedPort}`));
+    assert.match(mapping.stdout, /mode: manual/);
+    const newInvite = runInstalledCli(scene.installDir, runtime2, ["node", "invite", "--mode", "mutual", "--ttl", "600"]);
     assert.equal(newInvite.status, 0, `post-upgrade enrollment invite failed: ${newInvite.stderr}`);
     const response = await fetch(`http://127.0.0.1:${scene.gatewayPort}/api/web/hello`, { signal: AbortSignal.timeout(10000) });
     assert.equal(response.status, 200, "gateway HTTP request succeeded");
@@ -532,7 +532,7 @@ test("migration cutover re-entry refuses to replace a newer database committed a
     try {
       const status = await waitForStatus(scene.installDir, runtimeDir);
       assert.equal(status.status, 0, `post-kill daemon did not start: ${combinedOutput(status)}`);
-      const invite = runInstalledCli(scene.installDir, runtimeDir, ["invite", "--mode", "outbound", "--ttl", "600"]);
+      const invite = runInstalledCli(scene.installDir, runtimeDir, ["node", "invite", "--mode", "outbound", "--ttl", "600"]);
       assert.equal(invite.status, 0, `post-kill write failed: ${combinedOutput(invite)}`);
     } finally {
       await stopDaemon(daemon, scene.lockPath);
@@ -1164,7 +1164,7 @@ test("manual recovery command safely shell-quotes paths with spaces and literal 
     daemon = startDaemon(installDir, home, runtimeDir);
     const status = await waitForStatus(installDir, runtimeDir);
     assert.equal(status.status, 0, `daemon in space/dollar path did not start: ${combinedOutput(status)}`);
-    const invite = runInstalledCli(installDir, runtimeDir, ["invite", "--mode", "mutual", "--ttl", "600"]);
+    const invite = runInstalledCli(installDir, runtimeDir, ["node", "invite", "--mode", "mutual", "--ttl", "600"]);
     assert.equal(invite.status, 0, `invite in space/dollar path failed: ${combinedOutput(invite)}`);
     const lockPath = path.join(home, "data", "nexcab.lock");
     await stopDaemon(daemon, lockPath);

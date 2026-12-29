@@ -27,7 +27,7 @@ export async function exercise(owner, client, root, web, record, wait, get, fiel
   const conn = await connect(mapping, 5000)
   try {
     conn.write('x'); if (!(await receive(conn)).equals(Buffer.from('x'))) throw Error('TCP not active before revocation')
-    await ownerCli('remove', caller, '--direction', 'inbound')
+    await ownerCli('node', 'revoke', caller, '--direction', 'inbound')
     const returned = performance.now(), first = (await get(gateway, target))[0]
     record('first_after_revoke', {http: first})
     if (![403, 404].includes(first)) throw Error('new request not rejected')
@@ -41,8 +41,8 @@ export async function exercise(owner, client, root, web, record, wait, get, fiel
   if (![403, 404].includes(denied) || !ok(await get(ownerGateway, back))) throw Error(`directional denial or reverse call failed (${denied})`)
   if (session(pid, node) !== original) throw Error('peer session replaced during revocation')
   record('revoked', {http: denied, reverse: 200, socket_inode: original})
-  const token = field(await ownerCli('invite', '--mode', 'outbound', '--ttl', '120'), 'token')
-  const joined = await cli('join', `127.0.0.1:${node}`, '--token', token, '--pin', pin), state = field(joined, 'state')
+  const token = field(await ownerCli('node', 'invite', '--mode', 'outbound', '--ttl', '120'), 'token')
+  const joined = await cli('node', 'join', `127.0.0.1:${node}`, '--token', token, '--pin', pin), state = field(joined, 'state')
   record('renewal', {state}); if (state !== 'committed') throw Error('renewal did not commit')
   let previous
   await wait(async () => {
@@ -51,7 +51,7 @@ export async function exercise(owner, client, root, web, record, wait, get, fiel
     return ok(response)
   }, 'renewed HTTP access', 45)
   await wait(async () => (await cli('service', 'list')).includes('entry_id=echo '), 'renewed TCP projection')
-  const assigned = await cli('service', 'show', `${identity}:echo`)
+  const assigned = await cli('service', 'list', `${identity}:echo`)
   if (field(assigned, 'state') !== 'active' || field(assigned, 'mode') !== 'auto') throw Error('renewed TCP mapping not active')
   const port = +field(assigned, 'assigned_port'), restored = await connect(port, 5000)
   try { restored.write('y'); if (!(await receive(restored)).equals(Buffer.from('y'))) throw Error('TCP not restored') } finally { restored.destroy() }

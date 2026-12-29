@@ -361,21 +361,30 @@ fn validate_host(host: &str) -> Result<(), String> {
         }
         return Ok(());
     }
+    validate_hostname(host).map_err(|reason| format!("upstream {reason}"))
+}
+
+/// Validates an ASCII hostname without a trailing root dot.
+///
+/// Each label contains 1 to 63 letters, digits or internal hyphens. The
+/// 253-byte text limit leaves room for length octets and the DNS root.
+/// Address literals are handled separately by callers.
+pub fn validate_hostname(host: &str) -> Result<(), &'static str> {
     if host.len() > 253 {
-        return Err("upstream hostname exceeds 253 bytes".to_owned());
+        return Err("hostname exceeds 253 bytes");
     }
     for label in host.split('.') {
         if label.is_empty() || label.len() > 63 {
-            return Err("upstream hostname has an empty or oversized label".to_owned());
+            return Err("hostname has an empty or oversized label");
         }
         if label.starts_with('-') || label.ends_with('-') {
-            return Err("upstream hostname label must not start or end with '-'".to_owned());
+            return Err("hostname label must not start or end with '-'");
         }
         if !label
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         {
-            return Err("upstream hostname contains an invalid character".to_owned());
+            return Err("hostname contains an invalid character");
         }
     }
     Ok(())

@@ -71,7 +71,7 @@ pub struct AdminMeasurementOverride {
     pub bytes: usize,
 }
 
-/// Fixed safe messages for the management protocol 1.5 TCP mapping paths.
+/// Fixed safe messages for the management protocol 1.0 TCP mapping paths.
 ///
 /// Raw SQLite and internal diagnostics never reach the wire on these paths:
 /// every error keeps its stable code and carries exactly one fixed message.
@@ -242,7 +242,7 @@ impl AdminServer {
     }
 
     /// Attaches the bounded TCP mapping management handle so management
-    /// protocol 1.5 mapping requests are served by the mapping worker.
+    /// protocol 1.0 mapping requests are served by the mapping worker.
     ///
     /// Without a handle, `tcp_mapping_list` answers an empty list and the
     /// show/set requests answer the fixed internal diagnostic; the handle
@@ -804,7 +804,7 @@ fn tcp_mapping_view(mapping: TcpMapping) -> TcpMappingView {
     }
 }
 
-/// Maps one management command failure onto the frozen 1.5 error codes.
+/// Maps one management command failure onto the frozen 1.0 error codes.
 ///
 /// `Missing` and storage failures keep the fixed internal diagnostic; raw
 /// SQLite text never reaches the wire.
@@ -1764,7 +1764,7 @@ mod tests {
         assert!(matches!(error, ServeError::ResponseTooLarge { .. }));
     }
 
-    // ---- Management protocol 1.5 TCP mapping dispatch ----
+    // ---- Management protocol 1.0 TCP mapping dispatch ----
 
     use nexcab_protocol::admin::{
         MappingMode as WireMappingMode, MappingState as WireMappingState,

@@ -1,4 +1,4 @@
-//! Protocol 1.2 TCP forwarding over independent SSH business channels.
+//! Protocol 1.0 TCP forwarding over independent SSH business channels.
 //!
 //! One local TCP connection uses one SSH business channel on the peer's Ready
 //! session. The entry node sends one `tcp.open { entry_id, grant_id }` frame as

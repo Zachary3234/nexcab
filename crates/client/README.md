@@ -33,7 +33,7 @@ println!(
 | `AdminClient::request(AdminRequestBody)` | 编码 `AdminRequest`（协议 `ADMIN_PROTOCOL_VERSION`，当前 `1.0`）、写入一帧、读取一帧响应并解释；单次调用对应一个请求，不自动重试或重连 |
 | `ping()` | 发送 `Ping`，要求 `Pong` |
 | `status()` | 发送 `Status`，返回 `DaemonStatus { software_version, node_id, schema_version }` |
-| `service_add(group_id, toml)` / `service_update(group_id, toml)` | 从 TOML 内容新增/替换服务组，返回 `ServiceChange` |
+| `service_add(group_id, toml)` / `service_update(group_id, toml)` | `service_add` 按组 ID 新建或整组替换，`service_update` 只替换已存在的组，均返回 `ServiceChange` |
 | `service_remove(group_id)` / `service_enable(group_id)` / `service_disable(group_id)` | 删除/启用/禁用服务组 |
 | `service_list()` / `service_show(group_id)` | 读取当前快照的服务列表/单组视图，返回 `ServiceListResult` / `ServiceShowResult` |
 | `reload()` | 请求守护进程从磁盘重载全部服务文件 |
@@ -87,7 +87,7 @@ println!(
 - 客户端行为由 [CLI 集成测试](../cli/tests/) 和 [管理端测试](../daemon/tests/) 覆盖，分别使用真实服务端与模拟端点。
 - 不包含异步客户端或连接池；没有请求超时/重试/断线自动重连，阻塞 I/O 直接沿用平台 IPC 流。
 - 不支持管理协议 minor 协商参数（固定宣告当前 `1.0`，由服务端处理兼容性）；不提供原始请求/响应透传接口（`request` 返回响应体，不暴露响应信封）。
-- 不处理 CLI 输出格式、退出码或文件读取（`service add/update` 的文件读取在 `nexcab-cli` 完成）。
+- 不处理 CLI 输出格式、退出码或文件读取（`service add` 的文件读取在 `nexcab-cli` 完成）。
 - 不管理端点发现来源（`--home` 只影响 `nexcabd`，客户端仍按 `AdminEndpoint::default_for_user` 或测试传入端点）。
 
 ## 测试

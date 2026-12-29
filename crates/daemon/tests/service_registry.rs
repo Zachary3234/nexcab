@@ -240,8 +240,15 @@ fn duplicate_conflict_and_invalid_config_leave_state_and_files_unchanged() {
     let web_file_before =
         fs::read_to_string(registry.services_dir().join("web.toml")).expect("read web file");
 
-    let error = registry.add_group("web", WEB).expect_err("duplicate group");
+    let loose = registry.services_dir().join("loose.toml");
+    fs::write(&loose, WEB_UPDATED).expect("external file");
+    let error = registry.add_group("loose", SSH).expect_err("unloaded file");
     assert!(matches!(error, ServiceError::GroupExists { .. }));
+    assert_eq!(
+        fs::read_to_string(&loose).expect("preserved file"),
+        WEB_UPDATED
+    );
+    fs::remove_file(loose).expect("remove external fixture");
 
     let duplicate_entry = r#"
 [[entries]]
@@ -278,6 +285,10 @@ endpoint = "/other/"
 upstream = "127.0.0.1:9999"
 "#;
     let error = registry
+        .add_group("web", conflict_update)
+        .expect_err("conflicting replacement");
+    assert!(matches!(error, ServiceError::Conflict { .. }));
+    let error = registry
         .update_group("web", conflict_update)
         .expect_err("conflicting update");
     assert!(matches!(error, ServiceError::Conflict { .. }));
@@ -296,6 +307,7 @@ upstream = "127.0.0.1:9999"
     for content in invalid_cases {
         assert!(registry.add_group("invalid", content).is_err());
         assert!(registry.add_group("../escape", content).is_err());
+        assert!(registry.add_group("web", content).is_err());
         assert!(registry.update_group("web", content).is_err());
         assert!(!registry.services_dir().join("invalid.toml").exists());
     }
@@ -502,6 +514,44 @@ fn forwarding_route_lookup_never_queries_sqlite() {
     assert_eq!(matched.group.group_id, "web");
     assert_eq!(matched.entry.entry_id, "api");
     assert_eq!(matched.entry.upstream.port(), 8080);
+}
+
+#[test]
+fn concurrent_adds_to_the_same_group_publish_two_complete_versions() {
+    let (_temp, registry, receiver) = open_registry("services", 8);
+    let barrier = Barrier::new(2);
+    let (left, right) = thread::scope(|scope| {
+        let left = scope.spawn(|| {
+            barrier.wait();
+            registry.add_group("web", WEB).expect("add first input")
+        });
+        barrier.wait();
+        let right = registry.add_group("web", OTHER).expect("add second input");
+        (left.join().expect("writer"), right)
+    });
+    let (initial, last) = match (left.snapshot_version, right.snapshot_version) {
+        (1, 2) => (WEB, OTHER),
+        (2, 1) => (OTHER, WEB),
+        versions => panic!("unexpected committed versions {versions:?}"),
+    };
+    for (version, kind, content) in [
+        (1, RouteChangeKind::Add, initial),
+        (2, RouteChangeKind::Update, last),
+    ] {
+        let event = receiver.try_recv().expect("commit notification");
+        assert_eq!((event.version(), event.kind), (version, kind));
+        assert_eq!(event.group_id.as_deref(), Some("web"));
+        assert_eq!(
+            event.snapshot.groups(),
+            &[parse_service_group("web", content).expect("expected group")]
+        );
+    }
+    assert!(receiver.try_recv().is_none());
+    assert_eq!(registry.current_snapshot().version(), 2);
+    assert_eq!(
+        fs::read_to_string(registry.services_dir().join("web.toml")).expect("authoritative file"),
+        last
+    );
 }
 
 #[test]
@@ -1317,6 +1367,7 @@ fn external_edits_are_not_applied_by_enable_disable_update_or_remove() {
     for result in [
         registry.set_enabled("web", false),
         registry.set_enabled("web", true),
+        registry.add_group("web", WEB_UPDATED),
         registry.update_group("web", WEB_UPDATED),
         registry.remove_group("web"),
     ] {
@@ -1366,6 +1417,11 @@ fn external_edits_are_not_applied_by_enable_disable_update_or_remove() {
     let other_path = registry.services_dir().join("other.toml");
     fs::remove_file(&other_path).expect("external delete");
     let before_delete_snapshot = registry.current_snapshot();
+    assert!(matches!(
+        registry.add_group("other", OTHER),
+        Err(ServiceError::ReloadRequired { .. })
+    ));
+    assert!(!other_path.exists());
     let error = registry
         .set_enabled("other", false)
         .expect_err("external deletion must reject");

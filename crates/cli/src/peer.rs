@@ -279,7 +279,7 @@ mod tests {
     fn alias_colliding_with_another_nodes_display_name_is_refused() {
         let mut aliases = AliasStore::default();
         aliases
-            .assign(&"a".repeat(64), "nas")
+            .assign(&"a".repeat(64), "NAS")
             .expect("assign alias");
         let nodes = vec![node('a', None), node('b', Some("nas"))];
         assert_eq!(

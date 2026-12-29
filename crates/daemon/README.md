@@ -38,7 +38,7 @@ Options:
 - `--version` 输出 `nexcabd <软件版本>`，版本字符串与 `status.software_version` 同源于 `nexcab_platform::version_line`（构建渠道派生，见[版本与发布规则](../../docs/development/2026-12-24-版本与发布规则.md)）；参数错误退出码 2。
 - 无参数启动常驻守护进程：初始化运行时 → 绑定本机管理端点 → 启动网关线程并绑定回环监听 → 写并刷新启动日志 → 服务管理连接；Unix 上收到 SIGINT/SIGTERM、Windows 控制台模式下收到 `CTRL_BREAK_EVENT` 或 `CTRL_C_EVENT` 后执行分阶段关闭。
 - **Windows 使用与运行条件**：`nexcabd.exe` 必须附加到控制台后启动并监听控制台事件（SSH 等无控制台会话需先创建控制台，例如 `AllocConsole` 或由控制台驱动程序启动）。**没有控制台时启动会输出明确诊断并以非零退出码（1）退出**。收到 `CTRL_BREAK_EVENT`（可由 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 子进程PID)` 定向下发）或 `CTRL_C_EVENT` 后，进程执行与 Unix 相同的停止协调、预算和资源回收，正常收尾退出 0；启动就绪分界前观察到停止属于启动取消，会清理已取得资源并退出 1；重复事件保持单 T0、单次收尾，收尾中的后续事件仍由控制台处理器确认且不会强制终止进程。
-- 未提供 `nexcabd` 运行中配置热加载命令；服务文件需通过 `nexcab reload` 或启停/更新操作生效，网关监听地址在启动时读取 `config.toml`。
+- `nexcab service add <FILE>` 按文件名确定组 ID，新建或整组替换。直接编辑 `services/` 内的文件后，执行 `nexcab service reload` 重新加载整个目录。`config.toml` 的网关监听等设置在启动时读取。
 
 ### 升级工具内部接口
 
@@ -133,8 +133,8 @@ cargo run --bin nexcabd -- --home /path/to/home
 # Query the running daemon over the local admin endpoint.
 cargo run --bin nexcab -- status
 
-# Import the service group from services/web.toml.
-cargo run --bin nexcab -- service add services/web.toml
+# Create or replace the web group using a file outside the managed directory.
+cargo run --bin nexcab -- service add ./web.toml
 ```
 
 管理命令、输出格式与退出码由 `nexcab-cli` 提供，协议与语义见[本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)。
@@ -173,7 +173,7 @@ shutdown: closing storage and log
 
 | 接口/模块 | 说明 |
 |---|---|
-| `services::ServiceRegistry` | `open(services_dir, queue_capacity)` 加载初始快照（版本 0）；`add_group`、`update_group`、`remove_group`、`set_enabled`、`reload`；`current_snapshot()`、`snapshot_version()`、`services_dir()` |
+| `services::ServiceRegistry` | `open(services_dir, queue_capacity)` 加载初始快照（版本 0）；`add_group` 新建或整组替换，`update_group` 只替换已有组，`remove_group`、`set_enabled`、`reload`；`current_snapshot()`、`snapshot_version()`、`services_dir()` |
 | `services::RouteChangeConsumer` | `try_recv()`、`sync_latest(&registry)`；消费提示并比较版本、忽略旧版本，溢出或首次读取后调用 `sync_latest` 恢复最新快照 |
 | `services` 导出 | `CommitOutcome { snapshot_version, notification }`、`NotificationOutcome`（`enqueued`/`queue_full`/`receiver_closed`）、`RouteChangeKind`、`RouteChangeNotification`、`ServiceError`、`DEFAULT_NOTIFICATION_QUEUE_CAPACITY = 32` |
 | `services::config` | `parse_service_group(group_id, content)`、`render_enabled_update(group_id, content, enabled)`（保留 TOML 注释/格式） |
@@ -214,7 +214,7 @@ shutdown: closing storage and log
 - 每次执行一个短查询、一次事务或一组私有 TEMP 更新。执行者、排队者和等待空闲通知的请求合计最多五项。其中一项留给 TCP 映射线程，防止并发请求挤掉后台刷新。进程首次发布目录成功前，另外四项中有一项留给启动发布，发布成功后该名额立即归还普通请求。名额只保证能排队，不改变队列顺序。多次查询不保证共享同一个快照。
 - 先取业务锁，再申请数据库许可。同步单次操作在队列中按先后顺序获准执行，普通连接最多排队 60 毫秒，TCP 专用线程最多 5 秒，调用期限更早时取较早者。可重新校验的限时操作遇到内部占用时先退出本次尝试，释放存储锁和相关准入锁，在锁外等空闲通知。已入队的同步操作先行。收到通知后要重新校验并竞争许可，等通知不预留执行权，也可能耗尽原期限。异步调用等待时让出执行线程。
 - [数据库等待策略](src/storage/scheduler/retry.rs)统一处理截止、停止和外部争用。排队和允许的重试共用调用期限，普通连接的 60 毫秒上限不会提前截断这些限时重试。只有原本可重试的读取或尚未开始事务的操作遇到明确的 `SQLITE_BUSY` 或 `SQLITE_LOCKED` 时才按约 5 毫秒间隔等待。等待前释放许可。写入在预检后、开始事务前复核停止和适用期限。事务开始后按实际提交或回滚结果结算，事务体和提交失败均不自动重做。业务锁等待和已发起的 SQLite 调用可能超出等待期限。
-- 申请端首读与三次写入共用 5 秒，各步骤保留一次即时尝试。接收端绑定仅从首次 `BEGIN IMMEDIATE` 遇到外部争用起计 50 毫秒，上层更早的截止仍然有效。TCP 映射只在普通 `SQLITE_BUSY` 且确认没有事务时才在原 5 秒内重新预检和尝试开启事务。TCP 事务体和提交沿用连接原有的忙等待设置。诊断读取 `node show` 和 `node list` 不自动重试，外部排他锁或队列超时仍可能返回 `internal`。
+- 申请端首读与三次写入共用 5 秒，各步骤保留一次即时尝试。接收端绑定仅从首次 `BEGIN IMMEDIATE` 遇到外部争用起计 50 毫秒，上层更早的截止仍然有效。TCP 映射只在普通 `SQLITE_BUSY` 且确认没有事务时才在原 5 秒内重新预检和尝试开启事务。TCP 事务体和提交沿用连接原有的忙等待设置。诊断读取 `node_show` 和 `node_list` 不自动重试，外部排他锁或队列超时仍可能返回 `internal`。
 - TCP 启动清理、恢复和首次刷新共用节点启动的绝对截止。收到停止信号、超时或启动交接失败时，调度器阻止后续事务。监听地址和对端管理器交接成功后才解除启动期限。尚未关闭的数据库连接保留文件身份登记和实例锁。
 - 关停时拒绝新准入并唤醒等待者。管理线程正在等答时，排队者也会定期检查进程停止状态。归还许可时若发现遗留事务或执行者正在因异常退出，该实例停止接纳数据库操作。调度拒绝和 SQLite 实际锁争用分别处理。
 

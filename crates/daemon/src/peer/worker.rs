@@ -40,7 +40,7 @@ pub(super) enum PeerCommand {
         request: InvokeOpenRequest,
     },
     /// Open one empty business stream on the current Ready session of the
-    /// given generation (protocol 1.2 TCP forwarding writes its own frame).
+    /// given generation (protocol 1.0 TCP forwarding writes its own frame).
     OpenStream {
         generation: u64,
         request: OpenStreamRequest,

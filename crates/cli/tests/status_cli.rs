@@ -311,6 +311,16 @@ fn version_help_and_usage_outputs_and_exit_codes() {
     let help = run_cli(runtime.path(), &["--help"]);
     assert_eq!(help.status.code(), Some(0));
     assert!(help.stdout.contains("Usage: nexcab status"));
+    for usage in [
+        "nexcab nodes [PEER]",
+        "nexcab node list [PEER]",
+        "nexcab services [GROUP|NODE:ENTRY]",
+        "nexcab service list [GROUP|NODE:ENTRY]",
+    ] {
+        assert!(help.stdout.contains(usage), "missing usage: {usage}");
+    }
+    assert!(!help.stdout.contains("node show"));
+    assert!(!help.stdout.contains("service show"));
     assert_eq!(help.stderr, "");
 
     let missing = run_cli(runtime.path(), &[]);

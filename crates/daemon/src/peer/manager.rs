@@ -353,7 +353,7 @@ impl PeerManager {
             .map(|handle| Arc::clone(&handle.refresh))
     }
 
-    /// Sends one best-effort protocol 1.1 `relation.revoke` notification to
+    /// Sends one best-effort protocol 1.0 `relation.revoke` notification to
     /// `peer` on its current Ready session control stream.
     pub fn notify_relation_revoke(&self, peer: &str, message: RelationRevoke) {
         let handle = self
@@ -388,7 +388,7 @@ impl PeerManager {
         }
     }
 
-    /// Attaches the TCP forwarding coordinator used for inbound protocol 1.2
+    /// Attaches the TCP forwarding coordinator used for inbound protocol 1.0
     /// TCP channels and entry-side tunnel establishment.
     ///
     /// Must be called before [`PeerManager::start`] so new workers inherit it.
@@ -410,7 +410,7 @@ impl PeerManager {
     /// Opens one empty business stream on the current Ready session of `peer`
     /// at the expected generation.
     ///
-    /// The caller writes the first frame itself; protocol 1.2 TCP forwarding
+    /// The caller writes the first frame itself; protocol 1.0 TCP forwarding
     /// writes `tcp.open` under its bounded establishment deadline.
     pub async fn open_stream(
         &self,

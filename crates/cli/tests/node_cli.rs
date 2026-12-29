@@ -1,4 +1,4 @@
-//! CLI tests for node invite/link/unlink commands (CAB-009).
+//! CLI tests for node invite/join/revoke, diagnostics, and aliases (CAB-009).
 
 #![cfg(unix)]
 
@@ -139,7 +139,7 @@ fn invite_command_sends_request_and_prints_token_metadata() {
                 },
             );
         },
-        &["invite", "--mode", "mutual", "--ttl", "120"],
+        &["node", "invite", "--mode", "mutual", "--ttl", "120"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert!(run.stdout.contains("token: v1:token"));
@@ -149,7 +149,7 @@ fn invite_command_sends_request_and_prints_token_metadata() {
 }
 
 #[test]
-fn link_command_sends_request_and_prints_operation() {
+fn join_command_sends_request_and_prints_operation() {
     let run = run_cli_against(
         |stream| {
             let request = read_request(stream);
@@ -182,7 +182,8 @@ fn link_command_sends_request_and_prints_operation() {
             );
         },
         &[
-            "link",
+            "node",
+            "join",
             "127.0.0.1:5022",
             "--token",
             "v1:token",
@@ -197,7 +198,7 @@ fn link_command_sends_request_and_prints_operation() {
 }
 
 #[test]
-fn unlink_command_sends_request_and_prints_revoked_edges() {
+fn revoke_command_sends_request_and_prints_revoked_edges() {
     let run = run_cli_against(
         |stream| {
             let request = read_request(stream);
@@ -225,7 +226,7 @@ fn unlink_command_sends_request_and_prints_revoked_edges() {
                 },
             );
         },
-        &["unlink", &node_id('b'), "--direction", "outbound"],
+        &["node", "revoke", &node_id('b'), "--direction", "outbound"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert!(run.stdout.contains("direction=outbound"));
@@ -234,121 +235,139 @@ fn unlink_command_sends_request_and_prints_revoked_edges() {
 }
 
 #[test]
-fn node_list_prints_only_safe_fields_and_handles_empty_list() {
-    let run = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
-            assert_eq!(request.body, AdminRequestBody::NodeList);
-            respond(
-                stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::NodeList {
-                        nodes: vec![
-                            NodeSummaryView {
-                                node_id: node_id('b'),
-                                name: Some("node-b".to_owned()),
-                                state: NodeConnectionState::Online,
-                                offline_reason: None,
-                            },
-                            NodeSummaryView {
-                                node_id: node_id('c'),
-                                name: None,
-                                state: NodeConnectionState::Offline,
-                                offline_reason: Some(NodeOfflineReason::DialFailed),
-                            },
-                            NodeSummaryView {
-                                node_id: node_id('d'),
-                                name: None,
-                                state: NodeConnectionState::Unavailable,
-                                offline_reason: None,
-                            },
-                            NodeSummaryView {
-                                node_id: node_id('e'),
-                                name: None,
-                                state: NodeConnectionState::Connecting,
-                                offline_reason: None,
-                            },
-                        ],
-                    },
-                },
-            );
-        },
-        &["node", "list"],
-    );
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-    assert_eq!(
-        run.stdout,
-        format!(
-            "node: {} name=node-b state=online offline_reason=-\n\
-             node: {} name=- state=offline offline_reason=dial_failed\n\
-             node: {} name=- state=unavailable offline_reason=-\n\
-             node: {} name=- state=connecting offline_reason=-\n",
-            node_id('b'),
-            node_id('c'),
-            node_id('d'),
-            node_id('e')
-        )
-    );
+fn node_list_and_nodes_show_aliases_only_for_daemon_nodes() {
+    let home_root = tempfile::tempdir().expect("home temp dir");
+    let home = home_root.path().join("home");
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    for (id, alias) in [
+        (node_id('b'), "old"),
+        (node_id('f'), "local-only"),
+        (node_id('b'), "Local-B.Home"),
+    ] {
+        let set = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", &id, alias]);
+        assert_eq!(set.status.code(), Some(0), "{}", set.stderr);
+    }
 
-    let empty = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::NodeList);
-            respond(
-                stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::NodeList { nodes: vec![] },
-                },
-            );
-        },
-        &["node", "list"],
-    );
-    assert_eq!(empty.status.code(), Some(0), "stderr: {}", empty.stderr);
-    assert_eq!(empty.stdout, "");
-    assert_eq!(empty.stderr, "");
-}
-
-#[test]
-fn node_show_sends_full_node_id_and_prints_detail() {
-    let run = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(
-                request.body,
-                AdminRequestBody::NodeShow { peer: node_id('b') }
-            );
-            respond(
-                stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::NodeShow {
-                        node: NodeDetailView {
-                            node_id: node_id('b'),
-                            name: Some("node-b".to_owned()),
-                            state: NodeConnectionState::Offline,
-                            offline_reason: Some(NodeOfflineReason::SessionClosed),
+    for args in [&["node", "list"][..], &["nodes"][..]] {
+        let run = run_cli_against_home(
+            |stream| {
+                let request = read_request(stream);
+                assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
+                assert_eq!(request.body, AdminRequestBody::NodeList);
+                respond(
+                    stream,
+                    &AdminResponse {
+                        protocol: ADMIN_PROTOCOL_VERSION,
+                        body: AdminResponseBody::NodeList {
+                            nodes: vec![
+                                NodeSummaryView {
+                                    node_id: node_id('b'),
+                                    name: Some("node-b".to_owned()),
+                                    state: NodeConnectionState::Online,
+                                    offline_reason: None,
+                                },
+                                NodeSummaryView {
+                                    node_id: node_id('c'),
+                                    name: None,
+                                    state: NodeConnectionState::Offline,
+                                    offline_reason: Some(NodeOfflineReason::DialFailed),
+                                },
+                                summary('d', None),
+                                NodeSummaryView {
+                                    node_id: node_id('e'),
+                                    name: None,
+                                    state: NodeConnectionState::Connecting,
+                                    offline_reason: None,
+                                },
+                            ],
                         },
                     },
-                },
-            );
-        },
-        &["node", "show", &node_id('b')],
-    );
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-    assert_eq!(
-        run.stdout,
-        format!(
-            "node_id: {}\nname: node-b\nstate: offline\noffline_reason: session_closed\n",
-            node_id('b')
-        )
-    );
+                );
+                expect_no_more_requests(stream);
+            },
+            Some(&home),
+            args,
+        );
+        assert_eq!(run.status.code(), Some(0), "args {args:?}: {}", run.stderr);
+        assert!(run.stderr.is_empty());
+        assert_eq!(
+            run.stdout,
+            format!(
+                "node: {} name=node-b alias=Local-B.Home state=online offline_reason=-\n\
+                 node: {} name=- alias=- state=offline offline_reason=dial_failed\n\
+                 node: {} name=- alias=- state=unavailable offline_reason=-\n\
+                 node: {} name=- alias=- state=connecting offline_reason=-\n",
+                node_id('b'),
+                node_id('c'),
+                node_id('d'),
+                node_id('e')
+            )
+        );
+
+        let empty = run_cli_against_home(
+            |stream| {
+                respond_node_list(stream, vec![]);
+                expect_no_more_requests(stream);
+            },
+            Some(&home),
+            args,
+        );
+        assert_eq!(
+            empty.status.code(),
+            Some(0),
+            "args {args:?}: {}",
+            empty.stderr
+        );
+        assert!(empty.stdout.is_empty());
+        assert!(empty.stderr.is_empty());
+    }
 }
 
 #[test]
-fn node_show_reports_not_found_and_old_daemon_rejection_with_exit_five() {
+fn node_detail_sends_full_node_id_and_prints_detail() {
+    let peer = node_id('b');
+    let home = tempfile::tempdir().expect("home temp dir");
+    for args in [&["node", "list", &peer][..], &["nodes", &peer][..]] {
+        let run = run_cli_against_home(
+            |stream| {
+                let request = read_request(stream);
+                assert_eq!(
+                    request.body,
+                    AdminRequestBody::NodeShow { peer: node_id('b') }
+                );
+                respond(
+                    stream,
+                    &AdminResponse {
+                        protocol: ADMIN_PROTOCOL_VERSION,
+                        body: AdminResponseBody::NodeShow {
+                            node: NodeDetailView {
+                                node_id: node_id('b'),
+                                name: Some("node-b".to_owned()),
+                                state: NodeConnectionState::Offline,
+                                offline_reason: Some(NodeOfflineReason::SessionClosed),
+                            },
+                        },
+                    },
+                );
+                expect_no_more_requests(stream);
+            },
+            Some(home.path()),
+            args,
+        );
+        assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            format!(
+                "node_id: {peer}\nname: node-b\nstate: offline\noffline_reason: session_closed\n"
+            )
+        );
+        assert!(run.stderr.is_empty());
+    }
+    assert!(!home.path().join("aliases.lock").exists());
+}
+
+#[test]
+fn node_detail_reports_not_found_and_old_daemon_rejection_with_exit_five() {
     let missing = run_cli_against(
         |stream| {
             let request = read_request(stream);
@@ -365,7 +384,7 @@ fn node_show_reports_not_found_and_old_daemon_rejection_with_exit_five() {
                 ),
             );
         },
-        &["node", "show", &node_id('b')],
+        &["node", "list", &node_id('b')],
     );
     assert_eq!(missing.status.code(), Some(5), "stderr: {}", missing.stderr);
     assert_eq!(missing.stdout, "");
@@ -412,7 +431,7 @@ fn node_commands_never_echo_raw_server_errors() {
             "nexcab: node diagnostics are unavailable (internal)\n",
         ),
         (
-            vec!["node", "show", peer.as_str()],
+            vec!["node", "list", peer.as_str()],
             "nexcab: node diagnostics are unavailable (internal)\n",
         ),
     ] {
@@ -467,30 +486,43 @@ fn node_commands_never_echo_raw_server_errors() {
 
 #[test]
 fn node_diagnostics_usage_errors_exit_two() {
-    for args in [
-        vec!["node"],
-        vec!["node", "bad"],
-        vec!["node", "list", "extra"],
-        vec!["node", "show"],
-        vec!["node", "show", &node_id('b'), "extra"],
-    ] {
-        let runtime = tempfile::tempdir().expect("tempdir");
-        let run = run_cli(runtime.path(), &args);
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let home = tempfile::tempdir().expect("home temp dir");
+    let peer = node_id('b');
+    let listener = RecordingListener::spawn(runtime.path());
+    let cases: &[&[&str]] = &[
+        &["node"],
+        &["node", "bad"],
+        &["node", "show"],
+        &["node", "show", &peer],
+        &["node", "list", ""],
+        &["nodes", ""],
+        &["node", "list", "bad\tref"],
+        &["nodes", "bad\tref"],
+        &["node", "list", &peer, "extra"],
+        &["nodes", &peer, "extra"],
+    ];
+    for args in cases {
+        let run = run_cli_with_home(runtime.path(), Some(home.path()), args);
         assert_eq!(run.status.code(), Some(2), "args {args:?}: {}", run.stderr);
-        assert!(run.stdout.is_empty());
+        assert!(run.stdout.is_empty(), "args {args:?}");
     }
+    assert_eq!(listener.connection_count(), 0);
+    assert!(!home.path().join("aliases.lock").exists());
+    assert!(!home.path().join("aliases.toml").exists());
 }
 
 #[test]
 fn node_command_usage_errors_exit_two() {
     for args in [
-        vec!["invite", "--mode", "bad"],
-        vec!["invite", "--mode", "mutual", "--ttl", "zero"],
-        vec!["invite", "--ttl", "0"],
-        vec!["invite", "--ttl", "3601"],
-        vec!["link", "127.0.0.1:5022", "--token", "t"],
+        vec!["node", "invite", "--mode", "bad"],
+        vec!["node", "invite", "--mode", "mutual", "--ttl", "zero"],
+        vec!["node", "invite", "--ttl", "0"],
+        vec!["node", "invite", "--ttl", "3601"],
+        vec!["node", "join", "127.0.0.1:5022", "--token", "t"],
         vec![
-            "link",
+            "node",
+            "join",
             "127.0.0.1:5022",
             "--token",
             "t",
@@ -498,8 +530,8 @@ fn node_command_usage_errors_exit_two() {
             "p",
             "extra",
         ],
-        vec!["unlink"],
-        vec!["unlink", &node_id('b'), "--direction", "sideways"],
+        vec!["node", "revoke"],
+        vec!["node", "revoke", &node_id('b'), "--direction", "sideways"],
     ] {
         let runtime = tempfile::tempdir().expect("tempdir");
         let run = run_cli(runtime.path(), &args);
@@ -537,15 +569,20 @@ fn expect_no_more_requests(stream: &mut UnixStream) {
 }
 
 #[test]
-fn node_show_resolves_display_name_and_short_id_to_full_node_id() {
-    for reference in ["gpu-01", "aaaaaaaa"] {
+fn node_detail_resolves_display_name_and_short_id_to_full_node_id() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["node", "list", "gpu-01"], "gpu-01"),
+        (&["nodes", "aaaaaaaa"], "gpu-01"),
+        (&["node", "list", "list"], "list"),
+        (&["nodes", "list"], "list"),
+        (&["node", "list", "show"], "show"),
+        (&["nodes", "show"], "show"),
+    ];
+    for &(args, name) in cases {
         let id_a = node_id('a');
         let run = run_cli_against(
             |stream| {
-                respond_node_list(
-                    stream,
-                    vec![summary('a', Some("gpu-01")), summary('b', None)],
-                );
+                respond_node_list(stream, vec![summary('a', Some(name)), summary('b', None)]);
                 let request = read_request(stream);
                 assert_eq!(
                     request.body,
@@ -558,31 +595,27 @@ fn node_show_resolves_display_name_and_short_id_to_full_node_id() {
                         body: AdminResponseBody::NodeShow {
                             node: NodeDetailView {
                                 node_id: node_id('a'),
-                                name: Some("gpu-01".to_owned()),
+                                name: Some(name.to_owned()),
                                 state: NodeConnectionState::Online,
                                 offline_reason: None,
                             },
                         },
                     },
                 );
+                expect_no_more_requests(stream);
             },
-            &["node", "show", reference],
+            args,
         );
-        assert_eq!(
-            run.status.code(),
-            Some(0),
-            "ref {reference}: {}",
-            run.stderr
-        );
+        assert_eq!(run.status.code(), Some(0), "args {args:?}: {}", run.stderr);
         assert_eq!(
             run.stdout,
-            format!("node_id: {id_a}\nname: gpu-01\nstate: online\noffline_reason: -\n")
+            format!("node_id: {id_a}\nname: {name}\nstate: online\noffline_reason: -\n")
         );
     }
 }
 
 #[test]
-fn unlink_resolves_short_id_before_revoking() {
+fn revoke_resolves_short_id_before_revoking() {
     let run = run_cli_against(
         |stream| {
             respond_node_list(stream, vec![summary('b', None)]);
@@ -611,7 +644,7 @@ fn unlink_resolves_short_id_before_revoking() {
                 },
             );
         },
-        &["unlink", "bbbbbbbb", "--direction", "outbound"],
+        &["node", "revoke", "bbbbbbbb", "--direction", "outbound"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert!(run.stdout.contains(&format!("peer={}", node_id('b'))));
@@ -639,7 +672,7 @@ fn ambiguous_references_are_refused_without_sending_a_mutation() {
             respond_node_list(stream, colliding_ids);
             expect_no_more_requests(stream);
         },
-        &["node", "show", "abcd"],
+        &["node", "list", "abcd"],
     );
     assert_eq!(short_id.status.code(), Some(5), "{}", short_id.stderr);
     assert!(short_id.stdout.is_empty());
@@ -660,7 +693,7 @@ fn ambiguous_references_are_refused_without_sending_a_mutation() {
             );
             expect_no_more_requests(stream);
         },
-        &["node", "show", "ai"],
+        &["node", "list", "ai"],
     );
     assert_eq!(
         duplicate_name.status.code(),
@@ -688,16 +721,19 @@ fn alias_set_persists_and_resolves_across_processes() {
     let alias_path = home.join("aliases.toml");
 
     // A full node id resolves without contacting the daemon.
+    assert_alias(runtime.path(), &home, &id_a, "-");
+    assert!(!alias_path.exists());
+
     let set = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "ai"],
+        &["node", "alias", &id_a, "list"],
     );
     assert_eq!(set.status.code(), Some(0), "{}", set.stderr);
-    assert_eq!(set.stdout, format!("alias: ai node_id: {id_a}\n"));
+    assert_eq!(set.stdout, format!("alias: list node_id: {id_a}\n"));
     assert_eq!(
         std::fs::read_to_string(&alias_path).expect("read alias file"),
-        format!("version = 1\n\n[aliases]\n\"ai\" = \"{id_a}\"\n")
+        format!("version = 1\n\n[aliases]\n\"list\" = \"{id_a}\"\n")
     );
     {
         use std::os::unix::fs::PermissionsExt;
@@ -708,10 +744,18 @@ fn alias_set_persists_and_resolves_across_processes() {
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+    assert_alias(runtime.path(), &home, &id_a, "list");
 
-    let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-    assert_eq!(listed.status.code(), Some(0), "{}", listed.stderr);
-    assert_eq!(listed.stdout, format!("alias: ai node_id: {id_a}\n"));
+    let queried = run_cli_against_home(
+        |stream| {
+            respond_node_list(stream, vec![summary('a', Some("set")), summary('b', None)]);
+            expect_no_more_requests(stream);
+        },
+        Some(&home),
+        &["node", "alias", "LiSt"],
+    );
+    assert_eq!(queried.status.code(), Some(0), "{}", queried.stderr);
+    assert_eq!(queried.stdout, format!("alias: list node_id: {id_a}\n"));
 
     // A separate process resolves the persisted alias and still sends the full id.
     let shown = run_cli_against_home(
@@ -738,20 +782,27 @@ fn alias_set_persists_and_resolves_across_processes() {
             );
         },
         Some(&home),
-        &["node", "show", "ai"],
+        &["node", "list", "list"],
     );
     assert_eq!(shown.status.code(), Some(0), "{}", shown.stderr);
     assert!(shown.stdout.contains(&format!("node_id: {id_a}")));
 
-    // Assigning a new alias replaces the previous one for the same node.
-    let renamed = run_cli_with_home(
-        runtime.path(),
+    // Assigning by display name replaces the previous alias for the same node.
+    let renamed = run_cli_against_home(
+        |stream| {
+            respond_node_list(stream, vec![summary('a', Some("set")), summary('b', None)]);
+            expect_no_more_requests(stream);
+        },
         Some(&home),
-        &["node", "alias", "set", &id_a, "nas"],
+        &["node", "alias", "set", "nas"],
     );
     assert_eq!(renamed.status.code(), Some(0), "{}", renamed.stderr);
-    let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-    assert_eq!(listed.stdout, format!("alias: nas node_id: {id_a}\n"));
+    assert_eq!(renamed.stdout, format!("alias: nas node_id: {id_a}\n"));
+    assert_alias(runtime.path(), &home, &id_a, "nas");
+    assert_eq!(
+        std::fs::read_to_string(&alias_path).expect("read alias file"),
+        format!("version = 1\n\n[aliases]\n\"nas\" = \"{id_a}\"\n")
+    );
 
     // The replaced alias no longer resolves.
     let missing = run_cli_against_home(
@@ -760,28 +811,68 @@ fn alias_set_persists_and_resolves_across_processes() {
             expect_no_more_requests(stream);
         },
         Some(&home),
-        &["node", "show", "ai"],
+        &["node", "list", "list"],
     );
     assert_eq!(missing.status.code(), Some(5), "{}", missing.stderr);
-    assert_eq!(missing.stderr, "nexcab: peer not found: ai\n");
+    assert_eq!(missing.stderr, "nexcab: peer not found: list\n");
 
-    let removed = run_cli_with_home(
+    let cleared = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", &id_a, ""]);
+    assert_eq!(cleared.status.code(), Some(0), "{}", cleared.stderr);
+    assert_eq!(cleared.stdout, "alias removed: nas\n");
+    assert_alias(runtime.path(), &home, &id_a, "-");
+    assert_eq!(
+        std::fs::read_to_string(&alias_path).expect("read alias file"),
+        "version = 1\n\n[aliases]\n"
+    );
+
+    let set = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "remove", "nas"],
+        &["node", "alias", &id_a, "remove"],
     );
-    assert_eq!(removed.status.code(), Some(0), "{}", removed.stderr);
-    assert_eq!(removed.stdout, "alias removed: nas\n");
-    let empty = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-    assert_eq!(empty.status.code(), Some(0), "{}", empty.stderr);
-    assert_eq!(empty.stdout, "");
+    assert_eq!(set.status.code(), Some(0), "{}", set.stderr);
+    let cleared = run_cli_against_home(
+        |stream| {
+            respond_node_list(stream, vec![summary('a', None), summary('b', None)]);
+            expect_no_more_requests(stream);
+        },
+        Some(&home),
+        &["node", "alias", "ReMoVe", "--clear"],
+    );
+    assert_eq!(cleared.status.code(), Some(0), "{}", cleared.stderr);
+    assert_eq!(cleared.stdout, "alias removed: remove\n");
+    assert_alias(runtime.path(), &home, &id_a, "-");
+    assert_eq!(
+        std::fs::read_to_string(&alias_path).expect("read alias file"),
+        "version = 1\n\n[aliases]\n"
+    );
+
     let again = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "remove", "nas"],
+        &["node", "alias", &id_a, "--clear"],
     );
     assert_eq!(again.status.code(), Some(5), "{}", again.stderr);
-    assert_eq!(again.stderr, "nexcab: alias not found: nas\n");
+    assert!(again.stdout.is_empty());
+    assert_eq!(again.stderr, format!("nexcab: alias not found: {id_a}\n"));
+
+    let missing = run_cli_against_home(
+        |stream| {
+            respond_node_list(stream, vec![summary('a', Some("node-a"))]);
+            expect_no_more_requests(stream);
+        },
+        Some(&home),
+        &["node", "alias", "node-a", "--clear"],
+    );
+    assert_eq!(missing.status.code(), Some(5), "{}", missing.stderr);
+    assert!(missing.stdout.is_empty());
+    assert_eq!(missing.stderr, "nexcab: alias not found: node-a\n");
+}
+
+fn assert_alias(runtime: &Path, home: &Path, id: &str, alias: &str) {
+    let run = run_cli_with_home(runtime, Some(home), &["node", "alias", id]);
+    assert_eq!(run.status.code(), Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, format!("alias: {alias} node_id: {id}\n"));
 }
 
 #[test]
@@ -793,7 +884,7 @@ fn alias_equal_to_another_nodes_short_id_is_refused() {
     let set = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "bbbbbbbb"],
+        &["node", "alias", &id_a, "bbbbbbbb"],
     );
     assert_eq!(set.status.code(), Some(0), "{}", set.stderr);
 
@@ -806,7 +897,7 @@ fn alias_equal_to_another_nodes_short_id_is_refused() {
             expect_no_more_requests(stream);
         },
         Some(&home),
-        &["node", "show", "bbbbbbbb"],
+        &["node", "list", "bbbbbbbb"],
     );
     assert_eq!(run.status.code(), Some(5), "{}", run.stderr);
     assert!(run.stdout.is_empty());
@@ -827,22 +918,17 @@ fn alias_conflict_keeps_the_existing_mapping() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let id_a = node_id('a');
     let id_b = node_id('b');
-    let first = run_cli_with_home(
-        runtime.path(),
-        Some(&home),
-        &["node", "alias", "set", &id_a, "ai"],
-    );
+    let first = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", &id_a, "ai"]);
     assert_eq!(first.status.code(), Some(0), "{}", first.stderr);
-    let conflict = run_cli_with_home(
-        runtime.path(),
-        Some(&home),
-        &["node", "alias", "set", &id_b, "ai"],
-    );
+    let conflict = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", &id_b, "AI"]);
     assert_eq!(conflict.status.code(), Some(5), "{}", conflict.stderr);
     assert!(conflict.stdout.is_empty());
     assert!(conflict.stderr.contains("is already assigned to node"));
-    let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-    assert_eq!(listed.stdout, format!("alias: ai node_id: {id_a}\n"));
+    assert_alias(runtime.path(), &home, &id_a, "ai");
+    assert_eq!(
+        std::fs::read_to_string(home.join("aliases.toml")).expect("read alias file"),
+        format!("version = 1\n\n[aliases]\n\"ai\" = \"{id_a}\"\n")
+    );
 }
 
 #[test]
@@ -857,7 +943,7 @@ fn alias_write_failure_keeps_the_previous_file() {
     let first = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "old"],
+        &["node", "alias", &id_a, "old"],
     );
     assert_eq!(first.status.code(), Some(0), "{}", first.stderr);
     let before = std::fs::read_to_string(&alias_path).expect("read before");
@@ -865,7 +951,7 @@ fn alias_write_failure_keeps_the_previous_file() {
     let failed = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "new"],
+        &["node", "alias", &id_a, "new"],
     );
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).expect("restore home");
     assert_eq!(failed.status.code(), Some(5), "{}", failed.stderr);
@@ -875,8 +961,38 @@ fn alias_write_failure_keeps_the_previous_file() {
         std::fs::read_to_string(&alias_path).expect("read after"),
         before
     );
-    let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-    assert_eq!(listed.stdout, format!("alias: old node_id: {id_a}\n"));
+    assert_alias(runtime.path(), &home, &id_a, "old");
+}
+
+#[test]
+fn invalid_hostname_or_case_collision_never_yields_partial_nodes_or_rewrites_the_store() {
+    let home = tempfile::tempdir().expect("home");
+    let runtime = tempfile::tempdir().expect("runtime");
+    let file = home.path().join("aliases.toml");
+    for entries in [
+        format!("nas_1 = \"{}\"", node_id('a')),
+        format!("Nas = \"{}\"\nnas = \"{}\"", node_id('a'), node_id('b')),
+    ] {
+        let content = format!("version = 1\n[aliases]\n{entries}\n");
+        std::fs::write(&file, &content).expect("write invalid fixture");
+        let run = run_cli_against_home(
+            |stream| {
+                respond_node_list(stream, vec![summary('a', Some("other"))]);
+                expect_no_more_requests(stream);
+            },
+            Some(home.path()),
+            &["nodes"],
+        );
+        assert_eq!(run.status.code(), Some(5), "{}", run.stderr);
+        assert!(run.stdout.is_empty());
+        let set = run_cli_with_home(
+            runtime.path(),
+            Some(home.path()),
+            &["node", "alias", &node_id('a'), "new"],
+        );
+        assert_eq!(set.status.code(), Some(5), "{}", set.stderr);
+        assert_eq!(std::fs::read_to_string(&file).expect("read file"), content);
+    }
 }
 
 #[test]
@@ -887,13 +1003,17 @@ fn corrupt_alias_store_is_reported_and_never_overwritten() {
     let alias_path = home.join("aliases.toml");
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::write(&alias_path, "version = 9\n").expect("write corrupt file");
-    let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-    assert_eq!(listed.status.code(), Some(5), "{}", listed.stderr);
-    assert!(listed.stderr.contains("invalid alias store"));
+    let queried = run_cli_with_home(
+        runtime.path(),
+        Some(&home),
+        &["node", "alias", &node_id('a')],
+    );
+    assert_eq!(queried.status.code(), Some(5), "{}", queried.stderr);
+    assert!(queried.stderr.contains("invalid alias store"));
     let set = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &node_id('a'), "ai"],
+        &["node", "alias", &node_id('a'), "ai"],
     );
     assert_eq!(set.status.code(), Some(5), "{}", set.stderr);
     assert_eq!(
@@ -917,7 +1037,7 @@ fn unresolved_reference_on_old_daemon_reports_unsupported() {
                 ),
             );
         },
-        &["node", "show", "gpu-01"],
+        &["node", "list", "gpu-01"],
     );
     assert_eq!(run.status.code(), Some(5), "{}", run.stderr);
     assert!(run.stdout.is_empty());
@@ -930,26 +1050,37 @@ fn unresolved_reference_on_old_daemon_reports_unsupported() {
 #[test]
 fn node_alias_and_reference_usage_errors_exit_two() {
     let runtime = tempfile::tempdir().expect("tempdir");
+    let home = tempfile::tempdir().expect("home temp dir");
     let id_a = node_id('a');
     let id_b = node_id('b');
     for args in [
         vec!["node", "alias"],
-        vec!["node", "alias", "bad"],
-        vec!["node", "alias", "list", "extra"],
-        vec!["node", "alias", "set"],
-        vec!["node", "alias", "set", "ai"],
-        vec!["node", "alias", "set", "ai", "nas", "extra"],
-        vec!["node", "alias", "set", "ai", "bad alias"],
-        vec!["node", "alias", "set", id_a.as_str(), id_b.as_str()],
-        vec!["node", "alias", "remove"],
+        vec!["node", "alias", ""],
+        vec!["node", "alias", "--clear"],
+        vec!["node", "alias", "--unknown"],
+        vec!["node", "alias", "--edge", "nas"],
+        vec!["node", "revoke", "--edge"],
+        vec!["node", "alias", "ai", "nas", "extra"],
+        vec!["node", "alias", "ai", "bad alias"],
+        vec!["node", "alias", &id_a, "--edge"],
+        vec!["node", "alias", &id_a, "edge-"],
+        vec!["node", "alias", &id_a, "a..b"],
+        vec!["node", "alias", &id_a, "nas_1"],
+        vec!["node", "alias", &id_a, "127.0.0.1"],
+        vec!["node", "alias", id_a.as_str(), id_b.as_str()],
+        vec!["node", "alias", id_a.as_str(), "--unknown"],
+        vec!["node", "alias", id_a.as_str(), "--clear", "--clear"],
+        vec!["node", "alias", id_a.as_str(), "", "--clear"],
+        vec!["node", "alias", id_a.as_str(), "--clear", "nas"],
         vec!["node", "alias", "remove", "bad/alias"],
-        vec!["node", "show", ""],
-        vec!["unlink", "bad\tref"],
+        vec!["node", "revoke", "bad\tref"],
     ] {
-        let run = run_cli(runtime.path(), &args);
+        let run = run_cli_with_home(runtime.path(), Some(home.path()), &args);
         assert_eq!(run.status.code(), Some(2), "args {args:?}: {}", run.stderr);
         assert!(run.stdout.is_empty());
     }
+    assert!(!home.path().join("aliases.lock").exists());
+    assert!(!home.path().join("aliases.toml").exists());
 }
 
 /// Test-side holder of the CLI's cross-process alias lock file.
@@ -1011,7 +1142,7 @@ fn alias_set_blocks_on_lock_and_rechecks_conflict_against_latest_store() {
     let mut child = spawn_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_b, "prod"],
+        &["node", "alias", &id_b, "prod"],
     );
     assert_cli_waits_for_alias_lock(&mut child, "alias set");
     // Another writer commits prod -> A while this CLI waits for the lock.
@@ -1031,8 +1162,7 @@ fn alias_set_blocks_on_lock_and_rechecks_conflict_against_latest_store() {
         run.stderr
     );
     assert!(run.stderr.contains(&id_a), "{}", run.stderr);
-    let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-    assert_eq!(listed.stdout, format!("alias: prod node_id: {id_a}\n"));
+    assert_alias(runtime.path(), &home, &id_a, "prod");
     assert_eq!(
         std::fs::read_to_string(&store_path).expect("read store"),
         format!("version = 1\n\n[aliases]\n\"prod\" = \"{id_a}\"\n")
@@ -1040,7 +1170,7 @@ fn alias_set_blocks_on_lock_and_rechecks_conflict_against_latest_store() {
 }
 
 #[test]
-fn alias_set_and_remove_apply_to_the_latest_store_after_waiting_for_lock() {
+fn alias_set_and_clear_apply_to_the_latest_store_after_waiting_for_lock() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let home_root = tempfile::tempdir().expect("home temp dir");
     let home = home_root.path().join("home");
@@ -1061,7 +1191,7 @@ fn alias_set_and_remove_apply_to_the_latest_store_after_waiting_for_lock() {
         let mut child = spawn_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "set", &id_b, "new"],
+            &["node", "alias", &id_b, "new"],
         );
         assert_cli_waits_for_alias_lock(&mut child, "alias set");
         std::fs::write(
@@ -1073,11 +1203,10 @@ fn alias_set_and_remove_apply_to_the_latest_store_after_waiting_for_lock() {
         let run = wait_cli(child);
         assert_eq!(run.status.code(), Some(0), "{}", run.stderr);
         assert_eq!(run.stdout, format!("alias: new node_id: {id_b}\n"));
-        let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
         assert_eq!(
-            listed.stdout,
+            std::fs::read_to_string(&store_path).expect("read store"),
             format!(
-                "alias: added node_id: {id_d}\nalias: keep node_id: {id_c}\nalias: new node_id: {id_b}\n"
+                "version = 1\n\n[aliases]\n\"added\" = \"{id_d}\"\n\"keep\" = \"{id_c}\"\n\"new\" = \"{id_b}\"\n"
             )
         );
         let contents = std::fs::read_to_string(&store_path).expect("read store");
@@ -1094,9 +1223,9 @@ fn alias_set_and_remove_apply_to_the_latest_store_after_waiting_for_lock() {
         let mut child = spawn_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "remove", "keep"],
+            &["node", "alias", &id_c, "--clear"],
         );
-        assert_cli_waits_for_alias_lock(&mut child, "alias remove");
+        assert_cli_waits_for_alias_lock(&mut child, "alias clear");
         std::fs::write(
             &store_path,
             format!(
@@ -1108,11 +1237,10 @@ fn alias_set_and_remove_apply_to_the_latest_store_after_waiting_for_lock() {
         let run = wait_cli(child);
         assert_eq!(run.status.code(), Some(0), "{}", run.stderr);
         assert_eq!(run.stdout, "alias removed: keep\n");
-        let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
         assert_eq!(
-            listed.stdout,
+            std::fs::read_to_string(&store_path).expect("read store"),
             format!(
-                "alias: added node_id: {id_d}\nalias: later node_id: {id_a}\nalias: new node_id: {id_b}\n"
+                "version = 1\n\n[aliases]\n\"added\" = \"{id_d}\"\n\"later\" = \"{id_a}\"\n\"new\" = \"{id_b}\"\n"
             )
         );
     }
@@ -1129,12 +1257,12 @@ fn concurrent_alias_set_of_the_same_alias_has_one_winner_and_consistent_store() 
         let first = spawn_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "set", &id_a, "prod"],
+            &["node", "alias", &id_a, "prod"],
         );
         let second = spawn_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "set", &id_b, "prod"],
+            &["node", "alias", &id_b, "prod"],
         );
         let first = wait_cli(first);
         let second = wait_cli(second);
@@ -1159,12 +1287,7 @@ fn concurrent_alias_set_of_the_same_alias_has_one_winner_and_consistent_store() 
             "round {round}: {:?}",
             loser.stderr
         );
-        let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-        assert_eq!(
-            listed.stdout,
-            format!("alias: prod node_id: {winner_id}\n"),
-            "round {round}"
-        );
+        assert_alias(runtime.path(), &home, &winner_id, "prod");
         let contents = std::fs::read_to_string(home.join("aliases.toml")).expect("read store");
         assert_eq!(
             contents,
@@ -1182,15 +1305,12 @@ fn concurrent_alias_set_of_different_aliases_keeps_both_updates() {
     for round in 0..20 {
         let home_root = tempfile::tempdir().expect("home temp dir");
         let home = home_root.path().join("home");
-        let first = spawn_cli_with_home(
-            runtime.path(),
-            Some(&home),
-            &["node", "alias", "set", &id_a, "ai"],
-        );
+        let first =
+            spawn_cli_with_home(runtime.path(), Some(&home), &["node", "alias", &id_a, "ai"]);
         let second = spawn_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "set", &id_b, "nas"],
+            &["node", "alias", &id_b, "nas"],
         );
         let first = wait_cli(first);
         let second = wait_cli(second);
@@ -1206,12 +1326,8 @@ fn concurrent_alias_set_of_different_aliases_keeps_both_updates() {
             "round {round}: {}",
             second.stderr
         );
-        let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
-        assert_eq!(
-            listed.stdout,
-            format!("alias: ai node_id: {id_a}\nalias: nas node_id: {id_b}\n"),
-            "round {round}"
-        );
+        assert_alias(runtime.path(), &home, &id_a, "ai");
+        assert_alias(runtime.path(), &home, &id_b, "nas");
         let contents = std::fs::read_to_string(home.join("aliases.toml")).expect("read store");
         assert_eq!(
             contents,
@@ -1222,7 +1338,7 @@ fn concurrent_alias_set_of_different_aliases_keeps_both_updates() {
 }
 
 #[test]
-fn concurrent_alias_remove_is_not_resurrected_by_concurrent_set() {
+fn concurrent_alias_clear_is_not_resurrected_by_concurrent_set() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let id_a = node_id('a');
     let id_b = node_id('b');
@@ -1233,24 +1349,24 @@ fn concurrent_alias_remove_is_not_resurrected_by_concurrent_set() {
         let setup_prod = run_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "set", &id_a, "prod"],
+            &["node", "alias", &id_a, "prod"],
         );
         assert_eq!(setup_prod.status.code(), Some(0), "round {round}");
         let setup_keep = run_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "set", &id_c, "keep"],
+            &["node", "alias", &id_c, "keep"],
         );
         assert_eq!(setup_keep.status.code(), Some(0), "round {round}");
         let remove = spawn_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "remove", "prod"],
+            &["node", "alias", &id_a, "--clear"],
         );
         let add = spawn_cli_with_home(
             runtime.path(),
             Some(&home),
-            &["node", "alias", "set", &id_b, "new"],
+            &["node", "alias", &id_b, "new"],
         );
         let remove = wait_cli(remove);
         let add = wait_cli(add);
@@ -1261,10 +1377,9 @@ fn concurrent_alias_remove_is_not_resurrected_by_concurrent_set() {
             remove.stderr
         );
         assert_eq!(add.status.code(), Some(0), "round {round}: {}", add.stderr);
-        let listed = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", "list"]);
         assert_eq!(
-            listed.stdout,
-            format!("alias: keep node_id: {id_c}\nalias: new node_id: {id_b}\n"),
+            std::fs::read_to_string(home.join("aliases.toml")).expect("read store"),
+            format!("version = 1\n\n[aliases]\n\"keep\" = \"{id_c}\"\n\"new\" = \"{id_b}\"\n"),
             "round {round}"
         );
         let contents = std::fs::read_to_string(home.join("aliases.toml")).expect("read store");
@@ -1276,7 +1391,7 @@ fn concurrent_alias_remove_is_not_resurrected_by_concurrent_set() {
 }
 
 #[test]
-fn ambiguous_unlink_is_refused_without_sending_unlink_request() {
+fn ambiguous_revoke_is_refused_without_sending_unlink_request() {
     let run = run_cli_against(
         |stream| {
             respond_node_list(
@@ -1285,7 +1400,7 @@ fn ambiguous_unlink_is_refused_without_sending_unlink_request() {
             );
             expect_no_more_requests(stream);
         },
-        &["unlink", "ai", "--direction", "outbound"],
+        &["node", "revoke", "ai", "--direction", "outbound"],
     );
     assert_eq!(run.status.code(), Some(5), "{}", run.stderr);
     assert!(run.stdout.is_empty());
@@ -1298,14 +1413,14 @@ fn ambiguous_unlink_is_refused_without_sending_unlink_request() {
         )
     );
 
-    // Alias equal to another node's short id is also ambiguous for unlink.
+    // Alias equal to another node's short id is also ambiguous for revoke.
     let home_root = tempfile::tempdir().expect("home temp dir");
     let home = home_root.path().join("home");
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let set = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &node_id('a'), "bbbbbbbb"],
+        &["node", "alias", &node_id('a'), "bbbbbbbb"],
     );
     assert_eq!(set.status.code(), Some(0), "{}", set.stderr);
     let run = run_cli_against_home(
@@ -1317,7 +1432,7 @@ fn ambiguous_unlink_is_refused_without_sending_unlink_request() {
             expect_no_more_requests(stream);
         },
         Some(&home),
-        &["unlink", "bbbbbbbb", "--direction", "outbound"],
+        &["node", "revoke", "bbbbbbbb", "--direction", "outbound"],
     );
     assert_eq!(run.status.code(), Some(5), "{}", run.stderr);
     assert!(run.stdout.is_empty());
@@ -1410,7 +1525,7 @@ fn alias_set_holds_lock_across_node_list_and_refuses_cross_snapshot_misselection
     let child = spawn_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", "prod", "new"],
+        &["node", "alias", "prod", "new"],
     );
 
     // The CLI must not query the daemon while waiting for the alias lock, so
@@ -1459,8 +1574,10 @@ fn peer_lookup_commands_hold_lock_across_node_list_and_refuse_cross_snapshot_mis
     let id_a = node_id('a');
     let id_b = node_id('b');
     for args in [
-        vec!["node", "show", "prod"],
-        vec!["unlink", "prod", "--direction", "outbound"],
+        vec!["node", "list", "prod"],
+        vec!["node", "revoke", "prod", "--direction", "outbound"],
+        vec!["node", "alias", "prod"],
+        vec!["node", "alias", "prod", "--clear"],
     ] {
         let runtime = tempfile::tempdir().expect("runtime temp dir");
         let home_root = tempfile::tempdir().expect("home temp dir");
@@ -1510,7 +1627,7 @@ fn peer_lookup_commands_hold_lock_across_node_list_and_refuse_cross_snapshot_mis
             server
                 .request(std::time::Duration::from_millis(150))
                 .is_none(),
-            "args {args:?}: no follow-up node show or unlink request may be sent"
+            "args {args:?}: no follow-up management request may be sent"
         );
         assert_eq!(
             std::fs::read_to_string(&store_path).expect("read store"),
@@ -1525,9 +1642,11 @@ fn peer_lookup_commands_hold_lock_across_node_list_and_refuse_cross_snapshot_mis
 fn failed_node_list_query_releases_the_alias_lock() {
     let id_a = node_id('a');
     for args in [
-        vec!["node", "alias", "set", "prod", "new"],
-        vec!["node", "show", "prod"],
-        vec!["unlink", "prod", "--direction", "outbound"],
+        vec!["node", "alias", "prod", "new"],
+        vec!["node", "list", "prod"],
+        vec!["node", "revoke", "prod", "--direction", "outbound"],
+        vec!["node", "alias", "prod"],
+        vec!["node", "alias", "prod", "--clear"],
     ] {
         let runtime = tempfile::tempdir().expect("runtime temp dir");
         let home_root = tempfile::tempdir().expect("home temp dir");
@@ -1543,11 +1662,8 @@ fn failed_node_list_query_releases_the_alias_lock() {
 
         // While the first process waits for its NodeList response it holds the
         // alias lock; a second writer must block on that lock.
-        let mut second = spawn_cli_with_home(
-            runtime.path(),
-            Some(&home),
-            &["node", "alias", "set", &id_a, "ai"],
-        );
+        let mut second =
+            spawn_cli_with_home(runtime.path(), Some(&home), &["node", "alias", &id_a, "ai"]);
         assert_cli_waits_for_alias_lock(
             &mut second,
             &format!("full-id alias set while query holds lock ({args:?})"),
@@ -1657,19 +1773,19 @@ fn hanging_node_list_query_gives_lock_waiters_a_bounded_busy_exit() {
     let store_path = home.join("aliases.toml");
 
     let server = GatedServer::spawn(runtime.path());
-    let mut show = spawn_cli_with_home(runtime.path(), Some(&home), &["node", "show", "prod"]);
+    let mut show = spawn_cli_with_home(runtime.path(), Some(&home), &["node", "list", "prod"]);
     let request = server
         .request(std::time::Duration::from_millis(1000))
-        .expect("NodeList request from node show");
+        .expect("NodeList request from node list");
     assert_eq!(request.body, AdminRequestBody::NodeList);
 
-    // The server withholds the NodeList response; `node show` holds the alias
+    // The server withholds the NodeList response; `node list` holds the alias
     // lock while waiting for it. A pure local writer must fail boundedly.
     let started = std::time::Instant::now();
     let waiter = spawn_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "dev"],
+        &["node", "alias", &id_a, "dev"],
     );
     let waiter = wait_cli(waiter);
     let waiter_elapsed = started.elapsed();
@@ -1716,7 +1832,7 @@ fn hanging_node_list_query_gives_lock_waiters_a_bounded_busy_exit() {
     let retry = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "dev"],
+        &["node", "alias", &id_a, "dev"],
     );
     assert_eq!(retry.status.code(), Some(0), "{}", retry.stderr);
     assert_eq!(retry.stdout, format!("alias: dev node_id: {id_a}\n"));
@@ -1737,44 +1853,20 @@ fn busy_waiters_make_no_daemon_requests_and_no_writes() {
     let lock = HeldAliasLock::acquire(&home);
     let listener = RecordingListener::spawn(runtime.path());
     let started = std::time::Instant::now();
-    let waiters: Vec<(&[&str], std::process::Child)> = vec![
-        (
-            &["node", "show", "prod"],
-            spawn_cli_with_home(runtime.path(), Some(&home), &["node", "show", "prod"]),
-        ),
-        (
-            &["unlink", "prod", "--direction", "outbound"],
-            spawn_cli_with_home(
-                runtime.path(),
-                Some(&home),
-                &["unlink", "prod", "--direction", "outbound"],
-            ),
-        ),
-        (
-            &["node", "alias", "set", "prod", "new"],
-            spawn_cli_with_home(
-                runtime.path(),
-                Some(&home),
-                &["node", "alias", "set", "prod", "new"],
-            ),
-        ),
-        (
-            &["node", "alias", "remove", "keep"],
-            spawn_cli_with_home(
-                runtime.path(),
-                Some(&home),
-                &["node", "alias", "remove", "keep"],
-            ),
-        ),
-        (
-            &["node", "alias", "set", "--full-id"],
-            spawn_cli_with_home(
-                runtime.path(),
-                Some(&home),
-                &["node", "alias", "set", &id_a, "dev"],
-            ),
-        ),
+    let cases: &[&[&str]] = &[
+        &["node", "list", "prod"],
+        &["nodes", "prod"],
+        &["node", "revoke", "prod", "--direction", "outbound"],
+        &["node", "alias", "prod", "new"],
+        &["node", "alias", "prod", "--clear"],
+        &["node", "alias", "prod"],
+        &["node", "alias", &id_a, "--clear"],
+        &["node", "alias", &id_a, "dev"],
     ];
+    let waiters: Vec<_> = cases
+        .iter()
+        .map(|args| (args, spawn_cli_with_home(runtime.path(), Some(&home), args)))
+        .collect();
     for (args, child) in waiters {
         let run = wait_cli(child);
         assert_eq!(run.status.code(), Some(6), "args {args:?}: {}", run.stderr);
@@ -1808,7 +1900,7 @@ fn busy_waiters_make_no_daemon_requests_and_no_writes() {
     let retry = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "dev"],
+        &["node", "alias", &id_a, "dev"],
     );
     assert_eq!(retry.status.code(), Some(0), "{}", retry.stderr);
     assert_eq!(
@@ -1830,7 +1922,7 @@ fn short_lock_contention_waits_then_succeeds() {
     let mut waiter = spawn_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "dev"],
+        &["node", "alias", &id_a, "dev"],
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(
@@ -1864,7 +1956,7 @@ fn alias_lock_system_errors_exit_five_not_busy() {
     let invalid = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "dev"],
+        &["node", "alias", &id_a, "dev"],
     );
     println!(
         "R4_SYSTEM_ERROR invalid_lock exit={:?} elapsed={:?} stderr={:?}",
@@ -1891,7 +1983,7 @@ fn alias_lock_system_errors_exit_five_not_busy() {
     let denied = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "dev"],
+        &["node", "alias", &id_a, "dev"],
     );
     let elapsed = started.elapsed();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).expect("restore home");
@@ -1929,7 +2021,7 @@ fn expired_lock_waiter_exits_busy_without_writing_and_retry_succeeds() {
     let mut waiter = spawn_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "dev"],
+        &["node", "alias", &id_a, "dev"],
     );
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(
@@ -1971,7 +2063,7 @@ fn expired_lock_waiter_exits_busy_without_writing_and_retry_succeeds() {
     let retry = run_cli_with_home(
         runtime.path(),
         Some(&home),
-        &["node", "alias", "set", &id_a, "dev"],
+        &["node", "alias", &id_a, "dev"],
     );
     println!(
         "R5_EXPIRED_WRITER_RETRY exit={:?} elapsed={:?}",
@@ -1996,7 +2088,7 @@ fn expired_non_full_reference_exits_busy_without_ipc_and_retry_succeeds() {
 
     let lock = HeldAliasLock::acquire(&home);
     let listener = RecordingListener::spawn(runtime.path());
-    let mut waiter = spawn_cli_with_home(runtime.path(), Some(&home), &["node", "show", "prod"]);
+    let mut waiter = spawn_cli_with_home(runtime.path(), Some(&home), &["node", "list", "prod"]);
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(
         waiter.try_wait().expect("poll waiter").is_none(),
@@ -2057,7 +2149,7 @@ fn expired_non_full_reference_exits_busy_without_ipc_and_retry_succeeds() {
             );
         },
         Some(&home),
-        &["node", "show", "prod"],
+        &["node", "list", "prod"],
     );
     assert_eq!(retry.status.code(), Some(0), "{}", retry.stderr);
     assert!(retry.stdout.contains(&format!("node_id: {id_a}")));
