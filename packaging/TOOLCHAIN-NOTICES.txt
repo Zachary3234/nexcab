@@ -48,8 +48,24 @@ GCC 15.2.0 | libgcc/crtstuff.c | GPL-3.0-or-later WITH GCC-exception-3.1 | https
 GCC 15.2.0 | COPYING3=c53a65c2fd56
 GCC 15.2.0 | COPYING.RUNTIME=f130d9ea1a94
 
-Windows MSVC 目标使用系统提供的 VCRUNTIME140.dll 和通用 C 运行库（UCRT）。
-安装包不附带 Microsoft 运行库或开发工具。
+musl 1.2.6 单独列明的版权与许可
+以下按两程序链接时选取的对象列出对应声明，包含链接器可能移除的未用部分。
+标明 MIT 的文件可参阅前列 musl-COPYRIGHT 的 MIT 许可正文。
+
+musl-1.2.6/src/math/cbrt.c | notice=11a1dc1ce0b6
+musl-1.2.6/src/math/exp.c | notice=7e52a70e5de1
+musl-1.2.6/src/math/exp_data.c | notice=f6b5b71ae6dc
+musl-1.2.6/src/math/log.c | notice=7d44f8a20ce2
+musl-1.2.6/src/math/log2.c | notice=c359dfaf1576
+musl-1.2.6/src/math/log2_data.c | notice=74ae9464d178
+musl-1.2.6/src/math/log_data.c | notice=d22e34751c18
+musl-1.2.6/src/stdlib/qsort.c | notice=a2f67fe4a33e
+musl-1.2.6/src/thread/x86_64/__set_thread_area.s | notice=cad216cb970c
+musl-1.2.6/src/thread/x86_64/__unmapself.s | notice=cad216cb970c
+
+Windows MSVC 目标
+两个程序包含由 MSVC 工具链链接的启动代码，使用系统提供的 VCRUNTIME140.dll
+和通用 C 运行库（UCRT）。安装包不另附 Microsoft 运行库 DLL 或开发工具。
 
 === 288ceccbec5d ===
 Copyright (c) 2016-2018 The gimli Developers
@@ -2028,3 +2044,90 @@ consistent with the licensing of the Independent Modules.
 The availability of this Exception does not imply any general
 presumption that third-party software is unaffected by the copyleft
 requirements of the license of GCC.
+
+=== 11a1dc1ce0b6 ===
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ *
+ * Optimized by Bruce D. Evans.
+ */
+
+=== 7e52a70e5de1 ===
+/*
+ * Double-precision e^x function.
+ *
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+
+=== f6b5b71ae6dc ===
+/*
+ * Shared data between exp, exp2 and pow.
+ *
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+
+=== 7d44f8a20ce2 ===
+/*
+ * Double-precision log(x) function.
+ *
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+
+=== c359dfaf1576 ===
+/*
+ * Double-precision log2(x) function.
+ *
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+
+=== 74ae9464d178 ===
+/*
+ * Data for log2.
+ *
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+
+=== d22e34751c18 ===
+/*
+ * Data for log.
+ *
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+
+=== a2f67fe4a33e ===
+/* Copyright (C) 2011 by Lynn Ochs
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+=== cad216cb970c ===
+/* Copyright 2011-2012 Nicholas J. Kain, licensed under standard MIT license */

@@ -19,10 +19,14 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { test } = require("node:test");
+const { parseToml } = require("./metadata");
 const { readTarGz, readZip, writeTarGz, writeZip } = require("./archive");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const PACKAGE_JS = path.join(REPO_ROOT, "scripts", "package.js");
+const WORKSPACE_VERSION = parseToml(
+  fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml")),
+).workspace.package.version;
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "np-"));
 
 function sha256(data) {
@@ -109,7 +113,7 @@ function buildLinuxPackage(outDir, version) {
   }
   const archive = path.join(
     outDir,
-    `nexcab-${version || "0.1.0"}-linux-x86_64.tar.gz`,
+    `nexcab-${version || WORKSPACE_VERSION}-linux-x86_64.tar.gz`,
   );
   if (!fs.existsSync(archive)) {
     throw new Error(`archive not produced: ${archive}`);
@@ -368,6 +372,7 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
     assert.ok(!fs.existsSync(env.HOME));
   }
   const manifest = readManifest(extract);
+  assert.equal(manifest.version, WORKSPACE_VERSION);
   const entries = await readTarGz(fs.readFileSync(archive));
   assert.ok(entries.length > 0);
   for (const entry of entries) {
