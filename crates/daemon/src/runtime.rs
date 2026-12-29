@@ -691,11 +691,6 @@ impl DaemonRuntime {
         Ok(Some(outcome))
     }
 
-    /// Returns the configured restricted enrollment node listen address.
-    pub fn node_listen(&self) -> std::net::SocketAddr {
-        self.config.node_listen
-    }
-
     pub(crate) fn node_failure_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         self.node_service
             .as_ref()
@@ -1056,10 +1051,7 @@ fn complete_runtime(
         &file_identity,
         &scheduler,
     )?));
-    let nodes = Arc::new(
-        NodeManager::new(enrollment_store, &identity)?
-            .with_configured_peers(config.node_peers.clone()),
-    );
+    let nodes = Arc::new(NodeManager::new(enrollment_store, &identity)?);
 
     let (services, route_changes) =
         ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
@@ -1193,9 +1185,6 @@ fn write_startup_header(
 ) -> Result<(), RuntimeError> {
     logger.info(&format!("startup: home {}", home.root().display()))?;
     logger.info(&format!("daemon name: {}", config.name))?;
-    if let Some(hint) = config.migration_hint() {
-        logger.warn(hint)?;
-    }
     if let Some(warning) = config.gateway_exposure_warning() {
         logger.warn(&warning)?;
     }

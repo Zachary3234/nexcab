@@ -168,12 +168,15 @@ fn config_parse_reads_only_the_requested_config_and_redacts_errors() {
     );
     assert_eq!(fs::read_to_string(&config).unwrap(), valid);
 
-    fs::write(&config, "[node]\nmode = 'passive'\n").unwrap();
-    assert_eq!(
-        parse_config(&config).unwrap(),
-        json!({"parsed": true, "root_keys": ["node"], "daemon": {}})
-    );
     for invalid in [
+        "# Old placeholder\n",
+        "[node]\nmode = 'passive'\n",
+        "[daemon]\n[node.peers]\n",
+        "[daemon]\n[gateway]\n",
+        "daemon = false\n",
+        "daemon = ''\n",
+        "daemon = 0\n",
+        "daemon = []\n",
         "daemon = 'fixture-data'\n",
         "[daemon]\nname = 'fixture-data'\nname = 'duplicate'\n",
         "[daemon]\nname = ['fixture-data', 2026-12-29]\n",

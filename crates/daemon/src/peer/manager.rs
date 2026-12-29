@@ -630,7 +630,6 @@ mod deferred_tests {
             Arc::new(Mutex::new(store)),
             node.clone(),
             crate::config::NodeMode::Passive,
-            BTreeMap::new(),
         ));
         let dispatcher = Arc::new(SessionDispatcher::new(
             crate::session::HandshakeConfig::new(node.clone()),

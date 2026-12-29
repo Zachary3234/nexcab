@@ -148,50 +148,8 @@ fn assert_no_sidecars(path: &Path) {
 }
 
 #[test]
-fn legacy_config_logs_migration_hint_and_daemon_config_logs_gateway_exposure_warning() {
+fn daemon_config_logs_gateway_exposure_warning() {
     let temp = tempfile::tempdir().expect("temp directory");
-    let legacy_home = temp.path().join("legacy-home");
-    nexcab_platform::ensure_directory(&legacy_home, nexcab_platform::DirectoryPolicy::OwnerOnly)
-        .expect("private directory");
-    // Previous placeholder content from earlier releases: must be treated as
-    // legacy, never overwritten, and never expanded to wildcard listeners.
-    let legacy_placeholder = "# NexCab static runtime configuration.\n# Created on first start. Static parameters are added by later tasks.\n";
-    let legacy_config_path = legacy_home.join("config.toml");
-    std::fs::write(&legacy_config_path, legacy_placeholder).expect("write legacy placeholder");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&legacy_config_path, std::fs::Permissions::from_mode(0o600))
-            .expect("private legacy config");
-    }
-    {
-        let mut runtime =
-            DaemonRuntime::initialize(Some(&legacy_home)).expect("initialize legacy runtime");
-        runtime.shutdown().expect("shutdown legacy runtime");
-    }
-    assert_eq!(
-        std::fs::read_to_string(&legacy_config_path).expect("read legacy config"),
-        legacy_placeholder,
-        "legacy placeholder config must never be overwritten"
-    );
-    let legacy_log = read_log(&legacy_home);
-    assert!(
-        legacy_log.contains("WARN legacy configuration detected"),
-        "legacy config must log the migration hint: {legacy_log}"
-    );
-    assert!(
-        legacy_log.contains("node enrollment listening: 127.0.0.1:"),
-        "legacy placeholder must keep the loopback ephemeral node listener: {legacy_log}"
-    );
-    assert!(
-        !legacy_log.contains("node enrollment listening: 0.0.0.0"),
-        "legacy placeholder must not expand to wildcard listeners: {legacy_log}"
-    );
-    assert!(
-        !legacy_log.contains("security warning"),
-        "loopback gateway must not log the exposure warning: {legacy_log}"
-    );
-
     let daemon_home = temp.path().join("daemon-home");
     nexcab_platform::ensure_directory(&daemon_home, nexcab_platform::DirectoryPolicy::OwnerOnly)
         .expect("private directory");
@@ -221,10 +179,6 @@ fn legacy_config_logs_migration_hint_and_daemon_config_logs_gateway_exposure_war
     );
     assert!(daemon_log.contains("remote node services"));
     assert!(daemon_log.contains("firewall rules are not changed"));
-    assert!(
-        !daemon_log.contains("legacy configuration detected"),
-        "daemon schema must not log the legacy migration hint: {daemon_log}"
-    );
 }
 
 #[test]
@@ -397,8 +351,11 @@ fn repeated_initialization_preserves_identity_and_custom_config() {
         node_id
     };
 
-    let custom_config = "# custom configuration\nsetting = 1\n";
-    std::fs::write(home_path.join("config.toml"), custom_config).expect("write custom config");
+    let custom_config = format!(
+        "# custom configuration\nsetting = 1\n{}\n[extension]\nname = \"keep\"\n",
+        default_isolated_config(),
+    );
+    std::fs::write(home_path.join("config.toml"), &custom_config).expect("write custom config");
 
     for _ in 0..2 {
         let mut runtime = DaemonRuntime::initialize(Some(&home_path)).expect("repeated initialize");
@@ -913,22 +870,36 @@ fn existing_config_and_service_errors_reject_before_log_and_writes() {
     let (home, _) = make_initialized_home(temp.path(), "bad-config");
     let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");
     let db_before = fs::read(db_path(&home)).expect("db");
-    write_config(&home, "[daemon\nbroken");
-    let invalid_config = fs::read(home.join("config.toml")).expect("config");
-    let error = initialize_home_preserving_cleanup(&home).expect_err("config rejected");
-    assert!(
-        matches!(error, RuntimeError::Config(_)),
-        "unexpected error: {error:?}"
-    );
-    assert_eq!(
-        fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
-        log_before
-    );
-    assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
-    assert_eq!(
-        fs::read(home.join("config.toml")).expect("config"),
-        invalid_config
-    );
+    let key_before = fs::read(key_path(&home)).expect("key");
+    for (invalid, expected) in [
+        ("[daemon\nbroken", "config TOML parse error"),
+        ("# Old placeholder\n", "config requires a [daemon] table"),
+        (
+            "[daemon]\n[node]\n",
+            "unsupported prototype config section [node]",
+        ),
+        (
+            "[daemon]\n[gateway]\n",
+            "unsupported prototype config section [gateway]",
+        ),
+    ] {
+        write_config(&home, invalid);
+        let error = initialize_home_preserving_cleanup(&home).expect_err("config rejected");
+        assert!(
+            matches!(error, RuntimeError::Config(_)) && error.to_string().contains(expected),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            fs::read(home.join("logs").join("nexcabd.log")).expect("log"),
+            log_before
+        );
+        assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
+        assert_eq!(fs::read(key_path(&home)).expect("key"), key_before);
+        assert_eq!(
+            fs::read(home.join("config.toml")).expect("config"),
+            invalid.as_bytes()
+        );
+    }
 
     let (home, _) = make_initialized_home(temp.path(), "bad-service");
     let log_before = fs::read(home.join("logs").join("nexcabd.log")).expect("log");

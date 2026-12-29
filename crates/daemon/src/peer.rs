@@ -1,7 +1,7 @@
 //! CAB-011 peer connection state machine.
 //!
 //! One worker task manages each peer: it derives dial eligibility from the
-//! current relations and configured addresses, dials with exponential backoff,
+//! current relations and effective dial addresses, dials with exponential backoff,
 //! performs the CAB-010 handshake, keeps one Ready session per peer, sends and
 //! validates `session.heartbeat` frames, closes expired sessions and cancels
 //! dialing, backoff and handshakes on stop or revocation.

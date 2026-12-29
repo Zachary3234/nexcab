@@ -1,7 +1,6 @@
 //! Peer eligibility, dial addresses, and credential resolution.
 
 use nexcab_protocol::message::RelationRevoke;
-use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -42,10 +41,9 @@ pub struct PeerEnvironment {
     pub mode: NodeMode,
     /// Whether at least one active relation exists for this peer.
     pub has_active_grant: bool,
-    /// Effective dial addresses in preference order: an explicit local
-    /// override list replaces recorded addresses; otherwise legacy configured
-    /// addresses come first followed by enrollment-derived addresses. Empty
-    /// while the committed override state cannot be read, which pauses dialing.
+    /// Effective dial addresses in preference order, from the committed local
+    /// override when present or otherwise from enrollment. Dialing pauses when
+    /// the override state cannot be read.
     pub addresses: Vec<SocketAddr>,
     /// Bound dial credential; `None` means dialing is refused.
     pub credential: Option<DialCredential>,
@@ -56,7 +54,7 @@ pub(super) type PolicyEnvironment = (PeerEnvironment, AddressPolicy);
 
 /// Source of peer eligibility, addresses and credentials.
 pub trait PeerDirectory: Send + Sync {
-    /// Known peers (configured peers plus peers with relations).
+    /// Peers known to this directory.
     fn peers(&self) -> Vec<String>;
     /// Re-reads the current environment for `peer`.
     fn environment(&self, peer: &str) -> PeerEnvironment;
@@ -97,35 +95,26 @@ pub struct StorePeerDirectory {
     store: Arc<Mutex<EnrollmentStore>>,
     local_node_id: String,
     mode: NodeMode,
-    configured: BTreeMap<String, Vec<SocketAddr>>,
 }
 
 impl StorePeerDirectory {
     /// Creates a store-backed directory for the local node.
-    pub fn new(
-        store: Arc<Mutex<EnrollmentStore>>,
-        local_node_id: String,
-        mode: NodeMode,
-        configured: BTreeMap<String, Vec<SocketAddr>>,
-    ) -> Self {
+    pub fn new(store: Arc<Mutex<EnrollmentStore>>, local_node_id: String, mode: NodeMode) -> Self {
         Self {
             store,
             local_node_id,
             mode,
-            configured,
         }
     }
 }
 
 impl PeerDirectory for StorePeerDirectory {
     fn checked_peers(&self) -> Result<Vec<String>, EnrollmentError> {
-        let mut peers: BTreeSet<String> = self.configured.keys().cloned().collect();
         let mut store = self
             .store
             .lock()
             .map_err(|_| EnrollmentError::Conflict("enrollment store unavailable".into()))?;
-        peers.extend(store.active_relation_peers()?);
-        Ok(peers.into_iter().collect())
+        store.active_relation_peers()
     }
 
     fn checked_environment(&self, peer: &str) -> Result<PeerEnvironment, EnrollmentError> {
@@ -140,26 +129,18 @@ impl PeerDirectory for StorePeerDirectory {
         let relations = store.relations_for(peer)?;
         let hints = store.peer_dial_hints(&self.local_node_id, peer)?;
         let overrides = store.peer_address_override(peer)?;
-        let configured = self.configured.get(peer).map(Vec::as_slice).unwrap_or(&[]);
         let env = PeerEnvironment {
             mode: self.mode,
             has_active_grant: relations.iter().any(|record| record.state == "active"),
-            addresses: effective_dial_addresses(configured, &hints.addresses, overrides.as_deref()),
+            addresses: effective_dial_addresses(&hints.addresses, overrides.as_deref()),
             credential: resolve_credential(&hints),
         };
-        // Configured addresses are immutable for the lifetime of this directory.
         let policy = overrides.map(|_| env.addresses.clone());
         Ok((env, policy))
     }
 
     fn peers(&self) -> Vec<String> {
-        let mut peers: BTreeSet<String> = self.configured.keys().cloned().collect();
-        if let Ok(mut store) = self.store.lock()
-            && let Ok(active) = store.active_relation_peers()
-        {
-            peers.extend(active);
-        }
-        peers.into_iter().collect()
+        self.checked_peers().unwrap_or_default()
     }
 
     fn environment(&self, peer: &str) -> PeerEnvironment {
@@ -187,7 +168,7 @@ impl PeerDirectory for StorePeerDirectory {
                 Err(_) => {
                     // The committed override state cannot be read. Pause
                     // dialing instead of treating the error as "no override"
-                    // and falling back to recorded or configured addresses.
+                    // and falling back to enrollment addresses.
                     return PeerEnvironment {
                         mode: self.mode,
                         has_active_grant: grant,
@@ -198,9 +179,7 @@ impl PeerDirectory for StorePeerDirectory {
             };
             (grant, hints, override_addresses)
         };
-        let configured = self.configured.get(peer).map(Vec::as_slice).unwrap_or(&[]);
-        let addresses =
-            effective_dial_addresses(configured, &hints.addresses, override_addresses.as_deref());
+        let addresses = effective_dial_addresses(&hints.addresses, override_addresses.as_deref());
         let credential = resolve_credential(&hints);
         PeerEnvironment {
             mode: self.mode,
@@ -213,16 +192,11 @@ impl PeerDirectory for StorePeerDirectory {
 
 /// Resolves the effective dial address list for one peer.
 ///
-/// A committed local override replaces both legacy configured addresses and
-/// enrollment-derived addresses, so an edited address is the only target the
-/// worker dials. Without an override the configured addresses come first and
-/// enrollment-derived addresses are appended without duplicates; an unreadable
-/// override table pauses dialing (empty list) instead of falling back to the
-/// default addresses. Unparsable recorded entries are ignored; the credential
-/// that authenticates the peer is resolved independently and is never affected
-/// by address edits.
+/// A committed local override replaces the enrollment-derived list. Without
+/// an override, the recorded order is preserved and duplicate addresses are
+/// skipped. Unparsable entries are ignored. The credential is resolved
+/// independently of the addresses.
 pub fn effective_dial_addresses(
-    configured: &[SocketAddr],
     hint_addresses: &[String],
     override_addresses: Option<&[String]>,
 ) -> Vec<SocketAddr> {
@@ -232,7 +206,7 @@ pub fn effective_dial_addresses(
             .filter_map(|text| text.parse::<SocketAddr>().ok())
             .collect();
     }
-    let mut addresses = configured.to_vec();
+    let mut addresses = Vec::with_capacity(hint_addresses.len());
     for text in hint_addresses {
         if let Ok(address) = text.parse::<SocketAddr>()
             && !addresses.contains(&address)

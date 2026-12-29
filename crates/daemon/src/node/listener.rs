@@ -10,7 +10,7 @@ use nexcab_transport::enrollment::{EnrollmentServer, EnrollmentServerConfig};
 use nexcab_transport::public_key_fingerprint;
 use tokio::sync::{mpsc, watch};
 
-use crate::config::{DaemonConfig, NodeListener};
+use crate::config::{DaemonConfig, NodeListener, NodeMode};
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::identity::Identity;
 use crate::invoke::InvocationCoordinator;
@@ -56,8 +56,11 @@ impl EnrollmentService {
         startup_timeout: Duration,
     ) -> Result<Self, String> {
         let config = DaemonConfig {
-            node_listener: NodeListener::Single(listen),
-            node_listen: listen,
+            node_listener: NodeListener {
+                port: listen.port(),
+                listen: vec![listen.ip()],
+            },
+            node_mode: NodeMode::Passive,
             ..DaemonConfig::default()
         };
         Self::spawn_with_config(&config, manager, identity, startup_timeout, None)
@@ -134,11 +137,9 @@ impl EnrollmentService {
         let host_key = manager.host_key().clone();
         let node_id = manager.node_id().to_owned();
         let thread_node_id = node_id.clone();
-        let node_listener = config.node_listener.clone();
-        let bind_plan = node_listener.bind_plan();
+        let bind_plan = config.node_listener.bind_plan();
         let mode = config.node_mode;
         let invoke_coordinator = invoke.clone();
-        let configured_peers = config.node_peers.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let failure = Arc::new(AtomicBool::new(false));
         let thread_failure = Arc::clone(&failure);
@@ -174,7 +175,6 @@ impl EnrollmentService {
                     Arc::clone(&store),
                     thread_node_id.clone(),
                     mode,
-                    configured_peers,
                 ));
                 let log_sink: Option<PeerLogSink> = log_path.and_then(|path| {
                     let logger = Logger::open(&path).ok()?;
@@ -225,22 +225,12 @@ impl EnrollmentService {
                 let server = runtime.block_on(async move {
                     let server_config = EnrollmentServerConfig::new(host_key, authority)
                         .with_ready_sessions(session_tx);
-                    match node_listener {
-                        // Legacy single address keeps the operating system
-                        // default bind semantics (no forced IPV6_V6ONLY).
-                        NodeListener::Single(address) => {
-                            EnrollmentServer::bind(address, server_config).await
-                        }
-                        // New-style plans bind independent IPv6-only sockets.
-                        NodeListener::Port { .. } => {
-                            EnrollmentServer::bind_addresses(
-                                &bind_plan.addresses,
-                                bind_plan.allow_family_fallback,
-                                server_config,
-                            )
-                            .await
-                        }
-                    }
+                    EnrollmentServer::bind_addresses(
+                        &bind_plan.addresses,
+                        bind_plan.allow_family_fallback,
+                        server_config,
+                    )
+                    .await
                 });
                 let server = match server {
                     Ok(server) => server,
@@ -554,10 +544,13 @@ mod tests {
             directory.clone(),
             Arc::new(registry),
         ));
-        let listen = "127.0.0.1:0".parse().unwrap();
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let config = DaemonConfig {
-            node_listener: NodeListener::Single(listen),
-            node_listen: listen,
+            node_listener: NodeListener {
+                port: listen.port(),
+                listen: vec![listen.ip()],
+            },
+            node_mode: NodeMode::Passive,
             ..DaemonConfig::default()
         };
         let (tcp_handle, tcp_commands) = crate::tcp::management::command_channel();

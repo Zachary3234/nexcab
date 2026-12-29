@@ -4,8 +4,6 @@
 
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,7 +31,7 @@ const SECRET_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5SECRETPUBLICKEY";
 const SECRET_ADDRESS: &str = "192.168.1.10:5022";
 const SECRET_PIN: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const APPLICANT_ADDRESS: &str = "10.0.0.9:5022";
-const CONFIGURED_ADDRESS: &str = "127.0.0.1:4100";
+const OTHER_ENROLLMENT_ADDRESS: &str = "[::1]:4100";
 const WRITE_FAILURE_MARKER: &str = "simulated address write failure marker";
 
 fn sample_status() -> DaemonStatus {
@@ -44,10 +42,7 @@ fn sample_status() -> DaemonStatus {
     }
 }
 
-fn new_nodes(
-    temp: &tempfile::TempDir,
-    configured: BTreeMap<String, Vec<SocketAddr>>,
-) -> (Arc<NodeManager>, PathBuf, PathBuf) {
+fn new_nodes(temp: &tempfile::TempDir) -> (Arc<NodeManager>, PathBuf, PathBuf) {
     let home = temp.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
     let identity = Identity::load_or_create(&home.join("identity")).expect("identity");
@@ -58,28 +53,16 @@ fn new_nodes(
     let store = Arc::new(Mutex::new(
         EnrollmentStore::open(&db).expect("enrollment store"),
     ));
-    let nodes = Arc::new(
-        NodeManager::new(store, &identity)
-            .expect("node manager")
-            .with_configured_peers(configured),
-    );
+    let nodes = Arc::new(NodeManager::new(store, &identity).expect("node manager"));
     (nodes, db, home)
 }
 
-fn open_nodes(
-    db: &Path,
-    home: &Path,
-    configured: BTreeMap<String, Vec<SocketAddr>>,
-) -> Arc<NodeManager> {
+fn open_nodes(db: &Path, home: &Path) -> Arc<NodeManager> {
     let identity = Identity::load_or_create(&home.join("identity")).expect("identity");
     let store = Arc::new(Mutex::new(
         EnrollmentStore::open(db).expect("reopen enrollment store"),
     ));
-    Arc::new(
-        NodeManager::new(store, &identity)
-            .expect("node manager")
-            .with_configured_peers(configured),
-    )
+    Arc::new(NodeManager::new(store, &identity).expect("node manager"))
 }
 
 fn seed(connection: &rusqlite::Connection, node_id: &str, name: &str, key: &str, addresses: &str) {
@@ -177,7 +160,7 @@ fn address_view(peer: &str, source: NodeAddressSource, addresses: &[&str]) -> No
 #[test]
 fn address_requests_are_baseline_and_future_minor_clamps() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+    let (nodes, db, _home) = new_nodes(&temp);
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
         seed(&connection, ACTIVE_A, "alpha", SECRET_KEY, SECRET_ADDRESS);
@@ -252,12 +235,7 @@ fn address_requests_are_baseline_and_future_minor_clamps() {
 #[test]
 fn list_set_clear_preserve_enrollment_and_survive_restart() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let mut configured = BTreeMap::new();
-    configured.insert(
-        ACTIVE_A.to_owned(),
-        vec![CONFIGURED_ADDRESS.parse::<SocketAddr>().expect("addr")],
-    );
-    let (nodes, db, home) = new_nodes(&temp, configured.clone());
+    let (nodes, db, home) = new_nodes(&temp);
     let local_node = nodes.node_id().to_owned();
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
@@ -266,7 +244,7 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
             ACTIVE_A,
             "alpha-node",
             SECRET_KEY,
-            SECRET_ADDRESS,
+            &format!("{SECRET_ADDRESS},[0:0:0:0:0:0:0:1]:4100,{OTHER_ENROLLMENT_ADDRESS},invalid"),
         );
         seed(
             &connection,
@@ -300,14 +278,14 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
         let handle = scope.spawn(|| server.serve_one().expect("serve"));
         let mut client = AdminClient::connect(&endpoint).expect("connect");
 
-        // Default list: configured address first, then recorded enrollment
-        // addresses in deterministic order.
+        // Both enrollment sources contribute in order. Invalid addresses and
+        // repeated forms of the same IPv6 address do not reach the view.
         assert_eq!(
             client.node_address_list(ACTIVE_A).expect("list"),
             address_view(
                 ACTIVE_A,
                 NodeAddressSource::Default,
-                &[CONFIGURED_ADDRESS, SECRET_ADDRESS, APPLICANT_ADDRESS],
+                &[SECRET_ADDRESS, OTHER_ENROLLMENT_ADDRESS, APPLICANT_ADDRESS],
             )
         );
 
@@ -413,7 +391,7 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
 
     // Restart: a fresh manager over the same database keeps the committed
     // override, active relations and enrollment records.
-    let restarted = open_nodes(&db, &home, configured.clone());
+    let restarted = open_nodes(&db, &home);
     let endpoint2 = AdminEndpoint::from_path(runtime.path().join("nexcab2").join("admin.sock"));
     let server2 = AdminServer::bind(&endpoint2, sample_status())
         .expect("bind restarted")
@@ -447,7 +425,7 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
             address_view(
                 ACTIVE_A,
                 NodeAddressSource::Default,
-                &[CONFIGURED_ADDRESS, SECRET_ADDRESS, APPLICANT_ADDRESS],
+                &[SECRET_ADDRESS, OTHER_ENROLLMENT_ADDRESS, APPLICANT_ADDRESS],
             )
         );
         assert_eq!(
@@ -457,7 +435,7 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
             address_view(
                 ACTIVE_A,
                 NodeAddressSource::Default,
-                &[CONFIGURED_ADDRESS, SECRET_ADDRESS, APPLICANT_ADDRESS],
+                &[SECRET_ADDRESS, OTHER_ENROLLMENT_ADDRESS, APPLICANT_ADDRESS],
             )
         );
         // Clearing again is idempotent and stays on the default list.
@@ -466,7 +444,7 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
             address_view(
                 ACTIVE_A,
                 NodeAddressSource::Default,
-                &[CONFIGURED_ADDRESS, SECRET_ADDRESS, APPLICANT_ADDRESS],
+                &[SECRET_ADDRESS, OTHER_ENROLLMENT_ADDRESS, APPLICANT_ADDRESS],
             )
         );
         drop(client);
@@ -479,7 +457,7 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
 #[test]
 fn failed_address_write_keeps_memory_and_disk_old_and_returns_fixed_error() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+    let (nodes, db, _home) = new_nodes(&temp);
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
         seed(
@@ -503,7 +481,6 @@ fn failed_address_write_keeps_memory_and_disk_old_and_returns_fixed_error() {
         nodes.store(),
         nodes.node_id().to_owned(),
         nexcab_daemon::config::NodeMode::Active,
-        BTreeMap::new(),
     );
 
     thread::scope(|scope| {
@@ -615,7 +592,7 @@ fn failed_address_write_keeps_memory_and_disk_old_and_returns_fixed_error() {
 #[test]
 fn storage_failure_on_address_reads_returns_fixed_safe_error() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+    let (nodes, db, _home) = new_nodes(&temp);
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
         seed(&connection, ACTIVE_A, "alpha", SECRET_KEY, SECRET_ADDRESS);
@@ -662,7 +639,7 @@ fn storage_failure_on_address_reads_returns_fixed_safe_error() {
 #[test]
 fn clear_failure_before_commit_preserves_override_and_returns_fixed_error() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+    let (nodes, db, _home) = new_nodes(&temp);
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
         seed(
@@ -750,7 +727,7 @@ fn revocation_removes_override_and_rejects_later_address_updates() {
     // Set then revoke: the override is removed in the revocation transaction
     // and later address commands report the missing active relation.
     let temp = tempfile::tempdir().expect("tempdir");
-    let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+    let (nodes, db, _home) = new_nodes(&temp);
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
         seed(
@@ -804,7 +781,7 @@ fn revocation_removes_override_and_rejects_later_address_updates() {
     // Revoke then set: no override row may be created after the relation is
     // gone.
     let temp = tempfile::tempdir().expect("tempdir");
-    let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+    let (nodes, db, _home) = new_nodes(&temp);
     {
         let connection = rusqlite::Connection::open(&db).expect("seed connection");
         seed(
@@ -1018,7 +995,7 @@ fn node_address_measurement_injection_rejects_without_commit_or_connection_loss(
     // reusable.
     {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+        let (nodes, db, _home) = new_nodes(&temp);
         {
             let connection = rusqlite::Connection::open(&db).expect("seed");
             seed(&connection, ACTIVE_A, "alpha", SECRET_KEY, SECRET_ADDRESS);
@@ -1049,7 +1026,7 @@ fn node_address_measurement_injection_rejects_without_commit_or_connection_loss(
     // Set overflow: rejected before commit and before refreshing the peer.
     {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+        let (nodes, db, _home) = new_nodes(&temp);
         {
             let connection = rusqlite::Connection::open(&db).expect("seed");
             seed(&connection, ACTIVE_A, "alpha", SECRET_KEY, SECRET_ADDRESS);
@@ -1087,7 +1064,7 @@ fn node_address_measurement_injection_rejects_without_commit_or_connection_loss(
     // Clear overflow: rejected before deleting the existing override.
     {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (nodes, db, _home) = new_nodes(&temp, BTreeMap::new());
+        let (nodes, db, _home) = new_nodes(&temp);
         {
             let connection = rusqlite::Connection::open(&db).expect("seed");
             seed(&connection, ACTIVE_A, "alpha", SECRET_KEY, SECRET_ADDRESS);

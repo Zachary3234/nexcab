@@ -1,8 +1,8 @@
 //! CAB-008 LAN access control: the gateway listen address is the trust
 //! boundary. These end-to-end cases cover the dual-stack listen forms and the
 //! non-loopback startup warning, forged forwarding headers (which must not
-//! change access or dial the upstream), the removed legacy `[gateway]` table,
-//! and invalid gateway configuration rejected before any listener binds.
+//! change access or dial the upstream), and both prototype and invalid gateway
+//! configurations rejected before any listener binds.
 //!
 //! Readiness is verified with the management IPC handshake: the `status` RPC
 //! must succeed. Socket existence and fixed waits are never the readiness
@@ -492,38 +492,7 @@ fn forged_forwarding_headers_do_not_change_access_or_dial_upstream() {
     daemon.stop();
 }
 
-/// The removed legacy `[gateway]` table is preserved and ignored when a
-/// `[daemon]` table is present; the gateway address comes only from
-/// `[daemon].gateway`.
-#[test]
-fn legacy_gateway_table_ignored_when_daemon_gateway_present() {
-    let upstream = CountingUpstream::start("ok");
-    let temp = tempfile::tempdir().expect("tempdir");
-    let runtime = temp.path().join("run-legacy-ignored");
-    let home = temp.path().join("home-legacy-ignored");
-    // A distinctive legacy listen port that must NOT be bound: if the legacy
-    // table were still honored the gateway would listen on 19999.
-    let config = "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n\n[gateway]\nlisten = \"127.0.0.1:19999\"\n";
-    let service = service_toml("/svc/", &upstream.url("/"));
-    let services = [("svc", service.as_str())];
-    let daemon = TestDaemon::spawn(&runtime, &home, config, &services);
-    let addr = daemon.gateway_addr;
-    assert_ne!(
-        addr.port(),
-        19999,
-        "the ignored [gateway] listen port must not be bound"
-    );
-    assert!(addr.ip().is_loopback());
-    assert_ne!(addr.port(), 0);
-    let (code, _) = http_get(addr, "/api/svc/models");
-    assert_eq!(code, 200);
-    assert_eq!(upstream.accept_count(), 1);
-    // The distinctive legacy port stays free (never bound by the daemon).
-    assert_port_bindable("127.0.0.1:19999".parse().expect("addr"));
-    daemon.stop();
-}
-
-/// An invalid `[daemon].gateway` is rejected before any listener binds: the
+/// Invalid gateway settings are rejected before any listener binds: the
 /// daemon exits 1, leaves no admin endpoint, preserves the config, and dials
 /// no upstream.
 #[test]
@@ -534,14 +503,47 @@ fn invalid_gateway_config_rejected_before_bind_without_upstream() {
     let home = temp.path().join("home-invalid");
     create_private_dir(&home);
     create_private_dir(&runtime);
+    let services = home.join("services");
+    create_private_dir(&services);
+    write_private_file(
+        &services.join("svc.toml"),
+        &service_toml("/svc/", &upstream.url("/")),
+    );
 
-    for invalid in [
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"localhost:5080\"\n",
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1\"\n",
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:70000\"\n",
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"[::ffff:127.0.0.1]:5080\"\n",
+    let legacy_gateway_port = free_port();
+    for (invalid, expected) in [
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"localhost:5080\"\n"
+                .to_owned(),
+            "invalid [daemon] config",
+        ),
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1\"\n".to_owned(),
+            "invalid [daemon] config",
+        ),
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:70000\"\n"
+                .to_owned(),
+            "invalid [daemon] config",
+        ),
+        (
+            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"[::ffff:127.0.0.1]:5080\"\n"
+                .to_owned(),
+            "IPv4-mapped IPv6",
+        ),
+        (
+            format!(
+                "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n\
+                 [gateway]\nlisten = \"127.0.0.1:{legacy_gateway_port}\"\n"
+            ),
+            "unsupported prototype config section [gateway]",
+        ),
+        (
+            format!("[gateway]\nlisten = \"127.0.0.1:{legacy_gateway_port}\"\n"),
+            "unsupported prototype config section [gateway]",
+        ),
     ] {
-        write_private_file(&home.join("config.toml"), invalid);
+        write_private_file(&home.join("config.toml"), &invalid);
         let mut child = Command::new(env!("CARGO_BIN_EXE_nexcabd"))
             .env("XDG_RUNTIME_DIR", &runtime)
             .arg("--home")
@@ -562,7 +564,7 @@ fn invalid_gateway_config_rejected_before_bind_without_upstream() {
             let _ = pipe.read_to_string(&mut stderr);
         }
         assert!(
-            stderr.contains("config") || stderr.contains("gateway"),
+            stderr.contains(expected),
             "unexpected stderr for {invalid:?}: {stderr}"
         );
         assert!(
@@ -577,6 +579,7 @@ fn invalid_gateway_config_rejected_before_bind_without_upstream() {
         );
     }
 
+    assert_port_bindable(SocketAddr::from(([127, 0, 0, 1], legacy_gateway_port)));
     // No gateway ever bound, so no upstream was dialed.
     assert_eq!(upstream.accept_count(), 0);
 }

@@ -1233,7 +1233,6 @@ mod revocation_lifecycle_tests {
             Arc::new(Mutex::new(store)),
             "local".into(),
             crate::config::NodeMode::Passive,
-            BTreeMap::new(),
         ));
         let now = Instant::now();
         worker.core.on_ready(1, true, vec![], now);

@@ -2,7 +2,6 @@
 //! overrides: an override replaces recorded addresses only, never the bound
 //! credential, and pointing it at another node identity is refused.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -109,21 +108,23 @@ fn open_store_with_peer(
 }
 
 #[test]
-fn override_replaces_recorded_and_configured_addresses_without_changing_credentials() {
+fn override_replaces_enrollment_addresses_without_changing_credentials() {
     let temp = tempfile::tempdir().expect("tempdir");
     let identity = Identity::load_or_create(&temp.path().join("identity")).expect("identity");
     let peer_keypair = NodeKeypair::generate().expect("peer keypair");
     let (store, peer, db) = open_store_with_peer(&temp, &peer_keypair);
-    let mut configured = BTreeMap::new();
-    configured.insert(
-        peer.clone(),
-        vec!["127.0.0.1:5000".parse::<SocketAddr>().expect("addr")],
-    );
+    let seeded_addresses = "127.0.0.1:5000,10.0.0.1:5022";
+    rusqlite::Connection::open(&db)
+        .expect("seed connection")
+        .execute(
+            "UPDATE peers SET addresses = ?1 WHERE node_id = ?2",
+            rusqlite::params![seeded_addresses, peer],
+        )
+        .expect("record enrollment addresses");
     let directory = StorePeerDirectory::new(
         Arc::clone(&store),
         identity.node_id().to_owned(),
         NodeMode::Active,
-        configured,
     );
 
     let before = directory.environment(&peer);
@@ -161,7 +162,7 @@ fn override_replaces_recorded_and_configured_addresses_without_changing_credenti
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
         vec!["[::1]:6000".to_owned(), "127.0.0.1:6001".to_owned()],
-        "override replaces configured and recorded addresses"
+        "override replaces all enrollment addresses"
     );
     match &after.credential {
         Some(DialCredential::PublicKey(key)) => assert_eq!(key, peer_keypair.public_key()),
@@ -174,7 +175,7 @@ fn override_replaces_recorded_and_configured_addresses_without_changing_credenti
         .expect("store")
         .peer_dial_hints(identity.node_id(), &peer)
         .expect("hints");
-    assert_eq!(hints.addresses, vec!["10.0.0.1:5022".to_owned()]);
+    assert_eq!(hints.addresses, ["127.0.0.1:5000", "10.0.0.1:5022"]);
     assert!(hints.public_key_openssh.is_some());
     let connection = rusqlite::Connection::open(&db).expect("raw connection");
     let stored: String = connection
@@ -184,7 +185,7 @@ fn override_replaces_recorded_and_configured_addresses_without_changing_credenti
             |row| row.get(0),
         )
         .expect("peer row");
-    assert_eq!(stored, "10.0.0.1:5022");
+    assert_eq!(stored, seeded_addresses);
     assert_eq!(
         public_key_fingerprint(peer_keypair.public_key()),
         public_key_fingerprint(peer_keypair.public_key())
@@ -239,12 +240,7 @@ async fn changed_address_pointing_to_other_identity_is_rejected_and_correct_addr
         .set_peer_address_override(&peer_b, &[addr_c.to_string()], 1)
         .expect("point at impostor");
 
-    let directory_a = StorePeerDirectory::new(
-        Arc::clone(&store),
-        node_a.clone(),
-        NodeMode::Active,
-        BTreeMap::new(),
-    );
+    let directory_a = StorePeerDirectory::new(Arc::clone(&store), node_a.clone(), NodeMode::Active);
     let manager_a = PeerManager::new(
         node_a.clone(),
         key_a.clone(),
@@ -359,7 +355,6 @@ async fn override_read_failure_pauses_dial_and_recovery_keeps_override_priority(
         Arc::clone(&store),
         identity.node_id().to_owned(),
         NodeMode::Active,
-        BTreeMap::new(),
     ));
     assert_eq!(
         directory
@@ -372,7 +367,7 @@ async fn override_read_failure_pauses_dial_and_recovery_keeps_override_priority(
     );
 
     // A storage read failure while resolving the override must pause dialing
-    // instead of silently falling back to recorded/configured addresses.
+    // instead of silently falling back to enrollment addresses.
     let fault = rusqlite::Connection::open(&db).expect("fault connection");
     fault
         .busy_timeout(Duration::from_secs(5))

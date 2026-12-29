@@ -1,6 +1,6 @@
 //! End-to-end tests for the unified `[daemon]` configuration schema:
 //! fresh-install template and defaults, dual-stack SSH listeners, explicit
-//! bind failure cleanup, legacy upgrade behavior, active/passive peer
+//! bind failure cleanup, prototype configuration rejection, active/passive peer
 //! reconnection from persisted enrollment addresses, gateway exposure
 //! warning, and TCP port pool boundaries.
 
@@ -231,19 +231,6 @@ fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
     (status, response)
 }
 
-fn parse_gateway_addr(log: &str) -> SocketAddr {
-    let line = log
-        .lines()
-        .find(|line| line.contains("gateway listening: http://"))
-        .expect("gateway listening line");
-    let tail = line
-        .split("gateway listening: http://")
-        .nth(1)
-        .expect("gateway address");
-    let text = tail.split_whitespace().next().expect("address token");
-    text.parse::<SocketAddr>().expect("gateway socket address")
-}
-
 fn exit_code(status: ExitStatus) -> Option<i32> {
     status.code()
 }
@@ -277,10 +264,6 @@ fn fresh_install_writes_active_daemon_template_and_binds_default_dual_stack() {
     assert!(
         log.contains("node enrollment listening: 0.0.0.0:5022"),
         "default node listener must bind the IPv4 wildcard on 5022: {log}"
-    );
-    assert!(
-        !log.contains("legacy configuration detected"),
-        "fresh template must not report the legacy migration hint: {log}"
     );
     assert!(!log.contains("security warning"), "{log}");
 
@@ -437,120 +420,64 @@ fn explicit_bind_conflict_errors_and_releases_partial_binds() {
 }
 
 #[test]
-fn legacy_tables_keep_original_listener_and_report_migration_hint() {
+fn unsupported_prototype_configs_fail_without_binding_and_preserve_original_bytes() {
     let _serial = serial();
     let temp = tempfile::tempdir().expect("tempdir");
-    let home = temp.path().join("home-legacy");
-    let port = free_port();
+    let node_port = free_port();
+    let gateway_port = free_port();
     let peer = "0123456789abcdef".repeat(4);
-    // The `[gateway]` table is no longer a recognized schema; it is preserved
-    // and ignored, so the gateway falls back to the current loopback default
-    // while the legacy `[node]` listener and `[node.peers]` addresses survive.
-    let config = format!(
-        "[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"127.0.0.1:{port}\"\nmode = \"passive\"\n\n[node.peers]\n\"{peer}\" = [\"192.168.1.10:5022\"]\n"
-    );
-    write_config(&home, &config);
-    let mut daemon = Daemon::spawn(temp.path().join("run-legacy"), home.clone());
-    daemon.wait_for_socket();
-    let log = wait_for_log(
-        &home,
-        &format!("node enrollment listening: 127.0.0.1:{port}"),
-    );
-    assert!(
-        log.contains("WARN legacy configuration detected"),
-        "legacy config must log the migration hint: {log}"
-    );
-    assert!(
-        !log.contains("node enrollment listening: 0.0.0.0"),
-        "legacy listener must not expand to the wildcard: {log}"
-    );
-    assert!(!log.contains("[::]:"), "{log}");
-    assert!(!log.contains("security warning"), "{log}");
-    let log = wait_ready(&home);
-    assert!(log.contains("gateway listening: http://"));
-    let gateway_addr = parse_gateway_addr(&log);
-    assert!(gateway_addr.ip().is_loopback());
-
-    let stopped = daemon.stop();
-    assert_eq!(exit_code(stopped), Some(0));
-
-    // The previous release placeholder also stays legacy and is never
-    // overwritten on upgrade.
-    let old_home = temp.path().join("home-old-placeholder");
-    write_config(&old_home, OLD_PLACEHOLDER);
-    let mut upgraded = Daemon::spawn(temp.path().join("run-old"), old_home.clone());
-    upgraded.wait_for_socket();
-    let _ = wait_ready(&old_home);
-    let upgraded_log = wait_for_log(&old_home, "node enrollment listening: 127.0.0.1:");
-    assert!(
-        upgraded_log.contains("WARN legacy configuration detected"),
-        "old placeholder must report the legacy migration hint: {upgraded_log}"
-    );
-    assert!(
-        !upgraded_log.contains("node enrollment listening: 0.0.0.0"),
-        "old placeholder must keep the loopback ephemeral listener: {upgraded_log}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(old_home.join("config.toml")).expect("legacy config"),
-        OLD_PLACEHOLDER,
-        "existing config files must never be overwritten"
-    );
-    let stopped = upgraded.stop();
-    assert_eq!(exit_code(stopped), Some(0));
-}
-
-#[test]
-fn legacy_ipv6_wildcard_node_listener_keeps_native_default_bind_semantics() {
-    let _serial = serial();
-    let Ok(native) = std::net::TcpListener::bind("[::]:0") else {
-        eprintln!("skipping: host has no IPv6 wildcard support");
-        return;
-    };
-    let native_port = native.local_addr().expect("native addr").port();
-    let native_accepts_v4 = std::net::TcpStream::connect(("127.0.0.1", native_port)).is_ok();
-    drop(native);
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let home = temp.path().join("home-legacy-v6");
-    write_config(
-        &home,
-        "[gateway]\nlisten = \"127.0.0.1:0\"\n[node]\nlisten = \"[::]:0\"\n",
-    );
-    let mut daemon = Daemon::spawn(temp.path().join("run-legacy-v6"), home.clone());
-    daemon.wait_for_socket();
-    let log = wait_for_log(&home, "node enrollment listening: [::]:");
-    let port = log
-        .lines()
-        .find(|line| line.contains("node enrollment listening: [::]:"))
-        .and_then(|line| line.split("node enrollment listening: [::]:").nth(1))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|text| text.parse::<u16>().ok())
-        .expect("legacy IPv6 listener port in log");
-    assert!(
-        log.contains("WARN legacy configuration detected"),
-        "legacy config must still report the migration hint: {log}"
-    );
-    let _ = wait_ready(&home);
-    TcpStream::connect_timeout(
-        &format!("[::1]:{port}").parse().expect("addr"),
-        Duration::from_secs(2),
-    )
-    .expect("IPv6 loopback reaches the legacy listener");
-    let v4_ok = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{port}").parse().expect("addr"),
-        Duration::from_millis(500),
-    )
-    .is_ok();
-    assert_eq!(
-        v4_ok, native_accepts_v4,
-        "legacy IPv6 wildcard listener must keep the native OS default for IPv4-mapped connections"
-    );
-    let stopped = daemon.stop();
-    assert_eq!(exit_code(stopped), Some(0));
-    assert!(
-        TcpListener::bind(format!("[::1]:{port}")).is_ok(),
-        "legacy listener port must be released after stop"
-    );
+    let cases = [
+        (
+            OLD_PLACEHOLDER.to_owned(),
+            "config requires a [daemon] table",
+        ),
+        (String::new(), "config requires a [daemon] table"),
+        (
+            format!("[node]\nlisten = \"127.0.0.1:{node_port}\"\n"),
+            "unsupported prototype config section [node]",
+        ),
+        (
+            format!("[node.peers]\n\"{peer}\" = [\"127.0.0.1:{node_port}\"]\n"),
+            "unsupported prototype config section [node]",
+        ),
+        (
+            format!(
+                "daemon = {{ port = {node_port}, listen = [\"127.0.0.1\"] }}\n\
+                 gateway = {{ listen = \"127.0.0.1:{gateway_port}\" }}\n"
+            ),
+            "unsupported prototype config section [gateway]",
+        ),
+    ];
+    for (index, (config, expected)) in cases.into_iter().enumerate() {
+        let home = temp.path().join(format!("home-old-{index}"));
+        let runtime = temp.path().join(format!("run-old-{index}"));
+        write_config(&home, &config);
+        let mut daemon = Daemon::spawn(runtime.clone(), home.clone());
+        assert_eq!(exit_code(daemon.wait_exit()), Some(1), "{config:?}");
+        let stderr = daemon.take_stderr();
+        assert!(stderr.contains(expected), "{config:?}: {stderr}");
+        assert!(!endpoint_for(&runtime).as_path().exists(), "{config:?}");
+        assert!(
+            !home.join("logs").join("nexcabd.log").exists(),
+            "{config:?}"
+        );
+        assert!(
+            !home.join("identity").join("node_key").exists(),
+            "{config:?}"
+        );
+        assert!(
+            !home.join("data").join("nexcab.sqlite").exists(),
+            "{config:?}"
+        );
+        assert_eq!(
+            std::fs::read(home.join("config.toml")).expect("original config"),
+            config.as_bytes()
+        );
+        for port in [node_port, gateway_port] {
+            let addr = ("127.0.0.1", port);
+            assert!(TcpListener::bind(addr).is_ok(), "port {port} remains free");
+        }
+    }
 }
 
 fn wait_peer_state(home: &Path, peer: &str, after: usize, state: &str) -> String {
@@ -659,7 +586,7 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
             "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
         ),
     );
-    // Active applicant without any [node.peers]: the issuer address is reused
+    // The active applicant reuses the recorded issuer address
     // from the persisted enrollment operation.
     write_config(
         &home_b,
@@ -942,7 +869,7 @@ fn tcp_pool_accepts_closed_interval_bounds_and_rejects_invalid_daemon_configs() 
         ),
         (
             "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\n\n[node]\nlisten = \"127.0.0.1:0\"\n",
-            "cannot mix [daemon]",
+            "unsupported prototype config section [node]",
         ),
     ];
     for (index, (config, expected)) in invalid_configs.iter().enumerate() {

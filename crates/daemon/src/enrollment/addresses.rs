@@ -29,9 +29,8 @@ impl EnrollmentStore {
 
     /// Returns the committed local dial address override for `peer`.
     ///
-    /// `None` means no override exists and the recorded enrollment and legacy
-    /// configured addresses apply. Stored entries are returned in preference
-    /// order without rewriting them.
+    /// `None` means the enrollment addresses apply. Stored override entries
+    /// are returned in preference order.
     pub fn peer_address_override(
         &mut self,
         peer: &str,

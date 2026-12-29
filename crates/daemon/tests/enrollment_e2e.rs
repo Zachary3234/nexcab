@@ -312,14 +312,14 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
 }
 
 #[test]
-fn config_without_daemon_table_defaults_to_loopback_ephemeral_node_listener() {
+fn daemon_configuration_can_use_loopback_ephemeral_node_listener() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let home = temp.path().join("home-legacy");
-    // The `[gateway]` table is ignored; with no `[daemon]`/`[node]` table the
-    // legacy node defaults (loopback ephemeral, passive) still apply and the
-    // gateway falls back to the loopback default.
-    write_config(&home, "[gateway]\nlisten = \"127.0.0.1:0\"\n");
-    let mut daemon = Daemon::spawn(temp.path().join("run-legacy"), home.clone());
+    let home = temp.path().join("home-loopback");
+    write_config(
+        &home,
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
+    );
+    let mut daemon = Daemon::spawn(temp.path().join("run-loopback"), home.clone());
     daemon.wait_for_socket();
     let endpoint = daemon.endpoint();
     let status = connect(&endpoint).status().expect("status");
@@ -327,7 +327,7 @@ fn config_without_daemon_table_defaults_to_loopback_ephemeral_node_listener() {
     let log = std::fs::read_to_string(home.join("logs").join("nexcabd.log")).expect("log");
     assert!(
         log.contains("node enrollment listening: 127.0.0.1:"),
-        "default node listener must bind loopback: {log}"
+        "explicit node listener must bind loopback: {log}"
     );
     assert!(!log.contains("node enrollment listening: 0.0.0.0"));
     assert!(log.contains("gateway listening: http://127.0.0.1:"));

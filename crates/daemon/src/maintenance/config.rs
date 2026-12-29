@@ -6,21 +6,12 @@ use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 
 pub(super) fn parse(path: &Path) -> Option<Value> {
     let document = fs::read_to_string(path).ok()?.parse::<DocumentMut>().ok()?;
+    if document.contains_key("node") || document.contains_key("gateway") {
+        return None;
+    }
+    let daemon = table_value(document.get("daemon")?.as_table_like()?)?;
     let mut keys: Vec<_> = document.iter().map(|(key, _)| key).collect();
     keys.sort_unstable();
-
-    let daemon = match document.get("daemon") {
-        Some(item) => item_value(item)?,
-        None => Value::Null,
-    };
-    let daemon = match daemon {
-        Value::Object(table) => table,
-        Value::Null | Value::Bool(false) => Map::new(),
-        Value::String(text) if text.is_empty() => Map::new(),
-        Value::Array(values) if values.is_empty() => Map::new(),
-        Value::Number(value) if value.as_f64() == Some(0.0) => Map::new(),
-        _ => return None,
-    };
     Some(json!({"parsed": true, "root_keys": keys, "daemon": daemon}))
 }
 

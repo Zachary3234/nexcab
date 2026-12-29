@@ -39,7 +39,7 @@ pub enum OfflineReason {
     PassiveOnly,
     /// No active relation exists for the peer.
     NoActiveGrant,
-    /// No dial address is configured or recorded.
+    /// No effective dial address is available.
     MissingAddress,
     /// No bound public key or fingerprint is available for dialing.
     MissingCredential,
@@ -645,7 +645,6 @@ pub(super) fn peer_transition_line(peer_id: &str, status: &PeerStatus, attempt: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
     use crate::config::NodeMode;
@@ -721,12 +720,8 @@ mod tests {
                 .expect("insert relation");
         }
         let store = Arc::new(Mutex::new(store));
-        let directory = StorePeerDirectory::new(
-            Arc::clone(&store),
-            local.clone(),
-            NodeMode::Active,
-            BTreeMap::new(),
-        );
+        let directory =
+            StorePeerDirectory::new(Arc::clone(&store), local.clone(), NodeMode::Active);
         let env = directory.environment(&peer);
         assert!(env.has_active_grant);
         assert_eq!(
@@ -747,7 +742,7 @@ mod tests {
         );
 
         // Revoking the relation removes the grant and suppresses dialing even
-        // though the configured/enrollment hints remain readable.
+        // though the enrollment hints remain readable.
         {
             let connection = rusqlite::Connection::open(&path).expect("sqlite update");
             connection

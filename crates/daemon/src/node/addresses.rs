@@ -1,13 +1,11 @@
 //! Per-peer dial address maintenance exposed through the management interface.
 //!
 //! Listing reports the effective dial address list of an enrolled peer: an
-//! explicit local override when committed, otherwise the legacy configured
-//! addresses followed by enrollment-recorded addresses. Setting replaces the
-//! override atomically without touching relations, keys, pins, enrollment
-//! metadata or grant history; clearing removes the override and restores the
-//! recorded addresses. Validation failures and storage failures leave the
-//! previously committed address list untouched both in storage and in the
-//! running daemon.
+//! explicit local override when committed, otherwise the enrollment-recorded
+//! addresses. Setting atomically replaces the override. Clearing restores the
+//! recorded addresses. Both operations preserve relations, keys, pins,
+//! enrollment metadata and grant history. Validation and storage failures
+//! preserve the previously committed address list.
 
 use std::net::SocketAddr;
 
@@ -85,21 +83,16 @@ impl NodeManager {
         peer: &str,
     ) -> Result<NodeAddressView, NodeError> {
         let override_addresses = store.peer_address_override(peer)?;
-        let configured = self
-            .configured_peers
-            .get(peer)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         let (source, effective) = match override_addresses.as_deref() {
             Some(list) => (
                 NodeAddressSource::Override,
-                effective_dial_addresses(&[], &[], Some(list)),
+                effective_dial_addresses(&[], Some(list)),
             ),
             None => {
                 let hints = store.peer_dial_hints(&self.node_id, peer)?;
                 (
                     NodeAddressSource::Default,
-                    effective_dial_addresses(configured, &hints.addresses, None),
+                    effective_dial_addresses(&hints.addresses, None),
                 )
             }
         };
@@ -215,11 +208,6 @@ impl NodeManager {
                 )));
             }
         }
-        let configured = self
-            .configured_peers
-            .get(peer)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         let hints = match store.peer_dial_hints(&self.node_id, peer) {
             Ok(hints) => hints,
             Err(error) => {
@@ -231,7 +219,7 @@ impl NodeManager {
         let view = NodeAddressView {
             node_id: peer.to_owned(),
             source: NodeAddressSource::Default,
-            addresses: effective_dial_addresses(configured, &hints.addresses, None)
+            addresses: effective_dial_addresses(&hints.addresses, None)
                 .iter()
                 .map(ToString::to_string)
                 .collect(),

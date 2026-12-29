@@ -522,12 +522,7 @@ async fn address_change_closes_old_session_and_connects_to_new_address() {
     let node_manager = NodeManager::new(Arc::clone(&store), &identity_a).expect("node manager");
 
     let config = runtime_config(20, 200, 40, 160);
-    let directory_a = StorePeerDirectory::new(
-        Arc::clone(&store),
-        node_a.clone(),
-        NodeMode::Active,
-        BTreeMap::new(),
-    );
+    let directory_a = StorePeerDirectory::new(Arc::clone(&store), node_a.clone(), NodeMode::Active);
     let manager_a = PeerManager::new(
         node_a.clone(),
         key_a.clone(),
