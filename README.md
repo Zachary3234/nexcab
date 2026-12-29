@@ -1,50 +1,59 @@
 # NexCab
 
-NexCab 让你通过一个本机 HTTP 地址访问可信局域网中的多个服务。你可以注册本机服务，按路径转发 HTTP 请求，也可以通过邀请授权其他节点调用服务。
+NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的服务。你可以用同一个本机地址打开不同服务器上的网页应用，也可以让数据库客户端连接本机端口，访问远端数据库。
 
-- **HTTP 和 WebSocket** 支持本机与跨节点转发。网关默认只监听本机，入站使用明文 HTTP。局域网监听和访问令牌认证需要显式配置。连接 HTTPS 上游时使用系统信任的证书。连接池尚未接入生产转发路径。
-- **TCP** 服务随目录同步，通过 SSH 转发到本机回环端口。使用 `service list`、`service show` 和 `service port` 查询或管理映射，也可以通过网关的 `/tcp/` 入口跳转。停止服务后，映射端口可能暂时无法重新绑定。
+## 功能与规划
 
-## 平台与已知限制
+### 已支持的功能
 
-首发面向 Linux 和 Windows 的 x86_64 平台。macOS 尚未验证。安装包的校验、安装和卸载见[首次部署与安装指南](docs/deployment/2026-12-24-首次部署与安装指南.md)，备份、版本切换和故障恢复见[升级、迁移与恢复指南](docs/deployment/2026-12-24-升级迁移与恢复指南.md)。卸载默认保留身份、配置和业务数据。
+| 功能 | 你可以做什么 |
+| --- | --- |
+| HTTP 网关 | 按路径访问本机和远端的 Web 服务。支持 WebSocket，连接 HTTPS 服务时使用系统信任的证书。 |
+| 服务共享 | 邀请其他设备加入，选择要共享的服务，查看连接状态或撤销授权。 |
+| TCP 端口映射 | 通过 SSH 把远端服务转发到本机，自动分配端口或手动指定。用 `nexcab service list` 查看映射。 |
+| 安装与维护 | 离线安装、升级、备份和恢复。卸载时默认保留身份、配置和数据。 |
 
-已验证的范围包括两平台的前台运行和跨机调用。Windows 仍有一项历史测试失败未复验。实际系统服务安装、Windows 服务账户凭据和重启后的行为有待手动核验。当前版本尚未完成长时间稳定性和完整性能测试。
+### 规划中的功能
+
+- 用图形界面管理设备、服务和连接。
+- 复用 HTTP 上游连接，减少重复建立连接的开销。
+- HTTP/2 和 gRPC 属于远期方向，详见[开发计划](docs/development/2026-12-14-NexCab开发计划.md#开发计划)。
 
 ## 快速开始
 
-从源码运行需要 Git、Python 3 和仓库固定的 Rust 1.100.0。Linux 需要 C 编译器和 CMake，两个终端须使用同一用户和相同的非空 `XDG_RUNTIME_DIR`。Windows 需要 MSVC C++ 构建工具和已附加的控制台。没有 NASM 时，可在构建前于 PowerShell 设置 `$env:AWS_LC_SYS_PREBUILT_NASM = "1"`，使用依赖自带的预编译对象。
+按[安装指南](docs/deployment/2026-12-24-首次部署与安装指南.md#离线分发包)用独立可信渠道提供的 SHA-256 校验离线包，再解压。只有源码时，请看[从源码构建与运行](docs/development/2026-12-19-依赖与工具链选型.md#从源码构建与运行)。
 
-在仓库根目录按顺序运行以下命令。Windows 上可将 `python3` 替换为 `python`，程序名分别为 `nexcabd.exe` 和 `nexcab.exe`。
+**请在可信网络中试用。** 网关默认只监听本机，使用明文 HTTP。局域网访问和令牌认证需分别开启。节点默认在所有网络接口监听 TCP `5022`。
 
-```sh
-python3 scripts/prepare-russh.py
-cargo build --workspace --locked
-./target/debug/nexcabd
-```
+先确认当前用户没有运行其他 NexCab 实例，试用目录 `nexcab-trial` 尚不存在。在解压目录运行对应命令。
 
-保持守护进程运行，在另一个终端查询状态和服务列表。Windows PowerShell 可用 `Invoke-RestMethod http://127.0.0.1:5080/api/directory` 执行最后一条查询。
+**Linux**（使用普通用户终端，确保 `XDG_RUNTIME_DIR` 非空并符合[路径长度限制](docs/deployment/2026-12-24-首次部署与安装指南.md#首次启动与前台服务切换)）
 
 ```sh
-./target/debug/nexcab status
-./target/debug/nexcab service list
-curl http://127.0.0.1:5080/api/directory
+./bin/nexcabd --home "$HOME/nexcab-trial"
 ```
 
-按[服务配置示例](crates/daemon/README.md#服务文件示例)登记上游，用 `./target/debug/nexcab reload` 重新读取配置。在守护进程终端按 Ctrl+C 停止。
+**Windows**（在本机 PowerShell 控制台运行）
 
-[命令行用法](crates/cli/README.md) · [网关路由](docs/api/2026-12-14-本机HTTP网关协议.md) · [工程文档](docs/README.md)
-
-## 源码离线构建
-
-预先备齐上述工具和 `Cargo.lock` 所需的依赖，并将 `russh-0.66.2.crate` 放在 `target/russh-patched/` 下。[准备脚本](scripts/prepare-russh.py)会核对归档摘要并应用仓库内补丁。等脚本成功退出后再运行 Cargo。清理 `target` 后须重新准备归档。
-
-```sh
-python3 scripts/prepare-russh.py --offline
-cargo build --workspace --locked --offline
+```powershell
+.\bin\nexcabd.exe --home "$env:LOCALAPPDATA\nexcab-trial"
 ```
 
-依赖版本和补丁范围见[依赖与工具链选型](docs/development/2026-12-19-依赖与工具链选型.md)。后续设计见[核心系统设计书](docs/architecture/2026-12-11-nexcab-核心系统设计书.md)。
+在浏览器打开 `http://127.0.0.1:5080/api/directory`。看到空的 `services` 列表就表示首次启动成功。
+
+回到终端按 Ctrl+C 停止。要添加第一个服务，在试用目录里按[配置示例](crates/daemon/README.md#服务文件示例)创建 `services/web.toml`，填入服务地址，再次启动并刷新目录即可。
+
+[命令行用法](crates/cli/README.md) · [网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约) · [升级、迁移与恢复](docs/deployment/2026-12-24-升级迁移与恢复指南.md)
+
+## 使用限制
+
+- 首发面向 Linux 和 Windows x86_64，macOS 尚未验证。
+- 停止 TCP 映射后，同一端口可能暂时无法重新绑定，请稍后再试。
+- 两个平台都已验证前台运行和跨机调用。系统服务安装、Windows 服务账户登录和重启后的行为仍待手动核验。Windows 有一项历史测试失败尚未复验，长时间稳定性和完整性能测试也尚未完成。
+
+## 开发者入口
+
+[源码构建与运行](docs/development/2026-12-19-依赖与工具链选型.md#从源码构建与运行) · [源码组织](docs/development/2026-12-17-源码组织与维护建议.md) · [双平台验收矩阵](docs/development/2026-12-14-双平台验收矩阵.md) · [版本与发布规则](docs/development/2026-12-24-版本与发布规则.md)
 
 ## 许可证
 
