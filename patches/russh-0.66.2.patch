@@ -1,5 +1,19 @@
 --- a/src/channels/io/tx.rs
 +++ b/src/channels/io/tx.rs
+@@ -1,12 +1,12 @@
++// Modified by NexCab contributors: channel writes and shutdown.
+ use std::convert::TryFrom;
+ use std::future::Future;
+ use std::io;
+ use std::num::NonZeroUsize;
+ use std::ops::DerefMut;
+ use std::pin::Pin;
+ use std::sync::Arc;
+ use std::task::{ready, Context, Poll};
+-
+ use futures::FutureExt;
+ use tokio::io::AsyncWrite;
+ use tokio::sync::mpsc::error::SendError;
 @@ -20,7 +20,7 @@
 
  type BoxedThreadsafeFuture<T> = Pin<Box<dyn Sync + Send + std::future::Future<Output = T>>>;
@@ -209,6 +223,15 @@
 +}
 --- a/src/session.rs
 +++ b/src/session.rs
+@@ -11,7 +11,7 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+-//
++// Modified by NexCab contributors: channel close handling.
+
+ use std::collections::HashMap;
+ use std::fmt::{Debug, Formatter};
 @@ -295,6 +295,10 @@
      }
 
@@ -248,6 +271,15 @@
      pub fn sender_window_size(&self, channel: ChannelId) -> usize {
 --- a/src/client/encrypted.rs
 +++ b/src/client/encrypted.rs
+@@ -11,7 +11,7 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+-//
++// Modified by NexCab contributors: client close handling.
+ use std::convert::TryInto;
+ use std::str::FromStr;
+
 @@ -559,13 +559,11 @@
                  debug!("channel_close");
                  let channel_num = map_err!(ChannelId::decode(&mut r))?;
@@ -268,6 +300,15 @@
                  // consumers waiting on `Channel::wait()` receive an explicit
 --- a/src/server/encrypted.rs
 +++ b/src/server/encrypted.rs
+@@ -11,7 +11,7 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+-//
++// Modified by NexCab contributors: server close handling.
+ use core::str;
+ use std::cell::RefCell;
+ use std::time::SystemTime;
 @@ -778,14 +778,79 @@
          assert!(!handler.exec_called, "exec_request fired after channel_close");
      }

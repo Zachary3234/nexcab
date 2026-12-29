@@ -385,6 +385,11 @@ test("linux package verifies and lists exact file digests, sizes and modes", () 
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
   assert.match(dependencies, /取决于实际构建目标及链接方式[\s\S]*flock[\s\S]*Node\.js ≥ 20 与 Python ≥ 3\.11/);
   assert.doesNotMatch(dependencies, /glibc|Koffi/);
+  assert.match(dependencies, /russh 0\.66\.2 .*Apache-2\.0/);
+  assert.match(dependencies, /Apache License[\s\S]*END OF TERMS AND CONDITIONS/);
+  assert.match(dependencies, /aws-lc-sys .*aws-lc\/third_party\/fiat\/LICENSE=/);
+  assert.match(dependencies, /unicode-ident .*LICENSE-UNICODE=/);
+  assert.ok(dependencies.includes(fs.readFileSync(path.join(REPO_ROOT, "packaging", "THIRD-PARTY-NOTICES.txt"), "utf8")));
   if (!dependencies.includes("- `nexcab-daemon`") || dependencies.includes("path+file:")) {
     throw new Error("workspace members must be package names without local paths");
   }
@@ -2039,6 +2044,12 @@ test("windows package builds, verifies and ships the expected entries", () => {
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
   assert.match(dependencies, /NTFS、Node\.js 22 与 Python 3\.12[\s\S]*Koffi 3\.5\.1[\s\S]*upgrade\/node_modules\/koffi\/LICENSE\.txt/);
   assert.doesNotMatch(dependencies, /不随包附带第三方动态库|glibc|flock/);
+  assert.match(dependencies, /pageant .*x86_64-pc-windows-msvc .*Apache-2\.0/);
+  assert.match(dependencies, /@koromix\/koffi-win32-x64 3\.5\.1 \| MIT/);
+  for (const folder of ["", "windows"]) {
+    const source = path.join(REPO_ROOT, "packaging", folder, "THIRD-PARTY-NOTICES.txt");
+    assert.ok(dependencies.includes(fs.readFileSync(source, "utf8")));
+  }
   for (const name of [
     "bin/nexcab.exe",
     "bin/nexcabd.exe",

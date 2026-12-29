@@ -471,6 +471,16 @@ ${windows ? "" : `Linux 无服务升级和隔离恢复使用临时管理端点�
 
 function dependenciesText(metadata, lockSha256, platform) {
   const members = metadata.members.map((member) => `- \`${member}\``).join("\n");
+  const folders = platform === "windows" ? ["", "windows"] : [""];
+  const notices = folders.map((folder) => {
+    const source = path.join(REPO_ROOT, "packaging", folder, "THIRD-PARTY-NOTICES.txt");
+    if (!fs.lstatSync(source).isFile()) fail("third-party notices must be a regular file");
+    const text = fs.readFileSync(source, "utf8");
+    if (!text.trim() || !text.endsWith("\n") || text.includes("~~~~")) {
+      fail("invalid third-party notices");
+    }
+    return text;
+  });
   return `# NexCab 依赖说明
 
 nexcab 与 nexcabd 由 Rust workspace 构建。构建依赖（含补丁 crate）以
@@ -489,6 +499,11 @@ workspace 成员（版本统一继承根 \`Cargo.toml\`）：
 ${members}
 
 NexCab 的 MIT 许可证全文见包内 \`LICENSE\`。第三方依赖适用各自的许可证。
+
+## 第三方声明与许可文本
+
+~~~~text
+${notices.join("\n")}~~~~
 `;
 }
 
@@ -531,15 +546,6 @@ function buildArchive(options) {
       fs.copyFileSync(binaries[key], path.join(staging, "bin", name));
       fs.chmodSync(path.join(staging, "bin", name), 0o755);
     }
-    fs.writeFileSync(
-      path.join(staging, "README.md"),
-      readmeText(version, channel.channel, platform, arch),
-    );
-    fs.writeFileSync(
-      path.join(staging, "DEPENDENCIES.md"),
-      dependenciesText(metadata, lockSha256, platform),
-    );
-
     const buildArgs = options.binDir
       ? `prebuilt binaries from --bin-dir ${options.binDir}`
       : "cargo build --locked --release --bins";
@@ -973,12 +979,16 @@ function main() {
   buildArchive(options);
 }
 
-// Errors are thrown so finally blocks (staging and temp-directory cleanup)
-// always run; this is the single place that turns them into exit code 1.
-try {
-  main();
-} catch (error) {
-  if (!(error instanceof PackageError)) throw error;
-  console.error(`package.js: error: ${error.message}`);
-  process.exit(1);
+// The offline checker renders the canonical document from trusted source
+// inputs. Importing this module must never build or extract a package.
+module.exports = { dependenciesText };
+
+if (require.main === module) {
+  try {
+    main();
+  } catch (error) {
+    if (!(error instanceof PackageError)) throw error;
+    console.error(`package.js: error: ${error.message}`);
+    process.exit(1);
+  }
 }

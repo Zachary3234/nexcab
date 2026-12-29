@@ -10,9 +10,11 @@ from unittest.mock import patch
 import zipfile
 
 from preflight import preflight
-from rehearse import ROOT, PLATFORMS, digest, package_inventory, rehearse
+from rehearse import ROOT, PLATFORMS, digest, expected_dependencies, package_inventory, rehearse
 
 
+KOFFI_LICENSE = "upgrade/node_modules/koffi/LICENSE.txt"
+LICENSE_FIXTURE = b"fixture for the Windows component license"
 ADDON = "upgrade/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node"
 PUBLIC_PREFIX = b"C:\\Users\\windows\\Desktop\\luigi_x64\\src\\koffi\\"
 ADDON_FIXTURE = b"addon:" + PUBLIC_PREFIX + b"src.cpp"
@@ -39,6 +41,9 @@ class ArchiveFixture(unittest.TestCase):
         for label in ("change-declaration", "member-version-inheritance", "nexcab-version",
                       "nexcabd-version"):
             self.receipt["version_check"]["checks"].append(dict(object=label, ok=True))
+        license_pin = patch("rehearse.KOFFI_LICENSE_SHA256", digest(LICENSE_FIXTURE))
+        license_pin.start()
+        self.addCleanup(license_pin.stop)
         trusted_addon = patch("rehearse.KOFFI_ADDON_SHA256", digest(ADDON_FIXTURE))
         trusted_addon.start()
         self.addCleanup(trusted_addon.stop)
@@ -46,7 +51,8 @@ class ArchiveFixture(unittest.TestCase):
             self.package(platform)
 
     def package(self, platform, license_case="valid", sentinel=False, executable=None, *, extra=None, omit=None,
-                change_lock=False, binary_source="build", addon=ADDON_FIXTURE, readme=None):
+                change_lock=False, binary_source="build", addon=ADDON_FIXTURE, readme=None,
+                notices=None, koffi_license=LICENSE_FIXTURE):
         formal = self.release["channel"] == "release"
         display = "0.1.0" if formal else "0.1.0+dev.unknown"
         versions = {app: f"{app} {display}" for app in ("nexcab", "nexcabd")}
@@ -61,6 +67,8 @@ class ArchiveFixture(unittest.TestCase):
                  for name in modes}
         if platform == "windows":
             files[ADDON] = addon
+            files[KOFFI_LICENSE] = koffi_license
+        files["DEPENDENCIES.md"] = expected_dependencies(platform) if notices is None else notices
         if readme is not None:
             files["README.md"] = readme
         if extra:
@@ -223,6 +231,29 @@ class Rehearsal(ArchiveFixture):
                     with self.assertRaisesRegex(ValueError, "metadata permissions"):
                         self.check()
             self.package(platform)
+
+    def test_rehashed_third_party_notices(self):
+        title = "## 第三方声明与许可文本".encode()
+        for platform in PLATFORMS:
+            original = expected_dependencies(platform)
+            self.assertIn(title, original)
+            for changed in (b"", b"<!--\n" + original, original.replace(title, b""),
+                            original.replace(b"Apache License", b"omitted")):
+                with self.subTest(platform=platform, size=len(changed)):
+                    self.assertNotEqual(changed, original)
+                    self.package(platform, notices=changed)
+                    with self.assertRaisesRegex(ValueError, "third-party notices differ"):
+                        self.check()
+            self.package(platform)
+        windows = expected_dependencies("windows")
+        section = (ROOT / "packaging/windows/THIRD-PARTY-NOTICES.txt").read_bytes()
+        self.assertIn(section, windows)
+        self.package("windows", notices=windows.replace(section, b""))
+        with self.assertRaisesRegex(ValueError, "third-party notices differ"):
+            self.check()
+        self.package("windows", koffi_license=b"substituted license")
+        with self.assertRaisesRegex(ValueError, "Koffi license digest"):
+            self.check()
 
     def test_license(self):
         for platform in PLATFORMS:

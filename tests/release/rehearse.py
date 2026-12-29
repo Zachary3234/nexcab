@@ -47,11 +47,33 @@ PLATFORM_SCRIPTS = {
 }
 WINDOWS_LOCK = ROOT / "packaging/windows/upgrade-dependencies/lock.json"
 
+KOFFI_LICENSE = "upgrade/node_modules/koffi/LICENSE.txt"
+KOFFI_LICENSE_SHA256 = "22bcbbbacd739b026a8dc484f62a31484ce4c4e31f3408b60b29b4e41d62b290"
 KOFFI_PACKAGE = "@koromix/koffi-win32-x64"
 KOFFI_ADDON = "win32_x64/koffi.node"
 KOFFI_MEMBER = f"upgrade/node_modules/{KOFFI_PACKAGE}/{KOFFI_ADDON}"
 KOFFI_ADDON_SHA256 = "196305a93e64abcdbf4eec855df93546903c2dc31c511e076e609c9ceb7856e1"
 KOFFI_COMPILER_PREFIX = b"C:\\Users\\windows\\Desktop\\luigi_x64\\src\\koffi\\"
+
+
+def expected_dependencies(platform):
+    # Derive first-party names without Cargo or any data from the archive.
+    lock = (ROOT / "Cargo.lock").read_bytes()
+    members = sorted(p["name"] for p in tomllib.loads(lock.decode())["package"]
+                     if "source" not in p and p["name"].startswith("nexcab-"))
+    render = """const [members, lock, platform] = process.argv.slice(1);
+const { dependenciesText } = require("./scripts/package.js");
+process.stdout.write(dependenciesText({members: JSON.parse(members)}, lock, platform));"""
+    return subprocess.check_output(
+        ["node", "-e", render, json.dumps(members), digest(lock), platform],
+        cwd=ROOT, env={"PATH": os.environ["PATH"]}, timeout=30,
+    )
+
+
+def check_notices(files, platform):
+    if platform == "windows":
+        require(digest(files[KOFFI_LICENSE]) == KOFFI_LICENSE_SHA256, "Koffi license digest")
+    require(files["DEPENDENCIES.md"] == expected_dependencies(platform), "third-party notices differ")
 
 
 def check_sensitive(files, platform):
@@ -131,6 +153,7 @@ def inspect(path, platform, release, sha256, lock, *, native_versions):
     require(files.keys() == modes.keys() | {"manifest.json", "SHA256SUMS"}, "package inventory")
     for name, source in sources.items():
         require(source.read_bytes() == files[name], "packaged source differs: " + name)
+    check_notices(files, platform)
     check_sensitive(files, platform)
     sums = sorted(f"{digest(data)}  {name}" for name, data in files.items() if name != "SHA256SUMS")
     require(files["SHA256SUMS"] == ("\n".join(sums) + "\n").encode(), "SHA256SUMS")

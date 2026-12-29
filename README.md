@@ -48,4 +48,4 @@ cargo build --workspace --locked --offline
 
 ## 许可证
 
-NexCab 源码采用 [MIT 许可证](LICENSE)。第三方依赖适用各自的许可证。
+NexCab 自有代码采用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可和署名。可查看 [Rust 依赖与 russh 补丁声明](packaging/THIRD-PARTY-NOTICES.txt)和 [Windows 升级组件声明](packaging/windows/THIRD-PARTY-NOTICES.txt)。离线安装包在 DEPENDENCIES.md 中附带对应文本。

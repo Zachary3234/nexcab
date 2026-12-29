@@ -23,6 +23,20 @@ python3 -B tests/release/rehearse.py --manifest "$MANIFEST" \
 
 若发现坏包，先停止分发，保全原包、验收记录和摘要，按平台与版本通知受影响用户。首发无正式前版，原型数据目录须隔离。无已证实的恢复路径时停服保留数据，等待修复。修复后使用新版本和新标签重新构建、双平台验收并复核审批，不覆盖旧制品。
 
+## 第三方声明
+
+两平台的 DEPENDENCIES.md 都附有[Rust 组件声明](../../packaging/THIRD-PARTY-NOTICES.txt)。Windows 另附[升级组件声明](../../packaging/windows/THIRD-PARTY-NOTICES.txt)，原始 Koffi 许可仍位于 `upgrade/node_modules/koffi/LICENSE.txt`。离线核对从受控源码和锁文件重新生成整份依赖说明，与归档内的文件逐字节比对，并核对 Koffi 原始许可的固定摘要。普通 `package.js --verify` 只验证归档自身的一致性。
+
+更换工具链、依赖、特性、目标或补丁时，在 Linux 上用固定 Rust 工具链及其 `rust-docs` 组件复核声明。预先准备三个 x86_64 目标的 Cargo 缓存，按[工程说明](../../docs/README.md)离线准备 russh，再将 `NEXCAB_WINDOWS_UPGRADE_ARCHIVES` 指向[构建锁](../../packaging/windows/upgrade-dependencies/lock.json)指定的两个归档所在目录。
+
+```sh
+python3 -B tests/release/notices.py
+```
+
+[核对工具](notices.py)按 `cargo tree --locked --offline --edges normal` 读取 CLI 与守护进程在 Linux GNU、Linux musl 和 Windows MSVC 下的依赖并集。它按锁中摘要核对归档，补丁使用固定的上游 SHA-256。需要更新时，分别用 `--print rust` 和 `--print windows` 输出到独立临时文件。复核差异与归属后再替换源文件，重新执行上面的检查并重打受影响的包。
+
+该清单包含过程宏，不等同于最终链接清单。发布前仍需按实际工具链和制品复核标准库、静态链接内容、嵌入的外部代码、原生模块和系统库。归档中的独立声明文件可能无法覆盖源码内的所有署名及例外条款。若识别到未覆盖的许可或新的上游修改，先补齐并复核材料。
+
 ## 正式首发核对
 
 [首发操作指南](../../docs/development/2026-12-28-首发操作指南.md)说明执行顺序与责任。[first.py](first.py) 只核对首次 `v0.1.0` 建标前和建标后的材料。它复用 [rehearse.py](rehearse.py) 检查两个正式包，用[版本检查器](../../scripts/check-versions.js)重新验证受信输入。运行环境为 Linux、Python 3.11+、Node.js 20+、Git 完整历史和已准备好离线依赖的项目 Rust 工具链。检查脚本自身须经独立核准。它不会写真实台账、创建引用、上传或公开制品。
