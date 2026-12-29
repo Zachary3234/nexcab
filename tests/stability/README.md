@@ -1,10 +1,10 @@
 # Linux 双节点稳定性探针
 
-在仓库根目录使用 Python 3.11+、Node.js 22+ 和可读的 Linux procfs。准备同一构建的 `nexcab`、`nexcabd`，指定其目录和全新输出目录。仅在获准的隔离测试环境使用。进程使用私有 home、管理端点和回环监听，不安装系统服务。输出目录的父路径须足够短，以容纳 Unix 管理套接字。
+在仓库根目录使用 Node.js 22+ 和可读的 Linux procfs。准备同一构建的 `nexcab`、`nexcabd`，指定其目录和全新输出目录。仅在获准的隔离测试环境使用。进程使用私有 home、管理端点和回环监听，不安装系统服务。输出目录的父路径须足够短，以容纳 Unix 管理套接字。
 
 ```sh
 node --test tests/stability/test.mjs
-python3 -B tests/stability/smoke.py --ladder --faults "$BIN_DIR" 60 "$OUT"
+node tests/stability/smoke.mjs --ladder --faults "$BIN_DIR" 60 "$OUT"
 ```
 
 先用故意损坏的响应验证十路错误全部计入且负载进程非零退出。正式运行前核对授权和端口归属，保留原输出。两个节点通过双向邀请入网，以管理握手、目录和真实转发确认就绪。临时数据根在输出目录旁创建，退出时只回收本次创建的进程和数据。外部强杀后先按事件文件核实 PID、命令行、进程启动时间和路径，再人工处理。
