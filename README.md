@@ -21,7 +21,7 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 
 ## 快速开始
 
-按[安装指南](docs/deployment/2026-12-24-首次部署与安装指南.md#离线分发包)用独立可信渠道提供的 SHA-256 校验离线包，再解压。使用离线包无需安装 Node.js、npm、Python 或 Rust 工具链。只有源码时，请看[从源码构建与运行](docs/development/2026-12-19-依赖与工具链选型.md#从源码构建与运行)。
+按[安装指南](docs/deployment/2026-12-24-首次部署与安装指南.md#离线分发包)用独立可信渠道提供的 SHA-256 校验离线包，再解压。使用离线包无需安装 Node.js、npm、Python 或 Rust 工具链。只有源码时，请看[从源码构建](#从源码构建)。
 
 **请在可信网络中试用。** 网关默认只监听本机，使用明文 HTTP。局域网访问和令牌认证需分别开启。节点默认在所有网络接口监听 TCP `5022`。
 
@@ -79,9 +79,21 @@ nexcab services fe9:mysql
 - 停止 TCP 映射后，同一端口可能暂时无法重新绑定，请稍后再试。
 - 两个平台都已验证前台运行和跨机调用。系统服务安装、Windows 服务账户登录和重启后的行为仍待手动核验。Windows 有一项历史测试失败尚未复验，长时间稳定性和完整性能测试也尚未完成。
 
+## 从源码构建
+
+在源码根目录选择一种方式即可。默认构建开发版 `nexcab` 和 `nexcabd`，构建日志会打印两个程序的路径。
+
+| 已有条件 | 操作 | 输出 |
+| --- | --- | --- |
+| 本机有开发工具链 | Linux 用 `bash scripts/build.sh --native`，Windows PowerShell 用 `.\scripts\build.ps1 -Native` | `target/dev-<提交前缀>[-dirty]/<目标>/release/` |
+| 本机有 Docker 和 Compose | `docker compose -f scripts/build/compose.yaml run --rm build` 构建 Linux x86_64 musl | `target/container/build/` 下 |
+| 仓库已启用 GitHub Actions | 在 **Actions → Package** 选择 `dev`，填入所选分支的完整提交 SHA 和工作区版本 | 本次运行的 **Artifacts** 中提供双平台开发包和摘要 |
+
+本机入口省略 `--native` 或 `-Native` 时会优先选择本机工具链。需要完整安装包、离线构建或从 Linux 交叉编译 Windows 开发版时，见[构建指南](docs/development/2026-12-30-源码构建与自动打包.md)。安装包默认写入 `dist/<渠道>/<目标>/`。开发包不能用于正式发布。
+
 ## 开发者入口
 
-[源码构建与运行](docs/development/2026-12-19-依赖与工具链选型.md#从源码构建与运行) · [源码组织](docs/development/2026-12-17-源码组织与维护建议.md) · [双平台验收矩阵](docs/development/2026-12-14-双平台验收矩阵.md) · [版本与发布规则](docs/development/2026-12-24-版本与发布规则.md)
+[源码构建与自动打包](docs/development/2026-12-30-源码构建与自动打包.md) · [开发工具链](docs/development/2026-12-19-依赖与工具链选型.md#本机源码试用) · [源码组织](docs/development/2026-12-17-源码组织与维护建议.md) · [双平台验收矩阵](docs/development/2026-12-14-双平台验收矩阵.md) · [版本与发布规则](docs/development/2026-12-24-版本与发布规则.md)
 
 ## 许可证
 

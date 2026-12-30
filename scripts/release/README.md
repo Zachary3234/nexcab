@@ -1,6 +1,8 @@
-# 首发包离线核对
+# 首发包核对与受控分发
 
-在 Linux 上使用 Node.js 20+，从源码根目录执行 `npm ci --ignore-scripts --no-audit --no-fund` 安装锁定的工具依赖。离线使用时请提前准备覆盖 `package-lock.json` 的 npm 缓存。工具只读输入，为包副本创建临时目录，调用 [S3 包检查](../build/package.js)，退出时清理。不会执行包内程序、安装服务、创建 Git 引用或联系发布端点。夹具测试无需网络或 Rust 构建环境。
+本页先说明本地离线核对与汇总，最后说明需要单独授权的[受控工作流](#受控工作流输入)。
+
+在 Linux 上使用 Node.js 20+，从源码根目录执行 `npm ci --ignore-scripts --no-audit --no-fund` 安装锁定的工具依赖。离线使用时请提前准备覆盖 `package-lock.json` 的 npm 缓存。[离线演练工具](rehearse.js)只读输入，为包副本创建临时目录，调用[包检查](../build/package.js)，退出时清理。不会执行包内程序、安装服务、创建 Git 引用或联系发布端点。夹具测试无需网络或 Rust 构建环境。
 
 ```sh
 node --test tests/release/test_rehearse.js
@@ -12,7 +14,7 @@ node scripts/release/rehearse.js --manifest "$MANIFEST" \
 
 ## 只读输入
 
-从验收使用的冻结源码运行。发布清单与两包放在同一目录。使用 [S2 版本检查](../checks/versions.js) 的清单字段，摘要按文件原始字节计算 SHA-256，小写十六进制。
+从验收使用的冻结源码运行。发布清单与两包放在同一目录。使用[版本检查](../checks/versions.js) 的清单字段，摘要按文件原始字节计算 SHA-256，小写十六进制。
 
 - `version` 取工作区产品号，`tag` 为拟用正式标签。受控快照用 `channel=dev`、`source_commit=null`，`source_tree` 为实际导出的 Git 树。须从 Git 工作区外的独立导出构建，包内来源为 unknown，程序显示 `+dev.unknown`。正式包用 `channel=release`，提交及树均为 40 位且与包内干净来源一致。不得把快照改名为正式包。
 - `approvals` 填入互异的 `review`、`qa`、`owner` 审批记录标识。`packages` 为两条记录，每条含 `platform`（linux 或 windows）、`arch`（x86_64）、`version`、`path`（打包脚本生成的原文件名）、`size`（字节数）及 `sha256`。
@@ -40,6 +42,22 @@ node scripts/release/notices.js
 1. 按每个平台的实际编译器、目标和链接选项核对标准库与原生模块。保留链接记录，检查最终二进制的导入表与静态代码来源。Linux 首发的两个程序都应为 x86_64 静态 PIE，确认没有 ELF 解释器或共享库依赖。Windows 须分别核对两个程序的 DLL 导入和链接映射，确认 Visual C++ 运行库及 UCRT 静态链接，并记录 Windows 系统 DLL。
 2. 根据编译器对应的官方发行清单验证 `rust-src` 的 SHA-256。核对 `library/Cargo.lock`、`library/vendor` 中的具体组件版本与许可文件，以及标准库自身的署名和例外。外部组件可用锁中摘要核实对应的 crates.io 归档。逐项比对原生运行库与启动对象的上游声明。以实际链接来源为准，同一构建环境可能包含多套库。
 3. 复算两份声明的文本索引，核对原始许可、署名和例外条款。归档中的独立声明文件可能无法覆盖源码内的所有署名。发现遗漏或新的上游修改时，先补齐并复核材料，再重新打包、验收和冻结。
+
+## 汇总双平台原包
+
+[汇总工具](summary.js)使用当前源码的产品号和锁文件，对照两平台包内的提交、树、构建输入、目标、工具链和原生版本回读。使用支持静态 ELF 和 PE 检查的 Linux 环境，按[源码构建说明](../../docs/development/2026-12-30-源码构建与自动打包.md)准备工具。每个输入目录只放一个平台的一份归档和对应的 `.sha256`。各轮独立构建，输出目录必须尚未创建并置于输入目录之外。
+
+```sh
+node scripts/release/summary.js --channel release --version 0.1.0 \
+  --commit "$SOURCE_COMMIT" --tree "$SOURCE_TREE" \
+  --linux "$LINUX_FIRST" --windows "$WINDOWS_FIRST" \
+  --linux-rebuild "$LINUX_SECOND" --windows-rebuild "$WINDOWS_SECOND" \
+  --out "$BUNDLE"
+```
+
+`SOURCE_COMMIT` 和 `SOURCE_TREE` 均为 40 位小写十六进制 Git 对象名。`release` 要求两个平台分别复构并逐字节相同。`candidate` 使用带 `-rc.N` 的产品号，`dev` 使用对应源码版本。后两种渠道可以一并省去两个复构目录。Windows 交叉构建只适用于开发核对，不能代替原生版本回读。
+
+汇总目录固定六份文件。两个原始包和两个摘要旁车保留输入字节，`SHA256SUMS` 依次列出 Linux、Windows 原包摘要，`summary.json` 描述来源、字节数、工具链、版本和复构情况。汇总信息不含发布许可。单独核对其中的包名、字节数和摘要后，由保管方准备下述首发材料。汇总文件、内部清单和 Actions 传输归档各有自己的摘要。
 
 ## 正式首发核对
 
@@ -279,3 +297,57 @@ DLL 依赖。此配方通过 `CARGO_ENCODED_RUSTFLAGS` 传入全部目标参数�
 这些来源证明和有效参数不会由打包器自动写全。保留两份原始 ZIP、各自的 `.sha256`
 旁车、原生版本输出及两个程序的 `dumpbin /dependents` 输出。`--verify` 检查包与旁车的
 一致性。完整离线演练依赖独立验收摘要及受信记录，并按原规则核查包内容。
+
+## 受控工作流输入
+
+[首发操作指南](../../docs/development/2026-12-28-首发操作指南.md)规定各阶段的授权与记账顺序。以下是 [release.yml](../../.github/workflows/release.yml) 的配置契约。是否能读取草稿、有效保护及制品，须在实际仓库中用相应权限核实。
+
+### 环境与来源
+
+- 外部保管方独立固定仓库级变量 `NEXCAB_RELEASE_REPOSITORY`（所有者与仓库名）、`NEXCAB_RELEASE_REPOSITORY_ID`（数字标识）、`NEXCAB_RELEASE_WORKFLOW_COMMIT`（受保护主线当前工作流提交）和 `NEXCAB_RELEASE_CONTROL_COMMIT`（获批控制程序提交）。这些变量用于作业开始前的判断。保管方须独立检查该工作流及其固定的 Action 来源，并限制变量维护权限。
+- 各环境提供 `NEXCAB_RELEASE_GITHUB_SHA256` 和 `NEXCAB_RELEASE_CUSTODY_SHA256`，分别锁定控制提交中 [github.js](github.js) 与 [custody.js](custody.js) 的原始字节。工作流只下载这两份受信脚本并核对摘要。候选包、候选源码及其依赖均不作为发布步骤的可执行输入。
+- 限制环境仅对受保护的 `main` 开放，设置独立审批。`nexcab-release-review` 做只读核对，`nexcab-release-tag`、`nexcab-release-stage`、`nexcab-release-activate` 分别控制单一写阶段。两侧提供同一阶段的秘密输入 `NEXCAB_RELEASE_PACKET` 和独立维护的变量 `NEXCAB_RELEASE_PACKET_SHA256`。发布前再次核对同一摘要。禁止把输入原文写入日志、工作流参数或公开制品。
+- 默认令牌只读仓库内容和 Actions。仅获批的写环境向最后一步提供短期 `NEXCAB_RELEASE_TOKEN`，仅授予目标仓库所需的内容写权限。激活阶段两侧另需可独立读取草稿的 `NEXCAB_RELEASE_READER`。若只读凭据不具备草稿可见性，暂停该阶段，禁止借用发布令牌。保管方在工作流之外签发授权、管理打包工作流状态和变更仓库可见性。
+- 主线须禁止删除和非快进更新。覆盖正式标签的生效规则须分别限制创建、改指与删除，且无匹配排除项。只有单独的创建规则可以为指定 GitHub App 设置一项 `Integration`、`always` 例外。改指和删除规则不得有例外。保管方用可查看全部例外项的权限独立核实，保留准确的规则版本与适用身份。
+
+### 阶段材料
+
+每个阶段单独签发，外层为不超过 48 KiB 的 UTF-8 JSON。使用 `JSON.stringify(value)` 或 `JSON.stringify(value, null, 2)` 输出，可有一个末尾 LF。外部固定该文本的实际字节摘要。禁止重复键、补充未声明字段或重排受信原件。下表列出全部外层字段。标识符使用正十进制字符串，Git 提交使用 40 位小写十六进制，SHA-256 使用 64 位小写十六进制。
+
+| 字段 | 来源和要求 |
+| --- | --- |
+| `phase`、`repository`、`repository_id`、`control_commit` | 对应审批阶段、同一个原始仓库及受控脚本提交。 |
+| `run_id`、`run_attempt`、`artifact_id`、`artifact_digest` | 同一私有 `package.yml` 手动运行的已验收尝试及其正式汇总制品的实际标识。制品摘要带 `sha256:` 前缀。记录与工作流配置、受保护主线、源提交、Git 树和 `Cargo.lock` 一并核实。 |
+| `manifest_sha256`、`summary_sha256` | 先后对应内部 `manifest.json` 和可分发的 `summary.json`，都对原始字节取摘要。 |
+| `authorization`、`expires_at` | 仅受理由外部保管方出具的 `approved` 和有效的 UTC 截止时刻，使用 `Z` 后缀及可选三位毫秒。 |
+| `tag_ruleset_ids`、`tag_rule_audit` | 规则标识数组及逐项的 `id`、`updated_at` 和 `bypass_actors`。例外数组为空或含获准的 `actor_type`、数字型 `actor_id`、`bypass_mode`。与在线版本不符即停止。 |
+| `manifest`、`inputs`、`reset`、`review`、`qa`、`owner` | 按上文文件原样读取为 UTF-8 字符串，再由外层 JSON 转义。保留缩进、CRLF 或末尾换行，不把这些字段重新序列化为对象。 |
+| `preflight_state`、`verification_state`、`ledger` | 分别为两次检查时使用的状态导出和当前台账导出，按原始 UTF-8 文本嵌入。建标时 `verification_state` 为 `null`。 |
+| `preflight`、`verification` | 两次 `first.js` 成功报告的完整 JSON 对象。建标时 `verification` 为 `null`。 |
+| `draft_release_id` | 建标和首次创建草稿时为 `null`。补传和激活时使用原草稿 ID。 |
+| `public_visibility_approved`、`controlled_artifacts_cleared` | 仅 `activate` 阶段均为 `true`，其余均为 `false`。打包停线且所有运行终结后，保管方核实受控制品已清退、取得公开许可，再签发相应阶段材料。 |
+
+本地可用独立收到的参数核对阶段材料和六份原件。`PACKET` 是保管方提供的只读文件路径，`PACKET_PIN` 由独立渠道交付。其余值取当前获准的阶段、仓库、打包运行、内部清单和控制程序。此命令不联网，不签发任何材料，不自动选择最近的运行。
+
+```sh
+node scripts/release/custody.js --packet "$PACKET" --packet-sha256 "$PACKET_PIN" \
+  --bundle "$BUNDLE" --phase "$PHASE" --repository "$REPOSITORY" \
+  --repository-id "$REPOSITORY_ID" --run-id "$PACKAGE_RUN" \
+  --manifest-sha256 "$MANIFEST_PIN" --control-commit "$CONTROL_COMMIT"
+```
+
+### 远端操作与中断
+
+只从已核定的主线手动选择 `phase`、`run_id`、`manifest_sha256`。这三个参数从外部记录取得。前两阶段只接受私有仓库，按精确运行、尝试及制品 ID 下载原件。
+
+| 阶段 | 受信状态 | 操作 |
+| --- | --- | --- |
+| `tag` | `preflight-verified`、`reset-reserved` | 确认标签空缺，创建精确指向正式提交的引用，回读标签。 |
+| `stage` | 首次 `verified` 或同一草稿的 `uploading`、`partial`，均为 `reset-reserved` | 创建或续办私有草稿，核实原件并仅补缺件。六份全部回读后交保管方原子登记。 |
+| `activate` | `published`、`reset-consumed` | 验证打包已停线、运行全部终结及库存合规，再从原草稿重取六份原件。私有时只预检，获准公开并另行变更可见性后再手动激活。草稿已公开时只核对状态和匿名下载。 |
+
+先由保管方手动停用 `package.yml`，验证新运行和历史运行的全部或部分重跑均受阻。等待所有运行终结，包括正在执行、已排队和等待中的任务及重跑。在仓库外保存候选包、正式包和复构中间件的必要证据，逐项获准处置受限制品并保留运行记录。待清退完成，再核对全仓库库存、开发制品和日志的公开范围。公开后保持打包工作流停用，恢复须经新的授权。若无法确认停线、排空或清退，保留私有状态。
+
+激活控制器用只读权限验证工作流为 `disabled_manually`、完整运行列表中获批运行仍可查且所有当前尝试均已终结，然后核对整个仓库的制品库存。库存只接受过期项或可识别的开发制品名。工作流状态未知、运行未终结、列表分页或数量不符均拒绝继续。公开激活写入前再次检查上述条件。候选和正式打包的每处上传也会用只读令牌核对仓库当前的身份和私有状态。
+
+任何中断都先核对实际标签、草稿、各个文件和台账，再决定是否补记或续办。不得重建标签、覆盖同名文件、重复消费豁免或让公开下载早于授权。

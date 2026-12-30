@@ -21,17 +21,19 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 
 Rust 最低版本以 `Cargo.toml` 的 `rust-version` 为准，Node.js 要求以 `package.json` 为准。使用已有工具链，宿主依赖与临时目录遵守上级规范。
 
-在首次 Cargo 构建或测试前先完成 `node scripts/build/prepare-russh.js`。已缓存原始归档时可加 `--offline`。
+使用 [Bash 或 PowerShell 构建入口](docs/development/2026-12-30-源码构建与自动打包.md)时自动准备 russh。直接调用 Cargo 前先完成 `node scripts/build/prepare-russh.js`。已缓存原始归档时可加 `--offline`。
 
 Rust 变更按影响范围先做定向验证，交付前执行与 [.github/workflows/ci.yml](.github/workflows/ci.yml) 一致的工作区检查：
 
 ```sh
 cargo fmt --all -- --check
 cargo check --workspace --locked
-cargo test --workspace --locked
+node scripts/checks/rust-tests.js
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
 ```
+
+Rust 白名单只覆盖已批准的组合，未执行的项目须单列。构建与工作流改动按范围运行 `npm run test-build`、`npm run test-workflows` 和 `npm run test-release`。
 
 文档变更运行 `node scripts/checks/docs.js`；该工具读取 **Git 暂存区**，未暂存的修改不在检查范围内。依赖准备与钩子启用见 [docs/README.md](docs/README.md#维护文档)。修改检查脚本时另运行对应回归：
 

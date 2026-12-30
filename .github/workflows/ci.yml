@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: ['**']
   pull_request:
 
 permissions:
@@ -9,22 +10,27 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Preserve repository line endings without changing the runner's Git configuration.
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
 
 jobs:
   commit-messages:
     name: Commit messages
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24"
-          cache: npm
+          node-version: '24.21.0'
+          package-manager-cache: false
 
       - name: Install documentation dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -32,7 +38,7 @@ jobs:
       - name: Validate documentation and test the staged snapshot hook
         run: |
           node scripts/checks/docs.js
-          node --test tests/checks/test-docs.js
+          npm run test-docs
 
       - name: Test commit message validator
         shell: bash
@@ -59,37 +65,44 @@ jobs:
 
   verify:
     env:
-      AWS_LC_SYS_PREBUILT_NASM: "1"
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      NEXCAB_RELEASE_CHANNEL: dev
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-2022]
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24"
+          node-version: '24.21.0'
+          package-manager-cache: false
 
       - name: Install development dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Test russh preparation
-        run: node --test tests/build/test-prepare-russh.js
+        run: npm run test-prepare
 
       - name: Prepare russh
         run: node scripts/build/prepare-russh.js
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
-          components: rustfmt, clippy
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+
+      - name: Set up the Windows x64 native build environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: . ./scripts/build/windows-ci.ps1
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -97,16 +110,44 @@ jobs:
       - name: Locked check
         run: cargo check --workspace --locked
 
-      - name: Locked test
-        run: cargo test --workspace --locked
-
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Locked build
         run: cargo build --workspace --locked
 
+      - name: Build static CRT binaries for Windows archive tests
+        if: runner.os == 'Windows'
+        id: windows-archives
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/nexcab-archives
+        run: |
+          $status = git status --porcelain --untracked-files=normal
+          if ($LASTEXITCODE -ne 0 -or $status) { throw 'Archive tests require a clean checkout' }
+          if (Test-Path -LiteralPath $env:CARGO_TARGET_DIR) { throw 'Archive build directory already exists' }
+
+          node scripts/build/build.js --debug --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[a-f0-9]{40}$') { throw 'Could not resolve the source commit' }
+          $targetDir = Join-Path $env:CARGO_TARGET_DIR "dev-$($commit.Substring(0, 12))/x86_64-pc-windows-msvc"
+          foreach ($binary in 'nexcab.exe', 'nexcabd.exe') {
+            $file = Join-Path $targetDir "debug/$binary"
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing archive test binary: $file" }
+          }
+          "target_dir=$targetDir" >> $env:GITHUB_OUTPUT
+
+      - name: Test Windows archive checks and native extraction
+        if: runner.os == 'Windows'
+        env:
+          CARGO_TARGET_DIR: ${{ steps.windows-archives.outputs.target_dir }}
+          NEXCAB_TEST_PROFILE: debug
+        run: npm run test-archives
+
       - name: Test distribution archive checks
+        if: runner.os == 'Linux'
         run: npm run test-archives
 
       - name: Check version consistency and channel output
@@ -114,7 +155,7 @@ jobs:
 
       - name: Test version checker regression fixtures
         if: runner.os == 'Linux'
-        run: node --test tests/checks/test-versions.js
+        run: npm run test-versions
 
       - name: Test offline release checks
         if: runner.os == 'Linux'
@@ -122,8 +163,19 @@ jobs:
 
       - name: Test offline packaging pipeline
         if: runner.os == 'Linux'
-        run: node --test tests/build/test-packaging.js
+        run: npm run test-packaging
 
       - name: Test upgrade and recovery pipeline
         if: runner.os == 'Linux'
-        run: node --test tests/upgrade/test-upgrade.js
+        run: npm run test-upgrade
+
+      - name: Test build entry points and binary inspection
+        if: runner.os == 'Linux'
+        run: npm run test-build
+
+      - name: Test workflow contracts
+        if: runner.os == 'Linux'
+        run: npm run test-workflows
+
+      - name: Run the approved locked Rust tests
+        run: node scripts/checks/rust-tests.js

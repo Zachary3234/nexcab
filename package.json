@@ -15,10 +15,11 @@
     "test-versions": "node --test tests/checks/test-versions.js",
     "test-prepare": "node --test tests/build/test-prepare-russh.js",
     "test-archives": "node --test tests/build/test-archive.js tests/upgrade/test-upgrade-windows.js",
-    "test-release": "node --test tests/release/test_first.js tests/release/test_rehearse.js tests/release/test-summary.js",
+    "test-release": "node --test tests/release/test_first.js tests/release/test_rehearse.js tests/release/test-summary.js tests/release/test-custody.js tests/release/test-github.js",
     "test-packaging": "node --test tests/build/test-packaging.js",
     "test-upgrade": "node --test tests/upgrade/test-upgrade.js",
-    "test-build": "node --test tests/build/test-build.js tests/build/test-entry.js tests/build/test-container.js tests/build/test-inspect.js"
+    "test-build": "node --test tests/build/test-build.js tests/build/test-entry.js tests/build/test-container.js tests/build/test-inspect.js tests/build/test-publication.js",
+    "test-workflows": "node --test tests/checks/test-workflows.js tests/checks/test-release-workflow.js"
   },
   "devDependencies": {
     "buffer-crc32": "1.0.0",
@@ -27,6 +28,7 @@
     "markdown-it": "15.1.1",
     "smol-toml": "1.9.1",
     "tar": "7.5.24",
+    "yaml": "2.9.1",
     "yauzl": "3.4.0"
   }
 }

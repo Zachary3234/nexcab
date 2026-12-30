@@ -26,19 +26,52 @@ const PROTECTED_FILES = new Set([
   'crates/protocol/src/message.rs',
   'crates/protocol/src/enrollment.rs',
   'crates/protocol/src/admin.rs',
-  'crates/daemon/src/storage/migration.rs',
-  'crates/daemon/src/storage/contract.rs',
-  'crates/daemon/src/storage/connection.rs',
-  'crates/daemon/src/storage/template.rs',
+  'crates/daemon/src/storage.rs',
+  'crates/daemon/src/maintenance/database.rs',
+  'crates/daemon/src/maintenance/backup.rs',
+  'crates/daemon/src/maintenance/preflight.rs',
+  'crates/daemon/src/maintenance/preflight/space.rs',
+  'crates/daemon/src/maintenance/operation.rs',
+  'crates/daemon/src/maintenance/stage/migration.rs',
+  'crates/daemon/src/maintenance/service/verify.rs',
+  'crates/daemon/src/maintenance/recovery.rs',
 ]);
+
+// The format depends on file admission, WAL, transaction scheduling and
+// offline maintenance as well as the schema itself.
+function isProtectedContract(file) {
+  return file.startsWith(PROTECTED_SAMPLE_PREFIX) || PROTECTED_FILES.has(file) ||
+    (file.startsWith('crates/daemon/src/storage/') && file.endsWith('.rs'));
+}
+
 const PROTECTED_CHECKER_FILES = new Set([
   'scripts/checks/versions.js',
   'tests/checks/test-versions.js',
   // Baselines predating the move must also protect deletion of the original files.
   'scripts/check-versions.js',
   'scripts/test-versions.js',
-  '.github/workflows/ci.yml',
+  'scripts/archive.js',
+  'scripts/metadata.js',
+  'scripts/package.js',
+  'scripts/prepare-russh.js',
+  'scripts/build.sh',
+  'scripts/build.ps1',
+  'scripts/checks/rust-tests.js',
+  'tests/checks/test-workflows.js',
+  'tests/checks/test-release-workflow.js',
+  'crates/platform/build.rs',
+  '.dockerignore',
+  'package.json',
+  'package-lock.json',
 ]);
+
+// Cover both sides of layout changes, including tooling newly added below a protected root.
+function isProtectedTool(file) {
+  return PROTECTED_CHECKER_FILES.has(file) ||
+    ['.github/workflows/', 'packaging/', 'scripts/build/', 'scripts/lib/'].some((prefix) => file.startsWith(prefix)) ||
+    /^(scripts|tests)\/release\/.*\.js$/.test(file) ||
+    /^tests\/build\/.*\.js$/.test(file);
+}
 const DECLARATION_FIELDS = [
   ['object', '对象与触发契约'],
   ['values', '旧值/新值'],
@@ -645,10 +678,7 @@ function checkFrozenAgainstChanges(add, root, frozen, changedFiles, declaration)
     return;
   }
   const protectedChanges = changedFiles.filter(
-    (file) =>
-      file.startsWith(PROTECTED_SAMPLE_PREFIX) ||
-      PROTECTED_FILES.has(file) ||
-      PROTECTED_CHECKER_FILES.has(file),
+    (file) => isProtectedContract(file) || isProtectedTool(file),
   );
   for (const file of protectedChanges) {
     // Exact old/new digest approval and approver match are required for every
@@ -749,8 +779,8 @@ function checkBaselineDrift(add, root, options, frozen, declaration) {
     }
   }
   const files = [...changed].sort();
-  const protectedChanges = files.filter((file) => file.startsWith(PROTECTED_SAMPLE_PREFIX) || PROTECTED_FILES.has(file));
-  const checkerChanges = files.filter((file) => PROTECTED_CHECKER_FILES.has(file));
+  const protectedChanges = files.filter(isProtectedContract);
+  const checkerChanges = files.filter(isProtectedTool);
   if (protectedChanges.length > 0 && !declaration) {
     add(
       'sample-and-contract-drift',

@@ -10,7 +10,7 @@
 | `api/` | 本机管理与 HTTP 网关接口契约 |
 | `protocols/` | 跨节点协议与消息样本 |
 | `deployment/` | 部署与运行运维 runbook；离线分发、安装、服务控制与诊断见[首次部署与安装指南](deployment/2026-12-24-首次部署与安装指南.md)，离线升级、迁移与恢复见[升级、迁移与恢复指南](deployment/2026-12-24-升级迁移与恢复指南.md) |
-| `development/` | 开发计划、验收、维护建议与[首发操作指南](development/2026-12-28-首发操作指南.md) |
+| `development/` | 开发计划、验收、[源码构建与自动打包](development/2026-12-30-源码构建与自动打包.md)与[首发操作指南](development/2026-12-28-首发操作指南.md) |
 
 ## 规范
 
@@ -26,34 +26,22 @@
 
 | 用途 | 工具或随包文件 | 对应测试 |
 | --- | --- | --- |
-| 准备依赖与打包 | [scripts/build](../scripts/build/) | [tests/build](../tests/build/) · `npm run test-prepare`、`npm run test-packaging` |
-| 文档、提交说明与版本检查 | [scripts/checks](../scripts/checks/) | [tests/checks](../tests/checks/) · `npm run test-docs`、`./tests/checks/test-commit-messages.sh`、`npm run test-versions` |
+| 构建、准备依赖与打包 | [scripts/build](../scripts/build/) | [tests/build](../tests/build/) · `npm run test-build`、`npm run test-prepare`、`npm run test-packaging` |
+| 文档、提交说明、版本与工作流检查 | [scripts/checks](../scripts/checks/) | [tests/checks](../tests/checks/) · `npm run test-docs`、`./tests/checks/test-commit-messages.sh`、`npm run test-versions`、`npm run test-workflows` |
+| Rust 白名单回归 | [rust-tests.js](../scripts/checks/rust-tests.js) | `node scripts/checks/rust-tests.js` |
 | 发布前核对与离线演练 | [scripts/release](../scripts/release/README.md) | [tests/release](../tests/release/) · `npm run test-release` |
 | 归档与元数据解析 | [scripts/lib](../scripts/lib/) | [归档回归](../tests/build/test-archive.js) · `npm run test-archives`，在 Windows 上还会验证原生解包 |
 | 安装维护与升级恢复 | [Linux](../scripts/build/packaging/linux/) 和 [Windows](../scripts/build/packaging/windows/) 随包文件，原生升级由 `nexcab update` 启动 | [tests/upgrade](../tests/upgrade/README.md) · Linux 上运行 `npm run test-upgrade` |
 
 独立验证项目各自维护入口，见 [Windows 验证](../tests/windows-validation/README.md)、[稳定性测试](../tests/stability/README.md)和 [Hyper 适配验证](../tests/hyper-adapter/README.md)。
 
-## 准备构建与测试
+## 构建与打包
 
-首次构建前运行 `node scripts/build/prepare-russh.js` 校验并准备 russh。已有归档时可使用 `--offline`。仅构建两个 Rust 程序时，准备脚本使用 Node.js 内置模块、Git 和系统 tar。
-
-运行文档检查、打包和发布核验前，在仓库根目录安装锁定的 npm 开发依赖。完整升级测试使用 Node.js 22.14 及以上版本的内置 SQLite，CI 使用 Node.js 24。各工具用途见[依赖与工具链选型](development/2026-12-19-依赖与工具链选型.md)。
-
-测试会复用已有的调试程序。切换分支或修改源码后先更新构建，确保测试运行的是当前版本。Windows 的归档测试使用构建目录中的 `nexcab.exe` 和 `nexcabd.exe` 生成真实 ZIP，检查原生解包、参数传递和退出码。直接运行 `nexcab update` 无需脚本解释器。随包安装、卸载、服务控制及诊断脚本需要 PowerShell 允许本地脚本运行。
-
-```sh
-npm ci --ignore-scripts --no-audit --no-fund
-node scripts/build/prepare-russh.js
-cargo build --workspace --locked
-npm run test-archives
-```
-
-Linux 可继续运行 `npm run test-upgrade`。使用离线依赖时，先准备好锁定的 npm 缓存和 russh 原始归档，再给上述安装和准备命令加上 `--offline`。
+[源码构建与自动打包](development/2026-12-30-源码构建与自动打包.md)介绍 Linux 与 Windows 原生入口、Docker Compose、离线构建、手工 Cargo、GitHub Actions 和定向回归。Windows 的归档测试用当前调试程序生成 ZIP 并检查原生解包。升级、安装和运维流程见[部署文档](#目录说明)。
 
 ## 维护文档
 
-提交前启用[提交前检查](../.githooks/pre-commit)与[提交消息检查](../.githooks/commit-msg)，并运行[引用检查器](../scripts/checks/docs.js)（需 Node.js 20 或更高版本，依赖见 [package.json](../package.json)）：
+提交前启用[提交前检查](../.githooks/pre-commit)与[提交消息检查](../.githooks/commit-msg)，并运行[引用检查器](../scripts/checks/docs.js)（Node.js 版本与依赖见[选型说明](development/2026-12-19-依赖与工具链选型.md#nodejs-工具依赖)）：
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund

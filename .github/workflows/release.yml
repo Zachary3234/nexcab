@@ -1,0 +1,124 @@
+name: Controlled first release
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Single operation authorized by the external custodian
+        type: choice
+        options: [tag, stage, activate]
+        required: true
+      run_id:
+        description: Accepted package workflow run ID
+        type: string
+        required: true
+      manifest_sha256:
+        description: Approved internal release manifest SHA-256
+        type: string
+        required: true
+
+# Even the writer's default token cannot publish. Only the final step receives
+# the separately authorized, short-lived contents writer for this phase.
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nexcab-first-release
+  cancel-in-progress: false
+
+env:
+  PHASE: ${{ inputs.phase }}
+  REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+  PACKAGE_RUN: ${{ inputs.run_id }}
+  MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+  TRUSTED_REPOSITORY: ${{ vars.NEXCAB_RELEASE_REPOSITORY }}
+  TRUSTED_REPOSITORY_ID: ${{ vars.NEXCAB_RELEASE_REPOSITORY_ID }}
+  TRUSTED_WORKFLOW_COMMIT: ${{ vars.NEXCAB_RELEASE_WORKFLOW_COMMIT }}
+  CONTROL_COMMIT: ${{ vars.NEXCAB_RELEASE_CONTROL_COMMIT }}
+
+jobs:
+  verify:
+    if: >-
+      github.event.repository.fork == false && github.ref_protected &&
+      github.ref == 'refs/heads/main' && github.workflow_sha == github.sha &&
+      github.repository == vars.NEXCAB_RELEASE_REPOSITORY &&
+      github.repository_id == vars.NEXCAB_RELEASE_REPOSITORY_ID &&
+      github.sha == vars.NEXCAB_RELEASE_WORKFLOW_COMMIT
+    runs-on: ubuntu-24.04
+    environment: nexcab-release-review
+    timeout-minutes: 15
+    outputs:
+      pin: ${{ steps.select.outputs.pin }}
+    steps:
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+      - &controller
+        name: Load only the independently reviewed controller
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLIENT_SHA: ${{ vars.NEXCAB_RELEASE_GITHUB_SHA256 }}
+          CUSTODY_SHA: ${{ vars.NEXCAB_RELEASE_CUSTODY_SHA256 }}
+        run: |
+          set -eu
+          [[ $CONTROL_COMMIT =~ ^[a-f0-9]{40}$ && $CLIENT_SHA =~ ^[a-f0-9]{64}$ && $CUSTODY_SHA =~ ^[a-f0-9]{64}$ ]]
+          mkdir "$RUNNER_TEMP/control"
+          cd "$RUNNER_TEMP/control"
+          for script in github.js custody.js; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/scripts/release/$script?ref=$CONTROL_COMMIT" > "$script"
+          done
+          printf '%s  github.js\n%s  custody.js\n' "$CLIENT_SHA" "$CUSTODY_SHA" | sha256sum --strict --check -
+      - &select
+        name: Select the pinned authorization and private artifact
+        id: select
+        shell: bash
+        env:
+          CUSTODY: ${{ secrets.NEXCAB_RELEASE_PACKET }}
+          CUSTODY_SHA256: ${{ vars.NEXCAB_RELEASE_PACKET_SHA256 }}
+        run: env -u NODE_OPTIONS -u NODE_PATH node "$RUNNER_TEMP/control/github.js" select
+      - &download
+        if: inputs.phase != 'activate'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          artifact-ids: ${{ steps.select.outputs.artifact }}
+          path: ${{ runner.temp }}/bundle
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify approved bytes, run and source
+        shell: bash
+        env:
+          READ_TOKEN: ${{ github.token }}
+          DRAFT_READER: ${{ inputs.phase == 'activate' && secrets.NEXCAB_RELEASE_READER || '' }}
+          CUSTODY: ${{ secrets.NEXCAB_RELEASE_PACKET }}
+          CUSTODY_SHA256: ${{ vars.NEXCAB_RELEASE_PACKET_SHA256 }}
+        run: env -u NODE_OPTIONS -u NODE_PATH node "$RUNNER_TEMP/control/github.js" verify
+
+  publish:
+    # Private activation inspects only. Visibility is changed outside this workflow.
+    if: needs.verify.result == 'success' && (inputs.phase != 'activate' || github.event.repository.visibility == 'public')
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: nexcab-release-${{ inputs.phase }}
+    timeout-minutes: 15
+    steps:
+      - *node
+      - *controller
+      - *select
+      - *download
+      - name: Recheck the original bytes and perform one approved operation
+        shell: bash
+        env:
+          READ_TOKEN: ${{ github.token }}
+          DRAFT_READER: ${{ inputs.phase == 'activate' && secrets.NEXCAB_RELEASE_READER || '' }}
+          PUBLISH_TOKEN: ${{ secrets.NEXCAB_RELEASE_TOKEN }}
+          CUSTODY: ${{ secrets.NEXCAB_RELEASE_PACKET }}
+          CUSTODY_SHA256: ${{ vars.NEXCAB_RELEASE_PACKET_SHA256 }}
+          PRECHECK_PIN: ${{ needs.verify.outputs.pin }}
+        run: env -u NODE_OPTIONS -u NODE_PATH node "$RUNNER_TEMP/control/github.js" write

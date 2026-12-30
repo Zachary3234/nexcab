@@ -1,6 +1,6 @@
 # 升级与恢复测试
 
-在仓库根目录按[工程文档](../../docs/README.md#准备构建与测试)准备依赖和构建环境。SQLite 测试夹具使用 Node.js 22.14 或更新版本的内置 SQLite。
+在仓库根目录按[工程文档](../../docs/README.md#开发工具与测试)准备依赖和构建环境。SQLite 测试夹具使用 Node.js 22.14 或更新版本的内置 SQLite。
 
 - 在 Linux 上运行 `npm run test-upgrade`。[测试入口](test-upgrade.js)加载 [scenarios](scenarios/) 下的六组场景，它们使用[共享环境](fixtures/scene.cjs)创建隔离目录和测试数据。
 - 在 Windows 上运行 `npm run test-archives`，其中的[原生解包测试](test-upgrade-windows.js)会使用当前构建的 Windows 程序。其他平台跳过这些 Windows 专项用例。

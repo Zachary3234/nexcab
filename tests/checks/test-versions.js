@@ -396,11 +396,14 @@ test('pr mode binds exact added and deleted paths in a real Git working tree', (
   assert.ok(badRef.json.checks.some((check) => check.object === 'trusted-frozen-baseline' && !check.ok));
 });
 
-test('moving the version checker and its tests requires approval for both sides of each move', (t) => {
+test('moving protected tools and package assets requires approval for both sides of each move', (t) => {
   const { root, dir, binDir } = initRepo(t);
   const moves = [
     ['scripts/check-versions.js', 'scripts/checks/versions.js'],
     ['scripts/test-versions.js', 'tests/checks/test-versions.js'],
+    ['scripts/package.js', 'scripts/build/package.js'],
+    ['packaging/windows/install.ps1', 'scripts/build/packaging/windows/install.ps1'],
+    ['tests/release/first.js', 'scripts/release/first.js'],
   ];
   const approvals = [];
   for (const [from, to] of moves) {
@@ -432,7 +435,31 @@ test('moving the version checker and its tests requires approval for both sides 
     '--declaration', writeDeclaration(dir),
     '--bin-nexcab', writeBin(binDir, 'nexcab', display),
     '--bin-nexcabd', writeBin(binDir, 'nexcabd', display)];
-  for (const missing of approvals) {
+  for (const file of [
+    'scripts/build/docker/entry.js', 'scripts/build/compose.yaml', 'scripts/build.sh', 'scripts/build.ps1',
+    'scripts/checks/rust-tests.js', 'scripts/lib/archive.js', '.dockerignore', '.github/workflows/package.yml',
+    '.github/workflows/release.yml', 'tests/build/test-publication.js', 'tests/checks/test-workflows.js',
+    'scripts/release/custody.js', 'tests/release/test-summary.js', 'package-lock.json', 'package.json',
+    'crates/daemon/src/storage.rs', 'crates/daemon/src/storage/scheduler/pool.rs',
+    'crates/daemon/src/storage/volume.rs', 'crates/daemon/src/storage/fence.rs',
+    'crates/daemon/src/maintenance/database.rs', 'crates/daemon/src/maintenance/service/verify.rs',
+    'crates/daemon/src/maintenance/preflight/space.rs', 'crates/daemon/src/maintenance/backup.rs',
+    'crates/daemon/src/maintenance/stage/migration.rs', 'crates/daemon/src/maintenance/recovery.rs',
+  ]) {
+    const dest = path.join(root, file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const bytes = 'new protected tool\n';
+    fs.writeFileSync(dest, bytes);
+    spec.allowed_files.push(file);
+    approvals.push({ file, old_sha256: 'absent', new_sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+      approver: 'release-owner' });
+  }
+  fs.writeFileSync(frozen, JSON.stringify({ ...spec, approved_reset: [] }));
+  const unapproved = runChecker(args);
+  assert.equal(unapproved.status, 1, unapproved.stdout);
+  assert.deepEqual(unapproved.json.checks.filter((check) => !check.ok).map((check) => check.object).sort(),
+    spec.allowed_files.map((file) => 'protected-drift:' + file).sort(), unapproved.stdout);
+  for (const missing of approvals.slice(0, moves.length * 2)) {
     const entries = approvals.filter((entry) => entry !== missing);
     fs.writeFileSync(frozen, JSON.stringify({ ...spec, approved_reset: entries }));
     const result = runChecker(args);
