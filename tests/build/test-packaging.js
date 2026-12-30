@@ -301,7 +301,7 @@ test("notice indexes resolve to unique matching texts across both files", () => 
   const texts = new Set();
   const references = new Set();
   for (const name of ["THIRD-PARTY-NOTICES.txt", "TOOLCHAIN-NOTICES.txt"]) {
-    const content = fs.readFileSync(path.join(REPO_ROOT, "packaging", name), "utf8");
+    const content = fs.readFileSync(path.join(REPO_ROOT, "scripts", "build", "packaging", name), "utf8");
     const [index, ...blocks] = content.split(/^=== ([0-9a-f]{12}) ===\n/m);
     const ids = index.match(/\b[0-9a-f]{12}\b/g);
     assert.ok(ids?.length && blocks.length, name);
@@ -317,7 +317,7 @@ test("notice indexes resolve to unique matching texts across both files", () => 
 });
 
 function checkToolchainNotices(dependencies) {
-  const text = fs.readFileSync(path.join(REPO_ROOT, "packaging", "TOOLCHAIN-NOTICES.txt"), "utf8");
+  const text = fs.readFileSync(path.join(REPO_ROOT, "scripts", "build", "packaging", "TOOLCHAIN-NOTICES.txt"), "utf8");
   assert.ok(dependencies.endsWith(`~~~~text\n${text}~~~~\n`));
   assert.match(dependencies, /适用于按首发工具链核定的分发包/);
   for (const label of [
@@ -332,7 +332,7 @@ test("package requires regular UTF-8 notice files with intact fences", (t) => {
   const lstat = fs.lstatSync;
   const read = fs.readFileSync;
   for (const name of ["THIRD-PARTY-NOTICES.txt", "TOOLCHAIN-NOTICES.txt"]) {
-    const file = path.join(REPO_ROOT, "packaging", name);
+    const file = path.join(REPO_ROOT, "scripts", "build", "packaging", name);
     for (const entry of [undefined, { isFile: () => false }]) {
       const mock = t.mock.method(fs, "lstatSync", (p, ...args) => p === file ? entry : lstat(p, ...args));
       assert.throws(generate, /missing or non-regular notice file/);
@@ -401,7 +401,7 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
   assert.match(dependencies, /Apache License[\s\S]*END OF TERMS AND CONDITIONS/);
   assert.match(dependencies, /aws-lc-sys .*aws-lc\/third_party\/fiat\/LICENSE=/);
   assert.match(dependencies, /unicode-ident .*LICENSE-UNICODE=/);
-  assert.ok(dependencies.includes(fs.readFileSync(path.join(REPO_ROOT, "packaging", "THIRD-PARTY-NOTICES.txt"), "utf8")));
+  assert.ok(dependencies.includes(fs.readFileSync(path.join(REPO_ROOT, "scripts", "build", "packaging", "THIRD-PARTY-NOTICES.txt"), "utf8")));
   if (!dependencies.includes("- `nexcab-daemon`") || dependencies.includes("path+file:")) {
     throw new Error("workspace members must be package names without local paths");
   }
@@ -2095,7 +2095,7 @@ test("installer and uninstaller verify common.sh before sourcing it and reject t
 
 test("windows installer scripts verify common.ps1 before dot-sourcing (static; real host pending S5)", () => {
   const readSource = (name) =>
-    fs.readFileSync(path.join(REPO_ROOT, "packaging", "windows", name), "utf8");
+    fs.readFileSync(path.join(REPO_ROOT, "scripts", "build", "packaging", "windows", name), "utf8");
   for (const name of ["install.ps1", "uninstall.ps1"]) {
     const text = readSource(name);
     assert.match(text, /\[string\]\$HomeDir\b/);
@@ -2228,8 +2228,7 @@ test("native Windows DLL check rejects direct and delayed CRT imports and incomp
 
 test("windows package builds, verifies and ships the expected entries", async () => {
   const work = makeTempDir("package-windows");
-  // The Windows archive is exercised with placeholder executables; real
-  // Windows behaviour is verified on a real host (S5 acceptance).
+  // Only the LLVM report for the two placeholder executables is synthetic.
   const fakeBin = path.join(work, "fake-bin");
   fs.mkdirSync(fakeBin, { recursive: true });
   fs.writeFileSync(path.join(fakeBin, "nexcab.exe"), "placeholder");
@@ -2253,7 +2252,11 @@ test("windows package builds, verifies and ships the expected entries", async ()
   assert.match(obsolete.stderr, /unknown argument: --windows-upgrade-archives/);
   assert.equal(fs.existsSync(path.join(work, "dist")), false);
 
-  const built = run("node", args);
+  const rejected = run("node", args);
+  assert.notEqual(rejected.status, 0, "placeholders must fail actual binary inspection");
+  assert.match(rejected.stderr, /llvm-readobj/);
+  assert.equal(fs.existsSync(path.join(work, "dist")), false);
+  const built = run("node", ["--require", require.resolve("./fixtures/windows-inspection.cjs"), ...args]);
   if (built.status !== 0) throw new Error(`windows packaging failed: ${built.stderr}`);
   const archive = path.join(work, "dist", "nexcab-0.1.0-windows-x86_64.zip");
   const verified = verifyArchive(archive, ["--platform", "windows", "--arch", "x86_64"]);
@@ -2285,7 +2288,7 @@ test("windows package builds, verifies and ships the expected entries", async ()
   assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
   assert.doesNotMatch(dependencies, /Koffi|glibc|flock/);
   assert.match(dependencies, /pageant .*x86_64-pc-windows-msvc .*Apache-2\.0/);
-  assert.ok(dependencies.includes(fs.readFileSync(path.join(REPO_ROOT, "packaging", "THIRD-PARTY-NOTICES.txt"), "utf8")));
+  assert.ok(dependencies.includes(fs.readFileSync(path.join(REPO_ROOT, "scripts", "build", "packaging", "THIRD-PARTY-NOTICES.txt"), "utf8")));
   const expected = new Set([
     "bin/nexcab.exe",
     "bin/nexcabd.exe",
@@ -2301,6 +2304,10 @@ test("windows package builds, verifies and ships the expected entries", async ()
   ]);
   const manifest = JSON.parse(readText("manifest.json"));
   assert.equal(manifest.source.build.binary_source, "bin-dir");
+  assert.equal(manifest.source.build.target, null);
+  assert.equal(manifest.source.build.cross, true);
+  assert.deepEqual(manifest.source.binaries, { nexcab: null, nexcabd: null });
+  assert.doesNotMatch(manifest.source.build.args, /[/\\]/);
   assert.equal(Object.hasOwn(manifest, "upgrade"), false);
   assert.deepEqual(new Set(manifest.files.map((entry) => entry.path)), expected);
   assert.equal(manifest.files.length, expected.size);
@@ -2322,7 +2329,7 @@ test("windows package builds, verifies and ships the expected entries", async ()
 
   // Text sanity of the PowerShell/C# sources (no Windows host here).
   const readSource = (name) =>
-    fs.readFileSync(path.join(REPO_ROOT, "packaging", "windows", name), "utf8");
+    fs.readFileSync(path.join(REPO_ROOT, "scripts", "build", "packaging", "windows", name), "utf8");
   const installPs1 = readSource("install.ps1");
   for (const fragment of [
     "NexCabDaemon",
@@ -2488,6 +2495,7 @@ test("successor package descriptors only declare native upgrades", async () => {
     fs.writeFileSync(path.join(binDir, name), "placeholder");
   }
   const args = [
+    "--require", require.resolve("./fixtures/windows-inspection.cjs"),
     PACKAGE_JS, "--platform", "windows", "--out", outDir, "--bin-dir", binDir,
     "--skip-build", "--version", "0.1.1", "--upgrade", descriptorPath,
   ];
@@ -2512,14 +2520,16 @@ test("successor package descriptors only declare native upgrades", async () => {
   }
 
   // The upgrade engine validates migration semantics such as version continuity.
-  for (const declaration of [
+  for (const [index, declaration] of [
     upgrade,
     { ...upgrade, migration: { driver: "builtin", plan: [] }, config: { transform: { set: {} } } },
-  ]) {
+  ].entries()) {
+    const output = path.join(outDir, String(index));
+    args[args.indexOf("--out") + 1] = output;
     fs.writeFileSync(descriptorPath, JSON.stringify({ upgrade: declaration, files: [] }));
     const result = run("node", args);
     assert.equal(result.status, 0, result.stderr);
-    const archive = path.join(outDir, "nexcab-0.1.1-windows-x86_64.zip");
+    const archive = path.join(output, "nexcab-0.1.1-windows-x86_64.zip");
     const entries = await readZip(fs.readFileSync(archive));
     const manifest = JSON.parse(entries.find((entry) => entry.name === "manifest.json").data);
     assert.deepEqual(manifest.upgrade, declaration);

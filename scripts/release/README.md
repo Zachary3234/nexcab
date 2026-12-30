@@ -25,7 +25,7 @@ node scripts/release/rehearse.js --manifest "$MANIFEST" \
 
 ## 第三方声明
 
-两平台的 DEPENDENCIES.md 均附有 [Cargo 依赖声明](../../packaging/THIRD-PARTY-NOTICES.txt)和[标准库与原生运行库声明](../../packaging/TOOLCHAIN-NOTICES.txt)。离线核对按两平台的原生包清单逐项检查文件和权限，并从受控源码和锁文件生成依赖说明，与包内副本逐字节核对。普通 `package.js --verify` 检查归档自身的一致性。
+两平台的 DEPENDENCIES.md 均附有 [Cargo 依赖声明](../build/packaging/THIRD-PARTY-NOTICES.txt)和[标准库与原生运行库声明](../build/packaging/TOOLCHAIN-NOTICES.txt)。离线核对按两平台的原生包清单逐项检查文件和权限，并从受控源码和锁文件生成依赖说明，与包内副本逐字节核对。普通 `package.js --verify` 检查归档自身的一致性。
 
 更换工具链、依赖、特性、目标或补丁时，在 Linux 上用固定 Rust 工具链及其 `rust-docs` 组件复核声明。预先准备三个 x86_64 目标的 Cargo 缓存，并按[工程说明](../../docs/README.md)离线准备 russh。
 

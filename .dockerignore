@@ -1,0 +1,6 @@
+# Build tools only. Sources, Git metadata and SDKs are runtime inputs.
+**
+!scripts/build/docker/linux-musl.Dockerfile
+!scripts/build/docker/windows-cross.Dockerfile
+!scripts/build/docker/entry.js
+!scripts/build/docker/dependencies.js

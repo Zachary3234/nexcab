@@ -30,7 +30,7 @@
 | 文档、提交说明与版本检查 | [scripts/checks](../scripts/checks/) | [tests/checks](../tests/checks/) · `npm run test-docs`、`./tests/checks/test-commit-messages.sh`、`npm run test-versions` |
 | 发布前核对与离线演练 | [scripts/release](../scripts/release/README.md) | [tests/release](../tests/release/) · `npm run test-release` |
 | 归档与元数据解析 | [scripts/lib](../scripts/lib/) | [归档回归](../tests/build/test-archive.js) · `npm run test-archives`，在 Windows 上还会验证原生解包 |
-| 安装维护与升级恢复 | [Linux](../packaging/linux/) 和 [Windows](../packaging/windows/) 随包文件，原生升级由 `nexcab update` 启动 | [tests/upgrade](../tests/upgrade/README.md) · Linux 上运行 `npm run test-upgrade` |
+| 安装维护与升级恢复 | [Linux](../scripts/build/packaging/linux/) 和 [Windows](../scripts/build/packaging/windows/) 随包文件，原生升级由 `nexcab update` 启动 | [tests/upgrade](../tests/upgrade/README.md) · Linux 上运行 `npm run test-upgrade` |
 
 独立验证项目各自维护入口，见 [Windows 验证](../tests/windows-validation/README.md)、[稳定性测试](../tests/stability/README.md)和 [Hyper 适配验证](../tests/hyper-adapter/README.md)。
 

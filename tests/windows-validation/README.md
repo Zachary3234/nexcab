@@ -37,7 +37,7 @@ Windows 在原生 MSVC shell 使用同样的 manifest 路径构建。运行 `win
 
 ## Windows 服务就绪归属回归
 
-在原生 Windows 上，以当前账户运行。传入同一构建产出的 `nexcab.exe` 和 `nexcabd.exe` 所在目录，以及父目录已存在的全新工作目录。使用系统 .NET Framework C# 5 编译器直接编译仓库中的 `packaging/windows/NexCabService.cs`，由夹具调用实际 `OnStart` 和 `OnStop`。夹具无需注册服务或变更账户。每个场景使用独立的运行目录、随机命名管理管道和回环临时端口。
+在原生 Windows 上，以当前账户运行。传入同一构建产出的 `nexcab.exe` 和 `nexcabd.exe` 所在目录，以及父目录已存在的全新工作目录。使用系统 .NET Framework C# 5 编译器直接编译仓库中的 `scripts/build/packaging/windows/NexCabService.cs`，由夹具调用实际 `OnStart` 和 `OnStop`。夹具无需注册服务或变更账户。每个场景使用独立的运行目录、随机命名管理管道和回环临时端口。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\windows-validation\scripts\test-service-readiness.ps1 `

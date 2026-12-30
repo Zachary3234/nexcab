@@ -8,7 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { isDeepStrictEqual: equal, parseArgs } = require("node:util");
 const { readTarGz, readZip } = require("../lib/archive.js");
-const { parseToml } = require("../lib/metadata.js");
+const { parseStrictJson, parseToml } = require("../lib/metadata.js");
 
 const ROOT = fs.realpathSync(path.join(__dirname, "../.."));
 const PLATFORMS = { linux: "tar.gz", windows: "zip" };
@@ -100,10 +100,10 @@ function packageInventory(platform) {
     "DEPENDENCIES.md": "0644",
     LICENSE: "0644",
   };
-  const sources = Object.fromEntries(PLATFORM_SCRIPTS[platform].map((name) => [name, `packaging/${platform}/${name}`]));
+  const sources = Object.fromEntries(PLATFORM_SCRIPTS[platform].map((name) => [name, `scripts/build/packaging/${platform}/${name}`]));
   for (const name of Object.keys(sources)) modes[name] = "0755";
   if (platform === "windows") {
-    sources["NexCabService.cs"] = "packaging/windows/NexCabService.cs";
+    sources["NexCabService.cs"] = "scripts/build/packaging/windows/NexCabService.cs";
     modes["NexCabService.cs"] = "0644";
   }
   return { modes, sources };
@@ -133,7 +133,7 @@ async function contents(archive, platform) {
   return files;
 }
 
-async function inspect(archive, platform, release, sha256, lock, nativeVersions) {
+async function verifyInventory(archive, platform, checkBinaries) {
   const env = { PATH: process.env.PATH, TMPDIR: path.dirname(archive), NODE_PATH: process.env.NODE_PATH };
   const result = spawnSync(process.execPath, [
     path.join(ROOT, "scripts/build/package.js"), "--verify", archive, "--platform", platform, "--arch", "x86_64",
@@ -141,7 +141,7 @@ async function inspect(archive, platform, release, sha256, lock, nativeVersions)
   requireCheck(result.status === 0, "package.js verification failed");
   const files = await contents(archive, platform);
   const { modes, sources } = packageInventory(platform);
-  const manifest = JSON.parse(files.get("manifest.json"));
+  const manifest = parseStrictJson(files.get("manifest.json"));
   requireCheck(
     equal(manifest.license, { file: "LICENSE", spdx: "MIT" })
     && equal(files.get("LICENSE"), fs.readFileSync(path.join(ROOT, "LICENSE"))),
@@ -160,6 +160,12 @@ async function inspect(archive, platform, release, sha256, lock, nativeVersions)
   requireCheck(equal(actual, modes), "file permissions");
   requireCheck(manifest.product === "nexcab" && manifest.arch === "x86_64" && !Object.hasOwn(manifest, "upgrade"),
     "unexpected product or upgrade fixture");
+  await checkBinaries?.(files);
+  return manifest;
+}
+
+async function inspect(archive, platform, release, sha256, lock, nativeVersions) {
+  const manifest = await verifyInventory(archive, platform);
   for (const field of ["version", "channel"]) {
     requireCheck(manifest[field] === release[field], `package ${field}`);
   }
@@ -177,7 +183,7 @@ async function inspect(archive, platform, release, sha256, lock, nativeVersions)
   const expected = { nexcab: `nexcab ${display}`, nexcabd: `nexcabd ${display}` };
   requireCheck(equal(source.binaries, expected), "manifest versions");
   if (nativeVersions !== null) requireCheck(equal(nativeVersions, expected), "native versions");
-  return { platform, sha256, versions: expected, toolchain: source.toolchain, files: Object.keys(modes).length };
+  return { platform, sha256, versions: expected, toolchain: source.toolchain, files: manifest.files.length };
 }
 
 function snapshot(directory, name, data, sha256) {
@@ -275,5 +281,5 @@ if (require.main === module) main();
 module.exports = {
   ROOT, PLATFORMS, cargoVersion, digest, expectedDependencies, inspect, objectId,
   packageInventory, parseCli, pinned, readRootLock, rehearse, requireCheck, sameKeys,
-  snapshot, withTemporaryDirectory,
+  snapshot, verifyInventory, withTemporaryDirectory,
 };

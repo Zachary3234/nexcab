@@ -15,7 +15,7 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 - `crates/`：Rust workspace 的功能 crate。
 - `scripts/` 按职责分为 `build/`、`checks/`、`release/` 和共享模块 `lib/`。入口见[开发工具与测试](docs/README.md#开发工具与测试)。`.githooks/` 存放本地校验钩子。
 - `tests/` 存放各类回归、测试夹具和独立验证项目。升级场景与夹具集中在 `tests/upgrade/`。
-- `packaging/` 只放随包交付的 Linux、Windows 安装维护文件与第三方声明。
+- `scripts/build/packaging/` 只放随包交付的 Linux、Windows 安装维护文件与第三方声明。
 - 项目语言工具链限 Rust 和 Node.js，测试、发布与内嵌脚本也遵守此约束。沿用 Bash、PowerShell 及系统原生构建工具作为平台入口。npm 开发依赖锁定精确版本，安装用 `npm ci --ignore-scripts --no-audit --no-fund`，不得让离线升级依赖开发环境。
 - `.agents/skills/`：按需加载的项目技能。
 

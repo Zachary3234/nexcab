@@ -3,7 +3,7 @@
 //
 // Builds one archive per platform from a whitelist of packaged files:
 //   node scripts/build/package.js --platform linux|windows [--arch x86_64]
-//        [--out <dir>] [--bin-dir <dir>] [--skip-build] [--version <x.y.z>] [--upgrade <descriptor.json>]
+//        [--offline] [--out <dir>] [--target <triple> | --bin-dir <dir> [--skip-build] [--version <x.y.z>]] [--upgrade <descriptor.json>]
 //   node scripts/build/package.js --verify <archive> [--platform linux|windows]
 //        [--arch x86_64]
 //
@@ -16,6 +16,9 @@ const os = require("node:os");
 const path = require("node:path");
 const { readTarGz, readZip, validateZipEntries, writeTarGz, writeZip } = require("../lib/archive.js");
 const { parseStrictJson } = require("../lib/metadata.js");
+
+const { build, getSource, parseWorkspace, windowsBuildEnvironment } = require("./build.js");
+const { checkWindowsRuntime, inspectBinary } = require("./inspect.js");
 
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const VALID_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
@@ -31,6 +34,8 @@ function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
     cwd: options.cwd || REPO_ROOT,
     encoding: "utf8",
+    timeout: 30_000,
+    input: options.input,
     maxBuffer: 64 * 1024 * 1024,
     env: options.env || process.env,
   });
@@ -52,15 +57,45 @@ function fileSha256(filePath) {
   return sha256(fs.readFileSync(filePath));
 }
 
-function gitOutput(...args) {
-  // Soft fallback: a missing or failing git yields null, never a hard error.
-  const result = spawnSync("git", args, {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-    maxBuffer: 256 * 1024 * 1024,
-  });
-  if (result.error || result.status !== 0) return null;
-  return (result.stdout || "").trim();
+// Bind local development packages to the files actually used. A dirty bit
+// cannot distinguish two different edits on the same commit. Include only
+// repository paths, never absolute checkout names, mtimes or host permissions.
+function inputDigest(controlled, root = REPO_ROOT) {
+  if (!fs.existsSync(path.join(root, ".git"))) {
+    if (controlled) fail("a complete Git checkout is required");
+    return null;
+  }
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
+  const files = run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { env, cwd: root });
+  const names = [...new Set(files.split("\0").filter(Boolean))].sort();
+  if (controlled) {
+    // A clean porcelain status can still hide checkout filters, sparse paths
+    // and assume-unchanged entries. Compare physical bytes to the committed tree.
+    const entries = run("git", ["ls-tree", "-rz", "HEAD"], { env, cwd: root }).split("\0").filter(Boolean);
+    const expected = new Map(entries.map((entry) => {
+      const match = /^100(?:644|755) blob ([a-f0-9]+)\t([^\r\n]+)$/.exec(entry);
+      if (!match) fail("unexpected object in the distribution source tree");
+      return [match[2], match[1]];
+    }));
+    if (names.length !== expected.size || names.some((name) => !expected.has(name))) {
+      fail("incomplete distribution checkout");
+    }
+    const actual = run("git", ["hash-object", "--no-filters", "--stdin-paths"], {
+      env, cwd: root, input: names.join("\n") + "\n",
+    }).trim().split(/\r?\n/);
+    if (actual.length !== names.length || actual.some((id, index) => id !== expected.get(names[index]))) {
+      fail("source files differ from the committed bytes; check Git checkout filters and line endings");
+    }
+  }
+  const digest = crypto.createHash("sha256");
+  for (const name of names) {
+    const file = path.join(root, name);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat && !controlled) continue; // Locally deleted tracked file.
+    if (!stat?.isFile()) fail("source inputs must be regular files");
+    digest.update(name).update("\0").update(fileSha256(file)).update("\0");
+  }
+  return digest.digest("hex");
 }
 
 function parseArgs(argv) {
@@ -73,15 +108,26 @@ function parseArgs(argv) {
     version: null,
     verify: null,
     upgrade: null,
+    target: null,
+    offline: false,
   };
+  const seen = new Set();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
+    if (seen.has(argument)) fail(`duplicate option: ${argument}`);
+    seen.add(argument);
     const needValue = () => {
       index += 1;
-      if (index >= argv.length) fail(`option ${argument} requires a value`);
+      if (!argv[index] || argv[index].startsWith("--")) fail(`option ${argument} requires a value`);
       return argv[index];
     };
     switch (argument) {
+      case "--target":
+        options.target = needValue();
+        break;
+      case "--offline":
+        options.offline = true;
+        break;
       case "--platform":
         options.platform = needValue();
         break;
@@ -110,7 +156,7 @@ function parseArgs(argv) {
       case "-h":
         console.log(
           "Usage: node scripts/build/package.js --platform linux|windows [--arch <arch>] " +
-            "[--out <dir>] [--bin-dir <dir>] [--skip-build] [--version <x.y.z>] [--upgrade <descriptor.json>]\n" +
+            "[--offline] [--out <dir>] [--target <triple> | --bin-dir <dir> [--skip-build] [--version <x.y.z>]] [--upgrade <descriptor.json>]\n" +
             "       node scripts/build/package.js --verify <archive> [--platform <platform>] [--arch <arch>]",
         );
         process.exit(0);
@@ -119,117 +165,67 @@ function parseArgs(argv) {
         fail(`unknown argument: ${argument}`);
     }
   }
+  if (options.verify && [...seen].some((flag) => !["--platform", "--arch", "--verify"].includes(flag))) {
+    fail("--verify accepts only --platform and --arch");
+  }
   return options;
 }
 
-function workspaceMetadata() {
-  const raw = run("cargo", ["metadata", "--locked", "--no-deps", "--format-version", "1"]);
-  const metadata = JSON.parse(raw);
-  // Virtual workspaces report the metadata schema version at the top level;
-  // the product version comes from [workspace.package] in the root manifest.
-  const manifestText = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8");
-  const section = /(?:^|\n)\[workspace\.package\]\n([\s\S]*?)(?:\n\[|\n#|\z)/.exec(manifestText);
-  const version = section ? /^\s*version\s*=\s*"([^"]+)"/m.exec(section[1]) : null;
-  if (!version) {
-    fail("could not read [workspace.package] version from the root Cargo.toml");
+// Imported binaries are private development fixtures. Their target and compiler
+// cannot be attested by examining the local packaging toolchain.
+async function prebuilt(options) {
+  const { channel, git } = getSource();
+  if (channel !== "dev") fail("--bin-dir is permitted only for dev");
+  if (options.target) fail("--target cannot attest the origin of --bin-dir");
+  const platform = options.platform;
+  const cross = platform === "windows" && process.platform !== "win32";
+  if (platform === "linux" && process.platform !== "linux") fail("inspect Linux binaries on Linux");
+  const binaries = {};
+  for (const name of ["nexcab", "nexcabd"]) {
+    const file = path.resolve(options.binDir, name + (platform === "windows" ? ".exe" : ""));
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) fail(`--bin-dir is missing a regular ${name}`);
+    binaries[name] = file;
   }
+  const metadata = await parseWorkspace({ offline: options.offline });
   return {
-    version: version[1],
-    members: metadata.packages
-      .filter((pkg) => metadata.workspace_members.includes(pkg.id))
-      .map((pkg) => pkg.name)
-      .sort(),
+    platform, channel, git, binaries, cross, metadata, target: null,
+    versions: { nexcab: null, nexcabd: null }, buildArgs: "prebuilt binaries from --bin-dir",
+    toolchain: { rustc: null, cargo: null },
   };
 }
 
-function channelInfo(explicitVersion) {
-  const channel = process.env.NEXCAB_RELEASE_CHANNEL || "dev";
-  if (!["dev", "candidate", "release"].includes(channel)) {
-    fail(`unsupported release channel: ${channel}`);
+function stageBinaries(staging, result) {
+  const { binaries, versions, platform, cross, target } = result;
+  const windows = platform === "windows";
+  const names = [];
+  for (const [key, file] of Object.entries(binaries)) {
+    const name = key + (windows ? ".exe" : "");
+    const staged = path.join(staging, "bin", name);
+    fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(staged, 0o755);
+    inspectBinary(staged, {
+      platform, cross, staticLinux: !windows && target !== null,
+      target: target ?? (windows ? WINDOWS_TARGET : "x86_64-unknown-linux-gnu"),
+    });
+    names.push([key, staged]);
   }
-  const head = gitOutput("rev-parse", "--verify", "HEAD") || "unknown";
-  const tree = gitOutput("rev-parse", "--verify", "HEAD^{tree}") || "unknown";
-  const status = gitOutput("status", "--porcelain", "--untracked-files=normal");
-  const dirty = status !== null ? status.length > 0 : null;
-  if (channel !== "dev" && dirty !== false) {
-    fail(
-      `release channel '${channel}' requires a clean source tree; ` +
-        (dirty === null ? "git status is unavailable" : "the working tree has uncommitted changes"),
-    );
+  if (cross) return;
+  // Inspect both files before executing either, then verify the staged bytes.
+  let display;
+  for (const [key, staged] of names) {
+    // Temporary filesystems may forbid execution. Only run the already
+    // inspected source; the bytes copied into the archive must stay identical.
+    const input = binaries[key];
+    const digest = fileSha256(staged);
+    if (fileSha256(input) !== digest) fail("staged binary changed before version check");
+    const line = run(input, ["--version"]).replace(/\r?\n$/, "");
+    if (fileSha256(input) !== digest) fail("binary changed during version check");
+    const match = /^(nexcab|nexcabd) ([0-9A-Za-z.+-]+)$/.exec(line);
+    if (match?.[1] !== key || (display && display !== match[2]) ||
+        (target !== null && line !== versions[key])) fail(`unexpected version from staged ${key}`);
+    display = match[2];
+    versions[key] = line;
   }
-  return { channel, head, tree, dirty };
-}
-
-function windowsBuildEnvironment(env) {
-  const flags = env.CARGO_ENCODED_RUSTFLAGS ??
-    (env.RUSTFLAGS ?? env.CARGO_BUILD_RUSTFLAGS ?? "").split(/\s+/).filter(Boolean).join("\x1f");
-  // Cargo exposes crt-static to native build scripts through CARGO_CFG_TARGET_FEATURE.
-  return {
-    ...env,
-    CARGO_ENCODED_RUSTFLAGS: [flags, "-C", "target-feature=+crt-static"].filter(Boolean).join("\x1f"),
-  };
-}
-
-function checkWindowsRuntime(binary, output) {
-  const imports = /(?:^|\n)[ \t]*Image has the following dependencies:\r?\n([\s\S]*?)\r?\n[ \t]*Summary[ \t]*(?:\r?\n|$)/.exec(output);
-  const dlls = imports?.[1].split(/\r?\n/).map((line) => line.trim()).filter(
-    (line) => line && line !== "Image has the following delay load dependencies:",
-  );
-  if (!/^[ \t]*File Type: EXECUTABLE IMAGE[ \t]*\r?$/m.test(output) ||
-      !dlls?.length || !dlls.every((dll) => /^[A-Za-z0-9_.-]+\.dll$/i.test(dll))) {
-    fail(`could not read DLL dependencies from dumpbin for ${binary}`);
-  }
-  const runtime = dlls.filter((dll) => /^(?:api-ms-win-crt-|ext-ms-win-crt-|ucrtbase|vcruntime|msvc[prm]|concrt|vcomp|vccorlib)/i.test(dll));
-  if (runtime.length) fail(`${binary} imports dynamic C runtime DLLs: ${runtime.join(", ")}`);
-}
-
-function locateBinaries(options, platform) {
-  const suffix = platform === "windows" ? ".exe" : "";
-  const names = { nexcab: `nexcab${suffix}`, nexcabd: `nexcabd${suffix}` };
-  let binaries;
-  let buildArgs;
-  if (options.binDir) {
-    if (!fs.existsSync(options.binDir)) fail(`--bin-dir does not exist: ${options.binDir}`);
-    binaries = {};
-    for (const [key, name] of Object.entries(names)) {
-      const candidate = path.join(options.binDir, name);
-      if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
-        fail(`--bin-dir is missing ${name}: ${options.binDir}`);
-      }
-      binaries[key] = candidate;
-    }
-    buildArgs = `prebuilt binaries from --bin-dir ${options.binDir}`;
-  } else {
-    if (options.skipBuild) fail("--skip-build requires --bin-dir");
-    const cargoArgs = ["build", "--locked", "--release", "--bins"];
-    let targetDir = process.env.CARGO_TARGET_DIR || path.join(REPO_ROOT, "target");
-    let env = process.env;
-    if (platform === "windows") {
-      if (process.platform !== "win32" ||
-          !run("rustc", ["-vV"]).split(/\r?\n/).includes(`host: ${WINDOWS_TARGET}`)) {
-        fail(`Windows packaging requires a native ${WINDOWS_TARGET} toolchain`);
-      }
-      // An explicit target keeps the target CRT flags out of host build scripts and proc macros.
-      cargoArgs.push("--target", WINDOWS_TARGET);
-      targetDir = path.join(targetDir, WINDOWS_TARGET);
-      env = windowsBuildEnvironment(env);
-    }
-    run("cargo", cargoArgs, { env });
-    buildArgs = `cargo ${cargoArgs.join(" ")}`;
-    binaries = {};
-    for (const [key, name] of Object.entries(names)) {
-      const candidate = path.join(targetDir, "release", name);
-      if (!fs.existsSync(candidate)) fail(`built binary not found: ${candidate}`);
-      binaries[key] = candidate;
-    }
-  }
-  const versions = {};
-  for (const [key, binary] of Object.entries(binaries)) {
-    // Record the actual --version output so dev builds state their real value.
-    const result = spawnSync(binary, ["--version"], { encoding: "utf8" });
-    versions[key] = result.status === 0 ? (result.stdout || "").trim() : `unavailable (exit ${result.status})`;
-  }
-  return { binaries, versions, buildArgs };
 }
 
 function isSafePackageRelative(name) {
@@ -322,9 +318,9 @@ function packagedFileList(platform, staging) {
     record(relative, mode);
   };
   const linuxScript = (name) =>
-    push(name, path.join(REPO_ROOT, "packaging", "linux", name), 0o755);
+    push(name, path.join(__dirname, "packaging", "linux", name), 0o755);
   const windowsScript = (name) =>
-    push(name, path.join(REPO_ROOT, "packaging", "windows", name), 0o755);
+    push(name, path.join(__dirname, "packaging", "windows", name), 0o755);
   if (platform === "linux") {
     for (const name of ["common.sh", "install.sh", "uninstall.sh", "nexcab-service.sh", "diagnose.sh"]) {
       linuxScript(name);
@@ -333,7 +329,7 @@ function packagedFileList(platform, staging) {
     for (const name of ["install.ps1", "uninstall.ps1", "nexcab-service.ps1", "diagnose.ps1", "common.ps1"]) {
       windowsScript(name);
     }
-    push("NexCabService.cs", path.join(REPO_ROOT, "packaging", "windows", "NexCabService.cs"), 0o644);
+    push("NexCabService.cs", path.join(__dirname, "packaging", "windows", "NexCabService.cs"), 0o644);
   }
   push("LICENSE", path.join(REPO_ROOT, "LICENSE"), 0o644);
   push("README.md", path.join(staging, "README.md"), 0o644);
@@ -377,8 +373,9 @@ Set-Location -LiteralPath '${name}' -ErrorAction Stop
 \`-NoService\` 无需管理员或服务包装器编译。如需安装服务，在管理员会话执行同一安装
 命令时，用 \`-Credential (Get-Credential)\` 替换 \`-NoService\`。凭据必须是当前安装
 用户，且该用户须拥有“作为服务登录”权限；内置系统账户与专用跨账户服务账户均拒绝。
-程序与 home 默认分别位于 \`%LOCALAPPDATA%\\Programs\\nexcab\` 和
-\`%LOCALAPPDATA%\\nexcab\\home\`。可用 \`-Prefix\`、\`-HomeDir\` 选择位置。` : `
+程序默认位于 \`%LOCALAPPDATA%\\Programs\\nexcab\`，用 \`-Prefix\` 更改安装位置。
+安装器依次采用 \`-HomeDir\`、非空的 \`NEXCAB_HOME\`、\`%LOCALAPPDATA%\\nexcab\\home\`。
+安装记录和服务固定使用选定的目录。重装时须与原记录一致。` : `
 用普通用户执行，prefix 与 NexCab home 必须位于该用户的主目录下：
 
 \`\`\`sh
@@ -407,7 +404,7 @@ printf '%s  %s\\n' "$expected" "$archive" | sha256sum -c - &&
 ## 启动、诊断与卸载
 
 以下使用默认路径。用前台方式启动后，在同一用户的另一终端查询状态；停止前台
-进程按 Ctrl+C。${windows ? `Windows 前台进程须附加到控制台。` : `Linux 两个终端须使用相同且非空的 \`XDG_RUNTIME_DIR\`，其下 \`nexcab/admin.sock\` 的完整路径最多 107 字节。`}
+进程按 Ctrl+C。${windows ? `Windows 前台进程须附加到控制台。直接启动时，未指定 \`--home\` 且未设置非空 \`NEXCAB_HOME\` 时采用 \`%USERPROFILE%\\.nexcab\`。下面的 \`--home\` 指向安装器的默认目录，使用自定义目录时请换成安装记录中的路径。` : `Linux 两个终端须使用相同且非空的 \`XDG_RUNTIME_DIR\`，其下 \`nexcab/admin.sock\` 的完整路径最多 107 字节。`}
 ${windows ? `
 \`\`\`powershell
 & "$env:LOCALAPPDATA\\Programs\\nexcab\\bin\\nexcabd.exe" --home "$env:LOCALAPPDATA\\nexcab\\home"
@@ -424,13 +421,13 @@ ${windows ? `
 "$HOME/.local/lib/nexcab/service/diagnose.sh"
 \`\`\`
 
-使用自定义 home 时，在前台和 CLI 终端都将 \`NEXCAB_HOME\` 设为安装时的目录，
-让守护进程和本地别名使用同一目录。诊断脚本按安装记录显示 home。
+使用自定义 home 时，在启动守护进程的终端将 \`NEXCAB_HOME\` 设为安装时的目录。
+CLI 通过本机管理接口访问守护进程的别名。诊断脚本按安装记录显示 home。
 使用 systemd 用户服务时，可调用安装目录 \`service/nexcab-service.sh\` 的
 \`start\`、\`stop\`、\`status\`。停止前台进程后，可在可信解包目录运行
 \`./uninstall.sh\`；仅程序安装用 \`./uninstall.sh --no-service\`。`}
 守护进程日志在 \`<home>/logs/nexcabd.log\`，轮转副本位于同一目录。
-卸载保留 home。${windows ? "使用自定义程序或数据目录时，卸载需传相同路径。" : "自定义前缀须用 \`--prefix\` 传入原值。卸载按安装记录定位 home，若传 \`--home\` 须与记录一致。"}
+卸载保留 home。${windows ? "使用自定义程序目录时，卸载需用 -Prefix 传入原值。省略 -HomeDir 时按安装记录定位 home。" : "自定义前缀须用 \`--prefix\` 传入原值。卸载按安装记录定位 home，若传 \`--home\` 须与记录一致。"}
 
 ## 显式升级与隔离恢复
 
@@ -461,7 +458,7 @@ ${windows ? "" : `Linux 无服务升级和隔离恢复使用临时管理端点�
 }
 
 function noticeText(name) {
-  const source = path.join(REPO_ROOT, "packaging", name);
+  const source = path.join(__dirname, "packaging", name);
   if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isFile()) {
     fail(`missing or non-regular notice file: ${name}`);
   }
@@ -511,32 +508,74 @@ ${runtime}~~~~
 `;
 }
 
+// Build and verify the complete pair on the destination filesystem. A hard
+// link publishes each file exclusively. The sidecar is the completion marker.
+// No failure path truncates a previous archive or removes another run's file.
+async function publish(archivePath, bytes, { platform, arch, channel }) {
+  const dir = path.dirname(archivePath);
+  const name = path.basename(archivePath);
+  const digest = sha256(bytes);
+  const sidecar = Buffer.from(`${digest}  ${name}\n`);
+  const receipt = `${archivePath}.sha256`;
+  fs.mkdirSync(dir, { recursive: true });
+  const work = fs.mkdtempSync(path.join(dir, ".nexcab-output-"));
+  const file = path.join(work, name);
+  try {
+    fs.writeFileSync(file, bytes, { flag: "wx" });
+    fs.writeFileSync(`${file}.sha256`, sidecar, { flag: "wx" });
+    await verifyPackage(file, { platform, arch, quiet: true });
+    const existing = (location) => fs.lstatSync(location, { throwIfNoEntry: false });
+    const prior = existing(archivePath);
+    const priorReceipt = existing(receipt);
+    if (prior || priorReceipt) {
+      if (channel === "dev" && prior?.isFile() && priorReceipt?.isFile() &&
+          fs.readFileSync(archivePath).equals(bytes) && fs.readFileSync(receipt).equals(sidecar)) {
+        return digest;
+      }
+      fail(`output exists; choose a fresh --out or NEXCAB_DIST_DIR: ${archivePath}`);
+    }
+    fs.linkSync(file, archivePath);
+    try {
+      fs.linkSync(`${file}.sha256`, receipt);
+    } catch (error) {
+      const published = existing(archivePath);
+      const staged = existing(file);
+      if (published?.ino === staged.ino && published.dev === staged.dev) fs.unlinkSync(archivePath);
+      throw error;
+    }
+    return digest;
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
 async function buildArchive(options) {
   if (!["linux", "windows"].includes(options.platform || "")) {
     fail("--platform must be linux or windows");
   }
   const platform = options.platform;
   const arch = options.arch || "x86_64";
-  if (!/^[A-Za-z0-9_-]+$/.test(arch)) fail(`invalid architecture: ${arch}`);
-  if (platform === "windows" && arch !== "x86_64") {
-    fail("Windows offline upgrade requires an x86_64 package");
+  if (arch !== "x86_64") fail(`unsupported architecture: ${arch}`);
+  if (options.skipBuild && !options.binDir) fail("--skip-build requires --bin-dir");
+  if (options.version && !options.binDir) fail("--version overrides require development --bin-dir inputs");
+  if (options.version && !VALID_VERSION.test(options.version)) fail("invalid version");
+  const target = platform === "windows" ? WINDOWS_TARGET : "x86_64-unknown-linux-musl";
+  if (options.target && options.target !== target) fail(`expected --target ${target} for ${platform}`);
+  if (platform === "windows" && process.platform !== "win32" && !options.binDir && !options.target) {
+    fail("for development Windows cross-builds, explicitly select the windows-cross service");
   }
-  const outDir = path.resolve(options.out || path.join(REPO_ROOT, "dist"));
-  const metadata = workspaceMetadata();
-  const version = options.version || metadata.version;
-  if (!VALID_VERSION.test(version)) fail(`invalid version: ${version}`);
-  // Optional successor-upgrade declaration; null for a default build.
   const upgrade = loadUpgradeDescriptor(options.upgrade);
-  const channel = channelInfo();
-  const windowsBuild = platform === "windows" && !options.binDir;
-  if (platform === "windows" && options.binDir && channel.channel !== "dev") {
-    fail("Windows candidate and release packages require a native build");
-  }
-  const { binaries, versions, buildArgs } = locateBinaries(options, platform);
   const lockPath = path.join(REPO_ROOT, "Cargo.lock");
   const lockSha256 = fileSha256(lockPath);
-  const rustc = run("rustc", ["--version"]).trim();
-  const cargo = run("cargo", ["--version"]).trim();
+  const controlled = getSource().channel !== "dev";
+  const inputs = options.binDir ? null : inputDigest(controlled);
+  const result = options.binDir ? await prebuilt(options) :
+    await build({ target, package: true, offline: options.offline });
+  if (result.platform !== platform || (!options.binDir && result.target !== target)) fail("unexpected build target");
+  const { channel, git, metadata, buildArgs, versions, toolchain, cross } = result;
+  const version = options.version || metadata.version;
+  if (!VALID_VERSION.test(version)) fail("invalid version");
+  const outDir = path.resolve(options.out || path.join(REPO_ROOT, "dist", channel, result.target || `prebuilt-${platform}`));
 
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), "nexcab-package-"));
   const cleanup = () => {
@@ -548,29 +587,20 @@ async function buildArchive(options) {
   };
   try {
     fs.mkdirSync(path.join(staging, "bin"), { recursive: true });
-    const suffix = platform === "windows" ? ".exe" : "";
-    for (const [key, name] of Object.entries({ nexcab: `nexcab${suffix}`, nexcabd: `nexcabd${suffix}` })) {
-      const staged = path.join(staging, "bin", name);
-      fs.copyFileSync(binaries[key], staged);
-      fs.chmodSync(staged, 0o755);
-      if (windowsBuild) {
-        const output = run("dumpbin.exe", ["/nologo", "/dependents", staged], {
-          env: { ...process.env, VSLANG: "1033" },
-        });
-        checkWindowsRuntime(name, output);
-      }
-    }
+    stageBinaries(staging, result);
+    if (fileSha256(lockPath) !== lockSha256) fail("Cargo.lock changed during the build");
     const manifest = {
       product: "nexcab",
       version,
-      channel: channel.channel,
+      channel,
       platform,
       arch,
       source: {
-        git: { head: channel.head, tree: channel.tree, dirty: channel.dirty },
-        toolchain: { rustc, cargo },
+        git,
+        toolchain,
         lock_sha256: lockSha256,
-        build: { args: buildArgs, binary_source: options.binDir ? "bin-dir" : "build" },
+        inputs_sha256: inputs,
+        build: { args: buildArgs, binary_source: options.binDir ? "bin-dir" : "build", target: result.target, cross },
         binaries: versions,
       },
       license: {
@@ -583,7 +613,7 @@ async function buildArchive(options) {
     };
     fs.writeFileSync(
       path.join(staging, "README.md"),
-      readmeText(version, channel.channel, platform, arch),
+      readmeText(version, channel, platform, arch),
     );
     fs.writeFileSync(
       path.join(staging, "DEPENDENCIES.md"),
@@ -612,10 +642,8 @@ async function buildArchive(options) {
     const baseName = `nexcab-${version}-${platform}-${arch}`;
     const archivePath = path.join(outDir, `${baseName}${platform === "linux" ? ".tar.gz" : ".zip"}`);
     const archive = platform === "linux" ? await writeTarGz(entries) : await writeZip(entries);
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(archivePath, archive);
-    const digest = fileSha256(archivePath);
-    fs.writeFileSync(path.join(outDir, `${path.basename(archivePath)}.sha256`), `${digest}  ${path.basename(archivePath)}\n`);
+    if (!options.binDir && inputs !== inputDigest(controlled)) fail("package source files changed during the build");
+    const digest = await publish(archivePath, archive, { platform, arch, channel });
     console.log(`packaged ${archivePath}`);
     console.log(`sha256 ${digest}`);
   } finally {
@@ -721,7 +749,10 @@ async function verifyPackage(archivePath, expected) {
   // Verify the original entry bytes and permission bits without extraction.
   const manifestEntry = files.get("manifest.json");
   if (!manifestEntry) fail("archive is missing manifest.json");
-  const manifest = JSON.parse(manifestEntry.data.toString("utf8"));
+  const manifest = parseStrictJson(manifestEntry.data);
+  if (manifest.platform !== (isZip ? "windows" : "linux") || manifest.arch !== "x86_64") {
+    fail("manifest platform or architecture disagrees with the package format");
+  }
   if (expected.platform && manifest.platform !== expected.platform) {
     fail(`archive platform ${manifest.platform} does not match expected ${expected.platform}`);
   }
@@ -752,6 +783,10 @@ async function verifyPackage(archivePath, expected) {
     if (listed.has(name) || name === "SHA256SUMS" || name === "manifest.json") continue;
     fail(`archive contains a file that is not in the manifest: ${name}`);
   }
+  const sums = [...files.values()].filter((entry) => entry.name !== "SHA256SUMS")
+    .map((entry) => `${sha256(entry.data)}  ${entry.name}\n`).sort().join("");
+  if (!files.get("SHA256SUMS")?.data.equals(Buffer.from(sums))) fail("archive SHA256SUMS mismatch");
+  if (expected.quiet) return manifest;
   console.log(`verified ${archivePath}`);
   console.log(`  version ${manifest.version}, platform ${manifest.platform}, arch ${manifest.arch}`);
   console.log(`  ${manifest.files.length} manifest files verified`);
@@ -772,11 +807,10 @@ async function main() {
 
 // The offline checker renders the canonical document from trusted source
 // inputs. Importing this module must never build or extract a package.
-module.exports = { dependenciesText, windowsBuildEnvironment, checkWindowsRuntime };
+module.exports = { inputDigest, publish, dependenciesText, windowsBuildEnvironment, checkWindowsRuntime };
 
 if (require.main === module) {
   main().catch((error) => {
-    if (!(error instanceof PackageError)) throw error;
     console.error(`package.js: error: ${error.message}`);
     process.exitCode = 1;
   });

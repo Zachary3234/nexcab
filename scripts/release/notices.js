@@ -10,7 +10,7 @@ const { parseToml } = require("../lib/metadata.js");
 
 const { ROOT, digest, parseCli, requireCheck } = require("./rehearse.js");
 
-const PACKAGING = path.join(ROOT, "packaging");
+const PACKAGING = path.join(ROOT, "scripts", "build", "packaging");
 const TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"];
 const NOTICE = /(?:^|\/)(?:licen[cs]e|copying|copyright|notice|patents|unlicense)(?:[-_.]|$)/i;
 // Only these audited releases declare Apache-2.0 without shipping the text.

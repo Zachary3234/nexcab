@@ -83,4 +83,4 @@ nexcab services fe9:mysql
 
 ## 许可证
 
-NexCab 自有代码采用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可和署名。可查看 [Rust 依赖与 russh 补丁声明](packaging/THIRD-PARTY-NOTICES.txt)。离线安装包在 DEPENDENCIES.md 中附带对应文本。
+NexCab 自有代码采用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可和署名。可查看 [Rust 依赖与 russh 补丁声明](scripts/build/packaging/THIRD-PARTY-NOTICES.txt)。离线安装包在 DEPENDENCIES.md 中附带对应文本。

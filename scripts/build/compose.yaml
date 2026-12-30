@@ -1,0 +1,56 @@
+x-builder: &builder
+  platform: linux/amd64
+  pull_policy: never
+  network_mode: ${NEXCAB_NETWORK_MODE:-bridge}
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,mode=1777
+  cap_drop: [ALL]
+  cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
+  security_opt: [no-new-privileges:true]
+  working_dir: /src
+  environment:
+    NEXCAB_UID: ${NEXCAB_UID:-}
+    NEXCAB_GID: ${NEXCAB_GID:-}
+    NEXCAB_RELEASE_CHANNEL: ${NEXCAB_RELEASE_CHANNEL:-dev}
+    CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-4}
+    CARGO_INCREMENTAL: "0"
+    GIT_OPTIONAL_LOCKS: "0"
+    GIT_NO_REPLACE_OBJECTS: "1"
+    GIT_NO_LAZY_FETCH: "1"
+    GIT_TERMINAL_PROMPT: "0"
+    RUSTUP_AUTO_INSTALL: "0"
+
+services:
+  build:
+    <<: *builder
+    image: nexcab-linux-musl:1.100.1
+    build:
+      context: ../..
+      dockerfile: scripts/build/docker/linux-musl.Dockerfile
+    volumes:
+      - &source ../../:/src:ro
+      - &target ../../target:/src/target
+      - &dist ${NEXCAB_DIST_DIR:-../../dist}:/src/dist
+      - &git
+        type: bind
+        source: ${NEXCAB_GIT_COMMON_DIR:-./docker}
+        target: /git-common
+        read_only: true
+        bind: { create_host_path: false }
+  windows-cross:
+    <<: *builder
+    image: nexcab-windows-cross:1.100.0
+    build:
+      context: ../..
+      dockerfile: scripts/build/docker/windows-cross.Dockerfile
+    volumes:
+      - *source
+      - *target
+      - *dist
+      - *git
+      - type: bind
+        source: ${NEXCAB_XWIN_CACHE:-./docker}
+        target: /sdk
+        read_only: true
+        bind: { create_host_path: false }

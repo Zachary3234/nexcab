@@ -114,7 +114,7 @@ done <"$src_dir/SHA256SUMS"
 
 # Only after the package and common.sh digest have been verified may the
 # helper be sourced (it is the first package-provided code that runs).
-# shellcheck source=packaging/linux/common.sh
+# shellcheck source=./common.sh
 . "$src_dir/common.sh"
 
 if [ -z "$prefix" ]; then

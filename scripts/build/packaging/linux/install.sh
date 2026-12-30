@@ -216,7 +216,7 @@ package_arch=$(sed -n 's/.*"arch"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$
 
 # Only after the package and common.sh digest have been verified may the
 # helper be sourced.
-# shellcheck source=packaging/linux/common.sh
+# shellcheck source=./common.sh
 . "$package_dir/common.sh"
 
 # --enable-now requires a unit this installer writes: refuse the combination with

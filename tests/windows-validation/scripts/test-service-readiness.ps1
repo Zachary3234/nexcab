@@ -30,7 +30,7 @@ Assert-PlainPath ([IO.Path]::GetDirectoryName($WorkDir)) $true
 if (Test-Path -LiteralPath $WorkDir) { throw "WorkDir already exists: $WorkDir" }
 $daemon = Join-Path $BinDir 'nexcabd.exe'
 $cli = Join-Path $BinDir 'nexcab.exe'
-$wrapper = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\packaging\windows\NexCabService.cs'))
+$wrapper = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\scripts\build\packaging\windows\NexCabService.cs'))
 $source = Join-Path $PSScriptRoot 'ServiceReadiness.cs'
 $fault = Join-Path $PSScriptRoot 'ServiceReadinessFault.cs'
 foreach ($path in @($daemon, $cli, $wrapper, $source, $fault)) { Assert-PlainPath $path $false }

@@ -1,0 +1,101 @@
+"use strict";
+
+// Inspect binaries without starting them. In particular, a cross-built PE
+// must never be passed to the host's executable loader (including binfmt).
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const MUSL = "x86_64-unknown-linux-musl";
+const GNU = "x86_64-unknown-linux-gnu";
+const MSVC = "x86_64-pc-windows-msvc";
+
+function report(command, args) {
+  const result = spawnSync(command, args, {
+    encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, LC_ALL: "C", VSLANG: "1033" },
+  });
+  if (result.error || result.status !== 0 || result.stderr.trim()) {
+    throw new Error(`${command} inspection failed: ${result.error?.message || result.stderr.trim() || result.status}`);
+  }
+  return result.stdout.replace(/\r/g, "");
+}
+
+function checkElf(binary, output, staticLinux) {
+  if (!/^ *Class:\s+ELF64 *$/m.test(output) ||
+      !/^ *Data:\s+2's complement, little endian *$/m.test(output) ||
+      !/^ *Machine:\s+Advanced Micro Devices X86-64 *$/m.test(output) ||
+      !/^ *Type:\s+(DYN|EXEC)\b/m.test(output) ||
+      !/^ *Entry point address:\s+0x0*[1-9a-f][0-9a-f]* *$/im.test(output) ||
+      !/^Program Headers:/m.test(output) || !/^ +LOAD +.*\bR E\b/m.test(output)) {
+    throw new Error(`expected an x86_64 ELF executable: ${binary}`);
+  }
+  // This is the exact static PIE shape produced by the pinned Alpine recipe.
+  // Absence of NEEDED alone is insufficient if the tool output was truncated.
+  const dynamic = /^ +INTERP\b|\(NEEDED\)|Requesting program interpreter:/m.test(output);
+  if (staticLinux && (dynamic || !/^ *Type:\s+DYN\b/m.test(output) ||
+      !/^ +DYNAMIC +/m.test(output) || !/^Dynamic section at offset /m.test(output) ||
+      !/\(FLAGS_1\).*\bPIE\b/.test(output) || !/\(NULL\)\s+0x0\b/.test(output))) {
+    throw new Error(`expected a static Linux PIE without INTERP or NEEDED: ${binary}`);
+  }
+  return { format: "ELF64", arch: "x86_64", dynamic };
+}
+
+function checkImports(binary, dlls, tool) {
+  if (!dlls?.length || !dlls.every((dll) => /^[A-Za-z0-9_.-]+\.dll$/i.test(dll))) {
+    throw new Error(`could not read DLL dependencies from ${tool} for ${binary}`);
+  }
+  const runtime = dlls.filter((dll) =>
+    /^(?:api-ms-win-crt-|ext-ms-win-crt-|ucrtbase|vcruntime|msvc[prm]|concrt|vcomp|vccorlib)/i.test(dll));
+  if (runtime.length) throw new Error(`${binary} imports dynamic C runtime DLLs: ${runtime.join(", ")}`);
+  return { format: "PE32+", arch: "x86_64", imports: dlls };
+}
+
+function checkWindowsRuntime(binary, output) {
+  const imports = /(?:^|\n)[ \t]*Image has the following dependencies:\r?\n([\s\S]*?)\r?\n[ \t]*Summary[ \t]*(?:\r?\n|$)/.exec(output);
+  const dlls = imports?.[1].split(/\r?\n/).map((line) => line.trim()).filter(
+    (line) => line && line !== "Image has the following delay load dependencies:",
+  );
+  const executable = /^[ \t]*File Type: EXECUTABLE IMAGE[ \t]*\r?$/m.test(output);
+  return checkImports(binary, executable && dlls, "dumpbin");
+}
+
+function checkHeaders(binary, output) {
+  if (!/^ *8664 machine \(x64\) *$/im.test(output) ||
+      !/^ *20B magic # \(PE32\+\) *$/im.test(output) ||
+      !/^ *File Type: EXECUTABLE IMAGE *$/m.test(output)) {
+    throw new Error(`expected an x64 PE executable from dumpbin: ${binary}`);
+  }
+}
+
+function checkCoff(binary, output) {
+  if (!/^Format: COFF-x86-64$/m.test(output) || !/^Arch: x86_64$/m.test(output) ||
+      !/^ +Machine: IMAGE_FILE_MACHINE_AMD64 \(0x8664\)$/m.test(output) ||
+      !/^ +Magic: 0x20B$/im.test(output) ||
+      !/^\s+IMAGE_FILE_EXECUTABLE_IMAGE\b/m.test(output) || /\bIMAGE_FILE_DLL\b/.test(output)) {
+    throw new Error(`expected an x64 PE executable from llvm-readobj: ${binary}`);
+  }
+  const blocks = [...output.matchAll(/^(?:Delay)?Import \{\n([\s\S]*?)^\}/gm)];
+  const names = blocks.map(([, body]) => /^  Name: (\S+)$/m.exec(body)?.[1]);
+  const count = output.match(/^(?:Delay)?Import\b/gm)?.length;
+  if (count !== names.length || names.length !== (output.match(/^  Name:/gm) || []).length) {
+    throw new Error(`incomplete import table from llvm-readobj: ${binary}`);
+  }
+  return checkImports(binary, names, "llvm-readobj");
+}
+
+function inspectBinary(file, { platform, target, cross, staticLinux }) {
+  const binary = path.resolve(file);
+  if (!fs.lstatSync(binary).isFile()) throw new Error(`expected a regular binary: ${binary}`);
+  if (platform === "linux" && !cross && [MUSL, GNU].includes(target)) {
+    return checkElf(binary, report("readelf", ["-W", "-h", "-l", "-d", binary]), staticLinux || target === MUSL);
+  }
+  if (platform !== "windows" || target !== MSVC) throw new Error(`unsupported binary target: ${target}`);
+  if (cross) {
+    return checkCoff(binary, report("llvm-readobj", ["--file-headers", "--coff-imports", binary]));
+  }
+  checkHeaders(binary, report("dumpbin.exe", ["/nologo", "/headers", binary]));
+  return checkWindowsRuntime(binary, report("dumpbin.exe", ["/nologo", "/dependents", binary]));
+}
+
+module.exports = { inspectBinary, checkElf, checkCoff, checkHeaders, checkWindowsRuntime };
