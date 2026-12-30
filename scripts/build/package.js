@@ -3,7 +3,7 @@
 //
 // Builds one archive per platform from a whitelist of packaged files:
 //   node scripts/build/package.js --platform linux|windows [--arch x86_64]
-//        [--offline] [--out <dir>] [--target <triple> | --bin-dir <dir> [--skip-build] [--version <x.y.z>]] [--upgrade <descriptor.json>]
+//        [--offline] [--out <dir>] [--target <triple> [--crt static|dynamic] | --bin-dir <dir> [--skip-build] [--version <x.y.z>]] [--upgrade <descriptor.json>]
 //   node scripts/build/package.js --verify <archive> [--platform linux|windows]
 //        [--arch x86_64]
 //
@@ -23,6 +23,9 @@ const { checkWindowsRuntime, inspectBinary } = require("./inspect.js");
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const VALID_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
 const WINDOWS_TARGET = "x86_64-pc-windows-msvc";
+const WINDOWS_GNU = "x86_64-pc-windows-gnu";
+const LINUX_MUSL = "x86_64-unknown-linux-musl";
+const LINUX_GNU = "x86_64-unknown-linux-gnu";
 
 class PackageError extends Error {}
 
@@ -109,6 +112,7 @@ function parseArgs(argv) {
     verify: null,
     upgrade: null,
     target: null,
+    crt: undefined,
     offline: false,
   };
   const seen = new Set();
@@ -124,6 +128,9 @@ function parseArgs(argv) {
     switch (argument) {
       case "--target":
         options.target = needValue();
+        break;
+      case "--crt":
+        options.crt = needValue();
         break;
       case "--offline":
         options.offline = true;
@@ -156,7 +163,7 @@ function parseArgs(argv) {
       case "-h":
         console.log(
           "Usage: node scripts/build/package.js --platform linux|windows [--arch <arch>] " +
-            "[--offline] [--out <dir>] [--target <triple> | --bin-dir <dir> [--skip-build] [--version <x.y.z>]] [--upgrade <descriptor.json>]\n" +
+            "[--offline] [--out <dir>] [--target <triple> [--crt static|dynamic] | --bin-dir <dir> [--skip-build] [--version <x.y.z>]] [--upgrade <descriptor.json>]\n" +
             "       node scripts/build/package.js --verify <archive> [--platform <platform>] [--arch <arch>]",
         );
         process.exit(0);
@@ -198,18 +205,19 @@ function stageBinaries(staging, result) {
   const { binaries, versions, platform, cross, target } = result;
   const windows = platform === "windows";
   const names = [];
+  const inspections = {};
   for (const [key, file] of Object.entries(binaries)) {
     const name = key + (windows ? ".exe" : "");
     const staged = path.join(staging, "bin", name);
     fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
     fs.chmodSync(staged, 0o755);
-    inspectBinary(staged, {
-      platform, cross, staticLinux: !windows && target !== null,
-      target: target ?? (windows ? WINDOWS_TARGET : "x86_64-unknown-linux-gnu"),
+    inspections[name] = inspectBinary(staged, {
+      platform, cross, staticLinux: target === LINUX_MUSL, crt: result.crt,
+      target: target ?? (windows ? WINDOWS_TARGET : LINUX_GNU),
     });
     names.push([key, staged]);
   }
-  if (cross) return;
+  if (cross) return inspections;
   // Inspect both files before executing either, then verify the staged bytes.
   let display;
   for (const [key, staged] of names) {
@@ -226,6 +234,7 @@ function stageBinaries(staging, result) {
     display = match[2];
     versions[key] = line;
   }
+  return inspections;
 }
 
 function isSafePackageRelative(name) {
@@ -469,27 +478,58 @@ function noticeText(name) {
   return text;
 }
 
-function dependenciesText(metadata, lockSha256, platform) {
+function dependenciesText(metadata, lockSha256, platform, { target, crt, inspections } = {}) {
   const members = metadata.members.map((member) => `- \`${member}\``).join("\n");
   const notices = noticeText("THIRD-PARTY-NOTICES.txt");
-  const runtime = noticeText("TOOLCHAIN-NOTICES.txt");
+  let runtime = noticeText("TOOLCHAIN-NOTICES.txt");
+  const windowsGnu = target === WINDOWS_GNU;
+  const dynamicWindows = windowsGnu || crt === "dynamic";
+  let importDetails = "";
+  if (dynamicWindows) {
+    runtime = runtime.replace(/\r\n/g, "\n");
+    const start = runtime.indexOf("\nWindows MSVC 目标\n");
+    const end = runtime.indexOf("\n=== 288ceccbec5d ===", start);
+    if (start < 0 || end <= start) fail("missing Windows MSVC section in toolchain notices");
+    const replacement = windowsGnu ? noticeText("MINGW-NOTICES.txt") :
+      "Windows MSVC 动态 CRT 开发目标\n程序使用目标机器提供的 Windows 系统 DLL 和导入表所列的运行库。\n";
+    runtime = runtime.slice(0, start + 1) + replacement + runtime.slice(end);
+    if (windowsGnu) {
+      const source = "x86_64-pc-windows-msvc   Rust 1.100.0";
+      if (!runtime.includes(source)) fail("missing Rust 1.100.0 source in toolchain notices");
+      runtime = runtime.replace(source, "x86_64-pc-windows-gnu   Rust 1.100.0");
+    }
+    const dllList = (dlls) => [...new Set(dlls.map((dll) => dll.toLowerCase()))].sort().join(", ") || "无";
+    importDetails = "\n\n## PE 导入表\n\n以下为构建后检查到的程序级 DLL 导入。安装包不附带这些 DLL。\n\n" +
+      ["nexcab.exe", "nexcabd.exe"].map((name) => {
+        const { directImports, delayedImports } = inspections[name];
+        return `- ${name} 普通导入：${dllList(directImports)}\n  延迟导入：${dllList(delayedImports)}\n`;
+      }).join("");
+  }
+  const windowsRuntime = dynamicWindows ?
+    `本机固定 NTFS 卷。此开发包使用 ${windowsGnu ? "GNU/MinGW-w64 目标" : "MSVC 动态 CRT"}，运行前请核对下列 DLL。` :
+    `本机固定 NTFS 卷。由打包器原生构建的两个程序静态链接 Visual C++ 运行库
+和通用 C 运行库（UCRT），无需另装这两项运行库。程序使用 Windows 系统 DLL。`;
+  const linuxRuntime = target === LINUX_GNU ?
+    "此开发包使用 Linux GNU 目标，系统库要求取决于实际链接结果。" :
+    "Linux 可执行文件的系统库要求取决于实际构建目标及链接方式。首发 Linux x86_64\n分发包使用 musl 静态链接。";
+  const runtimeIntro = dynamicWindows ?
+    "本节列出此开发目标使用的标准库和原生运行库声明。" :
+    "以下说明适用于按首发工具链核定的分发包。自行构建或使用外部程序打包时，\n请按实际目标、编译器和链接内容重新核对运行要求与许可。";
   return `# NexCab 依赖说明
 
 nexcab 与 nexcabd 由 Rust workspace 构建。构建依赖（含补丁 crate）以
 \`Cargo.lock\` 为准，生成本包时其 SHA-256 为 \`${lockSha256}\`。
 ${platform === "windows" ? `
 Windows 安装使用 PowerShell（含 Expand-Archive），程序目录与 home 使用
-本机固定 NTFS 卷。由打包器原生构建的两个程序静态链接 Visual C++ 运行库
-和通用 C 运行库（UCRT），无需另装这两项运行库。程序使用 Windows 系统 DLL。
+${windowsRuntime}
 注册服务另需系统 .NET Framework v4 的 csc.exe。` : `
-Linux 可执行文件的系统库要求取决于实际构建目标及链接方式。首发 Linux x86_64
-分发包使用 musl 静态链接。安装与卸载使用 Bash 和 \`flock\`。`}
+${linuxRuntime}安装与卸载使用 Bash 和 \`flock\`。`}
 
 两平台的安装、运行、离线升级和恢复均无需安装 Node.js、npm、Python 或 Rust 工具链。
 
 workspace 成员（版本统一继承根 \`Cargo.toml\`）：
 
-${members}
+${members}${importDetails}
 
 NexCab 的 MIT 许可证全文见包内 \`LICENSE\`。第三方依赖适用各自的许可证。
 
@@ -500,8 +540,7 @@ ${notices}~~~~
 
 ## 标准库与原生运行库声明
 
-以下说明适用于按首发工具链核定的分发包。自行构建或使用外部程序打包时，
-请按实际目标、编译器和链接内容重新核对运行要求与许可。
+${runtimeIntro}
 
 ~~~~text
 ${runtime}~~~~
@@ -559,23 +598,42 @@ async function buildArchive(options) {
   if (options.skipBuild && !options.binDir) fail("--skip-build requires --bin-dir");
   if (options.version && !options.binDir) fail("--version overrides require development --bin-dir inputs");
   if (options.version && !VALID_VERSION.test(options.version)) fail("invalid version");
-  const target = platform === "windows" ? WINDOWS_TARGET : "x86_64-unknown-linux-musl";
-  if (options.target && options.target !== target) fail(`expected --target ${target} for ${platform}`);
-  if (platform === "windows" && process.platform !== "win32" && !options.binDir && !options.target) {
-    fail("for development Windows cross-builds, explicitly select the windows-cross service");
+  const windows = platform === "windows";
+  const defaultTarget = windows ? WINDOWS_TARGET : LINUX_MUSL;
+  const target = options.target ?? defaultTarget;
+  if (![defaultTarget, windows ? WINDOWS_GNU : LINUX_GNU].includes(target)) {
+    fail(`unsupported target ${target} for ${platform}`);
+  }
+  if (options.crt !== undefined && (!["static", "dynamic"].includes(options.crt) ||
+      target !== WINDOWS_TARGET || options.binDir)) {
+    fail("--crt static|dynamic requires a Windows MSVC build");
+  }
+  if (windows && process.platform !== "win32" && !options.binDir && !options.target) {
+    fail("for development Windows cross-builds, explicitly select the windows-gnu or windows-xwin service");
+  }
+  if (target === WINDOWS_GNU && process.platform === "win32") fail("Windows GNU packaging requires a cross-build");
+  const { channel: requestedChannel } = getSource();
+  const controlled = requestedChannel !== "dev";
+  if (controlled && (options.binDir || target !== defaultTarget || options.crt === "dynamic" ||
+      process.platform !== (windows ? "win32" : "linux"))) {
+    fail("candidate and release packages require native Linux musl or Windows MSVC with static CRT");
   }
   const upgrade = loadUpgradeDescriptor(options.upgrade);
   const lockPath = path.join(REPO_ROOT, "Cargo.lock");
   const lockSha256 = fileSha256(lockPath);
-  const controlled = getSource().channel !== "dev";
   const inputs = options.binDir ? null : inputDigest(controlled);
   const result = options.binDir ? await prebuilt(options) :
-    await build({ target, package: true, offline: options.offline });
-  if (result.platform !== platform || (!options.binDir && result.target !== target)) fail("unexpected build target");
-  const { channel, git, metadata, buildArgs, versions, toolchain, cross } = result;
+    await build({ target, package: true, offline: options.offline, crt: options.crt });
+  const { channel, git, metadata, buildArgs, versions, toolchain, cross, crt } = result;
+  if (result.platform !== platform || channel !== requestedChannel ||
+      (!options.binDir && (result.target !== target || crt !== (target === WINDOWS_TARGET ? options.crt ?? "static" : null))) ||
+      (target === WINDOWS_GNU && !cross) || (controlled && cross)) {
+    fail("unexpected build target, CRT, or channel");
+  }
   const version = options.version || metadata.version;
   if (!VALID_VERSION.test(version)) fail("invalid version");
-  const outDir = path.resolve(options.out || path.join(REPO_ROOT, "dist", channel, result.target || `prebuilt-${platform}`));
+  const directory = crt === "dynamic" ? `${target}-dynamic` : result.target || `prebuilt-${platform}`;
+  const outDir = path.resolve(options.out || path.join(process.env.NEXCAB_DIST_DIR || path.join(REPO_ROOT, "dist"), channel, directory));
 
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), "nexcab-package-"));
   const cleanup = () => {
@@ -587,7 +645,7 @@ async function buildArchive(options) {
   };
   try {
     fs.mkdirSync(path.join(staging, "bin"), { recursive: true });
-    stageBinaries(staging, result);
+    const inspections = stageBinaries(staging, result);
     if (fileSha256(lockPath) !== lockSha256) fail("Cargo.lock changed during the build");
     const manifest = {
       product: "nexcab",
@@ -600,7 +658,10 @@ async function buildArchive(options) {
         toolchain,
         lock_sha256: lockSha256,
         inputs_sha256: inputs,
-        build: { args: buildArgs, binary_source: options.binDir ? "bin-dir" : "build", target: result.target, cross },
+        build: {
+          args: buildArgs, binary_source: options.binDir ? "bin-dir" : "build", target: result.target, cross,
+          ...(crt === "dynamic" && { crt }),
+        },
         binaries: versions,
       },
       license: {
@@ -617,7 +678,7 @@ async function buildArchive(options) {
     );
     fs.writeFileSync(
       path.join(staging, "DEPENDENCIES.md"),
-      dependenciesText(metadata, lockSha256, platform),
+      dependenciesText(metadata, lockSha256, platform, { target: result.target, crt, inspections }),
     );
     if (upgrade) manifest.upgrade = upgrade;
     manifest.files = packagedFileList(platform, staging);

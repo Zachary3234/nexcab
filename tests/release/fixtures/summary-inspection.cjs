@@ -31,6 +31,7 @@ ImageFileHeader {
 }
 ImageOptionalHeader {
   Magic: 0x20B
+  AddressOfEntryPoint: 0x2000
 }
 Import {
   Name: KERNEL32.dll

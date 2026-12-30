@@ -29,15 +29,15 @@ node scripts/release/rehearse.js --manifest "$MANIFEST" \
 
 两平台的 DEPENDENCIES.md 均附有 [Cargo 依赖声明](../build/packaging/THIRD-PARTY-NOTICES.txt)和[标准库与原生运行库声明](../build/packaging/TOOLCHAIN-NOTICES.txt)。离线核对按两平台的原生包清单逐项检查文件和权限，并从受控源码和锁文件生成依赖说明，与包内副本逐字节核对。普通 `package.js --verify` 检查归档自身的一致性。
 
-更换工具链、依赖、特性、目标或补丁时，在 Linux 上用固定 Rust 工具链及其 `rust-docs` 组件复核声明。预先准备三个 x86_64 目标的 Cargo 缓存，并按[工程说明](../../docs/README.md)离线准备 russh。
+更换工具链、依赖、特性、目标或补丁时，在 Linux 上用固定 Rust 工具链及其 `rust-docs` 组件复核声明。预先准备四个 x86_64 目标的 Cargo 缓存，并按[工程说明](../../docs/README.md)离线准备 russh。
 
 ```sh
 node scripts/release/notices.js
 ```
 
-[核对工具](notices.js)按 `cargo tree --locked --offline --edges normal` 读取 CLI 与守护进程在 Linux GNU、Linux musl 和 Windows MSVC 下的依赖并集。它按锁中摘要核对归档，补丁使用固定的上游 SHA-256。需要更新时，用 `--print rust` 输出到独立临时文件。复核差异和归属后再替换源文件，重新执行上面的检查并重打受影响的包。
+[核对工具](notices.js)按 `cargo tree --locked --offline --edges normal` 读取 CLI 与守护进程在 Linux GNU、Linux musl、Windows MSVC 和 Windows GNU 下的依赖并集。它按锁中摘要核对归档，补丁使用固定的上游 SHA-256。需要更新时，用 `--print rust` 输出到独立临时文件。复核差异和归属后再替换源文件，重新执行上面的检查并重打受影响的包。
 
-上述命令只生成 Cargo 依赖声明，其中包含过程宏。发布负责人还要单独复核并维护 `TOOLCHAIN-NOTICES.txt`。两个文件共用文本编号，正文不得缺失或对应多个版本的内容。
+上述命令只生成 Cargo 依赖声明，其中包含过程宏。发布负责人还要单独复核并维护 `TOOLCHAIN-NOTICES.txt`。两个文件共用文本编号，正文不得缺失或对应多个版本的内容。Windows GNU 开发包另外使用 [MinGW-w64 运行库声明](../build/packaging/MINGW-NOTICES.txt)，按文件所列的上游归档、原文摘要和规范化方式核对。此开发配方不进入候选与正式汇总。
 
 1. 按每个平台的实际编译器、目标和链接选项核对标准库与原生模块。保留链接记录，检查最终二进制的导入表与静态代码来源。Linux 首发的两个程序都应为 x86_64 静态 PIE，确认没有 ELF 解释器或共享库依赖。Windows 须分别核对两个程序的 DLL 导入和链接映射，确认 Visual C++ 运行库及 UCRT 静态链接，并记录 Windows 系统 DLL。
 2. 根据编译器对应的官方发行清单验证 `rust-src` 的 SHA-256。核对 `library/Cargo.lock`、`library/vendor` 中的具体组件版本与许可文件，以及标准库自身的署名和例外。外部组件可用锁中摘要核实对应的 crates.io 归档。逐项比对原生运行库与启动对象的上游声明。以实际链接来源为准，同一构建环境可能包含多套库。
@@ -45,7 +45,7 @@ node scripts/release/notices.js
 
 ## 汇总双平台原包
 
-[汇总工具](summary.js)使用当前源码的产品号和锁文件，对照两平台包内的提交、树、构建输入、目标、工具链和原生版本回读。使用支持静态 ELF 和 PE 检查的 Linux 环境，按[源码构建说明](../../docs/development/2026-12-30-源码构建与自动打包.md)准备工具。每个输入目录只放一个平台的一份归档和对应的 `.sha256`。各轮独立构建，输出目录必须尚未创建并置于输入目录之外。
+[汇总工具](summary.js)使用当前源码的产品号和锁文件，对照两平台包内的提交、树、构建输入、目标、工具链和原生版本回读。汇总只接受 Linux musl 和 Windows MSVC 静态 CRT 这对目标。使用支持静态 ELF 和 PE 检查的 Linux 环境，按[源码构建说明](../../docs/development/2026-12-30-源码构建与自动打包.md)准备工具。每个输入目录只放一个平台的一份归档和对应的 `.sha256`。各轮独立构建，输出目录必须尚未创建并置于输入目录之外。
 
 ```sh
 node scripts/release/summary.js --channel release --version 0.1.0 \
@@ -251,14 +251,14 @@ foreach ($lane in 'a', 'b') {
         if ($LASTEXITCODE) { throw 'Locked Node.js dependencies unavailable' }
         & node scripts/build/prepare-russh.js --offline
         if ($LASTEXITCODE) { throw 'russh preparation failed' }
-        & node scripts/build/package.js --platform windows --arch x86_64 --out $out
+        & node scripts/build/package.js --platform windows --arch x86_64 --crt static --offline --out $out
         if ($LASTEXITCODE) { throw 'Windows packaging failed' }
         $archive = Get-ChildItem -LiteralPath $out -Filter 'nexcab-*-windows-x86_64.zip' -File
         if (@($archive).Count -ne 1) { throw 'Expected one Windows package' }
         & node scripts/build/package.js --verify $archive.FullName --platform windows --arch x86_64
         if ($LASTEXITCODE) { throw 'Windows package verification failed' }
         foreach ($name in 'nexcab', 'nexcabd') {
-            $binary = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-msvc\release\$name.exe"
+            $binary = "$env:CARGO_TARGET_DIR\dev-unknown\x86_64-pc-windows-msvc\release\$name.exe"
             $version = & $binary --version
             if ($LASTEXITCODE -ne 0 -or @($version).Count -ne 1 -or $version -cne "$name 0.1.0+dev.unknown") {
                 throw "Unexpected native version: $name"

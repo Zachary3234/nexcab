@@ -127,7 +127,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $status) { throw 'Archive tests require a clean checkout' }
           if (Test-Path -LiteralPath $env:CARGO_TARGET_DIR) { throw 'Archive build directory already exists' }
 
-          node scripts/build/build.js --debug --target x86_64-pc-windows-msvc
+          node scripts/build/build.js --debug --target x86_64-pc-windows-msvc --crt static
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $commit = git rev-parse HEAD

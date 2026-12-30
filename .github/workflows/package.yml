@@ -122,8 +122,8 @@ jobs:
         if: matrix.platform == 'linux'
         shell: bash
         run: |
-          docker compose -f scripts/build/compose.yaml build build
-          bash scripts/build.sh --docker --package
+          docker compose -f scripts/build/compose.yaml build linux-musl
+          bash scripts/build.sh --docker --package --target linux-musl
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.platform == 'windows'
         with:
@@ -143,7 +143,7 @@ jobs:
           $env:CL = "/experimental:deterministic /pathmap:$env:GITHUB_WORKSPACE=C:\src /pathmap:$env:RUNNER_TEMP=C:\tmp"
           npm ci --ignore-scripts --no-audit --no-fund --cache "$env:RUNNER_TEMP\npm"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node scripts/build/build.js --package --target x86_64-pc-windows-msvc
+          node scripts/build/build.js --package --target x86_64-pc-windows-msvc --crt static
       - &check-private
         name: Recheck live repository visibility before controlled upload
         if: inputs.channel != 'dev'
@@ -180,10 +180,10 @@ jobs:
         with:
           node-version: '24.21.0'
           package-manager-cache: false
-      - name: Prepare the inspection tools without an SDK
+      - name: Prepare the isolated package verifier
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          docker compose -f scripts/build/compose.yaml build windows-cross
+          docker compose -f scripts/build/compose.yaml build verify
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ env.BUNDLE }}-{linux,windows}-${{ inputs.channel == 'release' && '[12]' || '1' }}
@@ -202,7 +202,7 @@ jobs:
           docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --env HOME=/tmp \
             -v "$PWD:/src:ro" -v "$RUNNER_TEMP/packages:/in:ro" -v "$RUNNER_TEMP/results:/out" -w /src \
-            --entrypoint node nexcab-windows-cross:1.100.0 scripts/release/summary.js \
+            nexcab-verify:1 scripts/release/summary.js \
             --channel "$NEXCAB_RELEASE_CHANNEL" --version "$PACKAGE_VERSION" \
             --commit "$GITHUB_SHA" --tree "$tree" \
             --linux "/in/$BUNDLE-linux-1" --windows "/in/$BUNDLE-windows-1" "${rebuild[@]}" --out /out/bundle

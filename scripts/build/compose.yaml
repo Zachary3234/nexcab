@@ -1,3 +1,5 @@
+name: nexcab
+
 x-builder: &builder
   platform: linux/amd64
   pull_policy: never
@@ -9,7 +11,8 @@ x-builder: &builder
   cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
   security_opt: [no-new-privileges:true]
   working_dir: /src
-  environment:
+  environment: &environment
+    NEXCAB_DIST_DIR: /dist
     NEXCAB_UID: ${NEXCAB_UID:-}
     NEXCAB_GID: ${NEXCAB_GID:-}
     NEXCAB_RELEASE_CHANNEL: ${NEXCAB_RELEASE_CHANNEL:-dev}
@@ -22,28 +25,39 @@ x-builder: &builder
     RUSTUP_AUTO_INSTALL: "0"
 
 services:
-  build:
+  linux-musl:
     <<: *builder
-    image: nexcab-linux-musl:1.100.1
+    image: nexcab-linux-musl:1.100.1-r2
     build:
       context: ../..
       dockerfile: scripts/build/docker/linux-musl.Dockerfile
     volumes:
       - &source ../../:/src:ro
       - &target ../../target:/src/target
-      - &dist ${NEXCAB_DIST_DIR:-../../dist}:/src/dist
+      - &dist ${NEXCAB_DIST_DIR:-../../dist}:/dist
       - &git
         type: bind
         source: ${NEXCAB_GIT_COMMON_DIR:-./docker}
         target: /git-common
         read_only: true
         bind: { create_host_path: false }
-  windows-cross:
+  windows-gnu:
     <<: *builder
-    image: nexcab-windows-cross:1.100.0
+    image: nexcab-windows-gnu:1.100.0
     build:
       context: ../..
-      dockerfile: scripts/build/docker/windows-cross.Dockerfile
+      dockerfile: scripts/build/docker/windows-gnu.Dockerfile
+    volumes: [*source, *target, *dist, *git]
+  windows-xwin:
+    <<: *builder
+    image: nexcab-windows-xwin:1.100.0
+    environment:
+      <<: *environment
+      NEXCAB_XWIN_EXTERNAL: ${NEXCAB_XWIN_CACHE:+1}
+      NEXCAB_NETWORK_MODE: ${NEXCAB_NETWORK_MODE:-bridge}
+    build:
+      context: ../..
+      dockerfile: scripts/build/docker/windows-xwin.Dockerfile
     volumes:
       - *source
       - *target
@@ -54,3 +68,24 @@ services:
         target: /sdk
         read_only: true
         bind: { create_host_path: false }
+      - type: volume
+        source: xwin
+        target: /xwin-cache
+        volume: { nocopy: true }
+
+  verify:
+    platform: linux/amd64
+    image: nexcab-verify:1
+    pull_policy: never
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+    build:
+      context: ../..
+      dockerfile: scripts/build/docker/verify.Dockerfile
+
+volumes:
+  xwin:

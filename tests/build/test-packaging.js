@@ -346,6 +346,42 @@ test("package requires regular UTF-8 notice files with intact fences", (t) => {
   }
 });
 
+test("development notices describe the actual target and fail closed on missing attribution", (t) => {
+  const { dependenciesText } = require("../../scripts/build/package.js");
+  const generate = (platform, settings) => dependenciesText({ members: [] }, "0".repeat(64), platform, settings);
+  const windowsGnu = "x86_64-pc-windows-gnu";
+  const msvc = "x86_64-pc-windows-msvc";
+  const imports = { directImports: ["kernel32.dll", "VCRUNTIME140.dll", "KERNEL32.dll"], delayedImports: ["WS2_32.dll"] };
+  const inspections = { "nexcab.exe": imports, "nexcabd.exe": { ...imports, delayedImports: [] } };
+  const dynamic = generate("windows", { target: msvc, crt: "dynamic", inspections });
+  assert.match(dynamic, /MSVC 动态 CRT/);
+  assert.match(dynamic, /nexcab\.exe 普通导入：kernel32\.dll, vcruntime140\.dll\n  延迟导入：ws2_32\.dll/);
+  assert.match(dynamic, /nexcabd\.exe 普通导入：kernel32\.dll, vcruntime140\.dll\n  延迟导入：无/);
+  assert.doesNotMatch(dynamic, /静态链接 Visual C\+\+|静态通用 C 运行库/);
+  assert.match(generate("linux", { target: "x86_64-unknown-linux-gnu" }), /此开发包使用 Linux GNU 目标/);
+
+  const read = fs.readFileSync;
+  const toolchain = path.join(REPO_ROOT, "scripts", "build", "packaging", "TOOLCHAIN-NOTICES.txt");
+  const content = read(toolchain, "utf8");
+  for (const marker of ["Windows MSVC 目标", "=== 288ceccbec5d ==="]) {
+    const mock = t.mock.method(fs, "readFileSync", (file, ...args) => file === toolchain ?
+      Buffer.from(content.replace(marker, "invalid marker")) : read(file, ...args));
+    assert.throws(() => generate("windows", { target: msvc, crt: "dynamic", inspections }), /missing Windows MSVC section/);
+    mock.mock.restore();
+  }
+  const lstat = fs.lstatSync;
+  const mingw = path.join(path.dirname(toolchain), "MINGW-NOTICES.txt");
+  const windows = generate("windows", { target: windowsGnu, inspections });
+  assert.ok(windows.includes(read(mingw, "utf8")));
+  assert.match(windows, /MinGW-w64 runtime licensing/);
+  assert.match(windows, /mingw-w64-libraries\/winpthreads\/COPYING/);
+  assert.match(windows, /x86_64-pc-windows-gnu   Rust 1\.100\.0/);
+  assert.doesNotMatch(windows, /Windows MSVC 目标|静态链接 Visual C\+\+/);
+  assert.doesNotMatch(dynamic, /MinGW-w64 runtime licensing/);
+  t.mock.method(fs, "lstatSync", (file, ...args) => file === mingw ? undefined : lstat(file, ...args));
+  assert.throws(() => generate("windows", { target: windowsGnu, inspections }), /missing or non-regular notice file: MINGW/);
+});
+
 test("linux package verifies and lists exact file digests, sizes and modes", async () => {
   const work = makeTempDir("package-linux");
   const archive = buildLinuxPackage(path.join(work, "dist"));
@@ -2224,6 +2260,80 @@ test("native Windows DLL check rejects direct and delayed CRT imports and incomp
     /could not read DLL dependencies from dumpbin for nexcabd\.exe/);
   assert.throws(() => checkWindowsRuntime("nexcabd.exe", "KERNEL32.dll"),
     /could not read DLL dependencies from dumpbin for nexcabd\.exe/);
+  const dynamic = report("    VCRUNTIME140.dll", "  Image has the following delay load dependencies:", "    UCRTBASE.dll");
+  assert.deepEqual(checkWindowsRuntime("nexcabd.exe", dynamic, "dynamic").delayedImports, ["UCRTBASE.dll"]);
+  assert.throws(() => checkWindowsRuntime("nexcabd.exe", dynamic.replace("    UCRTBASE.dll", ""), "dynamic"),
+    /could not read DLL dependencies/);
+  assert.throws(() => checkWindowsRuntime("nexcabd.exe", report("    libstdc++-6.dll")), /dynamic C runtime/);
+});
+
+test("package CLI restricts CRT and alternative targets to their development recipes", async () => {
+  const work = makeTempDir("package-targets");
+  const mock = require.resolve("./fixtures/windows-inspection.cjs");
+  const windowsGnu = "x86_64-pc-windows-gnu";
+  const msvc = "x86_64-pc-windows-msvc";
+  const linuxGnu = "x86_64-unknown-linux-gnu";
+  for (const name of ["nexcab.exe", "nexcabd.exe"]) fs.writeFileSync(path.join(work, name), "placeholder");
+  const invoke = (platform, args, channel = "dev", out = "dist") => run(process.execPath, [
+    "--require", mock, PACKAGE_JS, "--platform", platform, "--out", path.join(work, out), "--offline", ...args,
+  ], { env: { ...process.env, NEXCAB_RELEASE_CHANNEL: channel, NEXCAB_PACKAGE_TEST_BIN_DIR: work } });
+  for (const [platform, args, error] of [
+    ["windows", ["--target", linuxGnu], /unsupported target/],
+    ["windows", ["--target", windowsGnu, "--crt", "static"], /requires a Windows MSVC build/],
+    ["linux", ["--target", linuxGnu, "--crt", "dynamic"], /requires a Windows MSVC build/],
+    ["windows", ["--target", msvc, "--crt", "wrong"], /requires a Windows MSVC build/],
+    ["windows", ["--bin-dir", work, "--crt", "dynamic"], /requires a Windows MSVC build/],
+  ]) {
+    const result = invoke(platform, args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, error);
+  }
+  for (const channel of ["candidate", "release"]) {
+    for (const [platform, args] of [
+      ["linux", ["--target", linuxGnu]],
+      ["windows", ["--target", windowsGnu]],
+      ["windows", ["--target", msvc, "--crt", "dynamic"]],
+    ]) {
+      const result = invoke(platform, args, channel);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /require native Linux musl or Windows MSVC with static CRT|GNU packaging requires a cross-build/);
+    }
+  }
+  assert.equal(fs.existsSync(path.join(work, "dist")), false);
+
+  const dynamicArgs = ["--target", msvc, "--crt", "dynamic"];
+  const result = invoke("windows", dynamicArgs);
+  assert.equal(result.status, 0, result.stderr);
+  const archive = path.join(work, "dist", "nexcab-0.1.0-windows-x86_64.zip");
+  const bytes = fs.readFileSync(archive);
+  const sidecar = fs.readFileSync(archive + ".sha256");
+  const entries = new Map((await readZip(bytes)).map(({ name, data }) => [name, data]));
+  const manifest = JSON.parse(entries.get("manifest.json"));
+  assert.equal(manifest.source.build.crt, "dynamic");
+  assert.equal(manifest.source.build.target, msvc);
+  assert.deepEqual(manifest.source.binaries, { nexcab: null, nexcabd: null });
+  assert.match(entries.get("DEPENDENCIES.md").toString(), /普通导入：vcruntime140\.dll\n  延迟导入：ws2_32\.dll/);
+  const repeat = invoke("windows", dynamicArgs);
+  assert.equal(repeat.status, 0, repeat.stderr);
+  assert.deepEqual(fs.readFileSync(archive), bytes);
+  assert.deepEqual(fs.readFileSync(archive + ".sha256"), sidecar);
+
+  if (process.platform !== "win32") {
+    const gnu = invoke("windows", ["--target", windowsGnu], "dev", "gnu");
+    assert.equal(gnu.status, 0, gnu.stderr);
+    const gnuArchive = path.join(work, "gnu", path.basename(archive));
+    const gnuEntries = new Map((await readZip(fs.readFileSync(gnuArchive))).map(({ name, data }) => [name, data]));
+    const gnuManifest = JSON.parse(gnuEntries.get("manifest.json"));
+    assert.equal(gnuManifest.source.build.target, windowsGnu);
+    assert.equal(gnuManifest.source.build.cross, true);
+    assert.equal(Object.hasOwn(gnuManifest.source.build, "crt"), false);
+    const dependencies = gnuEntries.get("DEPENDENCIES.md").toString();
+    assert.match(dependencies, /Fixture MinGW notice/);
+    assert.match(dependencies, /x86_64-pc-windows-gnu   Rust 1\.100\.0/);
+    assert.match(dependencies, /Rust 标准库与随附源代码/);
+    assert.match(dependencies, /普通导入：msvcrt\.dll\n  延迟导入：libwinpthread-1\.dll/);
+    assert.doesNotMatch(dependencies, /Windows MSVC 目标|静态链接 Visual C\+\+|静态通用 C 运行库/);
+  }
 });
 
 test("windows package builds, verifies and ships the expected entries", async () => {
@@ -2287,7 +2397,7 @@ test("windows package builds, verifies and ships the expected entries", async ()
   checkToolchainNotices(dependencies);
   assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
   assert.doesNotMatch(dependencies, /Koffi|glibc|flock/);
-  assert.match(dependencies, /pageant .*x86_64-pc-windows-msvc .*Apache-2\.0/);
+  assert.match(dependencies, /^pageant \S+ \| x86_64-pc-windows-msvc, x86_64-pc-windows-gnu \| Apache-2\.0 \|/m);
   assert.ok(dependencies.includes(fs.readFileSync(path.join(REPO_ROOT, "scripts", "build", "packaging", "THIRD-PARTY-NOTICES.txt"), "utf8")));
   const expected = new Set([
     "bin/nexcab.exe",

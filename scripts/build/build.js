@@ -14,11 +14,13 @@ const ROOT = path.resolve(__dirname, "../..");
 const GNU = "x86_64-unknown-linux-gnu";
 const MUSL = "x86_64-unknown-linux-musl";
 const MSVC = "x86_64-pc-windows-msvc";
-const TARGETS = new Set([GNU, MUSL, MSVC]);
+const MINGW = "x86_64-pc-windows-gnu";
+const TARGETS = new Set([GNU, MUSL, MSVC, MINGW]);
+const isWindows = target => target === MSVC || target === MINGW;
 const BINARIES = ["nexcab", "nexcabd"];
 const PACKAGING_DEPS = ["buffer-crc32", "fflate", "jsonc-parser", "smol-toml", "tar", "yauzl"];
 const INSTALL_DEPS = "npm ci --ignore-scripts --no-audit --no-fund";
-const MUSL_HINT = "use the native Alpine musl toolchain or run docker compose -f scripts/build/compose.yaml run --rm build --package";
+const MUSL_HINT = "use the native Alpine musl toolchain or run docker compose -f scripts/build/compose.yaml run --rm linux-musl --package";
 const MUSL_FLAGS = ["-Clink-self-contained=no", "-Lnative=/runtime/rust-link"];
 const MUSL_LIBRARIES = {
   "/usr/lib/libc.a": "35ca98213a94cd3cb48d303ddfc6a784692fdcfc6c4eddf9823e7983f2b01cc8",
@@ -26,7 +28,7 @@ const MUSL_LIBRARIES = {
 };
 const WINDOWS_CRT = ["-C", "target-feature=+crt-static"];
 const WINDOWS_REPRO = [["-C", "link-arg=/Brepro"], ["-C", "strip=debuginfo"], ["-C", "link-arg=/DEBUG:NONE"]];
-const USAGE = "Usage: node scripts/build/build.js [--check] [--debug | --package [--out <dir>]] [--target <triple>] [--offline]";
+const USAGE = "Usage: node scripts/build/build.js [--check] [--debug | --package [--out <dir>]] [--target <triple>] [--crt static|dynamic] [--offline]";
 
 class UsageError extends Error {}
 
@@ -38,8 +40,9 @@ function validateOptions(options) {
   if (options.out !== undefined && (!options.out || !options.package)) {
     throw new UsageError("--out requires --package and a nonempty output path");
   }
-  if (options.package && options.target === GNU) {
-    throw new UsageError(`Linux packaging requires ${MUSL}; ${MUSL_HINT}`);
+  if (options.crt !== undefined && (!["static", "dynamic"].includes(options.crt) ||
+      (options.target ?? (process.platform === "win32" ? MSVC : null)) !== MSVC)) {
+    throw new UsageError("--crt static|dynamic requires a Windows MSVC target");
   }
 }
 
@@ -245,39 +248,63 @@ function checkMsvc(env, missing, controlled) {
 function hasXwinCache(directory) {
   if (!directory) return false;
   const cache = path.resolve(directory, "xwin");
+  if (!fs.lstatSync(cache, { throwIfNoEntry: false })?.isDirectory()) return false;
   const markerPath = path.join(cache, "DONE");
-  const marker = statOrMissing(markerPath);
+  const marker = fs.lstatSync(markerPath, { throwIfNoEntry: false });
   if (!marker?.isFile() || !marker.size || marker.size > 65536) return false;
-  const [architectures, ...inputs] = fs.readFileSync(markerPath, "utf8").trim().split(/\r?\n/);
-  if (!architectures.split(/\s+/).includes("x86_64") ||
+  // cargo-xwin reads strict UTF-8 and only the actual first line for architectures.
+  // Never admit a marker that could send an offline build down its download path.
+  const text = fs.readFileSync(markerPath, "utf8");
+  if (/[^\t\r\n\x20-\x7e]/.test(text)) return false;
+  const [architectures, ...inputs] = text.split(/\r?\n/);
+  if (!architectures.split(/[ \t]+/).includes("x86_64") ||
       !inputs.includes("Win11SDK_10.0.26100_libs_x86_64.msi") ||
       !inputs.includes("Microsoft.VC.14.44.17.14.CRT.x64.Desktop.base.vsix")) return false;
-  const libraries = ["sdk/lib/um/x86_64/kernel32.lib", "sdk/lib/ucrt/x86_64/libucrt.lib", "crt/lib/x86_64/libcmt.lib", "crt/lib/x86_64/vcruntime.lib"];
-  return libraries.every((relative) => {
-    const file = statOrMissing(path.join(cache, relative));
-    return file?.isFile() && file.size > 0;
+  const required = [
+    "sdk/include/um/windows.h", "sdk/include/shared/minwindef.h", "sdk/include/ucrt/stdio.h",
+    "crt/include/vcruntime.h", "sdk/lib/um/x86_64/kernel32.lib", "sdk/lib/ucrt/x86_64/libucrt.lib",
+    "crt/lib/x86_64/libcmt.lib", "crt/lib/x86_64/vcruntime.lib", "crt/lib/x86_64/libvcruntime.lib",
+  ];
+  return required.every((relative) => {
+    const name = path.join(cache, relative);
+    const file = statOrMissing(name);
+    if (!file?.isFile() || !file.size) return false;
+    try {
+      fs.accessSync(name, fs.constants.R_OK);
+      return true;
+    } catch (error) {
+      if (["EACCES", "EPERM", "ENOENT"].includes(error.code)) return false;
+      throw error;
+    }
   });
 }
 
-function checkWindowsCross(env, rustc, cargo, missing) {
+function checkWindowsCross(env, target, rustc, cargo, missing) {
+  if (rustc) {
+    const dir = readCommand(env.RUSTC, ["--print", "target-libdir", "--target", target], env).trim();
+    if (!dir || !path.isAbsolute(dir)) throw new Error(`rustc returned an invalid target library directory for ${target}`);
+    if (!statOrMissing(dir)?.isDirectory() || !fs.readdirSync(dir).some((file) => /^(?:lib)?std-[0-9a-f]+\.rlib$/i.test(file))) {
+      missing.push(`the Rust standard library for ${target} is unavailable`);
+    }
+  }
+  toolVersion("llvm-readobj", ["--version"], env, missing);
+  if (target === MINGW) {
+    for (const tool of ["gcc", "g++", "ar", "ld"]) {
+      toolVersion(`x86_64-w64-mingw32-${tool}`, ["--version"], env, missing);
+    }
+    return;
+  }
   if (cargo) {
     const version = toolVersion("cargo", ["xwin", "--version"], env, missing, "cargo-xwin");
     if (version && !/^cargo-xwin(?:-xwin)? 0\.23\.1(?:\s|$)/.test(version)) {
       missing.push(`cargo-xwin 0.23.1 is required; found ${version}`);
     }
   }
-  for (const tool of ["clang", "clang-cl", "lld-link", "llvm-readobj"]) {
+  for (const tool of ["clang", "clang-cl", "lld-link"]) {
     toolVersion(tool, ["--version"], env, missing);
   }
   if (!env.XWIN_CACHE_DIR || !hasXwinCache(path.resolve(ROOT, env.XWIN_CACHE_DIR))) {
     missing.push("an authorized offline SDK cache (SDK 10.0.26100 and VC 14.44 for x86_64, including XWIN_CACHE_DIR/xwin/DONE) is required");
-  }
-  if (rustc) {
-    const dir = readCommand(env.RUSTC, ["--print", "target-libdir", "--target", MSVC], env).trim();
-    if (!dir || !path.isAbsolute(dir)) throw new Error(`rustc returned an invalid target library directory for ${MSVC}`);
-    if (!statOrMissing(dir)?.isDirectory() || !fs.readdirSync(dir).some((file) => /^(?:lib)?std-[0-9a-f]+\.rlib$/i.test(file))) {
-      missing.push(`the Rust standard library for ${MSVC} is unavailable`);
-    }
   }
 }
 
@@ -309,6 +336,9 @@ function preflight(options, checkPackaging = false) {
   const channel = env.NEXCAB_RELEASE_CHANNEL;
   const missing = [];
   if (channel !== "dev") {
+    if (options.crt === "dynamic" || options.target === MINGW || options.target === GNU) {
+      throw new Error("GNU targets and dynamic CRT require the dev channel");
+    }
     const knownFlags = process.platform === "win32" ? [WINDOWS_CRT, ...WINDOWS_REPRO].map((flags) => flags.join("")) : MUSL_FLAGS;
     disallowOverrides(process.env, knownFlags);
     env.RUSTC_WRAPPER = "";
@@ -321,9 +351,10 @@ function preflight(options, checkPackaging = false) {
   const host = rustInfo?.match(/^host: (\S+)\r?$/m)?.[1];
   const rustc = rustInfo?.split(/\r?\n/, 1)[0];
   if (rustInfo !== null && (!host || !rustc.startsWith("rustc "))) throw new Error("rustc -vV did not report a version and host target");
-  const target = options.target ?? (process.platform === "win32" ? MSVC : options.package || host === MUSL ? MUSL : GNU);
-  const platform = target === MSVC ? "windows" : "linux";
-  const cross = target === MSVC && process.platform !== "win32";
+  const target = options.target ?? (process.platform === "win32" ? MSVC : channel !== "dev" || options.package || host === MUSL ? MUSL : GNU);
+  const platform = isWindows(target) ? "windows" : "linux";
+  const cross = isWindows(target) && process.platform !== "win32";
+  const crt = target === MSVC ? options.crt ?? (channel !== "dev" || options.package || cross ? "static" : "dynamic") : null;
   const nativeHost = process.platform === "win32" ? MSVC : target === MUSL ? MUSL : GNU;
   if (cross && channel !== "dev") throw new Error("Windows cross-builds require the dev channel");
   if (process.arch !== "x64" || (!cross && target !== nativeHost) || !["linux", "win32"].includes(process.platform)) {
@@ -354,24 +385,30 @@ function preflight(options, checkPackaging = false) {
   if (process.platform === "win32") {
     checkMsvc(env, missing, channel !== "dev");
   } else if (cross && process.platform === "linux") {
-    checkWindowsCross(env, rustc, cargo, missing);
+    checkWindowsCross(env, target, rustc, cargo, missing);
   } else if (process.platform === "linux") {
     for (const tool of ["cc", "readelf"]) toolVersion(tool, ["--version"], env, missing);
-    if (options.package && target === MUSL && host === MUSL) checkMuslPackage(env, missing);
+    if ((options.package || channel !== "dev") && target === MUSL && host === MUSL) checkMuslPackage(env, missing);
   }
   const toolsUnavailable = missing.length > 0;
   const npm = checkPackaging && options.package ? packagingDependencies() : [];
   if (npm.length) missing.push(`packaging dependencies are unavailable (${npm.join(", ")}); run ${INSTALL_DEPS}`);
-  return { result: { ok: missing.length === 0, missing, target, platform, cross }, env, channel, toolchain: { rustc, cargo }, toolsUnavailable };
+  return { result: { ok: missing.length === 0, missing, target, platform, cross, crt }, env, channel, toolchain: { rustc, cargo }, toolsUnavailable };
 }
 
 function probe(options = {}) {
   return preflight(options, true).result;
 }
 
-function windowsBuildEnvironment(env) {
+function windowsBuildEnvironment(env, crt = "static") {
   // An explicit target keeps these CRT flags out of the host's build scripts and proc macros.
-  return appendRustFlags(env, [WINDOWS_CRT]);
+  const setting = crt === "static" ? WINDOWS_CRT : ["-C", "target-feature=-crt-static"];
+  const opposite = crt === "static" ? "-crt-static" : "+crt-static";
+  if (compactRustFlags(rustFlags(env)).some(flag => flag.startsWith("-Ctarget-feature=") &&
+      flag.slice("-Ctarget-feature=".length).split(",").includes(opposite))) {
+    throw new Error(`Rust target flags conflict with --crt ${crt}`);
+  }
+  return appendRustFlags(env, [setting]);
 }
 
 function gitState(env, channel) {
@@ -449,7 +486,7 @@ function compile(args, env, targetDir, target, profile) {
   const result = run("cargo", args, env, { stdio: ["ignore", "pipe", "inherit"] });
   if (result.error || result.status !== 0) throw commandFailure("cargo", args, result);
   const binaries = {};
-  const suffix = target === MSVC ? ".exe" : "";
+  const suffix = isWindows(target) ? ".exe" : "";
   for (const line of result.stdout.split(/\r?\n/).filter(Boolean)) {
     const message = JSON.parse(line);
     if (message.reason !== "compiler-artifact" || !message.executable || !message.target?.kind?.includes("bin")) continue;
@@ -470,7 +507,8 @@ function compile(args, env, targetDir, target, profile) {
 
 async function build(options = {}) {
   const { result, channel, toolchain, env } = preflight(options);
-  const { target, platform, cross } = result;
+  const { target, platform, cross, crt } = result;
+  const xwin = cross && target === MSVC;
   if (!result.ok) throw new Error(result.missing.join("\n"));
   const git = gitState(env, channel);
   const metadata = await prepareWorkspace(env, options.offline);
@@ -480,10 +518,11 @@ async function build(options = {}) {
   // The platform build script tracks HEAD and the index. A separate cache also
   // covers a dirty-status change caused only by unstaged or untracked files.
   const source = channel === "dev" ? `${channel}-${git.head.slice(0, 12)}${git.dirty ? "-dirty" : ""}` : channel;
-  const targetDir = path.resolve(ROOT, env.CARGO_TARGET_DIR || env.CARGO_BUILD_TARGET_DIR || "target", source);
+  const targetDir = path.resolve(ROOT, env.CARGO_TARGET_DIR || env.CARGO_BUILD_TARGET_DIR || "target",
+    crt === "dynamic" ? `${source}-dynamic` : source);
   env.CARGO_TARGET_DIR = targetDir;
-  let cargoEnv = platform === "windows" ? windowsBuildEnvironment(env) : env;
-  if (platform === "windows" && !options.debug) cargoEnv = appendRustFlags(cargoEnv, WINDOWS_REPRO);
+  let cargoEnv = target === MSVC ? windowsBuildEnvironment(env, crt) : env;
+  if (target === MSVC && !options.debug) cargoEnv = appendRustFlags(cargoEnv, WINDOWS_REPRO);
   if (options.package || cross) {
     const cargoHome = path.resolve(ROOT, env.CARGO_HOME || path.join(os.homedir(), ".cargo"));
     cargoEnv = appendRustFlags(cargoEnv, [
@@ -492,22 +531,22 @@ async function build(options = {}) {
       [`--remap-path-prefix=${targetDir}=/target`],
     ]);
   }
-  if (cross) {
+  if (xwin) {
     const sdk = path.resolve(ROOT, cargoEnv.XWIN_CACHE_DIR);
     for (const key of Object.keys(cargoEnv)) {
       if (key.startsWith("XWIN_")) delete cargoEnv[key];
     }
-    Object.assign(cargoEnv, { XWIN_CACHE_DIR: sdk, XWIN_ARCH: "x86_64", XWIN_HTTP_RETRIES: "0" });
+    Object.assign(cargoEnv, { XWIN_CACHE_DIR: sdk, XWIN_ARCH: "x86_64", XWIN_VARIANT: "desktop", XWIN_HTTP_RETRIES: "0" });
   }
   const profile = options.debug ? "debug" : "release";
-  const args = [...(cross ? ["xwin"] : []), "build", "--locked", "--bins", "--target", target];
+  const args = [...(xwin ? ["xwin"] : []), "build", "--locked", "--bins", "--target", target];
   if (!options.debug) args.push("--release");
   if (options.offline) args.push("--offline");
   args.push("--message-format=json-render-diagnostics");
   const binaries = compile(args, cargoEnv, targetDir, target, profile);
 
   const { inspectBinary } = require("./inspect.js");
-  for (const binary of Object.values(binaries)) inspectBinary(binary, { platform, target, cross, staticLinux: target === MUSL });
+  for (const binary of Object.values(binaries)) inspectBinary(binary, { platform, target, cross, crt, staticLinux: target === MUSL });
   const versions = { nexcab: null, nexcabd: null };
   if (!cross) {
     for (const name of BINARIES) {
@@ -520,7 +559,7 @@ async function build(options = {}) {
   if (after.head !== git.head || after.tree !== git.tree || after.dirty !== git.dirty) {
     throw new Error("Git source identity changed during the build");
   }
-  return { platform, target, cross, binaries, versions, buildArgs: `cargo ${args.join(" ")}`, channel, git, version, toolchain, metadata };
+  return { platform, target, cross, crt, binaries, versions, buildArgs: `cargo ${args.join(" ")}`, channel, git, version, toolchain, metadata };
 }
 
 async function main(argv) {
@@ -532,6 +571,7 @@ async function main(argv) {
       offline: { type: "boolean" },
       package: { type: "boolean" },
       target: { type: "string" },
+      crt: { type: "string" },
       out: { type: "string" },
       help: { type: "boolean", short: "h" },
     } }));
@@ -554,8 +594,9 @@ async function main(argv) {
       console.log(`Build environment ready for ${result.target}${result.cross ? " (cross)" : ""}`);
     } else if (options.package) {
       const target = options.target ?? (process.platform === "win32" ? MSVC : MUSL);
-      const platform = target === MSVC ? "windows" : "linux";
+      const platform = isWindows(target) ? "windows" : "linux";
       const args = [path.join(__dirname, "package.js"), "--platform", platform, "--target", target];
+      if (options.crt !== undefined) args.push("--crt", options.crt);
       if (options.offline) args.push("--offline");
       if (options.out !== undefined) args.push("--out", options.out);
       const result = run(process.execPath, args, process.env, { cwd: process.cwd(), stdio: "inherit" });

@@ -86,11 +86,13 @@ nexcab services fe9:mysql
 
 | 已有条件 | 操作 | 输出 |
 | --- | --- | --- |
-| 本机有开发工具链 | Linux 用 `bash scripts/build.sh --native`，Windows PowerShell 用 `.\scripts\build.ps1 -Native` | `target/dev-<提交前缀>[-dirty]/<目标>/release/` |
-| 本机有 Docker 和 Compose | `docker compose -f scripts/build/compose.yaml run --rm build` 构建 Linux x86_64 musl | `target/container/build/` 下 |
+| 本机有开发工具链 | Linux 用 `bash scripts/build.sh --native`，Windows PowerShell 用 `.\scripts\build.ps1 -Native` | `target/` 下当前目标的程序 |
+| 用 Docker 和 Compose 构建 Linux x86_64 | `docker compose -f scripts/build/compose.yaml run --rm --build linux-musl` | `target/container/linux-musl/` 下的静态程序 |
+| 用 Docker 和 Compose 构建 Windows GNU x86_64 | `docker compose -f scripts/build/compose.yaml run --rm --build windows-gnu`，无需微软开发组件 | `target/container/windows-gnu/` 下的两个 EXE |
+| 用 Docker 和 Compose 构建 Windows MSVC x86_64 | 先阅读[微软组件许可和首次构建步骤](docs/development/2026-12-30-源码构建与自动打包.md#windows-私有-sdk-与-crt)。首次下载后可在本机复用缓存 | `target/container/windows-xwin/` 下的两个 EXE |
 | 仓库已启用 GitHub Actions | 在 **Actions → Package** 选择 `dev`，填入所选分支的完整提交 SHA 和工作区版本 | 本次运行的 **Artifacts** 中提供双平台开发包和摘要 |
 
-本机入口省略 `--native` 或 `-Native` 时会优先选择本机工具链。需要完整安装包、离线构建或从 Linux 交叉编译 Windows 开发版时，见[构建指南](docs/development/2026-12-30-源码构建与自动打包.md)。安装包默认写入 `dist/<渠道>/<目标>/`。开发包不能用于正式发布。
+解压源码 ZIP 后也能用 Docker 构建开发版。容器内已包含编译工具，宿主无需安装 Rust 或 Node.js。需要安装包时，在服务名后加 `--package`，归档写入 `dist/<渠道>/<目标>/`。Windows 两种交叉构建均供开发使用。正式包采用 Linux 静态 musl 和 Windows 原生 MSVC 静态 CRT。其他选项见[构建指南](docs/development/2026-12-30-源码构建与自动打包.md)。
 
 ## 开发者入口
 

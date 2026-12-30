@@ -15,4 +15,4 @@ RUN apk add --no-cache nodejs=26.15.1-r0 npm=12.2.3-r0 git=2.56.1-r0 \
 # Use Alpine's libc and GCC startup objects with the Rust static unwinder.
 ENV RUSTFLAGS="-Clink-self-contained=no -Lnative=/runtime/rust-link"
 COPY --chmod=644 scripts/build/docker/entry.js scripts/build/docker/dependencies.js /opt/
-ENTRYPOINT ["node", "/opt/entry.js", "build"]
+ENTRYPOINT ["node", "/opt/entry.js", "linux-musl"]

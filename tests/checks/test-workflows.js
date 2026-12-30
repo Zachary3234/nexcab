@@ -84,6 +84,7 @@ test('CI checks both platforms and calls the explicit Rust test whitelist', () =
   assert.equal(job.env.NEXCAB_RELEASE_CHANNEL, 'dev');
   const commands = job.steps.flatMap(step => step.run?.trim().split('\n').map(line => line.trim()) ?? []);
   for (const command of [
+    'node scripts/build/build.js --debug --target x86_64-pc-windows-msvc --crt static',
     'node scripts/build/prepare-russh.js', 'cargo fmt --all -- --check', 'cargo check --workspace --locked',
     'cargo clippy --workspace --all-targets --locked -- -D warnings', 'cargo build --workspace --locked',
     'node scripts/checks/versions.js --mode dev --check-ci', 'node scripts/checks/rust-tests.js', 'npm run test-workflows',
@@ -118,11 +119,12 @@ test('package builds both platforms and verifies original artifacts from the cur
   });
   const linux = build.steps.find(step => step.run?.includes('scripts/build.sh'));
   assert.equal(linux.if, "matrix.platform == 'linux'");
-  assert.match(linux.run, /bash\s+scripts\/build\.sh\s+--docker\s+--package\b/);
+  assert.ok(linux.run.includes('docker compose -f scripts/build/compose.yaml build linux-musl'));
+  assert.match(linux.run, /bash\s+scripts\/build\.sh\s+--docker\s+--package\s+--target\s+linux-musl\b/);
   const windows = build.steps.find(step => step.run?.includes('scripts/build/build.js'));
   assert.equal(windows.if, "matrix.platform == 'windows'");
   assert.equal(windows.env.RUSTUP_TOOLCHAIN, '1.100.0-x86_64-pc-windows-msvc');
-  assert.match(windows.run, /node\s+scripts\/build\/build\.js\s+--package\s+--target\s+x86_64-pc-windows-msvc\b/);
+  assert.match(windows.run, /node\s+scripts\/build\/build\.js\s+--package\s+--target\s+x86_64-pc-windows-msvc\s+--crt\s+static\b/);
   assert.equal(build.env.FILE, 'dist/${{ inputs.channel }}/${{ matrix.target }}/nexcab-${{ inputs.version }}-${{ matrix.platform }}-x86_64.${{ matrix.extension }}');
   assert.deepEqual(actionSteps(build, 'upload-artifact').map(step => step.with), [{
     name: `${BUNDLE}-\${{ matrix.platform }}-\${{ matrix.round }}`,
@@ -138,7 +140,14 @@ test('package builds both platforms and verifies original artifacts from the cur
   });
   const verify = summary.steps.find(step => step.run?.includes('scripts/release/summary.js'));
   assert.ok(summary.steps.indexOf(download) < summary.steps.indexOf(verify));
-  assert.match(verify.run, /--network none\b/);
+  const prepare = summary.steps.find(step => step.run?.includes('docker compose'));
+  assert.ok(summary.steps.indexOf(prepare) >= 0 && summary.steps.indexOf(prepare) < summary.steps.indexOf(download));
+  assert.ok(prepare.run.includes('docker compose -f scripts/build/compose.yaml build verify'));
+  assert.ok(verify.run.includes('nexcab-verify:1 scripts/release/summary.js'));
+  for (const option of ['--pull=never', '--network none', '--read-only', '--cap-drop ALL',
+    '--security-opt no-new-privileges', '"$PWD:/src:ro"', '"$RUNNER_TEMP/packages:/in:ro"']) {
+    assert.ok(verify.run.includes(option), option);
+  }
   for (const input of ['--channel "$NEXCAB_RELEASE_CHANNEL"', '--version "$PACKAGE_VERSION"', '--commit "$GITHUB_SHA"',
     '--tree "$tree"', '--linux "/in/$BUNDLE-linux-1"', '--windows "/in/$BUNDLE-windows-1"',
     '--linux-rebuild "/in/$BUNDLE-linux-2"', '--windows-rebuild "/in/$BUNDLE-windows-2"']) assert.ok(verify.run.includes(input), input);

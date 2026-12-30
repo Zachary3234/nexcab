@@ -239,6 +239,8 @@ test("rejects inconsistent source and build evidence", async (t) => {
     [(manifest) => { manifest.source.toolchain.cargo = "cargo 1.100.0-nightly"; }, /unexpected cargo version/],
     [(manifest) => { manifest.source.build.target = TARGETS.linux; }, /invalid build source or target/],
     [(manifest) => { manifest.source.build.binary_source = "bin-dir"; }, /invalid build source or target/],
+    [(manifest) => { manifest.source.build.target = "x86_64-pc-windows-gnu"; }, /invalid build source or target/],
+    [(manifest) => { manifest.source.build.crt = "dynamic"; }, /invalid build source or target/],
     [(manifest) => { manifest.source.build.args += " --debug"; }, /invalid build arguments/],
     [(manifest) => { manifest.source.binaries.nexcabd += "\n"; }, /version readback/],
   ];

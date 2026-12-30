@@ -59,6 +59,7 @@ function checkSource(source, platform, expected) {
   const target = TARGETS[platform];
   const cross = build?.cross;
   requireCheck(build?.binary_source === "build" && build.target === target && typeof cross === "boolean"
+    && !Object.hasOwn(build, "crt")
     && (!cross || (platform === "windows" && channel === "dev")), `${platform} invalid build source or target`);
   const args = `cargo ${cross ? "xwin " : ""}build --locked --bins --target ${target} --release`;
   requireCheck([args, `${args} --offline`].some((prefix) =>

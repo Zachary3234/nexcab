@@ -11,7 +11,7 @@ const { parseToml } = require("../lib/metadata.js");
 const { ROOT, digest, parseCli, requireCheck } = require("./rehearse.js");
 
 const PACKAGING = path.join(ROOT, "scripts", "build", "packaging");
-const TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"];
+const TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"];
 const NOTICE = /(?:^|\/)(?:licen[cs]e|copying|copyright|notice|patents|unlicense)(?:[-_.]|$)/i;
 // Only these audited releases declare Apache-2.0 without shipping the text.
 const APACHE = {
@@ -132,7 +132,7 @@ async function rust() {
 
   const intro = `NexCab 第三方声明
 
-本清单合并 CLI 和守护进程的 Cargo 普通依赖，包含过程宏。all 代表以下三个目标。
+本清单合并 CLI 和守护进程的 Cargo 普通依赖，包含过程宏。all 代表以下全部目标。
 ${TARGETS.join(", ")}
 各目标按需使用其中的组件。下表保留上游许可表达式，文本编号为每份正文
 经换行和行尾空白规范化后 SHA-256 的前 12 位。相同正文只列一次。

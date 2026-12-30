@@ -10,6 +10,7 @@ const vm = require("node:vm");
 const ROOT = path.resolve(__dirname, "../..");
 const SCRIPT = path.join(ROOT, "scripts", "build", "build.js");
 const SOURCE = fs.readFileSync(SCRIPT, "utf8").replace(/^#![^\n]*\n/, "");
+const MINGW = "x86_64-pc-windows-gnu";
 const GNU = "x86_64-unknown-linux-gnu";
 const MUSL = "x86_64-unknown-linux-musl";
 const MSVC = "x86_64-pc-windows-msvc";
@@ -26,7 +27,11 @@ const MUSL_LIBRARIES = {
   "/usr/lib/libc.a": "35ca98213a94cd3cb48d303ddfc6a784692fdcfc6c4eddf9823e7983f2b01cc8",
   "/runtime/rust-link/libunwind.a": "18ad5e6b1b383da0f07b64e94f68f20021412490d38835e99268569a03c7f449",
 };
-const SDK_LIBRARIES = ["sdk/lib/um/x86_64/kernel32.lib", "sdk/lib/ucrt/x86_64/libucrt.lib", "crt/lib/x86_64/libcmt.lib", "crt/lib/x86_64/vcruntime.lib"];
+const SDK_FILES = [
+  "sdk/include/um/windows.h", "sdk/include/shared/minwindef.h", "sdk/include/ucrt/stdio.h", "crt/include/vcruntime.h",
+  "sdk/lib/um/x86_64/kernel32.lib", "sdk/lib/ucrt/x86_64/libucrt.lib",
+  "crt/lib/x86_64/libcmt.lib", "crt/lib/x86_64/vcruntime.lib", "crt/lib/x86_64/libvcruntime.lib",
+];
 
 function fixture(settings = {}) {
   const events = [];
@@ -93,7 +98,7 @@ function fixture(settings = {}) {
       assert.equal(prepared.root, ROOT);
       const target = args[args.indexOf("--target") + 1];
       const profile = args.includes("--release") ? "release" : "debug";
-      const suffix = target === MSVC ? ".exe" : "";
+      const suffix = target === MSVC || target === MINGW ? ".exe" : "";
       return reply(BINARIES.filter((name) => name !== settings.omitArtifact).map((name) => JSON.stringify({
         reason: "compiler-artifact",
         target: { name, kind: ["bin"] },
@@ -108,6 +113,7 @@ function fixture(settings = {}) {
       const version = settings.env?.NEXCAB_RELEASE_CHANNEL === "release" ? "0.1.0" : `0.1.0+dev.${source}`;
       return reply(`${name} ${settings.binaryVersion ?? version}\n`);
     }
+    if (command.startsWith("x86_64-w64-mingw32-") && args[0] === "--version") return reply("MinGW fixture");
     if (args[0] === "--version" && ["git", "tar", "cmake", "cc", "readelf", "clang", "clang-cl", "lld-link", "llvm-readobj"].includes(command)) {
       return reply(`${command} fixture version\n`);
     }
@@ -115,6 +121,11 @@ function fixture(settings = {}) {
   } };
   const fakeFs = {
     realpathSync: fs.realpathSync,
+    constants: fs.constants,
+    accessSync(file, mode) {
+      assert.equal(mode, fs.constants.R_OK);
+      if (file === settings.unreadable) throw Object.assign(new Error("cannot read input"), { code: "EACCES" });
+    },
     readFileSync(file) {
       if (file === "/etc/alpine-release") return `${settings.alpine ?? "3.25.1"}\n`;
       if (Object.hasOwn(MUSL_LIBRARIES, file)) return Buffer.from(file);
@@ -123,8 +134,12 @@ function fixture(settings = {}) {
       }
       assert.fail(`unexpected file read: ${file}`);
     },
+    lstatSync(file, options) {
+      if (file === path.join(SDK, "xwin")) return { isDirectory: () => settings.sdk !== false };
+      return fakeFs.statSync(file, options);
+    },
     statSync(file) {
-      const sdkFiles = ["DONE", ...SDK_LIBRARIES].map((name) => path.join(SDK, "xwin", name));
+      const sdkFiles = ["DONE", ...SDK_FILES].map((name) => path.join(SDK, "xwin", name));
       const nativeFiles = [
         ...["cl.exe", "link.exe", "dumpbin.exe"].map((name) => path.join(MSVC_BIN, name)),
         path.join(VS, "lib", "x64", "libcmt.lib"),
@@ -183,7 +198,7 @@ const missingTool = () => ({ error: Object.assign(new Error("missing program"), 
 
 test("preflight checks versions and tar capability without preparing the workspace", () => {
   const context = fixture({ noNpm: true });
-  assert.deepEqual(context.probe({ offline: true }), { ok: true, missing: [], target: GNU, platform: "linux", cross: false });
+  assert.deepEqual(context.probe({ offline: true }), { ok: true, missing: [], target: GNU, platform: "linux", cross: false, crt: null });
   assert.ok(context.events.every(({ args, options }) => {
     return ["--version", "-vV", "-tzf"].includes(args[0]) && options.env.RUSTUP_AUTO_INSTALL === "0" &&
       options.env.CARGO_NET_OFFLINE === "true" && options.cwd === ROOT;
@@ -210,10 +225,11 @@ test("preflight propagates an unexpected tool failure", () => {
   assert.throws(() => context.probe(), /compiler configuration failure/);
 });
 
-test("Linux packaging requires the pinned native musl host", () => {
+test("default Linux packaging requires the pinned musl host and explicit GNU stays in dev", () => {
+  assert.equal(fixture({ host: MUSL }).probe().target, MUSL);
   assert.match(fixture().probe({ package: true }).missing.join("\n"), /native Alpine musl toolchain/);
-  assert.deepEqual(fixture({ host: MUSL }).probe({ package: true }), { ok: true, missing: [], target: MUSL, platform: "linux", cross: false });
-  assert.throws(() => fixture().probe({ package: true, target: GNU }), /Linux packaging requires/);
+  assert.deepEqual(fixture({ host: MUSL }).probe({ package: true }), { ok: true, missing: [], target: MUSL, platform: "linux", cross: false, crt: null });
+  assert.equal(fixture().probe({ package: true, target: GNU }).ok, true);
 });
 
 test("Linux packaging verifies the pinned libc, unwinder, distribution, compiler, and flags", () => {
@@ -278,9 +294,53 @@ test("prepare, compilation, and artifact failures never become successful cached
   await assert.rejects(fixture({ binaryVersion: "wrong" }).build(), /unexpected version/);
 });
 
+test("Windows GNU takes the MinGW toolchain without Xwin, Microsoft flags or runtime execution", async () => {
+  const context = fixture({ sdk: false });
+  const result = await context.build({ package: true, target: MINGW, offline: true });
+  assert.equal(result.platform, "windows");
+  assert.equal(result.crt, null);
+  assert.equal(result.cross, true);
+  assert.match(result.binaries.nexcab, /nexcab\.exe$/);
+  assert.ok(!context.events.some(({ command, args }) => command.endsWith(".exe") || args.includes("xwin")));
+  const invocation = context.events.find(({ command, args }) => command === "cargo" && args[0] === "build");
+  assert.doesNotMatch(invocation.options.env.CARGO_ENCODED_RUSTFLAGS, /crt-static|Brepro|DEBUG:NONE/);
+  const missing = fixture({ noWindowsStd: true, command: tool => tool.endsWith("mingw32-gcc") ?
+    { error: { code: "ENOENT" } } : undefined }).probe({ target: MINGW }).missing;
+  assert.match(missing.join("\n"), /windows-gnu/);
+  assert.match(missing.join("\n"), /mingw32-gcc/);
+  const forwarded = fixture({ argv: ["--package", "--target", MINGW] });
+  assert.equal(await forwarded.exit, 0);
+  assert.deepEqual(forwarded.events[0].args.slice(1), ["--platform", "windows", "--target", MINGW]);
+});
+
+test("only MSVC accepts a CRT selection, with separate dynamic outputs", async () => {
+  for (const target of [GNU, MUSL, MINGW]) {
+    assert.throws(() => fixture().probe({ target, crt: "static" }), /requires a Windows MSVC target/);
+  }
+  const cross = fixture({ env: { XWIN_CACHE_DIR: SDK } });
+  const result = await cross.build({ package: true, target: MSVC, crt: "dynamic" });
+  assert.equal(result.crt, "dynamic");
+  assert.match(result.binaries.nexcabd, /-dynamic/);
+  const command = cross.events.find(({ command, args }) => command === "cargo" && args[1] === "build");
+  assert.match(command.options.env.CARGO_ENCODED_RUSTFLAGS, /target-feature=-crt-static/);
+  const forwarded = fixture({ argv: ["--package", "--target", MSVC, "--crt", "dynamic"] });
+  assert.equal(await forwarded.exit, 0);
+  assert.deepEqual(forwarded.events[0].args.slice(1), ["--platform", "windows", "--target", MSVC, "--crt", "dynamic"]);
+  assert.throws(() => cross.windowsBuildEnvironment({ RUSTFLAGS: "-Ctarget-feature=+sse2,+crt-static" }, "dynamic"), /conflict/);
+  for (const channel of ["candidate", "release"]) {
+    const controlled = fixture({ env: { NEXCAB_RELEASE_CHANNEL: channel } });
+    for (const options of [{ target: GNU }, { target: MINGW }, { target: MSVC, crt: "dynamic" }]) {
+      assert.throws(() => controlled.probe(options), /require the dev channel/);
+    }
+    assert.deepEqual(controlled.events, []);
+  }
+});
+
 test("Windows cross-build uses the offline cache, sets static CRT flags, and never executes a PE", async () => {
   const context = fixture({ env: { XWIN_CACHE_DIR: SDK, RUSTFLAGS: "-C opt-level=1" } });
   assert.equal(context.hasXwinCache(SDK), true);
+  const unreadable = path.join(SDK, "xwin/crt/include/vcruntime.h");
+  assert.equal(fixture({ unreadable }).hasXwinCache(SDK), false);
   const result = await context.build({ target: MSVC, offline: true, package: true });
   assert.equal(result.cross, true);
   assert.deepEqual(result.versions, { nexcab: null, nexcabd: null });
@@ -291,7 +351,7 @@ test("Windows cross-build uses the offline cache, sets static CRT flags, and nev
     assert.ok(invocation.options.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f").includes(arg));
   }
   assert.deepEqual(context.events.find(({ command }) => command === "inspect").args[1],
-    { platform: "windows", target: MSVC, cross: true, staticLinux: false });
+    { platform: "windows", target: MSVC, cross: true, crt: "static", staticLinux: false });
   const missing = fixture({ env: { XWIN_CACHE_DIR: SDK }, sdk: false, noWindowsStd: true }).probe({ target: MSVC });
   assert.match(missing.missing.join("\n"), /offline SDK cache/);
   assert.match(missing.missing.join("\n"), /standard library/);
@@ -300,7 +360,7 @@ test("Windows cross-build uses the offline cache, sets static CRT flags, and nev
 
 test("native Windows validates the x64 developer tools and applies the optimized reproducibility flags", async () => {
   const context = fixture({ platform: "win32", host: MSVC, env: { CARGO_ENCODED_RUSTFLAGS: "-C\x1flink-arg=/Brepro" } });
-  assert.deepEqual(context.probe(), { ok: true, missing: [], target: MSVC, platform: "windows", cross: false });
+  assert.deepEqual(context.probe(), { ok: true, missing: [], target: MSVC, platform: "windows", cross: false, crt: "dynamic" });
   const result = await context.build();
   assert.match(result.binaries.nexcab, /nexcab\.exe$/);
   assert.equal(result.versions.nexcab, "nexcab 0.1.0+dev.aaaaaaaaaaaa");
@@ -308,13 +368,15 @@ test("native Windows validates the x64 developer tools and applies the optimized
   const flags = command.options.env.CARGO_ENCODED_RUSTFLAGS.split("\x1f");
   assert.equal(flags.filter((flag) => flag === "link-arg=/Brepro").length, 1);
   assert.ok(flags.includes("link-arg=/DEBUG:NONE"));
+  assert.ok(flags.includes("target-feature=-crt-static"));
+  assert.equal(context.probe({ package: true }).crt, "static");
   const missing = fixture({ platform: "win32", host: MSVC, nativeMissing: path.join(MSVC_BIN, "dumpbin.exe") });
   assert.match(missing.probe().missing.join("\n"), /x64 MSVC tools/);
 });
 
 test("non-dev builds require a full clean checkout and workspace reads reuse preparation", async () => {
   for (const source of [{ dirty: true }, { shallow: true }, { noGit: true }]) {
-    const context = fixture({ ...source, env: { NEXCAB_RELEASE_CHANNEL: "release" } });
+    const context = fixture({ ...source, host: MUSL, env: { NEXCAB_RELEASE_CHANNEL: "release" } });
     await assert.rejects(context.build(), /requires a clean, full Git checkout/);
     assert.equal(context.prepared.root, null);
   }
@@ -345,10 +407,10 @@ test("preflight detects a missing gzip helper without extracting an archive", ()
 
 test("controlled builds reject sparse checkouts, source masks and candidate zero", async () => {
   for (const masked of ["S docs/file\0", "h Cargo.toml\0"]) {
-    const context = fixture({ masked, env: { NEXCAB_RELEASE_CHANNEL: "release" } });
+    const context = fixture({ masked, host: MUSL, env: { NEXCAB_RELEASE_CHANNEL: "release" } });
     await assert.rejects(context.build(), /sparse or assume-unchanged/);
   }
-  const zero = fixture({ version: "0.1.0-rc.0", env: { NEXCAB_RELEASE_CHANNEL: "candidate" } });
+  const zero = fixture({ host: MUSL, version: "0.1.0-rc.0", env: { NEXCAB_RELEASE_CHANNEL: "candidate" } });
   await assert.rejects(zero.build(), /candidate cannot use product version/);
 });
 

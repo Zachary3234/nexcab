@@ -8,6 +8,7 @@ const path = require("node:path");
 
 const MUSL = "x86_64-unknown-linux-musl";
 const GNU = "x86_64-unknown-linux-gnu";
+const MINGW = "x86_64-pc-windows-gnu";
 const MSVC = "x86_64-pc-windows-msvc";
 
 function report(command, args) {
@@ -41,61 +42,77 @@ function checkElf(binary, output, staticLinux) {
   return { format: "ELF64", arch: "x86_64", dynamic };
 }
 
-function checkImports(binary, dlls, tool) {
-  if (!dlls?.length || !dlls.every((dll) => /^[A-Za-z0-9_.-]+\.dll$/i.test(dll))) {
+function checkImports(binary, directImports, delayedImports, tool, crt) {
+  const imports = [...directImports, ...delayedImports];
+  if (!directImports.length || !imports.every((dll) => /^[A-Za-z0-9_.+-]+\.dll$/i.test(dll))) {
     throw new Error(`could not read DLL dependencies from ${tool} for ${binary}`);
   }
-  const runtime = dlls.filter((dll) =>
-    /^(?:api-ms-win-crt-|ext-ms-win-crt-|ucrtbase|vcruntime|msvc[prm]|concrt|vcomp|vccorlib)/i.test(dll));
-  if (runtime.length) throw new Error(`${binary} imports dynamic C runtime DLLs: ${runtime.join(", ")}`);
-  return { format: "PE32+", arch: "x86_64", imports: dlls };
+  const runtime = imports.filter((dll) =>
+    /^(?:api-ms-win-crt-|ext-ms-win-crt-|ucrtbase|vcruntime|msvc[prm]|concrt|vcomp|vccorlib|lib(?:gcc|stdc\+\+|winpthread|ssp|gomp|quadmath|atomic|gfortran|mingw|unwind))/i.test(dll));
+  if (crt === "static" && runtime.length) {
+    throw new Error(`${binary} imports dynamic C runtime DLLs: ${runtime.join(", ")}`);
+  }
+  return { format: "PE32+", arch: "x86_64", imports, directImports, delayedImports };
 }
 
-function checkWindowsRuntime(binary, output) {
-  const imports = /(?:^|\n)[ \t]*Image has the following dependencies:\r?\n([\s\S]*?)\r?\n[ \t]*Summary[ \t]*(?:\r?\n|$)/.exec(output);
-  const dlls = imports?.[1].split(/\r?\n/).map((line) => line.trim()).filter(
-    (line) => line && line !== "Image has the following delay load dependencies:",
-  );
+function checkWindowsRuntime(binary, output, crt = "static") {
+  const match = /^[ \t]*Image has the following dependencies:\r?\n([\s\S]*?)\r?\n[ \t]*Summary[ \t]*(?:\r?\n|$)/m.exec(output);
   const executable = /^[ \t]*File Type: EXECUTABLE IMAGE[ \t]*\r?$/m.test(output);
-  return checkImports(binary, executable && dlls, "dumpbin");
+  const parts = executable && match ? match[1].split(/^[ \t]*Image has the following delay load dependencies:[ \t]*\r?$/m) : [];
+  const [directImports = [], delayedImports = []] = parts.map((part) => part.split(/\r?\n/).map(
+    (line) => line.trim(),
+  ).filter(Boolean));
+  const complete = parts.length <= 2 && (parts.length !== 2 || delayedImports.length > 0);
+  return checkImports(binary, complete ? directImports : [], delayedImports, "dumpbin", crt);
 }
 
 function checkHeaders(binary, output) {
   if (!/^ *8664 machine \(x64\) *$/im.test(output) ||
       !/^ *20B magic # \(PE32\+\) *$/im.test(output) ||
+      !/^ *0*[1-9a-f][0-9a-f]* entry point\b/im.test(output) ||
       !/^ *File Type: EXECUTABLE IMAGE *$/m.test(output)) {
     throw new Error(`expected an x64 PE executable from dumpbin: ${binary}`);
   }
 }
 
-function checkCoff(binary, output) {
+function checkCoff(binary, output, crt = "static") {
   if (!/^Format: COFF-x86-64$/m.test(output) || !/^Arch: x86_64$/m.test(output) ||
       !/^ +Machine: IMAGE_FILE_MACHINE_AMD64 \(0x8664\)$/m.test(output) ||
-      !/^ +Magic: 0x20B$/im.test(output) ||
+      !/^ +Magic: 0x20B$/im.test(output) || !/^ +AddressOfEntryPoint: 0x0*[1-9a-f][0-9a-f]*$/im.test(output) ||
       !/^\s+IMAGE_FILE_EXECUTABLE_IMAGE\b/m.test(output) || /\bIMAGE_FILE_DLL\b/.test(output)) {
     throw new Error(`expected an x64 PE executable from llvm-readobj: ${binary}`);
   }
-  const blocks = [...output.matchAll(/^(?:Delay)?Import \{\n([\s\S]*?)^\}/gm)];
-  const names = blocks.map(([, body]) => /^  Name: (\S+)$/m.exec(body)?.[1]);
+  const blocks = [...output.matchAll(/^(Import|DelayImport) \{\n([\s\S]*?)^\}$/gm)];
+  const directImports = [];
+  const delayedImports = [];
+  for (const [, kind, body] of blocks) {
+    const imports = kind === "Import" ? directImports : delayedImports;
+    imports.push(/^  Name: (\S+)$/m.exec(body)?.[1]);
+  }
   const count = output.match(/^(?:Delay)?Import\b/gm)?.length;
-  if (count !== names.length || names.length !== (output.match(/^  Name:/gm) || []).length) {
+  if (count !== blocks.length || blocks.length !== (output.match(/^  Name:/gm) || []).length) {
     throw new Error(`incomplete import table from llvm-readobj: ${binary}`);
   }
-  return checkImports(binary, names, "llvm-readobj");
+  return checkImports(binary, directImports, delayedImports, "llvm-readobj", crt);
 }
 
-function inspectBinary(file, { platform, target, cross, staticLinux }) {
+function inspectBinary(file, { platform, target, cross, staticLinux, crt }) {
   const binary = path.resolve(file);
   if (!fs.lstatSync(binary).isFile()) throw new Error(`expected a regular binary: ${binary}`);
   if (platform === "linux" && !cross && [MUSL, GNU].includes(target)) {
     return checkElf(binary, report("readelf", ["-W", "-h", "-l", "-d", binary]), staticLinux || target === MUSL);
   }
-  if (platform !== "windows" || target !== MSVC) throw new Error(`unsupported binary target: ${target}`);
+  if (platform !== "windows" || (target !== MSVC && (target !== MINGW || !cross))) {
+    throw new Error(`unsupported binary target: ${target}`);
+  }
+  if (target === MSVC && crt !== undefined && !["static", "dynamic"].includes(crt)) {
+    throw new Error(`unsupported MSVC CRT mode: ${crt}`);
+  }
   if (cross) {
-    return checkCoff(binary, report("llvm-readobj", ["--file-headers", "--coff-imports", binary]));
+    return checkCoff(binary, report("llvm-readobj", ["--file-headers", "--coff-imports", binary]), target === MINGW ? "dynamic" : crt);
   }
   checkHeaders(binary, report("dumpbin.exe", ["/nologo", "/headers", binary]));
-  return checkWindowsRuntime(binary, report("dumpbin.exe", ["/nologo", "/dependents", binary]));
+  return checkWindowsRuntime(binary, report("dumpbin.exe", ["/nologo", "/dependents", binary]), crt);
 }
 
 module.exports = { inspectBinary, checkElf, checkCoff, checkHeaders, checkWindowsRuntime };

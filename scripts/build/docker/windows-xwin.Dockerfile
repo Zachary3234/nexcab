@@ -20,7 +20,7 @@ RUN set -eu; \
     node --version; npm --version; clang-cl --version; lld-link --version; llvm-readobj --version
 
 # SHA-256 values from https://static.rust-lang.org/dist/channel-rust-1.100.0.toml.
-# No Microsoft SDK, CRT or license acceptance is part of this image.
+# Microsoft components are private runtime inputs, never image layers.
 RUN set -eu; cd /tmp; \
     install_component() { \
         curl -fsSLO "https://static.rust-lang.org/dist/2026-11-12/$1.tar.xz"; \
@@ -36,5 +36,6 @@ RUN set -eu; cd /tmp; \
 
 RUN CARGO_HOME=/tmp/cargo cargo install --root /usr/local --locked --version '=0.23.1' cargo-xwin \
     && rm -rf /tmp/cargo && cargo xwin --version
+RUN cargo xwin cache xwin --help >/dev/null
 COPY --chmod=644 scripts/build/docker/entry.js scripts/build/docker/dependencies.js /opt/
-ENTRYPOINT ["node", "/opt/entry.js", "windows-cross"]
+ENTRYPOINT ["node", "/opt/entry.js", "windows-xwin"]
