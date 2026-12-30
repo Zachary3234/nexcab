@@ -34,8 +34,8 @@ Exit codes: 0 success, 1 usage or internal error, 2 preflight rejection,
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     match args {
         [] => {
-            eprintln!("nexcab update: specify an operation. See nexcab update --help.");
-            eprintln!("{PACKAGE_GUIDANCE}");
+            eprintln!("nexcab update: specify an operation");
+            eprintln!("Run 'nexcab update --help' for usage.");
             return ExitCode::from(1);
         }
         [arg] if arg == "--help" || arg == "-h" => {

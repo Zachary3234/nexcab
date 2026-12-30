@@ -380,7 +380,13 @@ fn usage_errors_exit_two_without_connecting() {
             run.stderr
         );
         assert!(run.stdout.is_empty(), "args {args:?}");
-        assert!(run.stderr.contains("Usage: nexcab"), "args {args:?}");
+        assert_eq!(run.stderr.lines().count(), 2, "args {args:?}");
+        assert!(run.stderr.starts_with("nexcab: "), "args {args:?}");
+        assert!(
+            run.stderr
+                .ends_with("Run 'nexcab node --help' for usage.\n"),
+            "args {args:?}"
+        );
     }
     assert!(
         std::fs::read_dir(home.path())

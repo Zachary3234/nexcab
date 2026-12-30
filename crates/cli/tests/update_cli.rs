@@ -128,10 +128,9 @@ fn help_and_missing_operation_need_no_home_or_package() {
     let missing = cli(&pkg_exe, tmp.path()).arg("update").output().unwrap();
     assert_eq!(missing.status.code(), Some(1));
     assert!(missing.stdout.is_empty());
-    assert!(
-        String::from_utf8(missing.stderr)
-            .unwrap()
-            .contains("nexcab update --help")
+    assert_eq!(
+        String::from_utf8(missing.stderr).unwrap(),
+        "nexcab update: specify an operation\nRun 'nexcab update --help' for usage.\n"
     );
 }
 

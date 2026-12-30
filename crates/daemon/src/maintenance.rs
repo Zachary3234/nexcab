@@ -81,6 +81,14 @@ struct Preflight {
 struct Error {
     code: u8,
     message: String,
+    show_usage: bool,
+}
+
+impl Error {
+    fn with_usage(mut self) -> Self {
+        self.show_usage = true;
+        self
+    }
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -89,6 +97,7 @@ fn error(code: u8, message: impl Into<String>) -> Error {
     Error {
         code,
         message: message.into(),
+        show_usage: false,
     }
 }
 fn rejected(message: impl Into<String>) -> Error {
@@ -175,7 +184,7 @@ fn port_free(host: &str, port: &str) -> io::Result<bool> {
 }
 
 fn dispatch(args: &[OsString], report: &mut Value) -> Result<u8> {
-    let options = Options::parse(args)?;
+    let options = Options::parse(args).map_err(Error::with_usage)?;
     report["mode"] = json!(options.mode());
     if options.status {
         ledger::status(&options, report)
@@ -193,13 +202,25 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
 }
 
 fn execute(args: &[OsString]) -> u8 {
+    let json_output = args.iter().any(|a| a == "--json");
     let mut report = json!({"tool": TOOL});
-    let code = dispatch(args, &mut report).unwrap_or_else(|e| {
-        report["message"] = json!(e.message);
-        e.code
-    });
+    let code = match dispatch(args, &mut report) {
+        Ok(code) => code,
+        Err(error) if error.show_usage && !json_output => {
+            let message = error.message.replace(char::is_control, " ");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "nexcab update: {message}\nRun 'nexcab update --help' for usage."
+            );
+            return error.code;
+        }
+        Err(error) => {
+            report["message"] = json!(error.message);
+            error.code
+        }
+    };
     report["exit_class"] = json!(code);
-    let result = if args.iter().any(|a| a == "--json") {
+    let result = if json_output {
         writeln!(io::stdout().lock(), "{report:#}")
     } else {
         let message = report["message"].as_str().unwrap_or("operation failed");

@@ -14,15 +14,15 @@ impl Roots {
         let (Some(prefix), Some(home)) = (&opts.restore_prefix, &opts.restore_home) else {
             return Err(rejected(
                 "restore only supports an isolated new root: both --restore-prefix and --restore-home with fresh paths are required; the existing installation is not modified",
-            ));
+            ).with_usage());
         };
         if [prefix, home]
             .iter()
             .any(|p| p.to_str().is_none_or(|s| s.trim().is_empty()))
         {
-            return Err(rejected(
-                "--restore-prefix and --restore-home must not be blank",
-            ));
+            return Err(
+                rejected("--restore-prefix and --restore-home must not be blank").with_usage(),
+            );
         }
         Ok(Self {
             prefix: absolute(prefix)?,

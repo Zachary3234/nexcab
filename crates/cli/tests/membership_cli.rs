@@ -705,7 +705,7 @@ fn ambiguous_revoke_reference_reports_no_private_candidates() {
 #[test]
 fn help_lists_membership_commands() {
     let runtime = tempfile::tempdir().expect("runtime");
-    let run = run_cli(runtime.path(), None, &["--help"]);
+    let run = run_cli(runtime.path(), None, &["node", "--help"]);
     assert_eq!(run.status.code(), Some(0));
     for needle in [
         "nexcab node invite [--mode <mutual|outbound>] [--ttl <SECONDS>]",

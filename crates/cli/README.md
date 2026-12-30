@@ -1,6 +1,26 @@
 # nexcab-cli
 
-`nexcab` 是命令行客户端。运行 `nexcab --help` 查看日常命令，运行 `nexcab update --help` 查看离线升级用法。以下命令假设当前终端可以找到可执行文件。若直接使用解压包，请从 `bin` 目录启动对应平台的程序。
+直接运行 `nexcab` 查看命令概览。以下示例假设终端可以找到 `nexcab`。使用解压包时，请从 `bin` 目录运行对应平台的客户端。
+
+## 查找帮助
+
+| 想了解的内容 | 命令 |
+| --- | --- |
+| 常用命令、快捷写法和管理退出码 | `nexcab` 或 `nexcab --help` |
+| 节点入网、引用规则、别名与拨号地址 | `nexcab node --help` |
+| 服务组管理和远端 TCP 映射 | `nexcab service --help` |
+| 离线升级、状态、恢复和升级退出码 | `nexcab update --help` |
+
+四处 `--help` 都可写成 `-h`。查看帮助无需启动守护进程或指定数据目录，帮助写入标准输出，退出码为 0。
+
+参数错误时，第一行说明原因，第二行提示应查看哪一组帮助。两行都写入标准错误。例如，运行 `nexcab service add` 时漏掉文件名会看到以下提示。
+
+```text
+nexcab: service add requires a TOML file path
+Run 'nexcab service --help' for usage.
+```
+
+运行时错误保留各自的诊断和恢复建议。升级工具的 `--json` 报告不附加文本用法提示。
 
 ## 主要公开接口与二进制入口
 
@@ -12,6 +32,7 @@ nexcab
 ├── nodes [PEER]
 ├── services [GROUP|NODE:ENTRY]
 ├── node
+│   ├── -h, --help
 │   ├── list [PEER]
 │   ├── invite [--mode mutual|outbound] [--ttl <SECONDS>]
 │   ├── join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
@@ -19,6 +40,7 @@ nexcab
 │   ├── alias <PEER> [<ALIAS>|--clear]
 │   └── address <PEER> [<ADDRESS>...|--clear]
 ├── service
+│   ├── -h, --help
 │   ├── list [GROUP|NODE:ENTRY]
 │   ├── add <FILE>
 │   ├── remove <GROUP>

@@ -321,20 +321,102 @@ fn version_help_and_usage_outputs_and_exit_codes() {
     }
     assert!(!help.stdout.contains("node show"));
     assert!(!help.stdout.contains("service show"));
+    for detail in [
+        "--token <TOKEN>",
+        "service tcp <NODE:ENTRY>",
+        "--archive <FILE>",
+    ] {
+        assert!(
+            !help.stdout.contains(detail),
+            "group detail in overview: {detail}"
+        );
+    }
     assert_eq!(help.stderr, "");
 
-    let missing = run_cli(runtime.path(), &[]);
-    assert_eq!(missing.status.code(), Some(2));
-    assert_eq!(missing.stdout, "");
-    assert!(missing.stderr.contains("missing command"));
+    for group in ["node", "service", "update"] {
+        assert!(help.stdout.contains(&format!("nexcab {group} --help")));
+    }
+    for args in [&[][..], &["-h"]] {
+        let run = run_cli(runtime.path(), args);
+        assert_eq!(run.status.code(), Some(0));
+        assert_eq!(run.stdout, help.stdout);
+        assert!(run.stderr.is_empty());
+    }
+}
 
-    let unknown = run_cli(runtime.path(), &["bogus"]);
-    assert_eq!(unknown.status.code(), Some(2));
-    assert!(unknown.stderr.contains("unknown command or option"));
+#[test]
+fn group_help_is_local_and_specific_to_the_group() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    for (group, example, unrelated) in [
+        ("node", "nexcab node alias <PEER>", "service tcp"),
+        (
+            "service",
+            "nexcab service tcp <NODE:ENTRY> <PORT|auto>",
+            "node invite",
+        ),
+    ] {
+        let long = run_cli(runtime.path(), &[group, "--help"]);
+        let short = run_cli(runtime.path(), &[group, "-h"]);
+        for run in [&long, &short] {
+            assert_eq!(run.status.code(), Some(0), "{group}");
+            assert!(run.stderr.is_empty(), "{group}");
+            assert!(run.stdout.starts_with(&format!("Usage: nexcab {group} ")));
+            assert!(run.stdout.contains(example));
+            assert!(!run.stdout.contains(unrelated));
+        }
+        assert_eq!(long.stdout, short.stdout);
+    }
+}
 
-    let extra = run_cli(runtime.path(), &["status", "extra"]);
-    assert_eq!(extra.status.code(), Some(2));
-    assert!(extra.stderr.contains("unexpected extra arguments"));
+#[test]
+fn usage_errors_show_only_the_reason_and_the_relevant_help_command() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    for (args, reason, command) in [
+        (&["bogus"][..], "unknown command or option: bogus", "nexcab"),
+        (&["status", "extra"], "unexpected extra arguments", "nexcab"),
+        (&["--help", "extra"], "unexpected extra arguments", "nexcab"),
+        (&["node"], "missing node subcommand", "nexcab node"),
+        (
+            &["node", "bad\nname"],
+            "unknown node subcommand: bad name",
+            "nexcab node",
+        ),
+        (
+            &["node", "-h", "extra"],
+            "unexpected extra arguments",
+            "nexcab node",
+        ),
+        (
+            &["nodes", "one", "two"],
+            "unexpected extra arguments",
+            "nexcab node",
+        ),
+        (&["service"], "missing service subcommand", "nexcab service"),
+        (
+            &["service", "add"],
+            "service add requires a TOML file path",
+            "nexcab service",
+        ),
+        (
+            &["service", "--help", "extra"],
+            "unexpected extra arguments",
+            "nexcab service",
+        ),
+        (
+            &["services", "one", "two"],
+            "unexpected extra arguments",
+            "nexcab service",
+        ),
+    ] {
+        let run = run_cli(runtime.path(), args);
+        assert_eq!(run.status.code(), Some(2), "{args:?}");
+        assert!(run.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            run.stderr,
+            format!("nexcab: {reason}\nRun '{command} --help' for usage.\n"),
+            "{args:?}"
+        );
+    }
 }
 
 fn flat_pong_response() -> Vec<u8> {

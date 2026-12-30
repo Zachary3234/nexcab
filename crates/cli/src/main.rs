@@ -34,59 +34,61 @@ const EXIT_NOT_RUNNING: u8 = 3;
 const EXIT_INCOMPATIBLE_VERSION: u8 = 4;
 const EXIT_REQUEST_FAILED: u8 = 5;
 
-const USAGE: &str = "\
-Usage: nexcab status
+const HELP: &str = "\
+Usage: nexcab status                      Show daemon status
+       nexcab nodes [PEER]                List nodes or inspect one
+       nexcab services [GROUP|NODE:ENTRY] List services or inspect one
+       nexcab node <COMMAND>              Manage nodes and local aliases
+       nexcab service <COMMAND>           Manage groups and TCP mappings
+       nexcab update <OPERATION>          Run an offline upgrade or restore
+
+Shortcuts:
+  nexcab nodes [PEER]                 = nexcab node list [PEER]
+  nexcab services [GROUP|NODE:ENTRY]  = nexcab service list [GROUP|NODE:ENTRY]
+
+Command help:
+  nexcab node --help      Invite, join, revoke, list, alias and address
+  nexcab service --help   Add, remove, enable, disable, reload, list and tcp
+  nexcab update --help    Upgrade, check status, recover and restore
+                          using the verified, extracted target package
+
+Options:
+  -h, --help    Show help for NexCab or a command group
+  --version     Print the software version and exit
+
+Management exit codes:
+  0  success
+  2  usage error
+  3  daemon is not running
+  4  incompatible management protocol version
+  5  admin request failed
+";
+
+const NODE_HELP: &str = "\
+Usage: nexcab node list [PEER]
        nexcab nodes [PEER]
-       nexcab services [GROUP|NODE:ENTRY]
-       nexcab node list [PEER]
        nexcab node invite [--mode <mutual|outbound>] [--ttl <SECONDS>]
        nexcab node join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
        nexcab node revoke <PEER> [--direction <outbound|inbound>]
        nexcab node alias <PEER> [<ALIAS>|--clear]
        nexcab node address <PEER> [<ADDRESS>...|--clear]
-       nexcab service list [GROUP|NODE:ENTRY]
-       nexcab service add <FILE>
-       nexcab service remove <GROUP>
-       nexcab service enable <GROUP>
-       nexcab service disable <GROUP>
-       nexcab service reload
-       nexcab service tcp <NODE:ENTRY> <PORT|auto>
-       nexcab update --help
-       nexcab --version
-       nexcab --help
 
 Commands:
-  status                 Query the running daemon
-  nodes, node list       List enrolled nodes with aliases and state, or
-                         give one peer to see its connection details
-  services, service list List local groups and remote TCP mappings, or
-                         give one group or NODE:ENTRY to see its details
-  update                 Run an offline upgrade or restore from the verified,
-                         extracted target package. See nexcab update --help.
+  list       List enrolled nodes with aliases and state, or inspect one peer
+  invite     Create a one-time invitation (default mutual, TTL 600s).
+             TTL must be 1..=3600s. Outbound lets the invitee call you.
+  join       Join using the issuer's IP:port, token and SSH pin
+  revoke     Revoke both directions or only the specified one
+  alias      Show the local alias, set a new one or clear it
+  address    Show dial addresses, replace them in order or clear the override
+             to use the recorded addresses
 
-Nodes:
-  node invite            Create a one-time invitation (default mutual, 600s,
-                         range 1..=3600s). Outbound lets the invitee call you.
-  node join              Join using the issuer's IP:port, token and SSH pin
-  node revoke            Revoke both directions or only the specified one
-  node alias             Show the local alias, set a new one or clear it
-  node address           Show dial addresses, replace them in order or clear
-                         the override to use the recorded addresses
+Local settings:
   For alias and address, omit the value to view it. Use --clear or an
   explicit empty string (\"\") to clear.
   Aliases use ASCII hostname syntax (e.g. nas-1.home). Labels are 1..63
   letters or digits with internal hyphens. Up to 253 characters including
   dots. Matching ignores case. IP address literals are not aliases.
-
-Services:
-  service add            Create or fully replace a group from a TOML file
-                         (the file stem is its ID)
-  service remove         Remove a local service group
-  service enable         Enable a local service group
-  service disable        Disable a local service group
-  service reload         Reload all local service files from disk
-  service tcp            Set a remote mapping's local port (1..=65535) or
-                         use auto to allocate one from the configured pool
 
 Peer references:
   The daemon accepts a full 64-character lowercase hex node id directly.
@@ -97,24 +99,36 @@ Peer references:
   database and are never shared with other nodes.
   For node alias, address and revoke, use a node id or local alias
   if the display name starts with --.
+";
+
+const SERVICE_HELP: &str = "\
+Usage: nexcab service list [GROUP|NODE:ENTRY]
+       nexcab services [GROUP|NODE:ENTRY]
+       nexcab service add <FILE>
+       nexcab service remove <GROUP>
+       nexcab service enable <GROUP>
+       nexcab service disable <GROUP>
+       nexcab service reload
+       nexcab service tcp <NODE:ENTRY> <PORT|auto>
+
+Commands:
+  list       List local groups and remote TCP mappings, or inspect one target
+  add        Create or fully replace a group from a TOML file.
+             The file stem is the group ID.
+  remove     Remove a local service group
+  enable     Enable a local service group
+  disable    Disable a local service group
+  reload     Reload all local service files from disk
+  tcp        Set a remote mapping's local port (1..=65535) or use auto
+             to allocate one from the configured pool
 
 Service references:
-  For `services` and `service list`, a target without ':' is a local group
-  id. Use NODE:ENTRY to select a remote TCP mapping here or in `service tcp`.
-  NODE follows the peer rules above. Everything after the first ':' is
-  the original remote entry id. If a display name contains ':', use a node
-  id or local alias.
-
-Options:
-  --version      Print the software version and exit
-  -h, --help     Print this help and exit
-
-Management exit codes (see `nexcab update --help` for upgrade exit codes):
-  0  success
-  2  usage error
-  3  daemon is not running
-  4  incompatible management protocol version
-  5  admin request failed
+  For 'services' and 'service list', a target without ':' is a local group ID.
+  Use NODE:ENTRY for remote TCP mappings. 'service tcp' requires that form.
+  NODE can be a full node ID, a lowercase hex prefix (4..63 characters),
+  a display name or a local alias. See 'nexcab node --help'.
+  Everything after the first ':' is the original remote entry ID.
+  If a display name contains ':', use a node ID or local alias.
 ";
 
 /// Port argument of `service tcp`: a fixed loopback port or automatic
@@ -177,12 +191,12 @@ enum Command {
         addresses: Setting<Vec<String>>,
     },
     Version,
-    Help,
+    Help(&'static str),
 }
 
 fn parse_args(args: &[OsString]) -> Result<Command, String> {
     let Some(first) = args.first() else {
-        return Err("missing command".to_owned());
+        return Ok(Command::Help(HELP));
     };
     match first.to_string_lossy().as_ref() {
         "status" => {
@@ -197,12 +211,14 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             reject_extra(args)?;
             Ok(Command::Version)
         }
-        "--help" | "-h" => {
-            reject_extra(args)?;
-            Ok(Command::Help)
-        }
+        "--help" | "-h" => parse_help(args, HELP),
         other => Err(format!("unknown command or option: {other}")),
     }
+}
+
+fn parse_help(args: &[OsString], text: &'static str) -> Result<Command, String> {
+    reject_extra(args)?;
+    Ok(Command::Help(text))
 }
 
 fn reject_extra(args: &[OsString]) -> Result<(), String> {
@@ -422,6 +438,7 @@ fn parse_node_args(args: &[OsString]) -> Result<Command, String> {
     };
     let rest = &args[1..];
     match subcommand.to_string_lossy().as_ref() {
+        "--help" | "-h" => parse_help(args, NODE_HELP),
         "list" => parse_node_list(rest),
         "invite" => parse_invite_args(rest),
         "join" => parse_join_args(rest),
@@ -494,6 +511,7 @@ fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
     };
     let rest = &args[1..];
     match subcommand.to_string_lossy().as_ref() {
+        "--help" | "-h" => parse_help(args, SERVICE_HELP),
         "add" => parse_service_add_args(rest),
         "reload" => {
             reject_extra(args)?;
@@ -649,14 +667,19 @@ fn main() -> ExitCode {
             println!("{}", nexcab_platform::version_line("nexcab"));
             ExitCode::from(EXIT_OK)
         }
-        Ok(Command::Help) => {
-            print!("{USAGE}");
+        Ok(Command::Help(text)) => {
+            print!("{text}");
             ExitCode::from(EXIT_OK)
         }
         Ok(command) => run_command(command),
         Err(message) => {
-            eprintln!("nexcab: {message}");
-            eprint!("{USAGE}");
+            let command = match args.first().and_then(|arg| arg.to_str()) {
+                Some("node" | "nodes") => "nexcab node",
+                Some("service" | "services") => "nexcab service",
+                _ => "nexcab",
+            };
+            eprintln!("nexcab: {}", message.replace(char::is_control, " "));
+            eprintln!("Run '{command} --help' for usage.");
             ExitCode::from(EXIT_USAGE)
         }
     }
@@ -764,7 +787,7 @@ fn run_command(command: Command) -> ExitCode {
             TcpPort::Port(port) => client.tcp_mapping_set_port(&node_ref, &entry_id, port),
             TcpPort::Auto => client.tcp_mapping_set_auto(&node_ref, &entry_id),
         }),
-        Command::Version | Command::Help => unreachable!("handled before connecting"),
+        Command::Version | Command::Help(_) => unreachable!("handled before connecting"),
     }
 }
 

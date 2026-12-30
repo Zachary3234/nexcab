@@ -47,6 +47,8 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 
 维护独立安装时，使用已验证目标包解压目录中 `bin` 下的 CLI 执行 `nexcab update`。先用 `--status` 查看状态，或加 `--dry-run` 做升级预检。首发 v0.1.0 尚无正式后继版本。
 
+运行 `nexcab` 查看命令概览，用 `nexcab node --help`、`nexcab service --help` 和 `nexcab update --help` 查看分组用法。
+
 [命令行用法](crates/cli/README.md) · [网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约) · [升级、迁移与恢复](docs/deployment/2026-12-24-升级迁移与恢复指南.md)
 
 ## 访问已加入的节点
