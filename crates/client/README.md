@@ -8,7 +8,7 @@
 
 ## 适用场景与调用方式
 
-- `nexcab` CLI 每次命令调用通过 `AdminClient::connect` 连接当前用户的默认管理端点，发送一个请求并读取一个响应；
+- `nexcab` CLI 通过 `AdminClient::connect` 连接当前用户的默认管理端点。指定节点或远端映射的命令发送一次请求，守护进程根据引用选择节点。无目标的服务列表在同一连接上查询本机服务和远端映射。
 - 集成测试和工具脚本需要以编程方式查询状态或管理本机服务时可复用这些方法。
 
 ```rust
@@ -38,15 +38,19 @@ println!(
 | `service_list()` / `service_show(group_id)` | 读取当前快照的服务列表/单组视图，返回 `ServiceListResult` / `ServiceShowResult` |
 | `reload()` | 请求守护进程从磁盘重载全部服务文件 |
 | `node_list()` | 发送 `NodeList`（1.0 全集，无逐请求门限），返回有有效入网关系的 `NodeSummaryView` 列表 |
-| `node_show(peer)` | 发送 `NodeShow { peer }`（1.0 全集），返回 `NodeDetailView`；无有效关系返回 `ServerError { code: node_not_found }` |
+| `node_show(peer)` | 发送 `NodeShow { peer }`，返回 `NodeDetailView`。无有效关系返回 `ServerError { code: node_not_found }` |
+| `node_alias_show(peer)` | 返回完整节点 ID 与可选别名 |
+| `node_alias_set(peer, alias)` / `node_alias_clear(peer)` | 返回完整节点 ID 与设置或清除的别名 |
 | `node_address_list(peer)` | 发送 `NodeAddressList { peer }`（1.0 全集），返回 `NodeAddressView { node_id, source, addresses }` |
 | `node_address_set(peer, addresses)` | 发送 `NodeAddressSet { peer, addresses }`（1.0 全集），返回提交后的 `NodeAddressView` |
 | `node_address_clear(peer)` | 发送 `NodeAddressClear { peer }`（1.0 全集），返回恢复默认后的 `NodeAddressView` |
 | `tcp_mapping_list()` | 发送 `TcpMappingList`（1.0 全集），返回按 `(source_node_id, entry_id)` 升序的 `TcpMappingView` 列表 |
-| `tcp_mapping_show(source_node_id, entry_id)` | 发送 `TcpMappingShow`（1.0 全集），返回单条 `TcpMappingView` |
-| `tcp_mapping_set_port(source_node_id, entry_id, port)` | 发送 `TcpMappingSetPort`（1.0 全集），`port` 为线格式 u32（守护进程校验 1..=65535），返回提交后的 `TcpMappingView` |
-| `tcp_mapping_set_auto(source_node_id, entry_id)` | 发送 `TcpMappingSetAuto`（1.0 全集），返回提交后的 `TcpMappingView` |
+| `tcp_mapping_show(source_node_ref, entry_id)` | 发送 `TcpMappingShow`（1.0 全集），返回单条 `TcpMappingView` |
+| `tcp_mapping_set_port(source_node_ref, entry_id, port)` | 发送 `TcpMappingSetPort`（1.0 全集），`port` 为线格式 u32（守护进程校验 1..=65535），返回提交后的 `TcpMappingView` |
+| `tcp_mapping_set_auto(source_node_ref, entry_id)` | 发送 `TcpMappingSetAuto`（1.0 全集），返回提交后的 `TcpMappingView` |
 | `AdminError` | `Ipc`、`Frame`、`ConnectionClosed`、`Decode`、`Encode`、`IncompatibleEnvelope`、`IncompatibleVersion { client, daemon }`、`ServerError { code, message }`、`UnexpectedResponse` |
+
+`peer` 和 `source_node_ref` 接受完整节点 ID、短 ID 前缀、显示名或本机别名。客户端按原文发送引用，由守护进程解析和校验授权。歧义、别名冲突及清除缺失别名分别通过 `ambiguous_node_reference`、`alias_conflict` 和 `alias_not_found` 返回。节点概要和详情均带必填显示名及可选本机别名。
 
 协议与字段语义见[本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)。请求与响应均带外层信封 `nexcab.admin.v1`；`AdminClient::interpret` 的版本判断：
 
@@ -59,7 +63,7 @@ println!(
 
 | 文件 | 职责 |
 |---|---|
-| [`src/lib.rs`](src/lib.rs) | 全部实现：`AdminError`、`AdminClient` 连接/请求/解释逻辑、`ping`/`status`/服务 CRUD/`reload`/节点查询与地址维护（`invite`/`link`/`unlink`/`node_list`/`node_show`/`node_address_*`）与 TCP 映射管理（`tcp_mapping_*`）包装方法 |
+| [`src/lib.rs`](src/lib.rs) | 全部实现：`AdminError`、`AdminClient` 连接/请求/解释逻辑、`ping`/`status`/服务 CRUD/`reload`/节点查询与地址维护（`invite`/`link`/`unlink`/`node_list`/`node_show`/`node_alias_*`/`node_address_*`）与 TCP 映射管理（`tcp_mapping_*`）包装方法 |
 | [`Cargo.toml`](Cargo.toml) | 依赖 `nexcab-platform`、`nexcab-protocol`；无测试依赖 |
 
 实现要点：
@@ -78,7 +82,7 @@ println!(
 ## 已实现功能
 
 - 连接本机管理端点并发送/接收有界管理帧。
-- 管理协议 1.0 全集的 `ping`、`status`、`service_add`/`update`/`remove`/`enable`/`disable`/`list`/`show`、`reload`、`invite`/`link`/`unlink`、只读节点诊断 `node_list`/`node_show`、对端拨号地址维护 `node_address_list`/`node_address_set`/`node_address_clear` 与 TCP 映射管理 `tcp_mapping_list`/`tcp_mapping_show`/`tcp_mapping_set_port`/`tcp_mapping_set_auto` 全部请求方法与结果提取。
+- 管理协议 1.0 全集的 `ping`、`status`、`service_add`/`update`/`remove`/`enable`/`disable`/`list`/`show`、`reload`、`invite`/`link`/`unlink`、只读节点诊断 `node_list`/`node_show`、本机别名操作 `node_alias_show`/`node_alias_set`/`node_alias_clear`、对端拨号地址维护 `node_address_list`/`node_address_set`/`node_address_clear` 与 TCP 映射管理 `tcp_mapping_list`/`tcp_mapping_show`/`tcp_mapping_set_port`/`tcp_mapping_set_auto` 全部请求方法与结果提取。
 - 错误分类：未启动（`Ipc(NotRunning)`）、版本不兼容（`IncompatibleVersion`）、服务端结构化错误（`ServerError`）与帧/编解码/连接关闭错误。
 - 响应信封锁与错误响应解释，确保大错误可由服务端回退为固定短消息后仍被客户端正确解析。
 

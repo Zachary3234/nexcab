@@ -1,30 +1,37 @@
 //! Complete v1 schema contract validation.
 //!
-//! The contract checks the exact catalog allowlist (12 tables, their implicit
-//! primary-key autoindexes, the partial unique TCP port index, and confirmed
+//! The contract checks the exact catalog allowlist (13 tables, their implicit
+//! primary-key autoindexes, two explicit unique indexes, and confirmed
 //! SQLite statistics tables), per-table DDL templates, column metadata, lack
 //! of foreign keys and defaults, implicit index metadata, preparation of the
-//! production read/write statements, and the single-row `local_identity`
-//! invariant.
+//! production read/write statements, and identity and alias data invariants.
 
-use rusqlite::Connection;
+use nexcab_core::{is_node_id, validate_alias};
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::catalog::{CatalogRow, is_confirmed_sqlite_statistics_table, load_catalog};
 use super::migration::MigrationContract;
-use super::template::{is_known_table, match_table_template, match_tcp_mapping_index_template};
+use super::template::{
+    is_known_table, match_local_aliases_index_template, match_table_template,
+    match_tcp_mapping_index_template,
+};
 use super::{
-    DELETE_SNAPSHOT_SQL, MAIN_SCHEMA, SELECT_ALL_SNAPSHOTS_SQL, SELECT_SNAPSHOT_SQL, StorageError,
-    UPSERT_SNAPSHOT_SQL,
+    DELETE_NODE_ALIAS_SQL, DELETE_SNAPSHOT_SQL, MAIN_SCHEMA, SELECT_ALIAS_NODE_SQL,
+    SELECT_ALL_SNAPSHOTS_SQL, SELECT_NODE_ALIAS_SQL, SELECT_SNAPSHOT_SQL, StorageError,
+    UPSERT_NODE_ALIAS_SQL, UPSERT_SNAPSHOT_SQL,
 };
 
 pub(super) const LOCAL_IDENTITY_TABLE: &str = "local_identity";
+const LOCAL_ALIASES_TABLE: &str = "local_aliases";
+const LOCAL_ALIASES_INDEX: &str = "local_aliases_alias_unique";
 const TCP_MAPPINGS_TABLE: &str = "tcp_mappings";
 const TCP_MAPPINGS_PORT_INDEX: &str = "tcp_mappings_port_unique";
 const TCP_MAPPINGS_PORT_PREDICATE: &str = "assigned_portisnotnull";
 
-const V1_TABLES: [&str; 12] = [
+const V1_TABLES: [&str; 13] = [
     "local_identity",
+    LOCAL_ALIASES_TABLE,
     "directory_snapshots",
     "peers",
     "relations",
@@ -62,7 +69,7 @@ fn incompatible(table: &'static str, reason: impl Into<String>) -> StorageError 
     }
 }
 
-/// Validates the complete v1 schema and `local_identity` invariants.
+/// Validates the complete v1 schema and identity and alias invariants.
 pub(super) fn validate_full_v1(connection: &Connection) -> Result<(), StorageError> {
     let catalog = load_catalog(connection)?;
     for row in &catalog {
@@ -74,29 +81,57 @@ pub(super) fn validate_full_v1(connection: &Connection) -> Result<(), StorageErr
         }
     }
     for table in V1_TABLES {
-        let table_row = catalog
-            .iter()
-            .find(|row| row.object_type == "table" && row.name == table && row.table_name == table);
-        let Some(table_row) = table_row else {
-            return Err(incompatible(table, "table is missing"));
-        };
-        let Some(sql) = table_row.sql.as_deref() else {
-            return Err(incompatible(table, "table definition is missing"));
-        };
-        match_table_template(table, sql).map_err(|reason| {
-            incompatible(
-                table,
-                format!("table definition does not match the v1 template: {reason}"),
-            )
-        })?;
-        validate_table_columns(connection, table)?;
-        validate_no_foreign_keys(connection, table)?;
-        validate_implicit_index(connection, table)?;
+        validate_table(connection, &catalog, table)?;
     }
     validate_tcp_mapping_index(connection, &catalog)?;
+    validate_local_aliases_index(connection, &catalog)?;
     validate_identity_data(connection)?;
+    validate_alias_data(connection)?;
     validate_statements(connection)?;
     Ok(())
+}
+
+/// Checks the schema, indexes, and stored rows for the local alias table.
+/// A read-only maintenance connection is sufficient.
+pub fn validate_local_aliases(connection: &Connection) -> Result<(), StorageError> {
+    let catalog = load_catalog(connection)?;
+    if catalog
+        .iter()
+        .any(|row| row.table_name == LOCAL_ALIASES_TABLE && !is_allowed_catalog_row(row))
+    {
+        return Err(incompatible(
+            LOCAL_ALIASES_TABLE,
+            "unexpected alias schema object",
+        ));
+    }
+    validate_table(connection, &catalog, LOCAL_ALIASES_TABLE)?;
+    validate_local_aliases_index(connection, &catalog)?;
+    validate_alias_data(connection)
+}
+
+fn validate_table(
+    connection: &Connection,
+    catalog: &[CatalogRow],
+    table: &'static str,
+) -> Result<(), StorageError> {
+    let table_row = catalog
+        .iter()
+        .find(|row| row.object_type == "table" && row.name == table && row.table_name == table);
+    let Some(table_row) = table_row else {
+        return Err(incompatible(table, "table is missing"));
+    };
+    let Some(sql) = table_row.sql.as_deref() else {
+        return Err(incompatible(table, "table definition is missing"));
+    };
+    match_table_template(table, sql).map_err(|reason| {
+        incompatible(
+            table,
+            format!("table definition does not match the v1 template: {reason}"),
+        )
+    })?;
+    validate_table_columns(connection, table)?;
+    validate_no_foreign_keys(connection, table)?;
+    validate_implicit_index(connection, table)
 }
 
 fn is_allowed_catalog_row(row: &CatalogRow) -> bool {
@@ -104,10 +139,7 @@ fn is_allowed_catalog_row(row: &CatalogRow) -> bool {
         return row.sql.is_some();
     }
     if row.object_type == "index" {
-        if row.name == TCP_MAPPINGS_PORT_INDEX
-            && row.table_name == TCP_MAPPINGS_TABLE
-            && row.sql.is_some()
-        {
+        if is_explicit_index(&row.table_name, &row.name) && row.sql.is_some() {
             return true;
         }
         if row.sql.is_none() {
@@ -118,6 +150,13 @@ fn is_allowed_catalog_row(row: &CatalogRow) -> bool {
         return false;
     }
     is_confirmed_sqlite_statistics_table(row)
+}
+
+fn is_explicit_index(table: &str, name: &str) -> bool {
+    matches!(
+        (table, name),
+        (TCP_MAPPINGS_TABLE, TCP_MAPPINGS_PORT_INDEX) | (LOCAL_ALIASES_TABLE, LOCAL_ALIASES_INDEX)
+    )
 }
 
 fn load_columns(
@@ -228,10 +267,10 @@ fn validate_implicit_index(
                 .filter(|(_, _, _, pk)| *pk > 0)
                 .map(|(name, _, _, _)| *name)
                 .collect();
-            validate_index_keys(connection, name, table, &expected_keys)?;
+            validate_index_keys(connection, name, table, &expected_keys, "BINARY")?;
             return Ok(());
         }
-        if table == TCP_MAPPINGS_TABLE && name == TCP_MAPPINGS_PORT_INDEX {
+        if is_explicit_index(table, name) {
             continue;
         }
         return Err(incompatible(
@@ -247,6 +286,7 @@ fn validate_index_keys(
     index: &str,
     table: &'static str,
     expected_keys: &[&str],
+    expected_collation: &str,
 ) -> Result<(), StorageError> {
     let mut statement = connection.prepare(
         "SELECT name, \"desc\", coll FROM pragma_index_xinfo(?1, ?2) WHERE \"key\" = 1 ORDER BY seqno",
@@ -268,7 +308,7 @@ fn validate_index_keys(
             || *descending != 0
             || !collation
                 .as_deref()
-                .is_some_and(|value| value.eq_ignore_ascii_case("BINARY"))
+                .is_some_and(|value| value.eq_ignore_ascii_case(expected_collation))
         {
             return Err(incompatible(
                 table,
@@ -277,6 +317,45 @@ fn validate_index_keys(
         }
     }
     Ok(())
+}
+
+fn validate_local_aliases_index(
+    connection: &Connection,
+    catalog: &[CatalogRow],
+) -> Result<(), StorageError> {
+    let definition = catalog
+        .iter()
+        .find(|row| row.name == LOCAL_ALIASES_INDEX && row.object_type == "index")
+        .and_then(|row| row.sql.as_deref())
+        .ok_or_else(|| incompatible(LOCAL_ALIASES_TABLE, "alias index is missing"))?;
+    match_local_aliases_index_template(definition)
+        .map_err(|reason| incompatible(LOCAL_ALIASES_TABLE, reason))?;
+    let metadata = connection
+        .query_row(
+            "SELECT \"unique\", origin, partial FROM pragma_index_list(?1, ?2) WHERE name = ?3",
+            [LOCAL_ALIASES_TABLE, MAIN_SCHEMA, LOCAL_ALIASES_INDEX],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if !matches!(metadata, Some((1, ref origin, 0)) if origin == "c") {
+        return Err(incompatible(
+            LOCAL_ALIASES_TABLE,
+            "alias index must be an explicit non-partial unique index",
+        ));
+    }
+    validate_index_keys(
+        connection,
+        LOCAL_ALIASES_INDEX,
+        LOCAL_ALIASES_TABLE,
+        &["alias"],
+        "NOCASE",
+    )
 }
 
 fn validate_tcp_mapping_index(
@@ -421,14 +500,47 @@ pub(super) fn local_identity_node_id(connection: &Connection) -> Result<String, 
     validate_identity_data(connection)
 }
 
+fn validate_alias_data(connection: &Connection) -> Result<(), StorageError> {
+    let mut statement = connection.prepare("SELECT node_id, alias FROM local_aliases")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let (ValueRef::Text(node_id), ValueRef::Text(alias)) = (row.get_ref(0)?, row.get_ref(1)?)
+        else {
+            return Err(incompatible(
+                LOCAL_ALIASES_TABLE,
+                "node_id and alias must be text",
+            ));
+        };
+        if !std::str::from_utf8(node_id).is_ok_and(is_node_id) {
+            return Err(incompatible(
+                LOCAL_ALIASES_TABLE,
+                "alias target is not a full node id",
+            ));
+        }
+        if !std::str::from_utf8(alias).is_ok_and(|alias| validate_alias(alias).is_ok()) {
+            return Err(incompatible(LOCAL_ALIASES_TABLE, "stored alias is invalid"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_statements(connection: &Connection) -> Result<(), StorageError> {
-    let statements: [(&'static str, &[&str]); 12] = [
+    let statements: [(&'static str, &[&str]); 13] = [
         (
             "local_identity",
             &[
                 "INSERT INTO local_identity (node_id) VALUES (?1)",
                 "SELECT node_id FROM local_identity",
                 "UPDATE local_identity SET node_id = ?1",
+            ],
+        ),
+        (
+            LOCAL_ALIASES_TABLE,
+            &[
+                SELECT_ALIAS_NODE_SQL,
+                SELECT_NODE_ALIAS_SQL,
+                UPSERT_NODE_ALIAS_SQL,
+                DELETE_NODE_ALIAS_SQL,
             ],
         ),
         (
@@ -549,6 +661,7 @@ fn validate_statements(connection: &Connection) -> Result<(), StorageError> {
 pub(super) fn expected_columns(table: &str) -> &'static [(&'static str, &'static str, bool, i64)] {
     match table {
         "local_identity" => &[("node_id", "TEXT", true, 1)],
+        LOCAL_ALIASES_TABLE => &[("node_id", "TEXT", true, 1), ("alias", "TEXT", true, 0)],
         "directory_snapshots" => &[
             ("node_id", "TEXT", true, 1),
             ("node_name", "TEXT", true, 0),

@@ -12,6 +12,12 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+mod reference;
+
+pub use reference::{
+    default_node_name, is_node_id, is_short_node_id, validate_alias, validate_node_reference,
+};
+
 /// Maximum length in bytes for service entry ids.
 pub const MAX_ID_BYTES: usize = 256;
 /// Maximum length in bytes for a service group id.

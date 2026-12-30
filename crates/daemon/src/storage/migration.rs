@@ -35,13 +35,12 @@ pub struct Migration {
 pub enum MigrationContract {
     /// No schema contract (migration engine ordering/rollback tests only).
     None,
-    /// Complete v1 dedicated database contract with all 12 tables, the partial
-    /// TCP mapping port index, fixed DDL templates, and `local_identity` data
-    /// invariants.
+    /// Complete v1 dedicated database contract with all 13 tables, fixed DDL
+    /// templates, index metadata, and identity and alias data invariants.
     FullV1,
 }
 
-/// Complete v1 DDL: the merged prototype v1-v5 schema plus `local_identity`.
+/// Complete v1 DDL for a new first-release database.
 ///
 /// `CREATE TABLE` statements are unconditional because this script is only
 /// executed while creating a new, exclusively owned database file.
@@ -49,6 +48,11 @@ pub(crate) const FULL_V1_DDL: &str = "\
 CREATE TABLE local_identity (
     node_id TEXT PRIMARY KEY NOT NULL
 );
+CREATE TABLE local_aliases (
+    node_id TEXT PRIMARY KEY NOT NULL,
+    alias TEXT NOT NULL
+);
+CREATE UNIQUE INDEX local_aliases_alias_unique ON local_aliases(alias COLLATE NOCASE);
 CREATE TABLE directory_snapshots (
     node_id TEXT PRIMARY KEY NOT NULL,
     node_name TEXT NOT NULL,

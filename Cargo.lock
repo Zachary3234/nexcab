@@ -1147,7 +1147,6 @@ name = "nexcab-cli"
 version = "0.1.0"
 dependencies = [
  "hex",
- "libc",
  "nexcab-client",
  "nexcab-core",
  "nexcab-daemon",
@@ -1156,7 +1155,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "toml_edit",
  "windows-sys 0.101.0",
 ]
 

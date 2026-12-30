@@ -390,10 +390,18 @@ pub(super) fn verify_database(db: &Path, version: i64, node_id: &str, label: &st
             "{label}: the TCP mapping port index is missing"
         )));
     }
+    if !contains(&checked["indexes"], LOCAL_ALIASES_INDEX) {
+        return Err(blocked(format!(
+            "{label}: the local alias index is missing"
+        )));
+    }
     for &table in V1_TABLES {
         if !contains(&checked["tables"], table) {
             return Err(blocked(format!("{label}: table {table} is missing")));
         }
+    }
+    if checked["local_aliases_valid"] != true {
+        return Err(blocked(format!("{label}: local alias contract is invalid")));
     }
     if checked["local_identity"] != json!([node_id]) {
         return Err(blocked(format!(
@@ -412,6 +420,81 @@ fn contains(values: &Value, expected: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_backup_preserves_local_aliases_and_requires_their_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("live.sqlite");
+        let backup = temp.path().join("backup.sqlite");
+        let node_id = "a".repeat(64);
+        let peer = "b".repeat(64);
+        nexcab_daemon::storage::create_database(&source, &node_id).unwrap();
+        rusqlite::Connection::open(&source)
+            .unwrap()
+            .execute(
+                "INSERT INTO local_aliases (node_id, alias) VALUES (?1, ?2)",
+                [&peer, "Backup.NAS"],
+            )
+            .unwrap();
+
+        db_backup(&source, &backup).unwrap();
+        verify_database(&backup, 1, &node_id, "backup").unwrap();
+        let alias_entries = &db_digest(&source).unwrap()["tables"]["local_aliases"];
+        assert_eq!(alias_entries["rows"], 1);
+        assert_eq!(
+            &db_digest(&backup).unwrap()["tables"]["local_aliases"],
+            alias_entries
+        );
+
+        rusqlite::Connection::open(&backup)
+            .unwrap()
+            .execute_batch("DROP INDEX local_aliases_alias_unique")
+            .unwrap();
+        let error = verify_database(&backup, 1, &node_id, "backup").unwrap_err();
+        assert!(error.message.contains("local alias index is missing"));
+    }
+
+    #[test]
+    fn maintenance_rejects_invalid_alias_objects_and_rows_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let node_id = "a".repeat(64);
+        let cases = [
+            (
+                "wrong-index.sqlite",
+                "DROP INDEX local_aliases_alias_unique;
+                 CREATE INDEX local_aliases_alias_unique ON local_aliases(alias);",
+            ),
+            (
+                "extra-index.sqlite",
+                "CREATE INDEX local_aliases_extra ON local_aliases(node_id, alias);",
+            ),
+            (
+                "alias-row.sqlite",
+                "INSERT INTO local_aliases (node_id, alias)
+                 SELECT node_id, '127.0.0.1' FROM local_identity;",
+            ),
+        ];
+        for (name, sql) in cases {
+            let path = temp.path().join(name);
+            nexcab_daemon::storage::create_database(&path, &node_id).unwrap();
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+            let before = fs::read(&path).unwrap();
+            let verified = verify_db(&path).unwrap();
+            assert_eq!(verified["integrity"], json!(["ok"]), "{name}");
+            assert_eq!(verified["local_aliases_valid"], false, "{name}");
+            let error = verify_database(&path, 1, &node_id, "fixture").unwrap_err();
+            assert_eq!(error.code, 3, "{name}");
+            assert_eq!(
+                error.message, "fixture: local alias contract is invalid",
+                "{name}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before, "{name}");
+            assert!(sidecar_paths(&path).all(|(_, companion)| !companion.exists()));
+        }
+    }
 
     #[test]
     fn permission_digest_matches_legacy_json_order_and_utf16_sort() {

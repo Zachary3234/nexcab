@@ -26,6 +26,7 @@ use nexcab_protocol::frame::{FrameError, MAX_ADMIN_FRAME_BYTES, read_frame, writ
 use nexcab_protocol::message::EndpointType as WireEndpointType;
 
 use crate::directory_sync::DirectorySyncCoordinator;
+use crate::enrollment::reference::{AliasAction, NodeResolution, ReferenceError};
 use crate::health::HealthCoordinator;
 use crate::node::{NodeError, NodeManager};
 use crate::services::view::{group_view, groups_views};
@@ -451,8 +452,21 @@ fn dispatch_request(
     tcp_mappings: Option<&TcpMappingHandle>,
     measurement: Option<AdminMeasurementOverride>,
     negotiated: nexcab_protocol::admin::AdminProtocolVersion,
-    body: AdminRequestBody,
+    mut body: AdminRequestBody,
 ) -> AdminResponse {
+    let lookup = |reference: &str, tcp: bool| match nodes {
+        Some(nodes) => nodes.resolve_node_reference(reference),
+        None if tcp => directory_sync
+            .ok_or(ReferenceError::Unavailable)
+            .and_then(|sync| {
+                sync.resolve_node_reference(reference)
+                    .map_err(|_| ReferenceError::Unavailable)
+            }),
+        None => Err(ReferenceError::Unavailable),
+    };
+    if let Err((code, message)) = resolve_target(&mut body, lookup) {
+        return AdminResponse::error(negotiated, code, message);
+    }
     match body {
         AdminRequestBody::Ping => AdminResponse {
             protocol: negotiated,
@@ -590,6 +604,15 @@ fn dispatch_request(
             },
             None => missing_nodes(negotiated),
         },
+        AdminRequestBody::NodeAliasShow { peer } => {
+            alias_response(negotiated, nodes, &peer, AliasAction::Show)
+        }
+        AdminRequestBody::NodeAliasSet { peer, alias } => {
+            alias_response(negotiated, nodes, &peer, AliasAction::Set(&alias))
+        }
+        AdminRequestBody::NodeAliasClear { peer } => {
+            alias_response(negotiated, nodes, &peer, AliasAction::Clear)
+        }
         AdminRequestBody::NodeAddressList { peer } => match nodes {
             Some(nodes) => match nodes.node_address_list(&peer) {
                 Ok(node) => node_address_response(
@@ -651,7 +674,7 @@ fn dispatch_request(
         },
         AdminRequestBody::TcpMappingList => tcp_mapping_list_response(negotiated, tcp_mappings),
         AdminRequestBody::TcpMappingShow {
-            source_node_id,
+            source_node_ref: source_node_id,
             entry_id,
         } => tcp_mapping_show_response(
             negotiated,
@@ -663,7 +686,7 @@ fn dispatch_request(
             entry_id,
         ),
         AdminRequestBody::TcpMappingSetPort {
-            source_node_id,
+            source_node_ref: source_node_id,
             entry_id,
             port,
         } => tcp_mapping_set_port_response(
@@ -677,7 +700,7 @@ fn dispatch_request(
             port,
         ),
         AdminRequestBody::TcpMappingSetAuto {
-            source_node_id,
+            source_node_ref: source_node_id,
             entry_id,
         } => tcp_mapping_set_auto_response(
             negotiated,
@@ -691,12 +714,103 @@ fn dispatch_request(
     }
 }
 
-/// Returns whether `value` is a 64-character lowercase hex node id.
-fn valid_tcp_source_node_id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+fn reference_error(error: ReferenceError) -> (AdminErrorCode, &'static str) {
+    match error {
+        ReferenceError::Invalid => (AdminErrorCode::InvalidNodeRequest, "invalid node request"),
+        ReferenceError::NotFound => (AdminErrorCode::NodeNotFound, "peer not found"),
+        ReferenceError::Ambiguous => (
+            AdminErrorCode::AmbiguousNodeReference,
+            "ambiguous peer reference",
+        ),
+        ReferenceError::AliasConflict => (
+            AdminErrorCode::AliasConflict,
+            "alias already assigned to another node",
+        ),
+        ReferenceError::AliasNotFound => (AdminErrorCode::AliasNotFound, "alias not found"),
+        ReferenceError::Unavailable => {
+            (AdminErrorCode::Internal, "node references are unavailable")
+        }
+    }
+}
+
+fn alias_response(
+    protocol: nexcab_protocol::admin::AdminProtocolVersion,
+    nodes: Option<&NodeManager>,
+    peer: &str,
+    action: AliasAction<'_>,
+) -> AdminResponse {
+    let Some(nodes) = nodes else {
+        return missing_nodes(protocol);
+    };
+    match nodes.node_alias(peer, action) {
+        Ok((node_id, alias)) => AdminResponse {
+            protocol,
+            body: AdminResponseBody::NodeAlias { node_id, alias },
+        },
+        Err(error) => {
+            let (code, message) = reference_error(error);
+            AdminResponse::error(protocol, code, message)
+        }
+    }
+}
+
+// Pin the selected identity once for the whole request, including post-commit
+// notifications. Alias operations resolve inside their own transaction.
+fn resolve_target(
+    body: &mut AdminRequestBody,
+    lookup: impl FnOnce(&str, bool) -> Result<NodeResolution, ReferenceError>,
+) -> Result<(), (AdminErrorCode, &'static str)> {
+    let invalid_tcp = (
+        AdminErrorCode::InvalidTcpRequest,
+        TCP_MAPPING_REQUEST_INVALID,
+    );
+    let (reference, tcp) = match body {
+        AdminRequestBody::Unlink { peer, .. }
+        | AdminRequestBody::NodeShow { peer }
+        | AdminRequestBody::NodeAddressList { peer }
+        | AdminRequestBody::NodeAddressSet { peer, .. }
+        | AdminRequestBody::NodeAddressClear { peer } => (peer, false),
+        AdminRequestBody::TcpMappingSetPort { port, .. } if !(1..=65_535).contains(port) => {
+            return Err(invalid_tcp);
+        }
+        AdminRequestBody::TcpMappingShow {
+            source_node_ref,
+            entry_id,
+        }
+        | AdminRequestBody::TcpMappingSetPort {
+            source_node_ref,
+            entry_id,
+            ..
+        }
+        | AdminRequestBody::TcpMappingSetAuto {
+            source_node_ref,
+            entry_id,
+        } => {
+            if !valid_tcp_entry_id(entry_id) {
+                return Err(invalid_tcp);
+            }
+            (source_node_ref, true)
+        }
+        _ => return Ok(()),
+    };
+    if nexcab_core::is_node_id(reference) {
+        return Ok(());
+    }
+    if nexcab_core::validate_node_reference(reference).is_err() {
+        return Err(if tcp {
+            invalid_tcp
+        } else {
+            reference_error(ReferenceError::Invalid)
+        });
+    }
+    let id = lookup(reference, tcp)
+        .and_then(NodeResolution::unique)
+        .map_err(reference_error)?;
+    if !nexcab_core::is_node_id(&id) {
+        return Err(reference_error(ReferenceError::Unavailable));
+    }
+    *reference = id;
+    Ok(())
 }
 
 /// Returns whether `value` is a valid remote entry id for mapping commands:
@@ -904,8 +1018,7 @@ fn tcp_mapping_list_response_from_rows(
     }
 }
 
-/// Handles one `tcp_mapping_show` request with the frozen validation and
-/// classification order.
+/// Looks up a validated `tcp_mapping_show` target.
 #[allow(clippy::too_many_arguments)]
 fn tcp_mapping_show_response(
     protocol: nexcab_protocol::admin::AdminProtocolVersion,
@@ -916,13 +1029,6 @@ fn tcp_mapping_show_response(
     source_node_id: String,
     entry_id: String,
 ) -> AdminResponse {
-    if !valid_tcp_source_node_id(&source_node_id) || !valid_tcp_entry_id(&entry_id) {
-        return AdminResponse::error(
-            protocol,
-            AdminErrorCode::InvalidTcpRequest,
-            TCP_MAPPING_REQUEST_INVALID,
-        );
-    }
     if source_node_id == local_node_id {
         return match classify_absent_tcp_target(
             true,
@@ -971,8 +1077,7 @@ fn tcp_mapping_show_response(
     }
 }
 
-/// Handles one `tcp_mapping_set_port` request: parameter validation, target
-/// classification, then the bounded worker mutation.
+/// Classifies the validated target before the bounded port mutation.
 #[allow(clippy::too_many_arguments)]
 fn tcp_mapping_set_port_response(
     protocol: nexcab_protocol::admin::AdminProtocolVersion,
@@ -984,17 +1089,6 @@ fn tcp_mapping_set_port_response(
     entry_id: String,
     port: u32,
 ) -> AdminResponse {
-    if !valid_tcp_source_node_id(&source_node_id)
-        || !valid_tcp_entry_id(&entry_id)
-        || port == 0
-        || port > 65_535
-    {
-        return AdminResponse::error(
-            protocol,
-            AdminErrorCode::InvalidTcpRequest,
-            TCP_MAPPING_REQUEST_INVALID,
-        );
-    }
     if source_node_id == local_node_id {
         return match classify_absent_tcp_target(
             true,
@@ -1049,8 +1143,7 @@ fn tcp_mapping_set_port_response(
     }
 }
 
-/// Handles one `tcp_mapping_set_auto` request with the frozen validation and
-/// classification order.
+/// Classifies the validated target before restoring automatic allocation.
 #[allow(clippy::too_many_arguments)]
 fn tcp_mapping_set_auto_response(
     protocol: nexcab_protocol::admin::AdminProtocolVersion,
@@ -1061,13 +1154,6 @@ fn tcp_mapping_set_auto_response(
     source_node_id: String,
     entry_id: String,
 ) -> AdminResponse {
-    if !valid_tcp_source_node_id(&source_node_id) || !valid_tcp_entry_id(&entry_id) {
-        return AdminResponse::error(
-            protocol,
-            AdminErrorCode::InvalidTcpRequest,
-            TCP_MAPPING_REQUEST_INVALID,
-        );
-    }
     if source_node_id == local_node_id {
         return match classify_absent_tcp_target(
             true,
@@ -2007,16 +2093,16 @@ mod tests {
         }
         for body in [
             AdminRequestBody::TcpMappingShow {
-                source_node_id: REMOTE_NODE.to_owned(),
+                source_node_ref: REMOTE_NODE.to_owned(),
                 entry_id: "echo".to_owned(),
             },
             AdminRequestBody::TcpMappingSetPort {
-                source_node_id: REMOTE_NODE.to_owned(),
+                source_node_ref: REMOTE_NODE.to_owned(),
                 entry_id: "echo".to_owned(),
                 port: 50_000,
             },
             AdminRequestBody::TcpMappingSetAuto {
-                source_node_id: REMOTE_NODE.to_owned(),
+                source_node_ref: REMOTE_NODE.to_owned(),
                 entry_id: "echo".to_owned(),
             },
         ] {
@@ -2080,7 +2166,7 @@ mod tests {
             mapping_request(
                 ADMIN_PROTOCOL_VERSION,
                 AdminRequestBody::TcpMappingShow {
-                    source_node_id: REMOTE_NODE.to_owned(),
+                    source_node_ref: REMOTE_NODE.to_owned(),
                     entry_id: entry_id.to_owned(),
                 },
             )
@@ -2129,7 +2215,7 @@ mod tests {
             mapping_request(
                 ADMIN_PROTOCOL_VERSION,
                 AdminRequestBody::TcpMappingShow {
-                    source_node_id: source.to_owned(),
+                    source_node_ref: source.to_owned(),
                     entry_id: entry.to_owned(),
                 },
             )
@@ -2163,40 +2249,75 @@ mod tests {
             response.body,
             AdminResponseBody::TcpMappingShow { .. }
         ));
-        // Invalid parameters never reach classification.
-        for body in [
+        for reference in ["owner-node", &REMOTE_NODE[..63], &REMOTE_NODE[..4]] {
+            let response = admin_response(&fixture, &show(reference, "echo"));
+            let AdminResponseBody::TcpMappingShow { mapping } = response.body else {
+                panic!("unknown reference {reference:?}");
+            };
+            assert_eq!(mapping.source_node_id, REMOTE_NODE);
+        }
+        let missing = admin_response(&fixture, &show("missing-owner", "echo"));
+        assert_eq!(
+            error_code_and_message(&missing).0,
+            AdminErrorCode::NodeNotFound
+        );
+        // Invalid parameters never reach reference lookup or classification.
+        for mut body in [
             AdminRequestBody::TcpMappingShow {
-                source_node_id: "A".repeat(64),
+                source_node_ref: "owner-node".to_owned(),
+                entry_id: String::new(),
+            },
+            AdminRequestBody::TcpMappingSetAuto {
+                source_node_ref: "owner-node".to_owned(),
+                entry_id: "x".repeat(257),
+            },
+            AdminRequestBody::TcpMappingSetPort {
+                source_node_ref: "owner-node".to_owned(),
+                entry_id: "echo".to_owned(),
+                port: 65_536,
+            },
+            AdminRequestBody::TcpMappingShow {
+                source_node_ref: "invalid\tref".to_owned(),
                 entry_id: "echo".to_owned(),
             },
             AdminRequestBody::TcpMappingShow {
-                source_node_id: REMOTE_NODE[..63].to_owned(),
+                source_node_ref: "n".repeat(256),
                 entry_id: "echo".to_owned(),
             },
             AdminRequestBody::TcpMappingShow {
-                source_node_id: REMOTE_NODE.to_owned(),
+                source_node_ref: REMOTE_NODE.to_owned(),
                 entry_id: String::new(),
             },
             AdminRequestBody::TcpMappingShow {
-                source_node_id: REMOTE_NODE.to_owned(),
+                source_node_ref: REMOTE_NODE.to_owned(),
                 entry_id: "x".repeat(257),
             },
             AdminRequestBody::TcpMappingShow {
-                source_node_id: REMOTE_NODE.to_owned(),
+                source_node_ref: REMOTE_NODE.to_owned(),
                 entry_id: "ec\nho".to_owned(),
             },
             AdminRequestBody::TcpMappingSetPort {
-                source_node_id: REMOTE_NODE.to_owned(),
+                source_node_ref: REMOTE_NODE.to_owned(),
                 entry_id: "echo".to_owned(),
                 port: 0,
             },
             AdminRequestBody::TcpMappingSetPort {
-                source_node_id: REMOTE_NODE.to_owned(),
+                source_node_ref: REMOTE_NODE.to_owned(),
                 entry_id: "echo".to_owned(),
                 port: 65_536,
             },
         ] {
             let body_debug = format!("{body:?}");
+            assert_eq!(
+                super::resolve_target(&mut body, |_, _| panic!(
+                    "unexpected lookup for {body_debug}"
+                )),
+                Err((
+                    AdminErrorCode::InvalidTcpRequest,
+                    TCP_MAPPING_REQUEST_INVALID
+                )),
+                "{body_debug}"
+            );
             let payload = mapping_request(ADMIN_PROTOCOL_VERSION, body);
             let response = admin_response(&fixture, &payload);
             let (code, message) = error_code_and_message(&response);
@@ -2213,7 +2334,7 @@ mod tests {
             mapping_request(
                 ADMIN_PROTOCOL_VERSION,
                 AdminRequestBody::TcpMappingSetPort {
-                    source_node_id: REMOTE_NODE.to_owned(),
+                    source_node_ref: REMOTE_NODE.to_owned(),
                     entry_id: entry_id.to_owned(),
                     port,
                 },
@@ -2223,7 +2344,7 @@ mod tests {
             mapping_request(
                 ADMIN_PROTOCOL_VERSION,
                 AdminRequestBody::TcpMappingSetAuto {
-                    source_node_id: REMOTE_NODE.to_owned(),
+                    source_node_ref: REMOTE_NODE.to_owned(),
                     entry_id: entry_id.to_owned(),
                 },
             )
@@ -2297,7 +2418,7 @@ mod tests {
             mapping_request(
                 ADMIN_PROTOCOL_VERSION,
                 AdminRequestBody::TcpMappingSetPort {
-                    source_node_id: source.to_owned(),
+                    source_node_ref: source.to_owned(),
                     entry_id: entry.to_owned(),
                     port,
                 },
@@ -2307,7 +2428,7 @@ mod tests {
             mapping_request(
                 ADMIN_PROTOCOL_VERSION,
                 AdminRequestBody::TcpMappingSetAuto {
-                    source_node_id: source.to_owned(),
+                    source_node_ref: source.to_owned(),
                     entry_id: entry.to_owned(),
                 },
             )

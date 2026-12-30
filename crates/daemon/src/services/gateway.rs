@@ -152,19 +152,18 @@ use nexcab_gateway::{
     WsEntrySessions,
 };
 
-use crate::directory_sync::DirectorySyncCoordinator;
+use crate::directory_sync::{DirectorySyncCoordinator, NodeResolution};
 use crate::tcp::forward::{EntryDenial, TcpCoordinator};
 use crate::tcp::management::TcpMappingHandle;
 use crate::tcp::mapping::MappingState;
 
-/// Daemon resolver for `/tcp/node:{node_ref}/{service_id}` redirects.
+/// Daemon resolver for `/node:{node_ref}/tcp/{service_id}` redirects.
 ///
 /// Resolution is a point-in-time read-only check: it never refreshes the
 /// directory, never triggers allocation, never creates or modifies listeners
-/// and never forwards request bytes. The node reference resolves directly as
-/// a 64-hex node id or uniquely through synchronized directory display names;
-/// the mapping lookup travels through the bounded management command channel
-/// and the entry-side gate reuses the listener admission layer.
+/// and never forwards request bytes. The mapping lookup travels through the
+/// bounded management command channel and the entry-side gate reuses the
+/// listener admission layer.
 pub(crate) struct DaemonTcpEntryResolver {
     directory_sync: Arc<DirectorySyncCoordinator>,
     tcp: Arc<TcpCoordinator>,
@@ -199,14 +198,6 @@ impl fmt::Debug for DaemonTcpEntryResolver {
     }
 }
 
-/// Returns whether `value` is a 64-character lowercase hex node id.
-fn is_node_id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
 impl TcpEntryResolver for DaemonTcpEntryResolver {
     fn resolve_entry<'a>(
         &'a self,
@@ -214,15 +205,13 @@ impl TcpEntryResolver for DaemonTcpEntryResolver {
         service_id: &'a str,
     ) -> TcpRedirectFuture<'a> {
         Box::pin(async move {
-            // Node reference resolution: full 64-hex ids pass through, other
-            // references resolve uniquely against synchronized display names.
-            let source_node_id = if is_node_id(node_ref) {
-                node_ref.to_owned()
-            } else {
-                match self.directory_sync.resolve_display_name(node_ref) {
-                    Ok(Some(node_id)) => node_id,
-                    Ok(None) | Err(_) => return Err(TcpRedirectError::NotFound),
+            let source_node_id = match self.directory_sync.resolve_node_reference(node_ref) {
+                Ok(NodeResolution::Found(node_id)) => node_id,
+                Ok(NodeResolution::NotFound) => return Err(TcpRedirectError::NodeNotFound),
+                Ok(NodeResolution::Ambiguous) => {
+                    return Err(TcpRedirectError::AmbiguousNodeReference);
                 }
+                Err(_) => return Err(TcpRedirectError::Unavailable),
             };
             // Local entries redirect through the local `/tcp/` route, never
             // through a remote mapping.
@@ -236,22 +225,16 @@ impl TcpEntryResolver for DaemonTcpEntryResolver {
                 // Overloaded or closed command channel.
                 Err(_) => return Err(TcpRedirectError::Unavailable),
             };
-            let mapping_active =
-                mapping.state == MappingState::Active && mapping.assigned_port.is_some();
-            if !mapping_active {
+            let Some(port) = mapping
+                .assigned_port
+                .filter(|_| mapping.state == MappingState::Active)
+            else {
                 return Err(TcpRedirectError::Unavailable);
-            }
-            let port = match mapping.assigned_port {
-                Some(port) => port,
-                None => return Err(TcpRedirectError::Unavailable),
             };
             // Entry-side gate: protocol capability, Ready session generation,
             // outbound grant, synchronized owner projection and shared
             // `tcp_port` entry, as a point-in-time check.
-            match self
-                .tcp
-                .redirect_gate(&source_node_id, service_id, mapping_active)
-            {
+            match self.tcp.redirect_gate(&source_node_id, service_id, true) {
                 Ok(()) => Ok(port),
                 Err(EntryDenial::Unauthorized) => Err(TcpRedirectError::Unauthorized),
                 Err(EntryDenial::NotFound) => Err(TcpRedirectError::NotFound),
@@ -514,7 +497,7 @@ impl GatewayService {
     /// Spawns the dedicated gateway runtime thread using the shared process
     /// stop coordinator.
     ///
-    /// `tcp_resolver` optionally serves the `/tcp/node:` redirect path; when
+    /// `tcp_resolver` optionally serves the node-prefixed TCP redirect; when
     /// absent those requests answer 501 and every other route is unchanged.
     /// `gateway_auth` optionally attaches the inbound credential validator
     /// shared with the access-control entry decision; when absent the gateway
@@ -984,12 +967,16 @@ mod tcp_resolver_tests {
     }
 
     #[tokio::test]
-    async fn resolver_returns_assigned_port_for_hex_and_display_name() {
+    async fn resolver_returns_assigned_port_for_full_id_prefix_and_display_name() {
         let fixture = ResolverFixture::new().await;
         fixture.register_session(&ready_tcp());
         let resolver = fixture.resolver();
         assert_eq!(
             resolver.resolve_entry(REMOTE_NODE, "echo").await,
+            Ok(fixture.pool_port)
+        );
+        assert_eq!(
+            resolver.resolve_entry(&REMOTE_NODE[..5], "echo").await,
             Ok(fixture.pool_port)
         );
         assert_eq!(
@@ -1000,7 +987,7 @@ mod tcp_resolver_tests {
     }
 
     #[tokio::test]
-    async fn resolver_maps_unknown_refs_and_entries_to_not_found() {
+    async fn resolver_distinguishes_unknown_nodes_from_missing_entries() {
         let fixture = ResolverFixture::new().await;
         let resolver = fixture.resolver();
         // The local node id never resolves through a remote mapping.
@@ -1008,10 +995,10 @@ mod tcp_resolver_tests {
             resolver.resolve_entry(LOCAL_NODE, "echo").await,
             Err(TcpRedirectError::NotFound)
         );
-        // Unresolvable display names and unknown entries are not found.
+        // An unknown node and a missing service have distinct diagnostics.
         assert_eq!(
             resolver.resolve_entry("ghost-node", "echo").await,
-            Err(TcpRedirectError::NotFound)
+            Err(TcpRedirectError::NodeNotFound)
         );
         assert_eq!(
             resolver.resolve_entry(REMOTE_NODE, "missing").await,

@@ -9,14 +9,9 @@
 //! Enrollment failures use fixed text keyed by error code so invitation
 //! tokens and daemon diagnostics never reach the terminal.
 //!
-//! Commands that address a peer resolve the reference locally before contacting
-//! the daemon: a full 64-character lowercase hex node id is used unchanged,
-//! otherwise a short id prefix, an existing display name or a locally persisted
-//! alias must identify exactly one node. The management protocol still carries
-//! only full node ids.
+//! Peer references are sent to the local daemon. Only that daemon knows
+//! the active relationships, published display names and private aliases.
 
-mod alias;
-mod peer;
 mod update;
 
 use std::ffi::OsString;
@@ -31,15 +26,13 @@ use nexcab_protocol::admin::{
     ServiceHealthCheck, ServiceListResult, TcpMappingView,
 };
 
-use alias::{AliasError, AliasLock, AliasStore, validate_alias};
-use peer::{ResolutionError, is_full_node_id, validate_peer_reference};
+use nexcab_core::{validate_alias, validate_node_reference};
 
 const EXIT_OK: u8 = 0;
 const EXIT_USAGE: u8 = 2;
 const EXIT_NOT_RUNNING: u8 = 3;
 const EXIT_INCOMPATIBLE_VERSION: u8 = 4;
 const EXIT_REQUEST_FAILED: u8 = 5;
-const EXIT_BUSY: u8 = 6;
 
 const USAGE: &str = "\
 Usage: nexcab status
@@ -96,9 +89,12 @@ Services:
                          use auto to allocate one from the configured pool
 
 Peer references:
-  <PEER> accepts a full 64-character lowercase hex node id, a short id
-  prefix (4+ lowercase hex characters), a display name from `node list` or
-  a local alias. Ambiguous references are refused.
+  The daemon accepts a full 64-character lowercase hex node id directly.
+  Otherwise it matches lowercase hex prefixes (4..63 characters), exact
+  display names (default node- plus the first 8 id characters) and local
+  aliases. Multiple matches must identify the same node. Unknown and
+  ambiguous references are refused. Aliases belong to this daemon's
+  database and are never shared with other nodes.
   For node alias, address and revoke, use a node id or local alias
   if the display name starts with --.
 
@@ -106,7 +102,8 @@ Service references:
   For `services` and `service list`, a target without ':' is a local group
   id. Use NODE:ENTRY to select a remote TCP mapping here or in `service tcp`.
   NODE follows the peer rules above. Everything after the first ':' is
-  the original remote entry id.
+  the original remote entry id. If a display name contains ':', use a node
+  id or local alias.
 
 Options:
   --version      Print the software version and exit
@@ -118,7 +115,6 @@ Management exit codes (see `nexcab update --help` for upgrade exit codes):
   3  daemon is not running
   4  incompatible management protocol version
   5  admin request failed
-  6  alias lock busy (another process holds it). Retry the command
 ";
 
 /// Port argument of `service tcp`: a fixed loopback port or automatic
@@ -400,7 +396,7 @@ fn parse_revoke_args(args: &[OsString]) -> Result<Command, String> {
     let Some(peer) = peer else {
         return Err("node revoke requires <PEER>".to_owned());
     };
-    validate_peer_reference(&peer)?;
+    validate_node_reference(&peer)?;
     Ok(Command::NodeRevoke { peer, direction })
 }
 
@@ -416,7 +412,7 @@ fn parse_node_list(args: &[OsString]) -> Result<Command, String> {
     let Some(peer) = list_target(args)? else {
         return Ok(Command::NodeList);
     };
-    validate_peer_reference(&peer)?;
+    validate_node_reference(&peer)?;
     Ok(Command::NodeDetail(peer))
 }
 
@@ -475,7 +471,7 @@ fn parse_setting<T>(
             "node {field} requires a peer reference before options"
         ));
     }
-    validate_peer_reference(&peer)?;
+    validate_node_reference(&peer)?;
     let setting = match values {
         [] => Setting::Show,
         [value] if value.is_empty() || value == "--clear" => Setting::Clear,
@@ -542,7 +538,7 @@ fn mapping_reference(target: &str) -> Result<Option<(&str, &str)>, String> {
     let Some((node_ref, entry_id)) = target.split_once(':') else {
         return Ok(None);
     };
-    validate_peer_reference(node_ref)?;
+    validate_node_reference(node_ref)?;
     validate_service_entry_id(entry_id)?;
     Ok(Some((node_ref, entry_id)))
 }
@@ -678,25 +674,6 @@ fn connect() -> Result<AdminClient, ExitCode> {
 }
 
 fn run_command(command: Command) -> ExitCode {
-    match &command {
-        Command::NodeAlias { peer, alias } => return run_node_alias(peer, alias),
-        Command::NodeDetail(peer) => return run_with_resolved_peer(peer, show_node),
-        Command::NodeRevoke { peer, direction } => {
-            return run_node_revoke(peer, direction.as_deref());
-        }
-        Command::NodeAddress { peer, addresses } => return run_node_address(peer, addresses),
-        Command::ServiceMapping { node_ref, entry_id } => {
-            return run_with_resolved_peer(node_ref, |client, node_id| {
-                print_mapping_result(client.tcp_mapping_show(node_id, entry_id))
-            });
-        }
-        Command::ServiceTcp {
-            node_ref,
-            entry_id,
-            port,
-        } => return run_service_tcp(node_ref, entry_id, port),
-        _ => {}
-    }
     let mut client = match connect() {
         Ok(client) => client,
         Err(code) => return code,
@@ -755,134 +732,59 @@ fn run_command(command: Command) -> ExitCode {
         },
         Command::NodeList => match client.node_list() {
             Ok(nodes) => {
-                let aliases = match AliasStore::load_default() {
-                    Ok(aliases) => aliases,
-                    Err(error) => return report_alias_error(error),
-                };
-                let by_id: std::collections::BTreeMap<_, _> =
-                    aliases.iter().map(|(alias, id)| (id, alias)).collect();
                 for node in &nodes {
-                    print_node_summary(node, by_id.get(node.node_id.as_str()).copied());
+                    print_node_summary(node);
                 }
                 ExitCode::from(EXIT_OK)
             }
             Err(error) => report_node_error(error),
         },
-        Command::NodeAlias { .. }
-        | Command::NodeDetail(_)
-        | Command::NodeRevoke { .. }
-        | Command::NodeAddress { .. }
-        | Command::ServiceMapping { .. }
-        | Command::ServiceTcp { .. } => unreachable!("handled before connecting"),
+        Command::NodeAlias { peer, alias } => run_node_alias(&mut client, &peer, &alias),
+        Command::NodeDetail(peer) => match client.node_show(&peer) {
+            Ok(node) => {
+                print_node_detail(&node);
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => report_node_error(error),
+        },
+        Command::NodeRevoke { peer, direction } => {
+            unlink_peer(&mut client, &peer, direction.as_deref())
+        }
+        Command::NodeAddress { peer, addresses } => {
+            run_node_address(&mut client, &peer, &addresses)
+        }
+        Command::ServiceMapping { node_ref, entry_id } => {
+            print_mapping_result(client.tcp_mapping_show(&node_ref, &entry_id))
+        }
+        Command::ServiceTcp {
+            node_ref,
+            entry_id,
+            port,
+        } => print_mapping_result(match port {
+            TcpPort::Port(port) => client.tcp_mapping_set_port(&node_ref, &entry_id, port),
+            TcpPort::Auto => client.tcp_mapping_set_auto(&node_ref, &entry_id),
+        }),
         Command::Version | Command::Help => unreachable!("handled before connecting"),
     }
 }
 
-/// Resolves one non-full peer reference against an alias store that is kept
-/// stable while the node list is queried.
-///
-/// The caller must hold the exclusive alias lock across loading `aliases`,
-/// calling this helper and acting on the result. Holding the lock while the
-/// read-only `node list` request is in flight prevents an alias write from
-/// committing between the node list snapshot and the alias mapping, so the
-/// candidate union is never built from two different snapshots.
-fn resolve_reference_locked(
+fn run_node_address(
     client: &mut AdminClient,
-    reference: &str,
-    aliases: &AliasStore,
-) -> Result<String, ExitCode> {
-    let nodes = match client.node_list() {
-        Ok(nodes) => nodes,
-        Err(error) => return Err(report_node_error(error)),
-    };
-    peer::resolve_peer(reference, &nodes, aliases).map_err(report_resolution_error)
-}
-
-/// Runs one peer-addressed command after resolving the reference to a full
-/// node id.
-///
-/// A full node id connects directly without touching the alias store. Any
-/// other reference holds the alias lock across loading `aliases.toml`, the
-/// read-only `node list` query and the requested command, so alias writes
-/// cannot commit between the node snapshot and the mapping, and the lock is
-/// released when the closure returns.
-fn run_with_resolved_peer(
     peer: &str,
-    action: impl FnOnce(&mut AdminClient, &str) -> ExitCode,
+    addresses: &Setting<Vec<String>>,
 ) -> ExitCode {
-    if is_full_node_id(peer) {
-        let mut client = match connect() {
-            Ok(client) => client,
-            Err(code) => return code,
-        };
-        return action(&mut client, peer);
-    }
-    // Hold the alias lock before connecting and querying the node list so the
-    // node snapshot and the alias mapping belong to one consistent state and
-    // no daemon connection waits idle on the lock.
-    let _lock = match AliasLock::acquire_default() {
-        Ok(lock) => lock,
-        Err(error) => return report_alias_error(error),
+    let result = match addresses {
+        Setting::Show => client.node_address_list(peer),
+        Setting::Set(values) => client.node_address_set(peer, values),
+        Setting::Clear => client.node_address_clear(peer),
     };
-    let aliases = match AliasStore::load_default() {
-        Ok(store) => store,
-        Err(error) => return report_alias_error(error),
-    };
-    let mut client = match connect() {
-        Ok(client) => client,
-        Err(code) => return code,
-    };
-    let node_id = match resolve_reference_locked(&mut client, peer, &aliases) {
-        Ok(node_id) => node_id,
-        Err(code) => return code,
-    };
-    action(&mut client, &node_id)
-}
-
-fn show_node(client: &mut AdminClient, node_id: &str) -> ExitCode {
-    match client.node_show(node_id) {
-        Ok(node) => {
-            print_node_detail(&node);
+    match result {
+        Ok(view) => {
+            print_node_address(&view);
             ExitCode::from(EXIT_OK)
         }
-        Err(error) => report_node_error(error),
+        Err(error) => report_node_address_error(error),
     }
-}
-
-fn run_node_revoke(peer: &str, direction: Option<&str>) -> ExitCode {
-    run_with_resolved_peer(peer, |client, node_id| {
-        unlink_peer(client, node_id, direction)
-    })
-}
-
-/// Runs `service tcp <NODE_REF>:<ENTRY_ID> <PORT|auto>`: resolves the node
-/// reference and binds the mapping to a fixed port or restores automatic
-/// allocation, then prints the six mapping fields.
-fn run_service_tcp(node_ref: &str, entry_id: &str, port: &TcpPort) -> ExitCode {
-    run_with_resolved_peer(node_ref, |client, node_id| {
-        let result = match port {
-            TcpPort::Port(port) => client.tcp_mapping_set_port(node_id, entry_id, *port),
-            TcpPort::Auto => client.tcp_mapping_set_auto(node_id, entry_id),
-        };
-        print_mapping_result(result)
-    })
-}
-
-fn run_node_address(peer: &str, addresses: &Setting<Vec<String>>) -> ExitCode {
-    run_with_resolved_peer(peer, |client, node_id| {
-        let result = match addresses {
-            Setting::Show => client.node_address_list(node_id),
-            Setting::Set(values) => client.node_address_set(node_id, values),
-            Setting::Clear => client.node_address_clear(node_id),
-        };
-        match result {
-            Ok(view) => {
-                print_node_address(&view);
-                ExitCode::from(EXIT_OK)
-            }
-            Err(error) => report_node_address_error(error),
-        }
-    })
 }
 
 fn unlink_peer(client: &mut AdminClient, peer: &str, direction: Option<&str>) -> ExitCode {
@@ -897,76 +799,29 @@ fn unlink_peer(client: &mut AdminClient, peer: &str, direction: Option<&str>) ->
     }
 }
 
-fn report_resolution_error(error: ResolutionError) -> ExitCode {
-    eprintln!("nexcab: {error}");
-    ExitCode::from(EXIT_REQUEST_FAILED)
-}
-
-fn report_alias_error(error: AliasError) -> ExitCode {
-    eprintln!("nexcab: {error}");
-    match error {
-        AliasError::Busy { .. } => ExitCode::from(EXIT_BUSY),
-        _ => ExitCode::from(EXIT_REQUEST_FAILED),
-    }
-}
-
-fn print_alias(alias: &str, node_id: &str) {
-    println!("alias: {alias} node_id: {node_id}");
-}
-
-fn run_node_alias(peer: &str, action: &Setting<String>) -> ExitCode {
-    // Only reading a full id can skip the lock. Every writer and every
-    // lookup by name uses the same alias snapshot through resolution and save.
-    let _lock = if is_full_node_id(peer) && matches!(action, Setting::Show) {
-        None
-    } else {
-        match AliasLock::acquire_default() {
-            Ok(lock) => Some(lock),
-            Err(error) => return report_alias_error(error),
-        }
-    };
-    let mut store = match AliasStore::load_default() {
-        Ok(store) => store,
-        Err(error) => return report_alias_error(error),
-    };
-    let node_id = if is_full_node_id(peer) {
-        peer.to_owned()
-    } else {
-        let mut client = match connect() {
-            Ok(client) => client,
-            Err(code) => return code,
-        };
-        match resolve_reference_locked(&mut client, peer, &store) {
-            Ok(node_id) => node_id,
-            Err(code) => return code,
-        }
-    };
-    match action {
-        Setting::Show => print_alias(store.alias_for_node(&node_id).unwrap_or("-"), &node_id),
-        Setting::Set(alias) => {
-            match store.assign(&node_id, alias) {
-                Ok(true) => {
-                    if let Err(error) = store.save_default() {
-                        return report_alias_error(error);
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => return report_alias_error(error),
-            }
-            print_alias(alias, &node_id);
-        }
+fn run_node_alias(client: &mut AdminClient, peer: &str, action: &Setting<String>) -> ExitCode {
+    let result = match action {
+        Setting::Show => client.node_alias_show(peer),
+        Setting::Set(alias) => client
+            .node_alias_set(peer, alias)
+            .map(|(id, value)| (id, Some(value))),
         Setting::Clear => {
-            let Some(alias) = store.remove_for_node(&node_id) else {
-                eprintln!("nexcab: alias not found: {peer}");
-                return ExitCode::from(EXIT_REQUEST_FAILED);
+            return match client.node_alias_clear(peer) {
+                Ok((_, alias)) => {
+                    println!("alias removed: {alias}");
+                    ExitCode::from(EXIT_OK)
+                }
+                Err(error) => report_alias_error(error),
             };
-            if let Err(error) = store.save_default() {
-                return report_alias_error(error);
-            }
-            println!("alias removed: {alias}");
         }
+    };
+    match result {
+        Ok((id, alias)) => {
+            println!("alias: {} node_id: {id}", alias.as_deref().unwrap_or("-"));
+            ExitCode::from(EXIT_OK)
+        }
+        Err(error) => report_alias_error(error),
     }
-    ExitCode::from(EXIT_OK)
 }
 
 fn run_service_file(client: &mut AdminClient, path: &Path, group_id: &str) -> ExitCode {
@@ -1098,115 +953,76 @@ fn print_tcp_mapping_lines(mappings: &[TcpMappingView]) {
     }
 }
 
-/// Reports a node diagnostics failure using fixed text keyed by error code.
-///
-/// Server-provided error messages are never echoed for node diagnostics, so a
-/// raw storage or internal diagnostic cannot reach the terminal. Exit codes
-/// are unchanged (3 not running, 4 incompatible version, 5 request failed).
+/// Only display local labels: a remote diagnostic could contain a token,
+/// private node details or a raw storage error.
+fn report_peer_error(error: AdminError, describe: fn(AdminErrorCode) -> &'static str) -> ExitCode {
+    let AdminError::ServerError { code, .. } = error else {
+        return report_error(error);
+    };
+    let label = match code {
+        AdminErrorCode::InvalidNodeRequest => "invalid node request",
+        AdminErrorCode::NodeNotFound => "node not found",
+        AdminErrorCode::AmbiguousNodeReference => "ambiguous node reference. Use the full node id",
+        _ => describe(code),
+    };
+    eprintln!("nexcab: {label} ({code})");
+    ExitCode::from(EXIT_REQUEST_FAILED)
+}
+
+fn report_alias_error(error: AdminError) -> ExitCode {
+    report_peer_error(error, |code| match code {
+        AdminErrorCode::AliasConflict => "alias already assigned to another node",
+        AdminErrorCode::AliasNotFound => "alias not found",
+        AdminErrorCode::UnsupportedRequest => "node aliases are not supported by the daemon",
+        _ => "node aliases are unavailable",
+    })
+}
+
 fn report_node_error(error: AdminError) -> ExitCode {
-    match error {
-        AdminError::ServerError { code, .. } => {
-            let label = match code {
-                AdminErrorCode::NodeNotFound => "node not found",
-                AdminErrorCode::InvalidNodeRequest => "invalid node request",
-                AdminErrorCode::UnsupportedRequest => {
-                    "node diagnostics are not supported by the daemon"
-                }
-                AdminErrorCode::ResponseTooLarge => {
-                    "node list response exceeds management frame limit"
-                }
-                _ => "node diagnostics are unavailable",
-            };
-            eprintln!("nexcab: {label} ({code})");
-            ExitCode::from(EXIT_REQUEST_FAILED)
-        }
-        other => report_error(other),
-    }
+    report_peer_error(error, |code| match code {
+        AdminErrorCode::UnsupportedRequest => "node diagnostics are not supported by the daemon",
+        AdminErrorCode::ResponseTooLarge => "node list response exceeds management frame limit",
+        _ => "node diagnostics are unavailable",
+    })
 }
 
-/// Reports a node address maintenance failure using fixed text keyed by error
-/// code. Server-provided messages (which may carry storage diagnostics) are
-/// never echoed; exit codes stay 3 not running, 4 incompatible, 5 failed.
 fn report_node_address_error(error: AdminError) -> ExitCode {
-    match error {
-        AdminError::ServerError { code, .. } => {
-            let label = match code {
-                AdminErrorCode::NodeNotFound => "node not found",
-                AdminErrorCode::InvalidNodeRequest => "invalid node request",
-                AdminErrorCode::UnsupportedRequest => {
-                    "node address maintenance is not supported by the daemon"
-                }
-                AdminErrorCode::ResponseTooLarge => {
-                    "node address response exceeds management frame limit"
-                }
-                _ => "node address maintenance is unavailable",
-            };
-            eprintln!("nexcab: {label} ({code})");
-            ExitCode::from(EXIT_REQUEST_FAILED)
+    report_peer_error(error, |code| match code {
+        AdminErrorCode::UnsupportedRequest => {
+            "node address maintenance is not supported by the daemon"
         }
-        other => report_error(other),
-    }
+        AdminErrorCode::ResponseTooLarge => "node address response exceeds management frame limit",
+        _ => "node address maintenance is unavailable",
+    })
 }
 
-/// Reports a TCP mapping management failure using fixed text keyed by error
-/// code. Server-provided messages (which may carry raw storage diagnostics)
-/// are never echoed; exit codes stay 3 not running, 4 incompatible version,
-/// 5 failed.
 fn report_tcp_mapping_error(error: AdminError) -> ExitCode {
-    match error {
-        AdminError::ServerError { code, .. } => {
-            let label = match code {
-                AdminErrorCode::InvalidTcpRequest => "invalid tcp request",
-                AdminErrorCode::TcpTargetNotFound => "tcp mapping not found",
-                AdminErrorCode::TcpTargetNotTcpPort => "target is not a remote tcp_port mapping",
-                AdminErrorCode::TcpPortConflict => "tcp port is already assigned",
-                AdminErrorCode::TcpPortUnavailable => "tcp port is unavailable",
-                AdminErrorCode::TcpPoolExhausted => "tcp port pool is exhausted",
-                AdminErrorCode::UnsupportedRequest => {
-                    "tcp port management is not supported by the daemon"
-                }
-                AdminErrorCode::ResponseTooLarge => {
-                    "tcp mapping response exceeds management frame limit"
-                }
-                _ => "tcp port management is unavailable",
-            };
-            eprintln!("nexcab: {label} ({code})");
-            ExitCode::from(EXIT_REQUEST_FAILED)
-        }
-        other => report_error(other),
-    }
+    report_peer_error(error, |code| match code {
+        AdminErrorCode::InvalidTcpRequest => "invalid tcp request",
+        AdminErrorCode::TcpTargetNotFound => "tcp mapping not found",
+        AdminErrorCode::TcpTargetNotTcpPort => "target is not a remote tcp_port mapping",
+        AdminErrorCode::TcpPortConflict => "tcp port is already assigned",
+        AdminErrorCode::TcpPortUnavailable => "tcp port is unavailable",
+        AdminErrorCode::TcpPoolExhausted => "tcp port pool is exhausted",
+        AdminErrorCode::UnsupportedRequest => "tcp port management is not supported by the daemon",
+        AdminErrorCode::ResponseTooLarge => "tcp mapping response exceeds management frame limit",
+        _ => "tcp port management is unavailable",
+    })
 }
 
-/// Reports a node invitation, join or revocation failure
-/// using fixed text keyed by error code.
-///
-/// Server-provided messages are never echoed: they may carry raw transport or
-/// storage diagnostics, and an invitation token must never be repeated on
-/// stderr. Exit codes stay 3 not running, 4 incompatible version, 5 failed.
 fn report_enrollment_error(error: AdminError) -> ExitCode {
-    match error {
-        AdminError::ServerError { code, .. } => {
-            let label = match code {
-                AdminErrorCode::NodeConflict => "node enrollment conflict",
-                AdminErrorCode::NodeExpired => "invitation or operation expired",
-                AdminErrorCode::NodeTokenInvalid => "invitation token is invalid",
-                AdminErrorCode::NodeIdentityMismatch => "node identity mismatch",
-                AdminErrorCode::NodeNotFound => "node not found",
-                AdminErrorCode::NodeNetwork => "node network is unavailable",
-                AdminErrorCode::InvalidNodeRequest => "invalid node request",
-                AdminErrorCode::UnsupportedRequest => {
-                    "node enrollment is not supported by the daemon"
-                }
-                AdminErrorCode::ResponseTooLarge => {
-                    "node enrollment response exceeds management frame limit"
-                }
-                _ => "node enrollment is unavailable",
-            };
-            eprintln!("nexcab: {label} ({code})");
-            ExitCode::from(EXIT_REQUEST_FAILED)
+    report_peer_error(error, |code| match code {
+        AdminErrorCode::NodeConflict => "node enrollment conflict",
+        AdminErrorCode::NodeExpired => "invitation or operation expired",
+        AdminErrorCode::NodeTokenInvalid => "invitation token is invalid",
+        AdminErrorCode::NodeIdentityMismatch => "node identity mismatch",
+        AdminErrorCode::NodeNetwork => "node network is unavailable",
+        AdminErrorCode::UnsupportedRequest => "node enrollment is not supported by the daemon",
+        AdminErrorCode::ResponseTooLarge => {
+            "node enrollment response exceeds management frame limit"
         }
-        other => report_error(other),
-    }
+        _ => "node enrollment is unavailable",
+    })
 }
 
 fn report_error(error: AdminError) -> ExitCode {
@@ -1263,12 +1079,12 @@ fn print_relation(relation: &NodeRelationView) {
     );
 }
 
-fn print_node_summary(node: &NodeSummaryView, alias: Option<&str>) {
+fn print_node_summary(node: &NodeSummaryView) {
     println!(
         "node: {} name={} alias={} state={} offline_reason={}",
         node.node_id,
-        node.name.as_deref().unwrap_or("-"),
-        alias.unwrap_or("-"),
+        node.name,
+        node.alias.as_deref().unwrap_or("-"),
         node.state.as_str(),
         node.offline_reason
             .map(|reason| reason.as_str())
@@ -1286,7 +1102,8 @@ fn print_node_address(view: &NodeAddressView) {
 
 fn print_node_detail(node: &NodeDetailView) {
     println!("node_id: {}", node.node_id);
-    println!("name: {}", node.name.as_deref().unwrap_or("-"));
+    println!("name: {}", node.name);
+    println!("alias: {}", node.alias.as_deref().unwrap_or("-"));
     println!("state: {}", node.state.as_str());
     println!(
         "offline_reason: {}",

@@ -267,7 +267,7 @@ fn assert_port_bindable(addr: SocketAddr) {
 }
 
 /// A 64-character lowercase hex node id matching no local or synchronized
-/// node: the gateway `/tcp/node:` resolution answers `not_found` through the
+/// node: the gateway's node-prefixed TCP route answers 404 through the
 /// bounded mapping command channel, proving that worker responsive during
 /// the retry wait.
 fn unknown_node_ref() -> String {
@@ -423,7 +423,7 @@ fn run_attempt(attempt: usize, window_guard: Duration) -> AttemptOutcome {
             0 => ("/".into(), 404),
             1 => ("/api/directory".into(), 200),
             _ => (
-                format!("/tcp/node:{}/probe", unknown_node_ref()).into(),
+                format!("/node:{}/tcp/probe", unknown_node_ref()).into(),
                 404,
             ),
         };

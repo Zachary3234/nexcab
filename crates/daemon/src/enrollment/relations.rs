@@ -296,42 +296,6 @@ impl EnrollmentStore {
         Ok(peers)
     }
 
-    /// Returns `(node_id, stored_name)` for peers that currently have at least
-    /// one active relation, sorted by node id.
-    ///
-    /// The stored name is empty when the peer has no `peers` row (for example
-    /// on the applicant side) or no name was recorded.
-    pub fn active_relation_nodes(&mut self) -> Result<Vec<(String, String)>, EnrollmentError> {
-        let connection = self.database.read()?;
-        let mut statement = connection.prepare(
-            "SELECT r.peer, COALESCE(p.name, '') FROM \
-             (SELECT DISTINCT peer FROM relations WHERE state = 'active') r \
-             LEFT JOIN peers p ON p.node_id = r.peer ORDER BY r.peer",
-        )?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let mut nodes = Vec::new();
-        for row in rows {
-            nodes.push(row?);
-        }
-        Ok(nodes)
-    }
-
-    /// Returns the stored display name for `peer`, if a `peers` row exists.
-    pub fn peer_name(&mut self, peer: &str) -> Result<Option<String>, EnrollmentError> {
-        let row: Option<(String,)> = self
-            .database
-            .read()?
-            .query_row(
-                "SELECT name FROM peers WHERE node_id = ?1",
-                params![peer],
-                |row| Ok((row.get(0)?,)),
-            )
-            .optional()?;
-        Ok(row
-            .map(|(name,)| name.trim().to_owned())
-            .filter(|name| !name.is_empty()))
-    }
-
     /// Returns the stored peer public key for `node_id`, if any.
     pub fn peer_key(&mut self, node_id: &str) -> Result<Option<String>, EnrollmentError> {
         Ok(self

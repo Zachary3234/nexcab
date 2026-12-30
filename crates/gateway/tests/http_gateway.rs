@@ -1306,8 +1306,31 @@ async fn directory_reserved_scope_never_forwards_and_returns_local_directory() {
     let method = send_request(gateway.addr(), "POST", "/api/directory", &[], Some(b"x")).await;
     assert_eq!(method.status, 405);
     assert_eq!(method.header("allow"), Some("GET"));
-    let node = send_request(gateway.addr(), "POST", "/api/node:gpu/v1", &[], None).await;
+    let node = send_request(gateway.addr(), "POST", "/node:gpu/api/v1", &[], None).await;
     assert_eq!(node.status, 501);
+    let remote_dir = send_request(
+        gateway.addr(),
+        "GET",
+        "/node:gpu/api/directory/?k=1",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(remote_dir.status, 404);
+    assert_eq!(remote_dir.header("content-type"), Some("application/json"));
+    let remote_method =
+        send_request(gateway.addr(), "POST", "/node:gpu/api/directory", &[], None).await;
+    assert_eq!(remote_method.status, 405);
+    assert_eq!(remote_method.header("allow"), Some("GET"));
+    for target in [
+        "/api/node:gpu/v1",
+        "/node:gpu/node:other/api/v1",
+        "/node:gpu/api/node:other/v1",
+        "/node:gpu/tcp/node:other/web",
+    ] {
+        let response = send_request(gateway.addr(), "GET", target, &[], None).await;
+        assert_eq!(response.status, 404, "unexpected response for {target}");
+    }
     assert!(upstream.requests().is_empty());
 
     let not_reserved = send_request(gateway.addr(), "GET", "/api/directoryfoo/x", &[], None).await;

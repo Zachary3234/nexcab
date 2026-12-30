@@ -379,6 +379,13 @@ test("post-migration structural and semantic faults block the cutover and keep t
     const cases = [
       { label: "missing table", sql: "DROP TABLE invites", expect: /table invites is missing/ },
       { label: "missing index", sql: "DROP INDEX tcp_mappings_port_unique", expect: /TCP mapping port index is missing/ },
+      { label: "missing alias index", sql: "DROP INDEX local_aliases_alias_unique", expect: /local alias index is missing/ },
+      {
+        label: "same name wrong alias index",
+        sql: "DROP INDEX local_aliases_alias_unique; CREATE INDEX local_aliases_alias_unique ON local_aliases(alias)",
+        expect: /local alias contract is invalid/,
+      },
+      { label: "changed alias", sql: "UPDATE local_aliases SET alias = 'changed'", expect: /table local_aliases changed/ },
       { label: "identity changed", sql: `UPDATE local_identity SET node_id = '${"b".repeat(64)}'`, expect: /local_identity changed/ },
       { label: "protected table changed", sql: "DELETE FROM invites", expect: /table invites changed/ },
     ];
@@ -424,6 +431,7 @@ test("business state survives upgrade, successor failure keeps it, and the real 
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `business upgrade failed: ${combinedOutput(upgrade)}`);
     assert.equal(readLedger(scene).phase, "completed");
     let stateAfterUpgrade = businessState(scene.dbPath, scene);
+    assert.deepEqual(stateAfterUpgrade.local_aliases, [[scene.peer, "Edge.Lan"]], "private alias and spelling preserved");
     assert.deepEqual(stateAfterUpgrade.invites, scene.before.business.invites, "consumed invite state preserved (not resurrected)");
     assert.ok(stateAfterUpgrade.invites.every((row) => row[1] === "consumed"), "no invite returned to pending");
     assert.deepEqual(stateAfterUpgrade.revoked_relation, scene.before.business.revoked_relation, "revoked relation preserved (not resurrected)");
@@ -448,7 +456,10 @@ test("business state survives upgrade, successor failure keeps it, and the real 
     const serviceList = runInstalledCli(scene.installDir, runtime2, ["service", "list"]);
     assert.equal(serviceList.status, 0, `service list failed: ${serviceList.stderr}`);
     assert.match(serviceList.stdout, /group: web/);
-    const mapping = runInstalledCli(scene.installDir, runtime2, ["service", "list", `${scene.peer}:${scene.entry}`]);
+    const alias = runInstalledCli(scene.installDir, runtime2, ["node", "alias", "edge.lan"]);
+    assert.equal(alias.status, 0, alias.stderr);
+    assert.equal(alias.stdout.trim(), "alias: Edge.Lan node_id: " + scene.peer);
+    const mapping = runInstalledCli(scene.installDir, runtime2, ["service", "list", "edge.lan:" + scene.entry]);
     assert.equal(mapping.status, 0, `service list mapping failed: ${mapping.stderr}`);
     assert.match(mapping.stdout, new RegExp(`assigned_port: ${scene.fixedPort}`));
     assert.match(mapping.stdout, /mode: manual/);

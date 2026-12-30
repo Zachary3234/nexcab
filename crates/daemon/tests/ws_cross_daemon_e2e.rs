@@ -719,7 +719,7 @@ impl Drop for Nodes {
 }
 
 async fn wait_functional_ready(gateway: SocketAddr, owner_id: &str, upstream: &TestUpstream) {
-    let target = format!("/api/node:{owner_id}/ws/");
+    let target = format!("/node:{owner_id}/api/ws/");
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
         let (status, body) = plain_get(gateway, &target).await;
@@ -769,15 +769,20 @@ async fn plain_get(gateway: SocketAddr, target: &str) -> (u16, String) {
 /// keeps its old semantics.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ws_cross_node_full_path_and_relay() {
-    let nodes = Nodes::start().await;
+    let mut nodes = Nodes::start().await;
     let gateway = nodes.gateway();
-    let target = format!("/api/node:{}/ws/", nodes.owner_id);
+    nodes
+        .entry
+        .client()
+        .node_alias_set(&nodes.owner_id, "Ws-Owner")
+        .expect("assign WebSocket owner alias");
+    let target = "/node:ws-owner/api/ws/";
 
     // Pre-read frame handoff: the handshake and the first frame are written
     // in one segment so the entry hyper server pre-reads the frame beyond the
     // request head and hands it to the relay.
     let mut client = WsClient::connect(gateway, {
-        let mut head = ws_handshake(&target, WS_KEY, None, &[]);
+        let mut head = ws_handshake(target, WS_KEY, None, &[]);
         head.extend_from_slice(&encode_test_frame(
             true,
             0x1,
@@ -852,10 +857,10 @@ async fn ws_cross_node_full_path_and_relay() {
     assert_eq!(payload, b"pg", "ping must relay transparently");
 
     // Plain path zero regression on the same WS-capable session pair.
-    let (status, body) = plain_get(gateway, &target).await;
+    let (status, body) = plain_get(gateway, target).await;
     assert_eq!(status, 200, "plain path regression: {body}");
     assert!(body.starts_with("echo:/ws/:"), "body: {body}");
-    let (status, body) = plain_get(gateway, &format!("/api/node:{}/v1/", nodes.owner_id)).await;
+    let (status, body) = plain_get(gateway, &format!("/node:{}/api/v1/", nodes.owner_id)).await;
     assert_eq!(status, 200, "plain /v1/ regression: {body}");
     assert!(body.starts_with("echo:/v1/:"), "body: {body}");
 }
@@ -867,7 +872,7 @@ async fn ws_cross_node_full_path_and_relay() {
 async fn ws_cross_node_disconnect_closes_both_ends() {
     let nodes = Nodes::start().await;
     let gateway = nodes.gateway();
-    let target = format!("/api/node:{}/ws/", nodes.owner_id);
+    let target = format!("/node:{}/api/ws/", nodes.owner_id);
 
     // Client disconnect: after a live echo, dropping the client socket must
     // tear down the owner-side upstream connection (the upstream echo loop
@@ -907,7 +912,7 @@ async fn ws_cross_node_disconnect_closes_both_ends() {
 
     // Upstream-initiated close: the client receives the upstream frame and
     // then EOF (backward teardown across the SSH channel).
-    let eof_target = format!("/api/node:{}/wseof/", nodes.owner_id);
+    let eof_target = format!("/node:{}/api/wseof/", nodes.owner_id);
     let mut client = WsClient::connect(gateway, ws_handshake(&eof_target, WS_KEY, None, &[]))
         .await
         .expect("connect wseof");
@@ -932,7 +937,7 @@ async fn ws_cross_node_disconnect_closes_both_ends() {
 async fn ws_cross_node_origin_policy() {
     let nodes = Nodes::start().await;
     let gateway = nodes.gateway();
-    let target = format!("/api/node:{}/wso/", nodes.owner_id);
+    let target = format!("/node:{}/api/wso/", nodes.owner_id);
 
     // Denied Origin: 403, never dialed.
     let ws_before = nodes.upstream.ws_handshake_count();
@@ -1014,7 +1019,7 @@ async fn ws_cross_node_failure_mappings() {
     let gateway = nodes.gateway();
 
     // Owner entry without a WebSocket policy: 501, upstream never dialed.
-    let plain_target = format!("/api/node:{}/v1/", nodes.owner_id);
+    let plain_target = format!("/node:{}/api/v1/", nodes.owner_id);
     let mut client = WsClient::connect(gateway, ws_handshake(&plain_target, WS_KEY, None, &[]))
         .await
         .expect("connect no-policy");
@@ -1025,7 +1030,7 @@ async fn ws_cross_node_failure_mappings() {
     );
 
     // Malformed handshake candidate (invalid key): 400, no upstream WS dial.
-    let ws_target = format!("/api/node:{}/ws/", nodes.owner_id);
+    let ws_target = format!("/node:{}/api/ws/", nodes.owner_id);
     let ws_before = nodes.upstream.ws_handshake_count();
     let mut client = WsClient::connect(
         gateway,
@@ -1045,7 +1050,7 @@ async fn ws_cross_node_failure_mappings() {
     );
 
     // Bad upstream 101 (accept mismatch): 502, never a commit.
-    let bad_target = format!("/api/node:{}/bad101/", nodes.owner_id);
+    let bad_target = format!("/node:{}/api/bad101/", nodes.owner_id);
     let mut client = WsClient::connect(gateway, ws_handshake(&bad_target, WS_KEY, None, &[]))
         .await
         .expect("connect bad101");
@@ -1062,7 +1067,7 @@ async fn ws_cross_node_failure_mappings() {
 async fn ws_cross_node_upstream_timeout_is_504() {
     let nodes = Nodes::start().await;
     let gateway = nodes.gateway();
-    let target = format!("/api/node:{}/slow101/", nodes.owner_id);
+    let target = format!("/node:{}/api/slow101/", nodes.owner_id);
     let mut client = WsClient::connect(gateway, ws_handshake(&target, WS_KEY, None, &[]))
         .await
         .expect("connect slow101");
@@ -1085,7 +1090,7 @@ async fn ws_cross_node_upstream_timeout_is_504() {
 async fn ws_cross_node_revocation_closes_session() {
     let mut nodes = Nodes::start().await;
     let gateway = nodes.gateway();
-    let target = format!("/api/node:{}/ws/", nodes.owner_id);
+    let target = format!("/node:{}/api/ws/", nodes.owner_id);
 
     let mut client = WsClient::connect(gateway, ws_handshake(&target, WS_KEY, None, &[]))
         .await
@@ -1133,7 +1138,7 @@ async fn ws_cross_node_revocation_closes_session() {
 async fn ws_cross_node_single_direction_revocation_closes_session() {
     let mut nodes = Nodes::start().await;
     let gateway = nodes.gateway();
-    let target = format!("/api/node:{}/ws/", nodes.owner_id);
+    let target = format!("/node:{}/api/ws/", nodes.owner_id);
 
     let mut client = WsClient::connect(gateway, ws_handshake(&target, WS_KEY, None, &[]))
         .await
@@ -1179,7 +1184,7 @@ async fn ws_cross_node_single_direction_revocation_closes_session() {
 async fn ws_cross_node_service_disable_closes_session() {
     let mut nodes = Nodes::start().await;
     let gateway = nodes.gateway();
-    let target = format!("/api/node:{}/ws/", nodes.owner_id);
+    let target = format!("/node:{}/api/ws/", nodes.owner_id);
 
     let mut client = WsClient::connect(gateway, ws_handshake(&target, WS_KEY, None, &[]))
         .await
@@ -1477,7 +1482,7 @@ async fn ws_cross_node_https_upstream_uses_os_trust_tls_dial() {
 
     // 6. The https WebSocket upstream works end to end over the owner's
     //    OS-trust TLS dial.
-    let target = format!("/api/node:{owner_id}/wstls/");
+    let target = format!("/node:{owner_id}/api/wstls/");
     let mut client = WsClient::connect(gateway, ws_handshake(&target, WS_KEY, None, &[]))
         .await
         .expect("connect gateway");
@@ -1504,7 +1509,7 @@ async fn ws_cross_node_https_upstream_uses_os_trust_tls_dial() {
     );
 
     // 7. The plaintext WebSocket upstream on the same pair keeps working.
-    let plain_target = format!("/api/node:{owner_id}/ws/");
+    let plain_target = format!("/node:{owner_id}/api/ws/");
     let mut plain_client =
         WsClient::connect(gateway, ws_handshake(&plain_target, WS_KEY, None, &[]))
             .await

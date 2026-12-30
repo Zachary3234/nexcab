@@ -12,6 +12,7 @@ mod codec;
 mod invite;
 mod issuer;
 mod recovery;
+pub(crate) mod reference;
 mod relations;
 mod types;
 

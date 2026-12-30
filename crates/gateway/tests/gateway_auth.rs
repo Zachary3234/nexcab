@@ -1010,7 +1010,7 @@ async fn node_route_query_strips_credential_before_channel() {
         gateway_addr,
         &build_request_bytes(
             "GET",
-            &format!("/api/node:node1/svc?token={GOOD_TOKEN}&k=1"),
+            &format!("/node:node1/api/svc?token={GOOD_TOKEN}&k=1"),
             &[(
                 "Cookie",
                 "session=abc; nexcab_gateway_token=stale-old-value",

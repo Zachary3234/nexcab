@@ -3,11 +3,9 @@
 //! CLI tests for remote TCP mapping management: the `service list` mapping
 //! lines, `service list <NODE:ENTRY>` and `service tcp <NODE:ENTRY>
 //! <PORT|auto>`. The harness spawns the real `nexcab` binary against a fake
-//! Unix-socket management server so request encoding, peer resolution, output
+//! Unix-socket management server so request encoding, peer references, output
 //! formatting and exit codes are observed end to end.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
@@ -15,9 +13,9 @@ use std::thread;
 
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody,
-    AdminResponse, AdminResponseBody, MappingMode, MappingState, NodeConnectionState,
-    NodeSummaryView, ServiceEndpointType, ServiceEntryView, ServiceGroupView, ServiceVisibility,
-    TcpMappingView, decode_request, encode_response,
+    AdminResponse, AdminResponseBody, MappingMode, MappingState, ServiceEndpointType,
+    ServiceEntryView, ServiceGroupView, ServiceVisibility, TcpMappingView, decode_request,
+    encode_response,
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
 
@@ -75,8 +73,6 @@ fn run_cli_against<F>(handler: F, args: &[&str]) -> CliRun
 where
     F: FnOnce(&mut UnixStream) + Send,
 {
-    // Isolate the alias home so non-full reference resolution never touches
-    // the real user home during tests.
     let home_root = tempfile::tempdir().expect("home temp dir");
     let home = home_root.path().join("home");
     run_cli_against_home(handler, Some(&home), args)
@@ -137,15 +133,6 @@ fn mapping(
         mode,
         state,
         last_error: last_error.map(str::to_owned),
-    }
-}
-
-fn summary(id: char, name: Option<&str>) -> NodeSummaryView {
-    NodeSummaryView {
-        node_id: node_id(id),
-        name: name.map(str::to_owned),
-        state: NodeConnectionState::Unavailable,
-        offline_reason: None,
     }
 }
 
@@ -210,13 +197,6 @@ fn set_auto_response(mapping: TcpMappingView) -> AdminResponse {
     }
 }
 
-fn node_list_response(nodes: Vec<NodeSummaryView>) -> AdminResponse {
-    AdminResponse {
-        protocol: ADMIN_PROTOCOL_VERSION,
-        body: AdminResponseBody::NodeList { nodes },
-    }
-}
-
 /// The local group block printed by `service list` before any mapping lines.
 const WEB_GROUP_BLOCK: &str = "snapshot_version: 1\n\
 group: web (Web) visibility=shared enabled=true\n  \
@@ -224,7 +204,7 @@ entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.
 
 // ---------------------------------------------------------------------------
 // Usage errors: every syntax check happens before connecting, so a malformed
-// argument exits 2 without a daemon connection or an alias-file access.
+// argument exits 2 without a daemon connection.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -325,8 +305,12 @@ fn service_mapping_usage_errors_exit_two_without_connecting() {
             run.stderr
         );
     }
-    assert!(!home.path().join("aliases.lock").exists());
-    assert!(!home.path().join("aliases.toml").exists());
+    assert!(
+        std::fs::read_dir(home.path())
+            .expect("read isolated home")
+            .next()
+            .is_none()
+    );
     // A mistyped port value is never echoed back to the terminal.
     let echo = run_cli(runtime.path(), &["service", "tcp", "node:entry", "s3cr3t"]);
     assert_eq!(echo.status.code(), Some(2));
@@ -539,13 +523,12 @@ fn service_detail_mapping_form_sends_full_node_id_and_prints_six_fields() {
         );
         let run = run_cli_against_home(
             |stream| {
-                // A full node id skips the node list and the alias lock entirely.
                 let request = read_request(stream);
                 assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
                 assert_eq!(
                     request.body,
                     AdminRequestBody::TcpMappingShow {
-                        source_node_id: id_a.clone(),
+                        source_node_ref: id_a.clone(),
                         entry_id: entry_id.to_owned(),
                     }
                 );
@@ -569,41 +552,22 @@ last_error: -\n"
         );
         assert_eq!(run.stderr, "");
     }
-    assert!(!home.path().join("aliases.lock").exists());
 }
 
 #[test]
-fn service_detail_resolves_display_name_short_id_and_alias_to_full_node_id() {
+fn service_detail_sends_display_name_short_id_and_alias_directly() {
     let id_a = node_id('a');
-    // A persisted alias plus a node list carrying the display name and the
-    // short-id prefix; every reference must resolve to the full node id.
-    let home_root = tempfile::tempdir().expect("home temp dir");
-    let home = home_root.path().join("home");
-    fs::create_dir_all(&home).expect("create home");
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod home");
-    fs::write(
-        home.join("aliases.toml"),
-        format!("version = 1\n\n[aliases]\n\"myalias\" = \"{id_a}\"\n"),
-    )
-    .expect("write alias file");
-
-    for reference in ["gpu-01", "aaaa", "myalias"] {
-        let run = run_cli_against_home(
+    for reference in ["Main Office", "aaaa", "NAS.Home"] {
+        let run = run_cli_against(
             |stream| {
-                // Non-full references query the read-only node list first.
                 let request = read_request(stream);
-                assert_eq!(request.body, AdminRequestBody::NodeList);
-                respond(
-                    stream,
-                    &node_list_response(vec![summary('a', Some("gpu-01"))]),
-                );
-                let request = read_request(stream);
+                assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
                 assert_eq!(
                     request.body,
                     AdminRequestBody::TcpMappingShow {
-                        source_node_id: id_a.clone(),
+                        source_node_ref: reference.to_owned(),
                         entry_id: "webui".to_owned(),
-                    }
+                    },
                 );
                 respond(
                     stream,
@@ -616,8 +580,8 @@ fn service_detail_resolves_display_name_short_id_and_alias_to_full_node_id() {
                         None,
                     )),
                 );
+                expect_no_more_requests(stream);
             },
-            Some(&home),
             &["service", "list", &format!("{reference}:webui")],
         );
         assert_eq!(
@@ -635,69 +599,77 @@ assigned_port: 50002\n\
 mode: auto\n\
 state: active\n\
 last_error: -\n"
-            )
+            ),
         );
+        assert!(run.stderr.is_empty());
     }
 }
 
 #[test]
-fn service_detail_ambiguous_or_missing_reference_sends_no_mapping_request() {
-    let colliding = vec![
-        NodeSummaryView {
-            node_id: "abcd".to_owned() + &"1".repeat(60),
-            name: None,
-            state: NodeConnectionState::Unavailable,
-            offline_reason: None,
-        },
-        NodeSummaryView {
-            node_id: "abcd".to_owned() + &"2".repeat(60),
-            name: None,
-            state: NodeConnectionState::Unavailable,
-            offline_reason: None,
-        },
+fn mapping_reference_errors_use_fixed_text_and_do_not_retry() {
+    let cases: &[(&[&str], AdminRequestBody, AdminErrorCode, &str)] = &[
+        (
+            &["service", "list", "abcd:webui"],
+            AdminRequestBody::TcpMappingShow {
+                source_node_ref: "abcd".to_owned(),
+                entry_id: "webui".to_owned(),
+            },
+            AdminErrorCode::AmbiguousNodeReference,
+            "ambiguous node reference. Use the full node id",
+        ),
+        (
+            &["service", "list", "ghost:webui"],
+            AdminRequestBody::TcpMappingShow {
+                source_node_ref: "ghost".to_owned(),
+                entry_id: "webui".to_owned(),
+            },
+            AdminErrorCode::NodeNotFound,
+            "node not found",
+        ),
+        (
+            &["service", "tcp", "prod:webui:admin", "50001"],
+            AdminRequestBody::TcpMappingSetPort {
+                source_node_ref: "prod".to_owned(),
+                entry_id: "webui:admin".to_owned(),
+                port: 50001,
+            },
+            AdminErrorCode::AmbiguousNodeReference,
+            "ambiguous node reference. Use the full node id",
+        ),
+        (
+            &["service", "tcp", "prod:webui:admin", "auto"],
+            AdminRequestBody::TcpMappingSetAuto {
+                source_node_ref: "prod".to_owned(),
+                entry_id: "webui:admin".to_owned(),
+            },
+            AdminErrorCode::AmbiguousNodeReference,
+            "ambiguous node reference. Use the full node id",
+        ),
     ];
-    // Ambiguous short id: the node list is queried, the reference is refused
-    // and no mapping request follows.
-    let ambiguous = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::NodeList);
-            respond(stream, &node_list_response(colliding.clone()));
-            expect_no_more_requests(stream);
-        },
-        &["service", "list", "abcd:webui"],
-    );
-    assert_eq!(
-        ambiguous.status.code(),
-        Some(5),
-        "stderr: {}",
-        ambiguous.stderr
-    );
-    assert!(ambiguous.stdout.is_empty());
-    assert_eq!(
-        ambiguous.stderr,
-        format!(
-            "nexcab: ambiguous peer reference \"abcd\": matches {}, {}\n",
-            "abcd".to_owned() + &"1".repeat(60),
-            "abcd".to_owned() + &"2".repeat(60),
-        )
-    );
-
-    // Missing reference: no alias, display name or short id matches. The
-    // reference is split at the first ':' and only the node-ref part is
-    // resolved, so the message names that part.
-    let missing = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::NodeList);
-            respond(stream, &node_list_response(Vec::new()));
-            expect_no_more_requests(stream);
-        },
-        &["service", "list", "ghost:webui"],
-    );
-    assert_eq!(missing.status.code(), Some(5), "stderr: {}", missing.stderr);
-    assert!(missing.stdout.is_empty());
-    assert_eq!(missing.stderr, "nexcab: peer not found: ghost\n");
+    for (args, expected_request, code, label) in cases {
+        let run = run_cli_against(
+            |stream| {
+                assert_eq!(&read_request(stream).body, expected_request);
+                respond(
+                    stream,
+                    &AdminResponse::error(
+                        ADMIN_PROTOCOL_VERSION,
+                        *code,
+                        format!("PRIVATE_CANDIDATES {} {}", node_id('a'), node_id('c')),
+                    ),
+                );
+                expect_no_more_requests(stream);
+            },
+            args,
+        );
+        assert_eq!(run.status.code(), Some(5), "args {args:?}: {}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert_eq!(
+            run.stderr,
+            format!("nexcab: {label} ({code})\n"),
+            "args {args:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -714,7 +686,7 @@ fn service_tcp_set_port_sends_request_and_prints_six_fields() {
             assert_eq!(
                 request.body,
                 AdminRequestBody::TcpMappingSetPort {
-                    source_node_id: id_a.clone(),
+                    source_node_ref: id_a.clone(),
                     entry_id: "webui".to_owned(),
                     port: 50001,
                 }
@@ -758,7 +730,7 @@ fn service_tcp_auto_sends_set_auto_request() {
             assert_eq!(
                 request.body,
                 AdminRequestBody::TcpMappingSetAuto {
-                    source_node_id: id_a.clone(),
+                    source_node_ref: id_a.clone(),
                     entry_id: "webui".to_owned(),
                 }
             );
@@ -903,65 +875,6 @@ fn tcp_mapping_incompatible_version_exits_four() {
     assert!(
         run.stderr
             .contains("incompatible management protocol version"),
-        "stderr: {}",
-        run.stderr
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Alias lock busy: a non-full reference waits on the held lock and exits 6.
-// ---------------------------------------------------------------------------
-
-struct HeldAliasLock {
-    file: std::fs::File,
-}
-
-impl HeldAliasLock {
-    fn acquire(home: &Path) -> Self {
-        use std::os::unix::io::AsRawFd;
-
-        std::fs::create_dir_all(home).expect("create home");
-        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).expect("chmod home");
-        let path = home.join("aliases.lock");
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&path).expect("open alias lock");
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        assert_eq!(result, 0, "acquire test alias lock");
-        Self { file }
-    }
-}
-
-impl Drop for HeldAliasLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-
-        let result = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-        assert_eq!(result, 0, "release test alias lock");
-    }
-}
-
-#[test]
-fn service_tcp_alias_lock_busy_exits_six() {
-    let home_root = tempfile::tempdir().expect("home temp dir");
-    let home = home_root.path().join("home");
-    // The test holds the exclusive alias lock; the CLI must wait the bounded
-    // interval and then exit 6 without connecting or writing the store.
-    let _lock = HeldAliasLock::acquire(&home);
-    let runtime = tempfile::tempdir().expect("runtime temp dir");
-    let run = run_cli_with_home(
-        runtime.path(),
-        Some(&home),
-        &["service", "list", "myalias:webui"],
-    );
-    assert_eq!(run.status.code(), Some(6), "stderr: {}", run.stderr);
-    assert!(run.stdout.is_empty());
-    assert!(
-        run.stderr.contains("alias lock is busy") && run.stderr.contains("retry the command"),
         "stderr: {}",
         run.stderr
     );

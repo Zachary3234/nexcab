@@ -41,13 +41,13 @@ nexcab
 
 ## 节点管理
 
-`nexcab nodes` 等同于 `nexcab node list`。两者按 ID 列出至少有一条有效关系的节点。每行包含节点 ID、设备显示名、本地别名、状态和离线原因。缺失项显示 `-`，没有节点时输出为空。
+`nexcab nodes` 等同于 `nexcab node list`。两者按 ID 列出至少有一条有效关系的节点。每行包含节点 ID、设备显示名、本地别名、状态和离线原因。未设置的别名和不适用的离线原因显示 `-`，没有节点时输出为空。
 
 ```text
-node: <id> name=<name|-> alias=<alias|-> state=<state> offline_reason=<reason|->
+node: <id> name=<name> alias=<alias|-> state=<state> offline_reason=<reason|->
 ```
 
-`nexcab node list <PEER>` 或 `nexcab nodes <PEER>` 单独显示 `node_id`、`name`、`state` 和 `offline_reason`。状态包括 `online`、`connecting`、`offline` 和 `unavailable`。只有离线时才显示分类原因，例如 `missing_address` 或 `dial_failed`。未知、歧义或已撤销全部关系的节点无法查询详情。
+`nexcab node list <PEER>` 或 `nexcab nodes <PEER>` 单独显示 `node_id`、`name`、`alias`、`state` 和 `offline_reason`。状态包括 `online`、`connecting`、`offline` 和 `unavailable`。只有离线时才显示分类原因，例如 `missing_address` 或 `dial_failed`。未知、歧义或已撤销全部关系的节点无法查询详情。
 
 使用 `nexcab nodes nas` 时，`nas` 可以是本地别名，也可以是 `nexcab nodes` 中实际列出的显示名。远端配置的名称不一定出现在本机列表中。
 
@@ -63,7 +63,16 @@ node: <id> name=<name|-> alias=<alias|-> state=<state> offline_reason=<reason|->
 
 ## 节点引用解析与本地别名
 
-`<PEER>` 可以是完整的 64 位小写十六进制节点 ID、4–63 位小写十六进制 ID 前缀、设备显示名或本地别名。完整 ID 直接使用。其他引用在本地合并所有匹配结果，指向多个节点或找不到节点时拒绝操作，不会发送变更请求。引用最多 255 个字符，不能含控制字符。
+所有引用由本机守护进程解析。CLI 校验语法后，在一条管理请求中提交原始引用。网关的 `/node:<引用>/api/…`、`/node:<引用>/tcp/…` 和远端 TCP 映射命令使用相同的规则。引用最多 255 个字符，不能含控制字符。
+
+| 形式 | 规则 |
+| --- | --- |
+| 完整 ID | 64 位小写十六进制，直接定位。授权和服务可见性仍单独检查。 |
+| 短 ID | 取完整 ID 开头任意 4 至 63 位小写十六进制字符，奇数位也可。 |
+| 显示名 | 精确匹配 `nexcab nodes` 中的 `name`，默认值为 `node-` 加 ID 前八位。不同节点的名称可以相同。 |
+| 本地别名 | 用 `nexcab node alias` 设置。忽略 ASCII 大小写，只在本机有效。 |
+
+短 ID 和显示名从有有效关系的节点中查找，包含离线节点。除完整 ID 外，守护进程同时匹配以上三类来源，再按完整 ID 去重。没有匹配或匹配到多个 ID 时拒绝操作。比如 `fe9` 只有三位，可以是别名或显示名。`abcd` 同时是一个节点的别名和另一个节点的 ID 前缀时，请用完整 ID 消除歧义。
 
 - 本地别名按 ASCII 主机名校验。各段用点分隔，每段 1–63 个字符，首尾为英文字母或数字，段内还允许连字符，全名最多 253 个字符。可以用 `nas`、`3d-box`、`NAS.home`。不允许下划线、空段、首尾点、IP 字面量或完整节点 ID。
 - 别名忽略 ASCII 大小写查找和判重，并保留设置时的拼写。一个节点最多一个别名，一个别名最多指向一个节点。别名只在本机当前用户的这份数据目录内生效，不参与 DNS 解析。
@@ -80,7 +89,7 @@ node: <id> name=<name|-> alias=<alias|-> state=<state> offline_reason=<reason|->
 
 省略值只读。单独传入显式空字符串 `""` 与 `--clear` 等效。若终端会丢弃空参数，使用 `--clear`。清除标记不能与其他值混用。
 
-按完整 ID 查看、设置或清除本地别名时，守护进程可以不运行。查询或设置输出 `alias: <name|-> node_id: <id>`。设置相同映射不重写文件。移除返回 `alias removed: <name>`，没有可移除的别名时退出 5。
+查看、设置和清除都需要守护进程运行。可用完整 ID 为尚未入网的节点预设别名，也可以在撤销关系后清除别名。查询或设置输出 `alias: <name|-> node_id: <id>`。查询时没有别名显示 `-`。重复设置相同值不改数据，大小写变化会更新拼写。占用其他节点的别名会被拒绝。清除输出 `alias removed: <name>`，没有可清除的别名时退出 5。
 
 拨号地址由守护进程管理。每次设置传入 1–16 个 `IP:port` 或 `[IPv6]:port`，按给定顺序完整替换，规范化后保序去重。端口不能为 0，不能使用未指定地址。查询结果含节点 ID、来源和逐行地址。`override` 表示仅使用本地覆盖，`default` 表示使用入网记录。清除覆盖后恢复默认地址，无覆盖时也能清除成功。读取覆盖失败时暂停拨号。改地址不会改变密钥、指纹或授权。
 
@@ -101,7 +110,7 @@ nexcab service reload
 - **`service add <FILE>` 按文件名确定组 ID。** 例如 `web.toml` 对应 `web`。组不存在就新建，已有同名组就用文件中的定义整组替换。未列出的条目会移除，省略的可选字段回到默认值。请在受管的 `services/` 目录之外准备输入文件。输入需为 UTF-8 TOML，文件名须能用 UTF-8 表示且以 `.toml` 结尾。
 - CLI 只发送一次登记请求。守护进程串行提交并校验完整快照。无效文件、路由冲突、查询响应超限或持久化失败会保留旧快照。成功后输出 `snapshot_version` 和 `notification`。远程目录发布是后续步骤，若返回 `publication_failed`，本机修改已经提交。
 - `service enable` 和 `service disable` 改变整个组的启用状态。`service remove` 移除该组及受管文件。直接在磁盘编辑了服务目录时，先检查内容再运行 `service reload` 加载整个目录。任何一组无效都会保留原快照。尚未加载的同名文件、外部修改或删除受到保护。
-- `service list <GROUP>` 或 `services <GROUP>` 查询本机组。`service list <NODE:ENTRY>` 或 `services <NODE:ENTRY>` 查看远端 TCP 映射。按第一个冒号分割，节点部分使用上述节点引用规则，条目 ID 是远端原始值。
+- `service list <GROUP>` 或 `services <GROUP>` 查询本机组。`service list <NODE:ENTRY>` 或 `services <NODE:ENTRY>` 查看远端 TCP 映射。按第一个冒号分割，节点部分使用上述节点引用规则，条目 ID 是远端原始值。显示名含冒号时，请使用节点 ID 或别名。
 - `service tcp <NODE:ENTRY> <PORT>` 指定本机回环端口，取值 1–65535。末尾用小写 `auto` 恢复端口池自动分配。映射详情包含来源节点、条目 ID、分配端口、模式、状态和最近错误。本机 TCP 服务直接使用上游端口。
 
 ## 离线升级
@@ -141,8 +150,7 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 | 2 | 用法错误（未知命令/子命令、缺少/多余参数、服务文件名不是 `.toml`、非法别名/节点引用语法等） |
 | 3 | 守护进程未启动（管理端点无人监听） |
 | 4 | 管理协议版本不兼容（major 不符或服务端返回 `incompatible_version`） |
-| 5 | 管理请求失败（端点解析失败、连接被拒、服务端错误响应、文件读取失败、帧/编解码错误、响应类型不符）、节点引用解析失败（未找到/歧义）与本地别名存储读写/校验错误 |
-| 6 | 别名锁忙：等待同 home 其它进程释放 `aliases.lock` 超过 2 秒（未执行写入、未发送请求、未绕锁），可稍后重试同一命令 |
+| 5 | 管理请求失败（端点解析失败、连接被拒、服务端错误响应、文件读取失败、帧/编解码错误、响应类型不符）、节点引用解析失败（未找到/歧义）、别名已占用或清除时无别名 |
 
 `nexcab update` 单独约定退出码。0 表示成功，1 表示用法或内部错误，2 表示预检拒绝，3 表示切换前受阻，4 表示需要手动恢复。
 
@@ -150,17 +158,13 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 
 管理操作使用当前用户的本机 IPC 端点。Linux 依赖 `XDG_RUNTIME_DIR`，Windows 使用命名管道。管理帧上限 64 KiB。CLI 不直接访问 SQLite 或 HTTP 网关。离线升级通过校验后的同包 `nexcabd` 独立进程执行。
 
-别名保存在 `NEXCAB_HOME` 或平台默认数据目录下的 `aliases.toml`，它可能与 `nexcabd --home` 指定的目录不同。文件使用 `version = 1` 和 `[aliases]` 表。别名文件无效时，受影响的查询和写入会报错，原件保留。`nodes` 只显示仍有有效关系的节点，本地别名可以指向列表之外的 ID。
-
-写入和非完整 ID 的解析使用 `aliases.lock` 跨进程锁，间隔 10 毫秒尝试，最长等待 2 秒。持锁后重读文件，必要时再查询节点，避免并发错选。写入用同目录临时文件、刷新、同步和原子替换。按完整 ID 查看别名及合并节点列表时只读文件快照，不取写锁。网络文件系统上的锁与断电行为未验证。
+别名保存在守护进程当前数据目录的 SQLite 数据库中，随[数据库备份和恢复](../../docs/deployment/2026-12-24-升级迁移与恢复指南.md#本地别名备份与恢复)。CLI 终端的 `NEXCAB_HOME` 不会切换已连接的数据库。别名不会写入共享目录或传给对端。`nodes` 只列出有有效关系的节点，单独预设别名不会建立关系。
 
 ## 内部实现与源码地图
 
 | 文件 | 职责 |
 | --- | --- |
 | [main.rs](src/main.rs) | 解析参数、调用管理客户端、组合和输出结果 |
-| [alias.rs](src/alias.rs) | 复用 [nexcab-core](../core/README.md) 的主机名校验，管理别名文件与并发锁 |
-| [peer.rs](src/peer.rs) | 汇总节点引用候选，拒绝歧义 |
 | [update.rs](src/update.rs) | 检查解包布局、配套程序摘要，启动离线维护进程 |
 | [Cargo.toml](Cargo.toml) | 二进制与依赖。管理通信由 [nexcab-client](../client/README.md)、[nexcab-protocol](../protocol/README.md) 和 [nexcab-platform](../platform/README.md) 提供 |
 

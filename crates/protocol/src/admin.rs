@@ -15,11 +15,12 @@
 //! `service_update`, `service_remove`, `service_enable`, `service_disable`,
 //! `service_list`, `service_show`, and `reload`), node invitation, enrollment
 //! and revocation requests (`invite`, `link`, `unlink`), read-only node
-//! diagnostics (`node_list`, `node_show`), per-peer dial address maintenance
+//! diagnostics (`node_list`, `node_show`), local aliases
+//! (`node_alias_show`, `node_alias_set`, `node_alias_clear`), dial address maintenance
 //! (`node_address_list`, `node_address_set`, `node_address_clear`), and TCP
 //! mapping management (`tcp_mapping_list`, `tcp_mapping_show`,
-//! `tcp_mapping_set_port`, `tcp_mapping_set_auto`), together with all 17 typed
-//! response bodies, the error response body, and all 24 error codes. There are
+//! `tcp_mapping_set_port`, `tcp_mapping_set_auto`), together with all 18 typed
+//! response bodies, the error response body, and all 27 error codes. There are
 //! no per-request minor gates. The outer envelope is validated before inner
 //! decoding and before any business dispatch. Unknown request types and
 //! malformed inner payloads are rejected with an `unsupported_request` error
@@ -195,7 +196,7 @@ pub enum AdminRequestBody {
     },
     /// Revoke one or both directions for a peer.
     Unlink {
-        /// Peer node id (64 lowercase hex characters).
+        /// User-supplied peer reference, resolved by the local daemon.
         peer: String,
         /// Optional direction (`outbound` or `inbound`); absent revokes both.
         direction: Option<String>,
@@ -204,39 +205,56 @@ pub enum AdminRequestBody {
     NodeList,
     /// Show one node that currently has at least one active relation.
     NodeShow {
-        /// Peer node id (64 lowercase hex characters).
+        /// User-supplied peer reference, resolved by the local daemon.
+        peer: String,
+    },
+    /// Look up a local alias, even if the node has no active relation.
+    NodeAliasShow {
+        /// User-supplied peer reference.
+        peer: String,
+    },
+    /// Assign a local alias to the selected node.
+    NodeAliasSet {
+        /// User-supplied peer reference.
+        peer: String,
+        /// Hostname-style alias whose original spelling is preserved.
+        alias: String,
+    },
+    /// Remove the local alias for the selected node.
+    NodeAliasClear {
+        /// User-supplied peer reference.
         peer: String,
     },
     /// List the effective dial addresses of one enrolled peer.
     NodeAddressList {
-        /// Peer node id (64 lowercase hex characters).
+        /// User-supplied peer reference, resolved by the local daemon.
         peer: String,
     },
     /// Replace the local dial address override of one enrolled peer.
     NodeAddressSet {
-        /// Peer node id (64 lowercase hex characters).
+        /// User-supplied peer reference, resolved by the local daemon.
         peer: String,
         /// Numeric `IP:port` addresses in dial preference order; at least one.
         addresses: Vec<String>,
     },
     /// Remove the local dial address override, restoring recorded addresses.
     NodeAddressClear {
-        /// Peer node id (64 lowercase hex characters).
+        /// User-supplied peer reference, resolved by the local daemon.
         peer: String,
     },
     /// List the TCP mappings currently held for remote entries.
     TcpMappingList,
     /// Show one TCP mapping of a remote entry.
     TcpMappingShow {
-        /// Source node id (64 lowercase hex characters).
-        source_node_id: String,
+        /// User-supplied source node reference, resolved by the local daemon.
+        source_node_ref: String,
         /// Remote entry id.
         entry_id: String,
     },
     /// Bind one remote TCP mapping to a fixed loopback port.
     TcpMappingSetPort {
-        /// Source node id (64 lowercase hex characters).
-        source_node_id: String,
+        /// User-supplied source node reference, resolved by the local daemon.
+        source_node_ref: String,
         /// Remote entry id.
         entry_id: String,
         /// Requested port; the daemon validates the 1..=65535 range.
@@ -244,8 +262,8 @@ pub enum AdminRequestBody {
     },
     /// Restore pool-driven automatic port allocation for one mapping.
     TcpMappingSetAuto {
-        /// Source node id (64 lowercase hex characters).
-        source_node_id: String,
+        /// User-supplied source node reference, resolved by the local daemon.
+        source_node_ref: String,
         /// Remote entry id.
         entry_id: String,
     },
@@ -570,9 +588,11 @@ impl fmt::Display for NodeOfflineReason {
 pub struct NodeSummaryView {
     /// Peer node id (64 lowercase hex characters).
     pub node_id: String,
-    /// Stored safe display name; absent when none is recorded.
+    /// Safe display name used by the local reference resolver.
+    pub name: String,
+    /// Private alias on this machine, if assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub alias: Option<String>,
     /// Current connection state.
     pub state: NodeConnectionState,
     /// Categorized offline reason; present only when `state` is `offline`.
@@ -582,16 +602,18 @@ pub struct NodeSummaryView {
 
 /// Safe detail of one node with at least one active relation.
 ///
-/// The field set is limited to the node id, an existing safe display name, the
+/// The field set is limited to the node id, display name, optional local alias,
 /// connection state and a categorized offline reason; relation directions and
 /// all addressing, pin, key, token or raw error material are excluded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeDetailView {
     /// Peer node id (64 lowercase hex characters).
     pub node_id: String,
-    /// Stored safe display name; absent when none is recorded.
+    /// Safe display name used by the local reference resolver.
+    pub name: String,
+    /// Private alias on this machine, if assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub alias: Option<String>,
     /// Current connection state.
     pub state: NodeConnectionState,
     /// Categorized offline reason; present only when `state` is `offline`.
@@ -749,7 +771,7 @@ pub enum AdminErrorCode {
     PublicationFailed,
     /// A committed service could not be represented by a bounded query response.
     ResponseTooLarge,
-    /// A node enrollment request had invalid parameters or shape.
+    /// A node reference or node management request was invalid.
     InvalidNodeRequest,
     /// Enrollment invite/operation conflict or duplicate binding.
     NodeConflict,
@@ -759,8 +781,14 @@ pub enum AdminErrorCode {
     NodeTokenInvalid,
     /// Caller identity does not own the operation or key pin mismatch.
     NodeIdentityMismatch,
-    /// Bound operation or relation was not found.
+    /// The reference, bound operation or relation was not found.
     NodeNotFound,
+    /// The reference matches multiple distinct node IDs.
+    AmbiguousNodeReference,
+    /// The local alias is already bound to a different node.
+    AliasConflict,
+    /// There is no local alias to clear.
+    AliasNotFound,
     /// Dialing or exchanging with the issuer failed.
     NodeNetwork,
     /// A TCP mapping request had invalid parameters or shape.
@@ -797,6 +825,9 @@ impl fmt::Display for AdminErrorCode {
             Self::NodeTokenInvalid => "node_token_invalid",
             Self::NodeIdentityMismatch => "node_identity_mismatch",
             Self::NodeNotFound => "node_not_found",
+            Self::AmbiguousNodeReference => "ambiguous_node_reference",
+            Self::AliasConflict => "alias_conflict",
+            Self::AliasNotFound => "alias_not_found",
             Self::NodeNetwork => "node_network",
             Self::InvalidTcpRequest => "invalid_tcp_request",
             Self::TcpTargetNotFound => "tcp_target_not_found",
@@ -865,6 +896,14 @@ pub enum AdminResponseBody {
     NodeShow {
         /// Requested node detail.
         node: NodeDetailView,
+    },
+    /// Current alias after a lookup or assignment, or the alias just removed.
+    NodeAlias {
+        /// Canonical node ID, including for nodes without an active relation.
+        node_id: String,
+        /// Absent only when a lookup found no assignment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
     },
     /// Response to a node address list request.
     NodeAddressList {
@@ -1135,7 +1174,8 @@ mod tests {
     ) -> NodeSummaryView {
         NodeSummaryView {
             node_id: "b".repeat(64),
-            name: Some("node-b".to_owned()),
+            name: "node-b".to_owned(),
+            alias: Some("Edge.Lan".to_owned()),
             state,
             offline_reason,
         }
@@ -1270,7 +1310,7 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(
             raw_keys(&nodes[0]),
-            ["name", "node_id", "offline_reason", "state"]
+            ["alias", "name", "node_id", "offline_reason", "state"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect()
@@ -1281,7 +1321,8 @@ mod tests {
             body: AdminResponseBody::NodeShow {
                 node: NodeDetailView {
                     node_id: "b".repeat(64),
-                    name: Some("node-b".to_owned()),
+                    name: "node-b".to_owned(),
+                    alias: Some("Edge.Lan".to_owned()),
                     state: NodeConnectionState::Offline,
                     offline_reason: Some(NodeOfflineReason::SessionClosed),
                 },
@@ -1302,7 +1343,7 @@ mod tests {
                 .keys()
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>(),
-            ["name", "node_id", "offline_reason", "state"]
+            ["alias", "name", "node_id", "offline_reason", "state"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect()
@@ -1328,7 +1369,8 @@ mod tests {
             body: AdminResponseBody::NodeShow {
                 node: NodeDetailView {
                     node_id: "b".repeat(64),
-                    name: None,
+                    name: "node-bbbbbbbb".to_owned(),
+                    alias: None,
                     state: NodeConnectionState::Online,
                     offline_reason: None,
                 },
@@ -1344,7 +1386,7 @@ mod tests {
                 .keys()
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>(),
-            ["node_id", "state"]
+            ["name", "node_id", "state"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect()
@@ -1537,6 +1579,16 @@ mod tests {
             AdminRequestBody::NodeShow {
                 peer: "b".repeat(64),
             },
+            AdminRequestBody::NodeAliasShow {
+                peer: "ffff".to_owned(),
+            },
+            AdminRequestBody::NodeAliasSet {
+                peer: "node-bbbbbbbb".to_owned(),
+                alias: "Edge.Lan".to_owned(),
+            },
+            AdminRequestBody::NodeAliasClear {
+                peer: "edge.lan".to_owned(),
+            },
             AdminRequestBody::NodeAddressList {
                 peer: "b".repeat(64),
             },
@@ -1549,16 +1601,16 @@ mod tests {
             },
             AdminRequestBody::TcpMappingList,
             AdminRequestBody::TcpMappingShow {
-                source_node_id: "b".repeat(64),
+                source_node_ref: "b".repeat(64),
                 entry_id: "webui".to_owned(),
             },
             AdminRequestBody::TcpMappingSetPort {
-                source_node_id: "b".repeat(64),
+                source_node_ref: "b".repeat(64),
                 entry_id: "webui".to_owned(),
                 port: 50001,
             },
             AdminRequestBody::TcpMappingSetAuto {
-                source_node_id: "b".repeat(64),
+                source_node_ref: "b".repeat(64),
                 entry_id: "webui".to_owned(),
             },
         ] {
@@ -1658,10 +1710,18 @@ mod tests {
                 body: AdminResponseBody::NodeShow {
                     node: NodeDetailView {
                         node_id: "b".repeat(64),
-                        name: None,
+                        name: "node-bbbbbbbb".to_owned(),
+                        alias: None,
                         state: NodeConnectionState::Offline,
                         offline_reason: Some(NodeOfflineReason::SessionClosed),
                     },
+                },
+            },
+            AdminResponse {
+                protocol: ADMIN_PROTOCOL_VERSION,
+                body: AdminResponseBody::NodeAlias {
+                    node_id: "b".repeat(64),
+                    alias: None,
                 },
             },
             AdminResponse {
@@ -1790,6 +1850,12 @@ mod tests {
                 AdminErrorCode::NodeIdentityMismatch,
             ),
             ("node_not_found", AdminErrorCode::NodeNotFound),
+            (
+                "ambiguous_node_reference",
+                AdminErrorCode::AmbiguousNodeReference,
+            ),
+            ("alias_conflict", AdminErrorCode::AliasConflict),
+            ("alias_not_found", AdminErrorCode::AliasNotFound),
             ("node_network", AdminErrorCode::NodeNetwork),
             ("invalid_tcp_request", AdminErrorCode::InvalidTcpRequest),
             ("tcp_target_not_found", AdminErrorCode::TcpTargetNotFound),
@@ -1801,7 +1867,7 @@ mod tests {
             ("tcp_port_unavailable", AdminErrorCode::TcpPortUnavailable),
             ("tcp_pool_exhausted", AdminErrorCode::TcpPoolExhausted),
         ];
-        assert_eq!(codes.len(), 24);
+        assert_eq!(codes.len(), 27);
         for (wire, code) in codes {
             assert_eq!(code.to_string(), wire);
             let response = AdminResponse::error(ADMIN_PROTOCOL_VERSION, code, "fixed message");

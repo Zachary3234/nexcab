@@ -268,11 +268,11 @@ impl AdminClient {
     /// Shows one remote TCP mapping (protocol 1.0).
     pub fn tcp_mapping_show(
         &mut self,
-        source_node_id: &str,
+        source_node_ref: &str,
         entry_id: &str,
     ) -> Result<TcpMappingView, AdminError> {
         match self.request(AdminRequestBody::TcpMappingShow {
-            source_node_id: source_node_id.to_owned(),
+            source_node_ref: source_node_ref.to_owned(),
             entry_id: entry_id.to_owned(),
         })? {
             AdminResponseBody::TcpMappingShow { mapping } => Ok(mapping),
@@ -287,12 +287,12 @@ impl AdminClient {
     /// the dedicated TCP mapping error codes.
     pub fn tcp_mapping_set_port(
         &mut self,
-        source_node_id: &str,
+        source_node_ref: &str,
         entry_id: &str,
         port: u32,
     ) -> Result<TcpMappingView, AdminError> {
         match self.request(AdminRequestBody::TcpMappingSetPort {
-            source_node_id: source_node_id.to_owned(),
+            source_node_ref: source_node_ref.to_owned(),
             entry_id: entry_id.to_owned(),
             port,
         })? {
@@ -305,11 +305,11 @@ impl AdminClient {
     /// (protocol 1.0).
     pub fn tcp_mapping_set_auto(
         &mut self,
-        source_node_id: &str,
+        source_node_ref: &str,
         entry_id: &str,
     ) -> Result<TcpMappingView, AdminError> {
         match self.request(AdminRequestBody::TcpMappingSetAuto {
-            source_node_id: source_node_id.to_owned(),
+            source_node_ref: source_node_ref.to_owned(),
             entry_id: entry_id.to_owned(),
         })? {
             AdminResponseBody::TcpMappingSetAuto { mapping } => Ok(mapping),
@@ -374,6 +374,45 @@ impl AdminClient {
             peer: peer.to_owned(),
         })? {
             AdminResponseBody::NodeShow { node } => Ok(node),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Looks up the selected node's private alias on this machine.
+    pub fn node_alias_show(&mut self, peer: &str) -> Result<(String, Option<String>), AdminError> {
+        match self.request(AdminRequestBody::NodeAliasShow {
+            peer: peer.to_owned(),
+        })? {
+            AdminResponseBody::NodeAlias { node_id, alias } => Ok((node_id, alias)),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Assigns an alias and returns the resolved ID and stored spelling.
+    pub fn node_alias_set(
+        &mut self,
+        peer: &str,
+        alias: &str,
+    ) -> Result<(String, String), AdminError> {
+        self.change_alias(AdminRequestBody::NodeAliasSet {
+            peer: peer.to_owned(),
+            alias: alias.to_owned(),
+        })
+    }
+
+    /// Clears the alias and returns the resolved ID and previous spelling.
+    pub fn node_alias_clear(&mut self, peer: &str) -> Result<(String, String), AdminError> {
+        self.change_alias(AdminRequestBody::NodeAliasClear {
+            peer: peer.to_owned(),
+        })
+    }
+
+    fn change_alias(&mut self, request: AdminRequestBody) -> Result<(String, String), AdminError> {
+        match self.request(request)? {
+            AdminResponseBody::NodeAlias {
+                node_id,
+                alias: Some(alias),
+            } => Ok((node_id, alias)),
             _ => Err(AdminError::UnexpectedResponse),
         }
     }

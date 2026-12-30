@@ -487,5 +487,5 @@ $([ -n "$service_enabled_note" ] && printf '  %s\n' "$service_enabled_note")
   foreground: '$bin_dir/nexcabd' --home '$home'
 
 Run '$bin_dir/nexcab' status as the same user with the same XDG_RUNTIME_DIR.
-For local CLI aliases in a custom home, set NEXCAB_HOME to '$home'.
+Local aliases are stored in this daemon's database.
 SUMMARY

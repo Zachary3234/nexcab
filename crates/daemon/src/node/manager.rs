@@ -259,11 +259,7 @@ impl NodeManager {
         peer: &str,
         direction: Option<&str>,
     ) -> Result<Vec<NodeRelationView>, NodeError> {
-        if peer.len() != 64
-            || !peer
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
+        if !nexcab_core::is_node_id(peer) {
             return Err(NodeError::InvalidRequest(
                 "peer must be 64 lowercase hex characters".to_owned(),
             ));

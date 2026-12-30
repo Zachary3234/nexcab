@@ -29,6 +29,8 @@ impl SnapshotProvider for StaticSource {
 #[derive(Clone, Copy, Debug)]
 enum TcpOutcome {
     Port(u16),
+    NodeNotFound,
+    AmbiguousNodeReference,
     Unauthorized,
     NotFound,
     Unavailable,
@@ -72,6 +74,8 @@ impl TcpEntryResolver for MockResolver {
         Box::pin(async move {
             match outcome {
                 TcpOutcome::Port(port) => Ok(port),
+                TcpOutcome::NodeNotFound => Err(TcpRedirectError::NodeNotFound),
+                TcpOutcome::AmbiguousNodeReference => Err(TcpRedirectError::AmbiguousNodeReference),
                 TcpOutcome::Unauthorized => Err(TcpRedirectError::Unauthorized),
                 TcpOutcome::NotFound => Err(TcpRedirectError::NotFound),
                 TcpOutcome::Unavailable => Err(TcpRedirectError::Unavailable),
@@ -380,7 +384,7 @@ async fn local_tcp_redirect_non_get_returns_405_allow_get() {
     }
     // HEAD keeps the 405 head; the gateway response layer suppresses the
     // body for HEAD requests as it does for every other route.
-    let head = send_request(gateway.addr, "HEAD", "/tcp/node:gpu/x").await;
+    let head = send_request(gateway.addr, "HEAD", "/node:gpu/tcp/x").await;
     assert_eq!(head.status, 405);
     assert_eq!(head.header("allow"), Some("GET"));
     assert!(head.body.is_empty());
@@ -442,22 +446,21 @@ async fn raw_service_id_with_slashes_matches_exactly() {
 }
 
 #[tokio::test]
-async fn node_prefix_takes_precedence_over_local_entry_id() {
+async fn retired_node_prefix_does_not_fall_through_to_local_entry_id() {
     let counter = UpstreamCounter::start().await;
-    // Entry ids may contain ':'; the reserved `/tcp/node:` prefix still wins.
     let gateway = start_gateway(
         snapshot(vec![(
             "web",
             true,
-            vec![tcp_entry("node:gpu", &counter.upstream())],
+            vec![tcp_entry("node:gpu/x", &counter.upstream())],
         )]),
         None,
     )
     .await;
 
     let response = send_request(gateway.addr, "GET", "/tcp/node:gpu/x").await;
-    assert_eq!(response.status, 501);
-    assert_eq!(response.body, b"tcp entry is not implemented\n");
+    assert_eq!(response.status, 404);
+    assert!(response.header("location").is_none());
     assert_eq!(counter.accepts(), 0);
 }
 
@@ -474,15 +477,14 @@ async fn tcp_family_shape_errors_map_to_400_and_404() {
     )
     .await;
 
-    // Malformed node references mirror the `/api/node:` 400 rule.
-    for target in ["/tcp/node:/x", "/tcp/node:a:b/x", "/tcp/node:"] {
+    for target in ["/node:/tcp/x", "/node:%ff/tcp/x", "/node:"] {
         let response = send_request(gateway.addr, "GET", target).await;
         assert_eq!(response.status, 400, "unexpected status for {target}");
         assert_eq!(response.body, b"invalid request target\n");
     }
 
     // Missing separator or empty service id is a plain 404.
-    for target in ["/tcp/node:gpu", "/tcp/node:gpu/"] {
+    for target in ["/node:gpu/tcp", "/node:gpu/tcp/"] {
         let response = send_request(gateway.addr, "GET", target).await;
         assert_eq!(response.status, 404, "unexpected status for {target}");
         assert_eq!(response.body, b"not found\n");
@@ -516,7 +518,7 @@ async fn remote_tcp_redirect_without_resolver_returns_501() {
     )
     .await;
 
-    let response = send_request(gateway.addr, "GET", "/tcp/node:gpu/web").await;
+    let response = send_request(gateway.addr, "GET", "/node:gpu/tcp/web").await;
     assert_eq!(response.status, 501);
     assert_eq!(response.body, b"tcp entry is not implemented\n");
     assert_eq!(
@@ -540,35 +542,39 @@ async fn remote_tcp_redirect_with_resolver_maps_outcomes() {
     .await;
 
     // Success: 302 to the loopback mapping root with an empty body.
-    let response = send_request(gateway.addr, "GET", "/tcp/node:gpu/a%2Fb?x=1&y=2").await;
+    let response = send_request(gateway.addr, "GET", "/node:gpu%20pc/tcp/a%2Fb?x=1&y=2").await;
     assert_eq!(response.status, 302);
     assert_eq!(response.header("location"), Some("http://127.0.0.1:18080/"));
     assert_eq!(response.header("connection"), Some("close"));
     assert!(response.body.is_empty(), "302 body must be empty");
-    // The resolver receives the raw node reference and service id; the query
-    // string never reaches it and percent escapes are not decoded.
+    // Only the selector is decoded. The service id keeps its raw escapes.
     assert_eq!(
         resolver.calls(),
-        vec![("gpu".to_owned(), "a%2Fb".to_owned())]
+        vec![("gpu pc".to_owned(), "a%2Fb".to_owned())]
     );
 
     // A request body is never forwarded: resolution stays point-in-time.
     let raw = send_raw(
         gateway.addr,
-        &build_request("GET", "/tcp/node:gpu/web", Some(b"payload")),
+        &build_request("GET", "/node:gpu/tcp/web", Some(b"payload")),
     )
     .await;
     assert_eq!(parse_response(&raw).status, 302);
 
-    // Failure outcomes map to 403/404/503 with fixed plain-text bodies.
-    let cases: [(TcpOutcome, u16, &'static [u8]); 3] = [
+    let cases: [(TcpOutcome, u16, &'static [u8]); 5] = [
+        (TcpOutcome::NodeNotFound, 404, b"node not found\n"),
+        (
+            TcpOutcome::AmbiguousNodeReference,
+            409,
+            b"ambiguous node reference\n",
+        ),
         (TcpOutcome::Unauthorized, 403, b"forbidden\n"),
-        (TcpOutcome::NotFound, 404, b"not found\n"),
+        (TcpOutcome::NotFound, 404, b"service not found\n"),
         (TcpOutcome::Unavailable, 503, b"unavailable\n"),
     ];
     for (outcome, status, body) in cases {
         resolver.set_outcome(outcome);
-        let response = send_request(gateway.addr, "GET", "/tcp/node:gpu/web").await;
+        let response = send_request(gateway.addr, "GET", "/node:gpu/tcp/web").await;
         assert_eq!(response.status, status, "unexpected status for {outcome:?}");
         assert_eq!(response.body, body);
         assert_eq!(
@@ -580,7 +586,7 @@ async fn remote_tcp_redirect_with_resolver_maps_outcomes() {
 
     // Non-GET methods are rejected before the resolver is consulted.
     let calls_before = resolver.calls().len();
-    let method = send_request(gateway.addr, "POST", "/tcp/node:gpu/web").await;
+    let method = send_request(gateway.addr, "POST", "/node:gpu/tcp/web").await;
     assert_eq!(method.status, 405);
     assert_eq!(method.header("allow"), Some("GET"));
     assert_eq!(resolver.calls().len(), calls_before);

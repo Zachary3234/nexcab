@@ -393,7 +393,7 @@ fn admin_protocol_is_1_0_and_negotiates_same_major() {
 }
 
 #[test]
-fn all_22_requests_roundtrip_with_outer_envelope_and_exact_tags() {
+fn all_25_requests_roundtrip_with_outer_envelope_and_exact_tags() {
     let cases = [
         (AdminRequestBody::Ping, "ping", vec!["type"]),
         (AdminRequestBody::Status, "status", vec!["type"]),
@@ -477,6 +477,28 @@ fn all_22_requests_roundtrip_with_outer_envelope_and_exact_tags() {
             vec!["type", "peer"],
         ),
         (
+            AdminRequestBody::NodeAliasShow {
+                peer: "abcd".to_owned(),
+            },
+            "node_alias_show",
+            vec!["type", "peer"],
+        ),
+        (
+            AdminRequestBody::NodeAliasSet {
+                peer: "node-12345678".to_owned(),
+                alias: "Edge.Lan".to_owned(),
+            },
+            "node_alias_set",
+            vec!["type", "peer", "alias"],
+        ),
+        (
+            AdminRequestBody::NodeAliasClear {
+                peer: "edge.lan".to_owned(),
+            },
+            "node_alias_clear",
+            vec!["type", "peer"],
+        ),
+        (
             AdminRequestBody::NodeAddressList {
                 peer: NODE_A.to_owned(),
             },
@@ -505,31 +527,31 @@ fn all_22_requests_roundtrip_with_outer_envelope_and_exact_tags() {
         ),
         (
             AdminRequestBody::TcpMappingShow {
-                source_node_id: NODE_A.to_owned(),
+                source_node_ref: NODE_A.to_owned(),
                 entry_id: "webui".to_owned(),
             },
             "tcp_mapping_show",
-            vec!["type", "source_node_id", "entry_id"],
+            vec!["type", "source_node_ref", "entry_id"],
         ),
         (
             AdminRequestBody::TcpMappingSetPort {
-                source_node_id: NODE_A.to_owned(),
+                source_node_ref: NODE_A.to_owned(),
                 entry_id: "webui".to_owned(),
                 port: 50001,
             },
             "tcp_mapping_set_port",
-            vec!["type", "source_node_id", "entry_id", "port"],
+            vec!["type", "source_node_ref", "entry_id", "port"],
         ),
         (
             AdminRequestBody::TcpMappingSetAuto {
-                source_node_id: NODE_A.to_owned(),
+                source_node_ref: NODE_A.to_owned(),
                 entry_id: "webui".to_owned(),
             },
             "tcp_mapping_set_auto",
-            vec!["type", "source_node_id", "entry_id"],
+            vec!["type", "source_node_ref", "entry_id"],
         ),
     ];
-    assert_eq!(cases.len(), 22);
+    assert_eq!(cases.len(), 25);
     for (body, tag, body_keys) in cases {
         let req = request(body);
         let payload = encode_request(&req).expect("encode request");
@@ -560,7 +582,7 @@ fn all_22_requests_roundtrip_with_outer_envelope_and_exact_tags() {
 }
 
 #[test]
-fn all_17_typed_responses_and_error_roundtrip() {
+fn all_18_typed_responses_and_error_roundtrip() {
     let responses: Vec<(AdminResponseBody, &str)> = vec![
         (AdminResponseBody::Pong, "pong"),
         (
@@ -634,7 +656,8 @@ fn all_17_typed_responses_and_error_roundtrip() {
             AdminResponseBody::NodeList {
                 nodes: vec![nexcab_protocol::admin::NodeSummaryView {
                     node_id: NODE_B.to_owned(),
-                    name: Some("node-b".to_owned()),
+                    name: "node-b".to_owned(),
+                    alias: Some("Edge.Lan".to_owned()),
                     state: NodeConnectionState::Online,
                     offline_reason: None,
                 }],
@@ -645,12 +668,20 @@ fn all_17_typed_responses_and_error_roundtrip() {
             AdminResponseBody::NodeShow {
                 node: NodeDetailView {
                     node_id: NODE_B.to_owned(),
-                    name: None,
+                    name: "node-bbbbbbbb".to_owned(),
+                    alias: None,
                     state: NodeConnectionState::Offline,
                     offline_reason: Some(nexcab_protocol::admin::NodeOfflineReason::SessionClosed),
                 },
             },
             "node_show",
+        ),
+        (
+            AdminResponseBody::NodeAlias {
+                node_id: NODE_B.to_owned(),
+                alias: Some("Edge.Lan".to_owned()),
+            },
+            "node_alias",
         ),
         (
             AdminResponseBody::NodeAddressList {
@@ -706,7 +737,7 @@ fn all_17_typed_responses_and_error_roundtrip() {
             "tcp_mapping_set_auto",
         ),
     ];
-    assert_eq!(responses.len(), 17);
+    assert_eq!(responses.len(), 18);
     for (body, tag) in responses {
         let resp = response(body);
         let payload = encode_response(&resp).expect("encode response");
@@ -737,7 +768,7 @@ fn all_17_typed_responses_and_error_roundtrip() {
 }
 
 #[test]
-fn all_24_error_codes_display_and_roundtrip() {
+fn all_27_error_codes_display_and_roundtrip() {
     let codes = [
         ("incompatible_version", AdminErrorCode::IncompatibleVersion),
         ("unsupported_request", AdminErrorCode::UnsupportedRequest),
@@ -759,6 +790,12 @@ fn all_24_error_codes_display_and_roundtrip() {
             AdminErrorCode::NodeIdentityMismatch,
         ),
         ("node_not_found", AdminErrorCode::NodeNotFound),
+        (
+            "ambiguous_node_reference",
+            AdminErrorCode::AmbiguousNodeReference,
+        ),
+        ("alias_conflict", AdminErrorCode::AliasConflict),
+        ("alias_not_found", AdminErrorCode::AliasNotFound),
         ("node_network", AdminErrorCode::NodeNetwork),
         ("invalid_tcp_request", AdminErrorCode::InvalidTcpRequest),
         ("tcp_target_not_found", AdminErrorCode::TcpTargetNotFound),
@@ -770,7 +807,7 @@ fn all_24_error_codes_display_and_roundtrip() {
         ("tcp_port_unavailable", AdminErrorCode::TcpPortUnavailable),
         ("tcp_pool_exhausted", AdminErrorCode::TcpPoolExhausted),
     ];
-    assert_eq!(codes.len(), 24);
+    assert_eq!(codes.len(), 27);
     for (wire_name, code) in codes {
         assert_eq!(code.to_string(), wire_name);
         let response = AdminResponse::error(V10, code, "fixed message");
@@ -781,10 +818,65 @@ fn all_24_error_codes_display_and_roundtrip() {
 }
 
 #[test]
+fn tcp_mapping_input_requires_a_reference_and_never_falls_back_to_the_output_field() {
+    #[derive(Serialize)]
+    struct MappingInput<'a> {
+        r#type: &'a str,
+        source_node_id: &'a str,
+        entry_id: &'a str,
+        port: u32,
+    }
+
+    for tag in [
+        "tcp_mapping_show",
+        "tcp_mapping_set_port",
+        "tcp_mapping_set_auto",
+    ] {
+        let payload = rmp_serde::to_vec_named(&RawOuter {
+            envelope: ADMIN_ENVELOPE,
+            message: RawEnvelope {
+                protocol: V10,
+                body: MappingInput {
+                    r#type: tag,
+                    source_node_id: NODE_A,
+                    entry_id: "demo",
+                    port: 50001,
+                },
+            },
+        })
+        .expect("encode request with missing source_node_ref");
+        assert_eq!(
+            decode_request(&payload),
+            Err(AdminDecodeError::InvalidMessage),
+            "{tag}"
+        );
+    }
+}
+
+#[test]
+fn alias_reply_only_contains_the_resolved_id_and_optional_local_spelling() {
+    for alias in [None, Some("Edge.Lan".to_owned())] {
+        let mut expected = vec!["type", "node_id"];
+        if alias.is_some() {
+            expected.push("alias");
+        }
+        let payload = encode_response(&AdminResponse {
+            protocol: V10,
+            body: AdminResponseBody::NodeAlias {
+                node_id: NODE_B.to_owned(),
+                alias,
+            },
+        })
+        .unwrap();
+        assert_eq!(message_keys(&payload, &["body"]), keys(&expected));
+    }
+}
+
+#[test]
 fn port_is_wire_u32_without_protocol_layer_range_check() {
     for port in [0u32, 1, 65535, 70000] {
         let req = request(AdminRequestBody::TcpMappingSetPort {
-            source_node_id: NODE_A.to_owned(),
+            source_node_ref: NODE_A.to_owned(),
             entry_id: "webui".to_owned(),
             port,
         });

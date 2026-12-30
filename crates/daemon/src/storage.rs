@@ -3,8 +3,8 @@
 //! The dedicated database uses the complete first-release format: the
 //! `application_id` header field is `0x4E584342` (`NXCB`) and
 //! `PRAGMA user_version` is `1`. Recognition checks path type, companion files,
-//! header bytes, journal mode, format marker, version, the complete 12-table
-//! structure (including `local_identity` data invariants), production read/write
+//! header bytes, journal mode, format marker, version, the complete 13-table
+//! structure, identity and alias data invariants, production read/write
 //! statement preparation, connection preconditions, and
 //! `PRAGMA integrity_check` before any write.
 //!
@@ -30,6 +30,7 @@ pub use connection::{
     inspect_target, open_component_database, open_database, open_tcp_mapping_database,
     preflight_database, register_database_identity, schema_version, verify_component_database,
 };
+pub use contract::validate_local_aliases;
 pub use fence::{
     TCP_TEMP_OBJECTS, TempPolicy, create_tcp_fence_objects, verify_tcp_fence_schema,
     verify_temp_policy, verify_write_preconditions,
@@ -62,6 +63,15 @@ FROM directory_snapshots ORDER BY node_id";
 
 /// Shared snapshot deletion statement.
 pub(crate) const DELETE_SNAPSHOT_SQL: &str = "DELETE FROM directory_snapshots WHERE node_id = ?1";
+
+pub(crate) const SELECT_ALIAS_NODE_SQL: &str =
+    "SELECT node_id FROM local_aliases WHERE alias = ?1 COLLATE NOCASE";
+pub(crate) const SELECT_NODE_ALIAS_SQL: &str = "SELECT alias FROM local_aliases WHERE node_id = ?1";
+pub(crate) const UPSERT_NODE_ALIAS_SQL: &str = "\
+INSERT INTO local_aliases (node_id, alias) VALUES (?1, ?2)
+ON CONFLICT(node_id) DO UPDATE SET alias = excluded.alias WHERE alias != excluded.alias";
+pub(crate) const DELETE_NODE_ALIAS_SQL: &str =
+    "DELETE FROM local_aliases WHERE node_id = ?1 RETURNING alias";
 
 /// Failures while identifying, opening, migrating, or validating the database.
 #[derive(Debug)]

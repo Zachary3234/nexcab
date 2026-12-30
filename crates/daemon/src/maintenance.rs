@@ -39,6 +39,7 @@ const TOOL: &str = "nexcab update";
 const APPLICATION_ID: u32 = 0x4e584342;
 const V1_TABLES: &[&str] = &[
     "local_identity",
+    "local_aliases",
     "directory_snapshots",
     "peers",
     "relations",
@@ -51,6 +52,7 @@ const V1_TABLES: &[&str] = &[
     "peer_dial_addresses",
     "tcp_mappings",
 ];
+const LOCAL_ALIASES_INDEX: &str = "local_aliases_alias_unique";
 const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const GUARD: &str = ".nexcab-upgrade-incomplete";
 

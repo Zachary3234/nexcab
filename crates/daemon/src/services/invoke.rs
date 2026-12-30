@@ -1,6 +1,6 @@
 //! CAB-014 cross-node HTTP invocation coordinator.
 //!
-//! The entry node routes `/api/node:{node_ref}/{path...}` requests to the
+//! The entry node routes `/node:{node_ref}/api/{path...}` requests to the
 //! owner node over one SSH business channel per invocation. The owner node
 //! independently re-verifies the active inbound grant, the shared registered
 //! entry and the session generation, returns a one-time `service.accept` or

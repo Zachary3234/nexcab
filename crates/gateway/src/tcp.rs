@@ -1,4 +1,4 @@
-//! Remote TCP entry resolution hooks used by `/tcp/node:{node_ref}/{service_id}`.
+//! Remote TCP entry resolution hooks used by `/node:{node_ref}/tcp/{service_id}`.
 //!
 //! The gateway stays transport-agnostic: the daemon supplies a
 //! [`TcpEntryResolver`] that performs the mapping lookup and the entry-side
@@ -16,12 +16,15 @@ use std::pin::Pin;
 /// Failure from remote TCP entry resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpRedirectError {
+    /// The user-facing reference matched no node.
+    NodeNotFound,
+    /// The user-facing reference matched multiple distinct nodes.
+    AmbiguousNodeReference,
     /// The entry is not authorized for this node: the relation was revoked,
     /// the entry became private, or the synchronized owner projection no
     /// longer carries the entry as a shared `tcp_port`.
     Unauthorized,
-    /// Unknown node reference, unknown entry, or no mapping record for the
-    /// entry on this node.
+    /// Unknown entry or no mapping record for the entry on this node.
     NotFound,
     /// The mapping is not active or has no assigned port, the session is not
     /// ready, the negotiated protocol/capability is not TCP-ready, or the
@@ -33,13 +36,12 @@ pub enum TcpRedirectError {
 pub type TcpRedirectFuture<'a> =
     Pin<Box<dyn Future<Output = Result<u16, TcpRedirectError>> + Send + 'a>>;
 
-/// Entry-side resolver for `/tcp/node:{node_ref}/{service_id}` redirects.
+/// Entry-side resolver for `/node:{node_ref}/tcp/{service_id}` redirects.
 ///
-/// Implementations resolve `node_ref` (a 64-hex node id or a unique display
-/// name from synchronized directories) and `service_id` (a raw entry id) to
-/// the assigned local mapping port. The gateway maps the outcome to 302 on
-/// success and 403/404/503 on [`TcpRedirectError`], always with
-/// `Connection: close` and an empty body.
+/// Implementations resolve the decoded `node_ref` and raw `service_id` to
+/// the assigned local mapping port. The gateway maps success to a 302 with
+/// an empty body and failures to 403/404/409/503. All responses use
+/// `Connection: close`.
 pub trait TcpEntryResolver: Send + Sync {
     /// Resolves one remote entry and returns the assigned local mapping port.
     fn resolve_entry<'a>(&'a self, node_ref: &'a str, service_id: &'a str)

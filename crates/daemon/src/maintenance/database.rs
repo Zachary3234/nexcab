@@ -4,7 +4,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nexcab_daemon::storage::{TargetState, inspect_target};
+use nexcab_daemon::storage::{TargetState, inspect_target, validate_local_aliases};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Error, OpenFlags, Result};
@@ -112,13 +112,18 @@ pub(super) fn verify(path: &Path) -> Result<Value> {
     } else {
         Value::Null
     };
-    Ok(json!({
+    let has_aliases = tables.iter().any(|table| table == "local_aliases");
+    let mut result = json!({
         "integrity": integrity,
         "foreign_key_violations": violations,
         "tables": tables,
         "indexes": indexes,
         "local_identity": local_identity,
-    }))
+    });
+    if has_aliases {
+        result["local_aliases_valid"] = json!(validate_local_aliases(&connection).is_ok());
+    }
+    Ok(result)
 }
 
 pub(super) fn digest(path: &Path) -> Result<Value> {

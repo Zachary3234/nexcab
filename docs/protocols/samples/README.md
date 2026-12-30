@@ -14,7 +14,7 @@
 
 - **节点消息样本**由 `crates/protocol/tests/node_protocol.rs`、`session_protocol.rs`、`directory_protocol.rs`、`health_protocol.rs`、`service_protocol.rs`、`tcp_protocol.rs` 与 `websocket_protocol.rs` 加载或引用，校验解码、重编码与错误类别。
 - **入网消息样本**由 `crates/protocol/tests/enrollment_protocol.rs` 校验；入网 codec 拒绝未知字段（不忽略），同主版本未来次版本在字段集合完全已知时由 codec 接受并保留版本值，供服务端钳制到 1.0；主版本不同或主版本 0 返回可辨识的版本不支持错误。
-- **管理协议**没有独立十六进制样本文件，外信封、22 个请求、17 个类型化响应体与错误出口、24 个错误码及拒绝路径在 `crates/protocol/src/admin.rs` 与 `crates/protocol/tests/admin_protocol.rs` 中以内嵌确定性夹具验证。
+- **管理协议**在本目录没有十六进制样本。`crates/protocol/src/admin.rs` 的内嵌测试和 `crates/protocol/tests/admin_protocol.rs` 的集成测试覆盖 25 个请求、18 个成功响应类型、错误响应及 27 个错误码，校验实际消息字段、外信封和拒绝输入。
 - **旧平铺样本**统一以 `legacy_` 前缀保留，只用于验证外层拒绝（节点与外层形状错误为 `UnsupportedEnvelope`；入网为 `UnsupportedEnvelope`），不进入内层版本、能力或业务分支；旧样本不能作为兼容实现证据。`reject_empty_frame`、`reject_oversized_frame`、`reject_truncated_frame` 与 `reject_malformed_msgpack` 仍为帧层/畸形负载夹具。
 
 ## 节点正向样本

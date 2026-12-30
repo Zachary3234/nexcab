@@ -847,7 +847,7 @@ fn server_error(client: &mut AdminClient, body: AdminRequestBody) -> (AdminError
 fn set_port_view(client: &mut AdminClient, source: &str, entry: &str, port: u16) -> TcpMappingView {
     let response = client
         .request(AdminRequestBody::TcpMappingSetPort {
-            source_node_id: source.to_owned(),
+            source_node_ref: source.to_owned(),
             entry_id: entry.to_owned(),
             port: u32::from(port),
         })
@@ -862,7 +862,7 @@ fn set_port_view(client: &mut AdminClient, source: &str, entry: &str, port: u16)
 fn set_auto_view(client: &mut AdminClient, source: &str, entry: &str) -> TcpMappingView {
     let response = client
         .request(AdminRequestBody::TcpMappingSetAuto {
-            source_node_id: source.to_owned(),
+            source_node_ref: source.to_owned(),
             entry_id: entry.to_owned(),
         })
         .unwrap_or_else(|error| panic!("tcp_mapping_set_auto failed: {error}"));
@@ -920,7 +920,7 @@ fn admin_1_5_tcp_mapping_management_commands() {
     // show: the same view for one entry.
     let response = client
         .request(AdminRequestBody::TcpMappingShow {
-            source_node_id: nodes.owner_id.clone(),
+            source_node_ref: nodes.owner_id.clone(),
             entry_id: "echo".to_owned(),
         })
         .expect("tcp_mapping_show");
@@ -954,7 +954,7 @@ fn admin_1_5_tcp_mapping_management_commands() {
     let (code, message) = server_error(
         &mut client,
         AdminRequestBody::TcpMappingSetPort {
-            source_node_id: nodes.owner_id.clone(),
+            source_node_ref: nodes.owner_id.clone(),
             entry_id: "echo2".to_owned(),
             port: u32::from(pool_port),
         },
@@ -971,7 +971,7 @@ fn admin_1_5_tcp_mapping_management_commands() {
     let (code, message) = server_error(
         &mut client,
         AdminRequestBody::TcpMappingSetPort {
-            source_node_id: nodes.owner_id.clone(),
+            source_node_ref: nodes.owner_id.clone(),
             entry_id: "echo2".to_owned(),
             port: u32::from(held.port),
         },
@@ -988,7 +988,7 @@ fn admin_1_5_tcp_mapping_management_commands() {
     let (code, message) = server_error(
         &mut client,
         AdminRequestBody::TcpMappingSetAuto {
-            source_node_id: nodes.owner_id.clone(),
+            source_node_ref: nodes.owner_id.clone(),
             entry_id: "echo2".to_owned(),
         },
     );
@@ -1043,7 +1043,7 @@ fn admin_1_5_tcp_mapping_management_commands() {
             .expect("list after restart");
         let _ = client
             .request(AdminRequestBody::TcpMappingShow {
-                source_node_id: nodes.owner_id.clone(),
+                source_node_ref: nodes.owner_id.clone(),
                 entry_id: "echo".to_owned(),
             })
             .expect("show after restart");
@@ -1552,13 +1552,47 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
     let expected = format!("http://127.0.0.1:{port}/");
     let response = get(
         consumer_gateway,
-        &format!("/tcp/node:{}/echo", nodes.owner_id),
+        &format!("/node:{}/tcp/echo", nodes.owner_id),
     );
     assert_eq!(response.status, 302);
     assert_eq!(response.location.as_deref(), Some(expected.as_str()));
     assert_eq!(response.connection.as_deref(), Some("close"));
     assert!(response.body.is_empty());
-    let response = get(consumer_gateway, &format!("/tcp/node:{display}/echo"));
+    let response = get(consumer_gateway, &format!("/node:{display}/tcp/echo"));
+    assert_eq!(response.status, 302);
+    assert_eq!(response.location.as_deref(), Some(expected.as_str()));
+
+    // A local alias and a unique ID prefix resolve to the same mapping.
+    let mut client = nodes.consumer.client();
+    client
+        .node_alias_set(&nodes.owner_id, "Tcp-Owner")
+        .expect("assign owner alias");
+    let prefix = &nodes.owner_id[..8];
+    for reference in ["tcp-owner", prefix] {
+        let response = get(consumer_gateway, &format!("/node:{reference}/tcp/echo"));
+        assert_eq!(response.status, 302);
+        assert_eq!(response.location.as_deref(), Some(expected.as_str()));
+    }
+
+    // Even an alias assigned before enrollment participates in ambiguity.
+    let other = if nodes.owner_id.starts_with('c') {
+        'd'
+    } else {
+        'c'
+    };
+    let other = other.to_string().repeat(64);
+    client
+        .node_alias_set(&other, prefix)
+        .expect("assign colliding alias");
+    let response = get(consumer_gateway, &format!("/node:{prefix}/tcp/echo"));
+    assert_eq!(response.status, 409);
+    assert!(response.location.is_none());
+    assert_eq!(response.body, b"ambiguous node reference\n");
+    client
+        .node_alias_clear(&other)
+        .expect("clear colliding alias");
+    drop(client);
+    let response = get(consumer_gateway, &format!("/node:{prefix}/tcp/echo"));
     assert_eq!(response.status, 302);
     assert_eq!(response.location.as_deref(), Some(expected.as_str()));
 
@@ -1566,7 +1600,7 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
     let before = nodes.mapping_row(&nodes.consumer_home, "echo");
     let response = get(
         consumer_gateway,
-        &format!("/tcp/node:{}/echo", nodes.owner_id),
+        &format!("/node:{}/tcp/echo", nodes.owner_id),
     );
     assert_eq!(response.status, 302);
     assert_eq!(response.location.as_deref(), Some(expected.as_str()));
@@ -1581,7 +1615,7 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
     // Observe both transitions on the consumer so the first removal cannot
     // satisfy the wait for the second disable while the enable is in flight.
     nodes.wait_removed();
-    let remote_path = format!("/tcp/node:{}/echo", nodes.owner_id);
+    let remote_path = format!("/node:{}/tcp/echo", nodes.owner_id);
     assert_eq!(get(consumer_gateway, &remote_path).status, 404);
     service_change("enable tcp", || nodes.owner.client().service_enable("tcp"));
     wait_until("owner local redirect did not recover", || {
@@ -1604,7 +1638,7 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
     assert_eq!(
         get(
             consumer_gateway,
-            &format!("/tcp/node:{}/echo", nodes.owner_id)
+            &format!("/node:{}/tcp/echo", nodes.owner_id)
         )
         .status,
         404
@@ -1614,7 +1648,7 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
     nodes.ready(restored);
     let response = get(
         consumer_gateway,
-        &format!("/tcp/node:{}/echo", nodes.owner_id),
+        &format!("/node:{}/tcp/echo", nodes.owner_id),
     );
     assert_eq!(response.status, 302);
     assert_eq!(
@@ -1628,7 +1662,7 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
     wait_until("offline redirect did not become unavailable", || {
         get(
             consumer_gateway,
-            &format!("/tcp/node:{}/echo", nodes.owner_id),
+            &format!("/node:{}/tcp/echo", nodes.owner_id),
         )
         .status
             == 503
@@ -1649,7 +1683,7 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
     assert_eq!(
         get(
             consumer_gateway,
-            &format!("/tcp/node:{}/echo", nodes.owner_id)
+            &format!("/node:{}/tcp/echo", nodes.owner_id)
         )
         .status,
         404

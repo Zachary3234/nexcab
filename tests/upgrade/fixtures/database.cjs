@@ -107,6 +107,7 @@ function businessState(dbPath, { peer, other }) {
     const relation = db.prepare("SELECT state, epoch, grant_id FROM relations WHERE peer = ? AND direction = ?");
     const asValues = (row) => row ? Object.values(row) : null;
     return {
+      local_aliases: db.prepare("SELECT node_id, alias FROM local_aliases ORDER BY node_id").all().map(Object.values),
       invites: db.prepare("SELECT nonce_hash, state, applicant, operation_id FROM invites ORDER BY nonce_hash").all().map(Object.values),
       revoked_relation: asValues(relation.get(other, "inbound")),
       active_relation: asValues(relation.get(peer, "outbound")),

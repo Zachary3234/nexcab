@@ -1,5 +1,4 @@
-//! Admin IPC integration tests for read-only node diagnostics (protocol 1.3):
-//! minor gating and old-client compatibility, active-relation filtering,
+//! Admin IPC integration tests for node references, aliases, diagnostic visibility,
 //! unavailable-state reporting, bounded response size and output redaction.
 
 #![cfg(unix)]
@@ -221,13 +220,15 @@ fn node_queries_list_only_active_relations_and_redact_sensitive_fields() {
             vec![
                 NodeSummaryView {
                     node_id: ACTIVE_A.to_owned(),
-                    name: Some("alpha-node".to_owned()),
+                    name: "alpha-node".to_owned(),
+                    alias: None,
                     state: NodeConnectionState::Unavailable,
                     offline_reason: None,
                 },
                 NodeSummaryView {
                     node_id: ACTIVE_B.to_owned(),
-                    name: None,
+                    name: "node-22222222".to_owned(),
+                    alias: None,
                     state: NodeConnectionState::Unavailable,
                     offline_reason: None,
                 },
@@ -239,7 +240,8 @@ fn node_queries_list_only_active_relations_and_redact_sensitive_fields() {
             detail,
             NodeDetailView {
                 node_id: ACTIVE_A.to_owned(),
-                name: Some("alpha-node".to_owned()),
+                name: "alpha-node".to_owned(),
+                alias: None,
                 state: NodeConnectionState::Unavailable,
                 offline_reason: None,
             }
@@ -251,7 +253,8 @@ fn node_queries_list_only_active_relations_and_redact_sensitive_fields() {
             detail_b,
             NodeDetailView {
                 node_id: ACTIVE_B.to_owned(),
-                name: None,
+                name: "node-22222222".to_owned(),
+                alias: None,
                 state: NodeConnectionState::Unavailable,
                 offline_reason: None,
             }
@@ -277,23 +280,14 @@ fn node_queries_list_only_active_relations_and_redact_sensitive_fields() {
         drop(client);
         assert_eq!(handle.join().expect("server thread"), 3);
     });
-    for peer in [
-        "not-a-node-id".to_owned(),
-        "A".repeat(64),
-        "1".repeat(63),
-        "1".repeat(65),
-        format!("{}g", "1".repeat(63)),
-    ] {
+    for peer in [String::new(), "bad\tref".to_owned(), "名".repeat(256)] {
         thread::scope(|scope| {
             let handle = scope.spawn(|| server.serve_one().expect("serve"));
             let mut client = AdminClient::connect(&endpoint).expect("connect");
             match client.node_show(&peer) {
                 Err(AdminError::ServerError { code, message }) => {
                     assert_eq!(code, AdminErrorCode::InvalidNodeRequest, "peer {peer}");
-                    assert_eq!(
-                        message, "peer must be 64 lowercase hex characters",
-                        "peer {peer}"
-                    );
+                    assert_eq!(message, "invalid node request", "peer {peer}");
                 }
                 other => panic!("unexpected node_show({peer}) outcome: {other:?}"),
             }
@@ -385,7 +379,7 @@ fn oversized_node_list_returns_response_too_large_and_connection_stays_usable() 
             .node_show(&format!("{:064x}", 1u64))
             .expect("node show");
         assert_eq!(detail.node_id, format!("{:064x}", 1u64));
-        assert_eq!(detail.name, Some("node-0001".to_owned()));
+        assert_eq!(detail.name, "node-0001");
         drop(client);
         assert_eq!(handle.join().expect("server thread"), 2);
     });
@@ -497,13 +491,15 @@ fn concurrent_unlink_and_node_queries_never_expose_revoked_node_after_completion
 
     let expected_a = NodeSummaryView {
         node_id: ACTIVE_A.to_owned(),
-        name: Some("alpha-node".to_owned()),
+        name: "alpha-node".to_owned(),
+        alias: None,
         state: NodeConnectionState::Unavailable,
         offline_reason: None,
     };
     let expected_b = NodeSummaryView {
         node_id: ACTIVE_B.to_owned(),
-        name: None,
+        name: "node-22222222".to_owned(),
+        alias: None,
         state: NodeConnectionState::Unavailable,
         offline_reason: None,
     };
@@ -644,7 +640,8 @@ fn concurrent_unlink_and_node_queries_never_expose_revoked_node_after_completion
             AdminResponseBody::NodeShow {
                 node: NodeDetailView {
                     node_id: ACTIVE_B.to_owned(),
-                    name: None,
+                    name: "node-22222222".to_owned(),
+                    alias: None,
                     state: NodeConnectionState::Unavailable,
                     offline_reason: None,
                 },
@@ -677,7 +674,8 @@ fn node_offline_reason_variants_roundtrip_on_the_wire() {
             body: AdminResponseBody::NodeList {
                 nodes: vec![NodeSummaryView {
                     node_id: ACTIVE_A.to_owned(),
-                    name: None,
+                    name: "node-11111111".to_owned(),
+                    alias: None,
                     state: NodeConnectionState::Offline,
                     offline_reason: Some(reason),
                 }],
@@ -686,4 +684,237 @@ fn node_offline_reason_variants_roundtrip_on_the_wire() {
         let encoded = encode_response(&response).expect("encode");
         assert_eq!(decode_response(&encoded), Ok(response.clone()), "{reason}");
     }
+}
+
+fn expect_failure<T: std::fmt::Debug>(result: Result<T, AdminError>, expected: AdminErrorCode) {
+    match result {
+        Err(AdminError::ServerError { code, message }) => {
+            assert_eq!(code, expected);
+            for sensitive in [ACTIVE_A, ACTIVE_B, SECRET_ADDRESS, SECRET_KEY, "sqlite"] {
+                assert!(!message.contains(sensitive));
+            }
+        }
+        other => panic!("expected {expected}, got {other:?}"),
+    }
+}
+
+#[test]
+fn alias_edits_and_peer_commands_share_one_resolution_policy() {
+    use nexcab_daemon::directory_sync::{DirectorySyncCoordinator, NodeResolution};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, db) = new_nodes(&temp);
+    let sync = DirectorySyncCoordinator::open(&db, nodes.node_id()).unwrap();
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    seed(&connection, ACTIVE_A, "Lab", SECRET_KEY, SECRET_ADDRESS);
+    seed(&connection, ACTIVE_B, "  ", "", "");
+    relation(&connection, ACTIVE_A, "outbound", "active");
+    relation(&connection, ACTIVE_B, "inbound", "active");
+    let endpoint = AdminEndpoint::from_path(temp.path().join("nexcab").join("admin.sock"));
+    let server = AdminServer::bind(&endpoint, sample_status())
+        .unwrap()
+        .with_nodes(nodes);
+
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one().unwrap());
+        let mut client = AdminClient::connect(&endpoint).unwrap();
+        use AdminErrorCode::*;
+        assert_eq!(client.node_show("node-22222222").unwrap().node_id, ACTIVE_B);
+        assert_eq!(client.node_show(&ACTIVE_A[..63]).unwrap().name, "Lab");
+        for unknown in ["111", "lab", "not-a-peer", &"A".repeat(64)] {
+            expect_failure(client.node_show(unknown), NodeNotFound);
+        }
+        assert_eq!(
+            client.node_alias_show("Lab").unwrap(),
+            (ACTIVE_A.into(), None)
+        );
+        for invalid in ["", "127.0.0.1", "x_y", ACTIVE_B] {
+            expect_failure(client.node_alias_set("Lab", invalid), InvalidNodeRequest);
+        }
+        client.node_alias_set("1111", "LAB").unwrap();
+        assert_eq!(
+            client.node_show("Lab").unwrap().alias.as_deref(),
+            Some("LAB")
+        );
+        client.node_alias_set("Lab", "lab").unwrap();
+        assert_eq!(client.node_list().unwrap()[0].alias.as_deref(), Some("lab"));
+        expect_failure(client.node_alias_set(ACTIVE_B, "Lab"), AliasConflict);
+        assert_eq!(
+            sync.resolve_node_reference("Lab").unwrap(),
+            NodeResolution::Found(ACTIVE_A.into())
+        );
+        client.node_alias_set("Lab", "2222").unwrap();
+        assert_eq!(
+            sync.resolve_node_reference("2222").unwrap(),
+            NodeResolution::Ambiguous
+        );
+        expect_failure(client.node_alias_clear("2222"), AmbiguousNodeReference);
+        expect_failure(client.node_alias_set("2222", "new"), AmbiguousNodeReference);
+        expect_failure(client.unlink("2222", None), AmbiguousNodeReference);
+        expect_failure(
+            client.node_address_set("2222", &["127.0.0.1:3000".into()]),
+            AmbiguousNodeReference,
+        );
+        expect_failure(
+            client.tcp_mapping_set_auto("2222", "test"),
+            AmbiguousNodeReference,
+        );
+        assert_eq!(client.node_list().unwrap().len(), 2);
+        assert_eq!(
+            client.node_alias_clear(ACTIVE_A).unwrap(),
+            (ACTIVE_A.into(), "2222".into())
+        );
+        expect_failure(client.node_alias_clear(ACTIVE_A), AliasNotFound);
+        assert_eq!(client.node_show("2222").unwrap().node_id, ACTIVE_B);
+
+        // Aliases do not require a relation and never confer visibility.
+        client.node_alias_set(UNKNOWN, "Lab").unwrap();
+        expect_failure(client.node_show("Lab"), AmbiguousNodeReference);
+        assert_eq!(client.node_alias_clear(UNKNOWN).unwrap().1, "Lab");
+        client.node_alias_set("Lab", "NAS.home").unwrap();
+        assert_eq!(client.unlink("nas.HOME", None).unwrap()[0].peer, ACTIVE_A);
+        expect_failure(client.node_show("nas.home"), NodeNotFound);
+        assert_eq!(client.node_alias_clear("nas.home").unwrap().1, "NAS.home");
+        assert_eq!(
+            sync.resolve_node_reference("nas.home").unwrap(),
+            NodeResolution::NotFound
+        );
+        drop(client);
+        handle.join().unwrap();
+    });
+}
+
+#[test]
+fn displayed_names_follow_only_the_current_outbound_projection() {
+    use nexcab_daemon::directory_sync::{DirectorySyncCoordinator, NodeResolution};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, db) = new_nodes(&temp);
+    let sync = DirectorySyncCoordinator::open(&db, nodes.node_id()).unwrap();
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    seed(&connection, ACTIVE_A, "Stored", "", "");
+    seed(&connection, ACTIVE_B, "Projected", "", "");
+    relation(&connection, ACTIVE_A, "outbound", "active");
+    relation(&connection, ACTIVE_B, "inbound", "active");
+    connection.execute(
+        "INSERT INTO remote_directory_projections (source_node_id,node_name,version,grant_id,snapshot)
+         SELECT peer,'Projected',1,grant_id,X'01' FROM relations WHERE peer = ?1",
+        [ACTIVE_A],
+    ).unwrap();
+    let check = |expected: &str| {
+        assert_eq!(nodes.node_show(ACTIVE_A).unwrap().name, expected);
+        assert_eq!(nodes.node_list().unwrap()[0].name, expected);
+    };
+    check("Projected");
+    assert_eq!(
+        sync.resolve_node_reference("Projected").unwrap(),
+        NodeResolution::Ambiguous
+    );
+    assert_eq!(
+        sync.resolve_node_reference("Stored").unwrap(),
+        NodeResolution::NotFound
+    );
+    connection
+        .execute(
+            "UPDATE remote_directory_projections SET node_name=?1",
+            [ACTIVE_B],
+        )
+        .unwrap();
+    assert_eq!(
+        sync.resolve_node_reference(ACTIVE_B).unwrap(),
+        NodeResolution::Found(ACTIVE_B.into())
+    );
+    connection
+        .execute(
+            "UPDATE remote_directory_projections SET node_name=?1",
+            ["unsafe\nname"],
+        )
+        .unwrap();
+    check("Stored");
+    connection
+        .execute(
+            "UPDATE remote_directory_projections SET node_name='Previous', grant_id='old'",
+            [],
+        )
+        .unwrap();
+    check("Stored");
+    assert_eq!(
+        sync.resolve_node_reference("Previous").unwrap(),
+        NodeResolution::NotFound
+    );
+    connection
+        .execute("DELETE FROM remote_directory_projections", [])
+        .unwrap();
+    connection
+        .execute("UPDATE peers SET name='' WHERE node_id=?1", [ACTIVE_A])
+        .unwrap();
+    check("node-11111111");
+    assert_eq!(
+        sync.resolve_node_reference("node-11111111").unwrap(),
+        NodeResolution::Found(ACTIVE_A.into())
+    );
+}
+
+#[test]
+fn active_peers_match_exact_names_and_lowercase_id_prefixes_by_identity() {
+    use AdminErrorCode::{AmbiguousNodeReference, InvalidTcpRequest, NodeNotFound};
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, db) = new_nodes(&temp);
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let first = format!("abcd{}", &ACTIVE_A[4..]);
+    let second = format!("abcd{}", &ACTIVE_B[4..]);
+    let distinct = "face".repeat(16);
+    for (id, name) in [(&first, "Lab"), (&second, "Lab"), (&distinct, "Server")] {
+        seed(&connection, id, name, "", "");
+        relation(&connection, id, "outbound", "active");
+    }
+    let endpoint = AdminEndpoint::from_path(temp.path().join("nexcab").join("admin.sock"));
+    let server = AdminServer::bind(&endpoint, sample_status())
+        .unwrap()
+        .with_nodes(nodes);
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one().unwrap());
+        let mut client = AdminClient::connect(&endpoint).unwrap();
+        for reference in ["abcd", "Lab"] {
+            expect_failure(client.node_show(reference), AmbiguousNodeReference);
+        }
+        for reference in [
+            "fac",
+            "FACE",
+            "ABCD1",
+            &distinct.to_ascii_uppercase(),
+            "lab",
+        ] {
+            expect_failure(client.node_show(reference), NodeNotFound);
+        }
+        assert_eq!(client.node_show("face").unwrap().node_id, distinct);
+        assert_eq!(client.node_show("abcd1").unwrap().node_id, first);
+        assert_eq!(client.node_show(&second[..63]).unwrap().node_id, second);
+        client.node_alias_set(&first, "abcd1").unwrap();
+        assert_eq!(
+            client.node_alias_show("abcd1").unwrap(),
+            (first, Some("abcd1".into()))
+        );
+
+        // Bad TCP arguments take precedence over both missing and ambiguous peers.
+        for reference in ["unknown", "Lab", "abcd"] {
+            expect_failure(client.tcp_mapping_show(reference, ""), InvalidTcpRequest);
+            expect_failure(
+                client.tcp_mapping_set_auto(reference, "ec\nho"),
+                InvalidTcpRequest,
+            );
+            expect_failure(
+                client.tcp_mapping_set_port(reference, "", 80),
+                InvalidTcpRequest,
+            );
+            for port in [0, 65_536] {
+                expect_failure(
+                    client.tcp_mapping_set_port(reference, "echo", port),
+                    InvalidTcpRequest,
+                );
+            }
+        }
+        drop(client);
+        handle.join().unwrap();
+    });
 }

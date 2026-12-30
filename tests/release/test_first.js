@@ -241,10 +241,14 @@ test("reject stale evidence and development snapshots", async (t) => {
   fixture.inputs.group = "elsewhere";
   await assert.rejects(() => fixture.runPhase(), /release group/);
   fixture.inputs.group = "fixture";
-  const fractionalVersion = (data) => Buffer.from(data.toString().replace('"aliases":1', '"aliases":1.0'));
+  const fractionalVersion = (data) => Buffer.from(data.toString().replace('"user_version":1', '"user_version":1.0'));
   await assert.rejects(() => fixture.runPhase("release-preflight", fractionalVersion), /first-release versions/);
-  fixture.release.versions.aliases = true;
+  fixture.release.versions.sqlite.user_version = true;
   await assert.rejects(() => fixture.runPhase(), /first-release versions/);
+  fixture.release.versions.sqlite.user_version = 1;
+  fixture.release.versions.aliases = 1;
+  await assert.rejects(() => fixture.runPhase(), /first-release versions/);
+  delete fixture.release.versions.aliases;
   fixture.release.channel = "dev";
   await assert.rejects(() => fixture.runPhase(), /first release only/);
 });

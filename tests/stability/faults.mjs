@@ -16,7 +16,7 @@ export async function exercise(owner, client, root, web, record, wait, get, fiel
   const reverse = path.join(root, 'reverse.toml')
   fs.writeFileSync(reverse, `visibility = "shared"\n[[entries]]\nid = "reverse"\nendpoint_type = "http_path"\nendpoint = "/reverse/"\nupstream = "http://127.0.0.1:${web}/"\n`)
   await cli('service', 'add', reverse)
-  const target = `/api/node:${identity}/probe/short`, back = `/api/node:${caller}/reverse/short`
+  const target = `/node:${identity}/api/probe/short`, back = `/node:${caller}/api/reverse/short`
   await wait(async () => ok(await get(ownerGateway, back)), 'reverse call')
   const original = session(pid, node); record('bidirectional', {socket_inode: original})
   await ownerCli('service', 'disable', 'smoke')

@@ -397,6 +397,14 @@ async fn handle_upstream(
         let _ = stream.flush().await;
         return;
     }
+    if target.starts_with("/v1/redirect") {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 307 Temporary Redirect\r\nServer: service-fixture\r\nLocation: /other%2fpath?k=2&k=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    }
     let body = format!("echo:{}:{}", target, body.len());
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -864,10 +872,23 @@ fn simple_get(addr: SocketAddr, target: &str) -> impl std::future::Future<Output
     }
 }
 
+fn response_header_values<'a>(response: &'a str, header: &str) -> Vec<&'a str> {
+    response
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case(header))
+        .map(|(_, value)| value.trim())
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_node_routing_forwards_matching_entry_and_preserves_path_and_query() {
     let mut harness = start_harness(HarnessOptions::default()).await;
-    let target = format!("/api/node:{}/v1/echo?k=1&k=2", harness.id_a);
+    let service_target = "/v1/echo//a%2Fb?k=1&k=2%2f%zz";
+    let target = format!("/node:{}/api{service_target}", harness.id_a);
     let response = http_request(
         harness.gateway_addr,
         format!("GET {target} HTTP/1.1\r\nHost: gateway.test\r\nConnection: close\r\n\r\n")
@@ -876,42 +897,92 @@ async fn cross_node_routing_forwards_matching_entry_and_preserves_path_and_query
     .await;
     let text = String::from_utf8_lossy(&response).into_owned();
     assert!(text.starts_with("HTTP/1.1 200"), "response: {text}");
-    assert!(text.contains("echo:/v1/echo?k=1&k=2:0"), "response: {text}");
+    assert!(
+        text.contains(&format!("echo:{service_target}:0")),
+        "response: {text}"
+    );
+    assert_eq!(response_header_values(&text, "server"), ["nexcab-gateway"]);
     {
         let records = harness.upstream.requests.lock().expect("requests");
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].target, "/v1/echo?k=1&k=2");
+        assert_eq!(records[0].target, service_target);
         assert_eq!(
             records[0].host,
             format!("127.0.0.1:{}", harness.upstream.addr.port())
         );
     }
 
-    // Display-name reference resolves to the same owner node.
-    let (status, body) = simple_get(harness.gateway_addr, "/api/node:node-a/v1/echo").await;
+    // An encoded display name and an ID prefix resolve to the same owner node.
+    let (status, body) = simple_get(harness.gateway_addr, "/node:node%2Da/api/v1/echo").await;
     assert_eq!(status, 200, "body: {body}");
     assert!(body.contains("echo:/v1/echo:0"));
+    let prefix = &harness.id_a[..8];
+    let redirect = http_request(
+        harness.gateway_addr,
+        format!("GET /node:{prefix}/api/v1/redirect HTTP/1.1\r\nHost: gateway.test\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await;
+    let redirect = String::from_utf8(redirect).expect("redirect response");
+    assert!(redirect.starts_with("HTTP/1.1 307"), "response: {redirect}");
+    assert_eq!(
+        response_header_values(&redirect, "server"),
+        ["service-fixture"]
+    );
+    assert_eq!(
+        response_header_values(&redirect, "location"),
+        ["/other%2fpath?k=2&k=1"]
+    );
 
     // Unknown path on the known node: 404 without touching upstream.
     let before = harness.upstream.request_count();
-    let (status, _) = simple_get(harness.gateway_addr, "/api/node:node-a/unknown").await;
+    let (status, body) = simple_get(harness.gateway_addr, "/node:node-a/api/unknown").await;
     assert_eq!(status, 404);
+    assert_eq!(body, "service not found\n");
     assert_eq!(harness.upstream.request_count(), before);
 
     // Unknown node reference: 404 without touching upstream.
-    let (status, _) = simple_get(harness.gateway_addr, "/api/node:missing/v1/echo").await;
+    let (status, body) = simple_get(harness.gateway_addr, "/node:missing/api/v1/echo").await;
     assert_eq!(status, 404);
+    assert_eq!(body, "node not found\n");
+    assert_eq!(harness.upstream.request_count(), before);
+
+    // A complete ID without an outbound grant follows the authorization gate.
+    let absent_id = "c".repeat(64);
+    let absent_target = format!("/node:{absent_id}/api/v1/echo");
+    let (status, body) = simple_get(harness.gateway_addr, &absent_target).await;
+    assert_eq!((status, body.as_str()), (403, "forbidden\n"));
+    let head = ws_handshake_head(harness.gateway_addr, &absent_target).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "response: {head}");
+
+    // An authorized offline node is unavailable even for an unmatched path.
+    harness.node_a.stop().await;
+    wait_until(
+        || {
+            harness
+                .node_b
+                .manager
+                .current_generation(&harness.id_a)
+                .is_none()
+        },
+        "owner session closes",
+    )
+    .await;
+    let offline_target = format!("/node:{}/api/unknown", harness.id_a);
+    let (status, body) = simple_get(harness.gateway_addr, &offline_target).await;
+    assert_eq!((status, body.as_str()), (503, "unavailable\n"));
+    let head = ws_handshake_head(harness.gateway_addr, &offline_target).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "response: {head}");
     assert_eq!(harness.upstream.request_count(), before);
 
     harness.gateway_shutdown.send(true).ok();
     harness.node_b.stop().await;
-    harness.node_a.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_reverifies_registered_entry_and_grant_on_every_call() {
     let mut harness = start_harness(HarnessOptions::default()).await;
-    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let target = format!("/node:{}/api/v1/echo", harness.id_a);
 
     // Baseline call succeeds and reaches the upstream.
     let (status, _) = simple_get(harness.gateway_addr, &target).await;
@@ -1081,7 +1152,7 @@ async fn large_request_body_and_streaming_response_and_upstream_errors() {
     // Large request body (512 KiB) streams to the owner's upstream intact.
     let body = vec![b'x'; 512 * 1024];
     let head = format!(
-        "POST /api/node:{}/v1/upload HTTP/1.1\r\nHost: gateway.test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /node:{}/api/v1/upload HTTP/1.1\r\nHost: gateway.test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         harness.id_a,
         body.len()
     );
@@ -1096,7 +1167,7 @@ async fn large_request_body_and_streaming_response_and_upstream_errors() {
     );
 
     // SSE: first chunk is visible before the upstream finishes.
-    let target = format!("/api/node:{}/v1/sse", harness.id_a);
+    let target = format!("/node:{}/api/v1/sse", harness.id_a);
     let mut stream = TcpStream::connect(harness.gateway_addr)
         .await
         .expect("connect gateway");
@@ -1123,7 +1194,7 @@ async fn large_request_body_and_streaming_response_and_upstream_errors() {
     // Upstream's own 503 and body pass through unchanged.
     let (status, body) = simple_get(
         harness.gateway_addr,
-        &format!("/api/node:{}/v1/fail503", harness.id_a),
+        &format!("/node:{}/api/v1/fail503", harness.id_a),
     )
     .await;
     assert_eq!(status, 503);
@@ -1141,7 +1212,7 @@ async fn large_request_body_and_streaming_response_and_upstream_errors() {
     .await;
     let (status, _) = simple_get(
         harness.gateway_addr,
-        &format!("/api/node:{}/v1/echo", harness.id_a),
+        &format!("/node:{}/api/v1/echo", harness.id_a),
     )
     .await;
     assert_eq!(status, 502);
@@ -1153,7 +1224,7 @@ async fn large_request_body_and_streaming_response_and_upstream_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_mid_stream_releases_lease_and_upstream_connection() {
     let mut harness = start_harness(HarnessOptions::default()).await;
-    let target = format!("/api/node:{}/v1/slow", harness.id_a);
+    let target = format!("/node:{}/api/v1/slow", harness.id_a);
     let mut client = TcpStream::connect(harness.gateway_addr)
         .await
         .expect("connect gateway");
@@ -1195,7 +1266,7 @@ async fn cancellation_mid_stream_releases_lease_and_upstream_connection() {
     // Other invocations continue unaffected on the same session.
     let (status, body) = simple_get(
         harness.gateway_addr,
-        &format!("/api/node:{}/v1/echo", harness.id_a),
+        &format!("/node:{}/api/v1/echo", harness.id_a),
     )
     .await;
     assert_eq!(status, 200, "body: {body}");
@@ -1222,7 +1293,7 @@ async fn overloaded_budget_returns_503_and_recovers_after_release() {
     })
     .await;
     assert_eq!(harness.invoke_a.limits().per_service_in_flight, 1);
-    let target = format!("/api/node:{}/v1/slow", harness.id_a);
+    let target = format!("/node:{}/api/v1/slow", harness.id_a);
     let mut holder = TcpStream::connect(harness.gateway_addr)
         .await
         .expect("connect gateway");
@@ -1266,7 +1337,7 @@ async fn overloaded_budget_returns_503_and_recovers_after_release() {
     let echo_before = harness.upstream.request_count();
     let (status, body) = simple_get(
         harness.gateway_addr,
-        &format!("/api/node:{}/v1/echo", harness.id_a),
+        &format!("/node:{}/api/v1/echo", harness.id_a),
     )
     .await;
     assert_eq!(status, 200, "body: {body}");
@@ -1342,8 +1413,8 @@ async fn no_progress_before_response_head_returns_504_releases_lease_and_keeps_o
         ..HarnessOptions::default()
     })
     .await;
-    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
-    let other_target = format!("/api/node:{}/v2/echo", harness.id_a);
+    let silent_target = format!("/node:{}/api/v1/silent", harness.id_a);
+    let other_target = format!("/node:{}/api/v2/echo", harness.id_a);
     let silent_addr = harness.gateway_addr;
     let silent = tokio::spawn(async move { simple_get(silent_addr, &silent_target).await });
     wait_until(|| harness.invoke_a.in_flight() == 1, "silent lease held").await;
@@ -1398,7 +1469,7 @@ async fn no_progress_after_response_headers_only_truncates_stream_without_second
         ..HarnessOptions::default()
     })
     .await;
-    let target = format!("/api/node:{}/v1/stallbody", harness.id_a);
+    let target = format!("/node:{}/api/v1/stallbody", harness.id_a);
     let started = std::time::Instant::now();
     let response = http_request(
         harness.gateway_addr,
@@ -1464,7 +1535,7 @@ async fn continuous_sse_progress_is_not_killed_by_no_progress_timeout() {
         ..HarnessOptions::default()
     })
     .await;
-    let target = format!("/api/node:{}/v1/trickle", harness.id_a);
+    let target = format!("/node:{}/api/v1/trickle", harness.id_a);
     let started = std::time::Instant::now();
     let (status, body) = simple_get(harness.gateway_addr, &target).await;
     let elapsed = started.elapsed();
@@ -1492,7 +1563,7 @@ async fn continuous_sse_progress_is_not_killed_by_no_progress_timeout() {
 }
 
 async fn start_slow_holder(harness: &Harness) -> TcpStream {
-    let target = format!("/api/node:{}/v1/slow", harness.id_a);
+    let target = format!("/node:{}/api/v1/slow", harness.id_a);
     let mut client = TcpStream::connect(harness.gateway_addr)
         .await
         .expect("connect gateway");
@@ -1527,7 +1598,7 @@ async fn session_close_while_queued_clears_in_flight_and_queue_counters() {
     })
     .await;
     let _holder = start_slow_holder(&harness).await;
-    let waiter_target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let waiter_target = format!("/node:{}/api/v1/echo", harness.id_a);
     let waiter_addr = harness.gateway_addr;
     let waiter = tokio::spawn(async move { simple_get(waiter_addr, &waiter_target).await });
     wait_until(
@@ -1568,7 +1639,7 @@ async fn run_queued_admission_case(harness: &mut Harness, case: &str, expected_s
         .filter(|record| record.target == "/v1/echo")
         .count();
     let holder = start_slow_holder(harness).await;
-    let waiter_target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let waiter_target = format!("/node:{}/api/v1/echo", harness.id_a);
     let spawn_target = waiter_target.clone();
     let waiter_addr = harness.gateway_addr;
     let waiter = tokio::spawn(async move { simple_get(waiter_addr, &spawn_target).await });
@@ -1745,7 +1816,7 @@ async fn admin_unlink_captures_inflight_lease_and_rejects_new_calls_after_grace(
         ..HarnessOptions::default()
     })
     .await;
-    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let silent_target = format!("/node:{}/api/v1/silent", harness.id_a);
     let silent_addr = harness.gateway_addr;
     let task_target = silent_target.clone();
     let slow = tokio::spawn(async move { simple_get(silent_addr, &task_target).await });
@@ -1845,7 +1916,7 @@ async fn admin_unlink_commit_failure_rolls_back_without_rejection_or_timer() {
         ..HarnessOptions::default()
     })
     .await;
-    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let silent_target = format!("/node:{}/api/v1/silent", harness.id_a);
     let silent_addr = harness.gateway_addr;
     let target_for_task = silent_target.clone();
     let slow = tokio::spawn(async move { simple_get(silent_addr, &target_for_task).await });
@@ -1880,7 +1951,7 @@ async fn admin_unlink_commit_failure_rolls_back_without_rejection_or_timer() {
         "captured lease stays held after rollback"
     );
     // Admissions were paused for the transaction and resume after rollback.
-    let echo_target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let echo_target = format!("/node:{}/api/v1/echo", harness.id_a);
     let (status, body) = simple_get(harness.gateway_addr, &echo_target).await;
     assert_eq!(status, 200, "admission must resume after rollback: {body}");
 
@@ -1927,8 +1998,8 @@ async fn revocation_pause_blocks_new_admission_until_commit_publishes() {
         ..HarnessOptions::default()
     })
     .await;
-    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
-    let echo_target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let silent_target = format!("/node:{}/api/v1/silent", harness.id_a);
+    let echo_target = format!("/node:{}/api/v1/echo", harness.id_a);
     let silent_addr = harness.gateway_addr;
     let task_target = silent_target.clone();
     let slow = tokio::spawn(async move { simple_get(silent_addr, &task_target).await });
@@ -2039,7 +2110,7 @@ async fn default_grace_is_five_seconds_and_old_timer_does_not_touch_new_grant_ep
         Duration::from_secs(5),
         "default revocation grace must be five seconds"
     );
-    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let silent_target = format!("/node:{}/api/v1/silent", harness.id_a);
     let silent_addr = harness.gateway_addr;
     let target_one = silent_target.clone();
     let old_stream = tokio::spawn(async move { simple_get(silent_addr, &target_one).await });
@@ -2176,7 +2247,7 @@ async fn admin_unlink_notifies_peer_to_revoke_matching_edge_only_once() {
         ..HarnessOptions::default()
     })
     .await;
-    let silent_target = format!("/api/node:{}/v1/silent", harness.id_a);
+    let silent_target = format!("/node:{}/api/v1/silent", harness.id_a);
     let silent_addr = harness.gateway_addr;
     let task_target = silent_target.clone();
     let slow = tokio::spawn(async move { simple_get(silent_addr, &task_target).await });
@@ -2505,7 +2576,7 @@ async fn cross_node_websocket_upgrade_end_to_end() {
     })
     .await;
 
-    let target = format!("/api/node:{}/ws/", harness.id_a);
+    let target = format!("/node:{}/api/ws/", harness.id_a);
     let mut stream = BufferedTest::new(
         TcpStream::connect(harness.gateway_addr)
             .await
@@ -2555,7 +2626,7 @@ async fn cross_node_websocket_upgrade_end_to_end() {
     drop(stream);
     let (status, body) = simple_get(
         harness.gateway_addr,
-        &format!("/api/node:{}/v1/echo", harness.id_a),
+        &format!("/node:{}/api/v1/echo", harness.id_a),
     )
     .await;
     assert_eq!(status, 200, "plain path regression: {body}");
@@ -2573,7 +2644,13 @@ async fn cross_node_websocket_upgrade_end_to_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_node_websocket_without_capability_is_501_before_business_stream() {
     let mut harness = start_harness(HarnessOptions::default()).await;
-    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let missing = format!("/node:{}/api/unregistered/", harness.id_a);
+    let head = ws_handshake_head(harness.gateway_addr, &missing).await;
+    assert!(
+        head.starts_with("HTTP/1.1 404"),
+        "a missing service must stay missing even without WS capability: {head}"
+    );
+    let target = format!("/node:{}/api/v1/echo", harness.id_a);
     let head = ws_handshake_head(harness.gateway_addr, &target).await;
     assert!(
         head.starts_with("HTTP/1.1 501"),
@@ -2602,7 +2679,7 @@ async fn cross_node_websocket_owner_entry_without_policy_is_501() {
     })
     .await;
     // The plain /v1/ entry carries no WebSocket policy.
-    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let target = format!("/node:{}/api/v1/echo", harness.id_a);
     let head = ws_handshake_head(harness.gateway_addr, &target).await;
     assert!(
         head.starts_with("HTTP/1.1 501"),
@@ -2633,7 +2710,7 @@ async fn cross_node_websocket_owner_without_capability_is_501() {
         ..HarnessOptions::default()
     })
     .await;
-    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let target = format!("/node:{}/api/v1/echo", harness.id_a);
     let head = ws_handshake_head(harness.gateway_addr, &target).await;
     assert!(
         head.starts_with("HTTP/1.1 501"),
@@ -2671,7 +2748,7 @@ async fn cross_node_websocket_entry_without_capability_is_501() {
         ..HarnessOptions::default()
     })
     .await;
-    let target = format!("/api/node:{}/ws/", harness.id_a);
+    let target = format!("/node:{}/api/ws/", harness.id_a);
     let head = ws_handshake_head(harness.gateway_addr, &target).await;
     assert!(
         head.starts_with("HTTP/1.1 501"),
@@ -2707,7 +2784,7 @@ async fn cross_node_websocket_version_mismatch_is_501() {
         ..HarnessOptions::default()
     })
     .await;
-    let target = format!("/api/node:{}/v1/echo", harness.id_a);
+    let target = format!("/node:{}/api/v1/echo", harness.id_a);
     let head = ws_handshake_head(harness.gateway_addr, &target).await;
     assert!(
         head.starts_with("HTTP/1.1 501"),
@@ -2744,7 +2821,7 @@ async fn cross_node_websocket_generation_swap_drops_capability() {
     })
     .await;
     // Generation one: both nodes declare `websocket:[1]`; the WS path works.
-    let target = format!("/api/node:{}/ws/", harness.id_a);
+    let target = format!("/node:{}/api/ws/", harness.id_a);
     let mut stream = BufferedTest::new(
         TcpStream::connect(harness.gateway_addr)
             .await
@@ -2791,7 +2868,7 @@ async fn cross_node_websocket_generation_swap_drops_capability() {
     // The plain path on the new generation keeps its old semantics.
     let (status, body) = simple_get(
         harness.gateway_addr,
-        &format!("/api/node:{}/v1/echo", harness.id_a),
+        &format!("/node:{}/api/v1/echo", harness.id_a),
     )
     .await;
     assert_eq!(

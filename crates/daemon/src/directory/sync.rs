@@ -24,6 +24,7 @@ mod publish;
 mod store;
 mod types;
 
+pub use crate::enrollment::reference::NodeResolution;
 pub use content::{content_digest, normalize_update, shared_entries};
 pub use coordinator::DirectorySyncCoordinator;
 pub use types::{

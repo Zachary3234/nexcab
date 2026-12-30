@@ -9,8 +9,7 @@ use std::thread;
 
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminRequest, AdminRequestBody, AdminResponse,
-    AdminResponseBody, NodeAddressSource, NodeAddressView, NodeConnectionState, NodeSummaryView,
-    decode_request, encode_response,
+    AdminResponseBody, NodeAddressSource, NodeAddressView, decode_request, encode_response,
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
 
@@ -87,27 +86,6 @@ fn address_view(source: NodeAddressSource, addresses: &[&str]) -> NodeAddressVie
         source,
         addresses: addresses.iter().map(|value| (*value).to_owned()).collect(),
     }
-}
-
-fn summary(id: char, name: Option<&str>) -> NodeSummaryView {
-    NodeSummaryView {
-        node_id: node_id(id),
-        name: name.map(str::to_owned),
-        state: NodeConnectionState::Unavailable,
-        offline_reason: None,
-    }
-}
-
-fn respond_node_list(stream: &mut UnixStream, nodes: Vec<NodeSummaryView>) {
-    let request = read_request(stream);
-    assert_eq!(request.body, AdminRequestBody::NodeList);
-    respond(
-        stream,
-        &AdminResponse {
-            protocol: ADMIN_PROTOCOL_VERSION,
-            body: AdminResponseBody::NodeList { nodes },
-        },
-    );
 }
 
 #[test]
@@ -239,144 +217,134 @@ fn clear_sends_request_and_prints_restored_default_view() {
 }
 
 #[test]
-fn non_full_peer_references_resolve_to_full_id_for_address_commands() {
-    let home_root = tempfile::tempdir().expect("home temp dir");
-    let home = home_root.path().join("home");
-    let runtime = tempfile::tempdir().expect("runtime temp dir");
+fn address_commands_send_non_full_references_directly() {
     let id = node_id('a');
-    let set = run_cli_with_home(runtime.path(), Some(&home), &["node", "alias", &id, "list"]);
-    assert_eq!(set.status.code(), Some(0), "stderr: {}", set.stderr);
-
-    // Alias resolution: node list first, then the address command with the
-    // resolved full node id.
-    let listed = run_cli_against_home(
-        |stream| {
-            respond_node_list(stream, vec![summary('a', Some("set")), summary('b', None)]);
-            let request = read_request(stream);
-            assert_eq!(
-                request.body,
-                AdminRequestBody::NodeAddressList { peer: node_id('a') }
-            );
-            respond(
-                stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::NodeAddressList {
-                        node: address_view(NodeAddressSource::Default, &["127.0.0.1:5022"]),
-                    },
-                },
-            );
-        },
-        Some(&home),
-        &["node", "address", "list"],
-    );
-    assert_eq!(listed.status.code(), Some(0), "stderr: {}", listed.stderr);
-    assert!(listed.stdout.contains("node: aaaa"));
-
-    // Display name resolution for set.
-    let updated = run_cli_against_home(
-        |stream| {
-            respond_node_list(stream, vec![summary('a', Some("set")), summary('b', None)]);
-            let request = read_request(stream);
-            assert_eq!(
-                request.body,
-                AdminRequestBody::NodeAddressSet {
-                    peer: node_id('a'),
-                    addresses: vec!["127.0.0.1:5023".to_owned()],
-                }
-            );
-            respond(
-                stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::NodeAddressSet {
-                        node: address_view(NodeAddressSource::Override, &["127.0.0.1:5023"]),
-                    },
-                },
-            );
-        },
-        Some(&home),
-        &["node", "address", "set", "127.0.0.1:5023"],
-    );
-    assert_eq!(updated.status.code(), Some(0), "stderr: {}", updated.stderr);
-    assert!(updated.stdout.contains("source: override"));
-
-    // Both clear forms use the same full id after resolving a short id or name.
-    for (peer, clear) in [("aaaa", "--clear"), ("clear", "")] {
-        let cleared = run_cli_against_home(
+    let default = address_view(NodeAddressSource::Default, &["127.0.0.1:5022"]);
+    let override_view = address_view(NodeAddressSource::Override, &["127.0.0.1:5023"]);
+    let cases: &[(&[&str], AdminRequestBody, AdminResponseBody, &str, &str)] = &[
+        (
+            &["node", "address", "list"],
+            AdminRequestBody::NodeAddressList {
+                peer: "list".to_owned(),
+            },
+            AdminResponseBody::NodeAddressList {
+                node: default.clone(),
+            },
+            "default",
+            "127.0.0.1:5022",
+        ),
+        (
+            &["node", "address", "set", "127.0.0.1:5023"],
+            AdminRequestBody::NodeAddressSet {
+                peer: "set".to_owned(),
+                addresses: vec!["127.0.0.1:5023".to_owned()],
+            },
+            AdminResponseBody::NodeAddressSet {
+                node: override_view,
+            },
+            "override",
+            "127.0.0.1:5023",
+        ),
+        (
+            &["node", "address", "aaaa", "--clear"],
+            AdminRequestBody::NodeAddressClear {
+                peer: "aaaa".to_owned(),
+            },
+            AdminResponseBody::NodeAddressClear {
+                node: default.clone(),
+            },
+            "default",
+            "127.0.0.1:5022",
+        ),
+        (
+            &["node", "address", "clear", ""],
+            AdminRequestBody::NodeAddressClear {
+                peer: "clear".to_owned(),
+            },
+            AdminResponseBody::NodeAddressClear { node: default },
+            "default",
+            "127.0.0.1:5022",
+        ),
+    ];
+    for (args, expected_request, response, source, address) in cases {
+        let run = run_cli_against_home(
             |stream| {
-                respond_node_list(
-                    stream,
-                    vec![summary('a', Some("clear")), summary('b', None)],
-                );
                 let request = read_request(stream);
-                assert_eq!(
-                    request.body,
-                    AdminRequestBody::NodeAddressClear { peer: node_id('a') }
-                );
+                assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
+                assert_eq!(&request.body, expected_request);
                 respond(
                     stream,
                     &AdminResponse {
                         protocol: ADMIN_PROTOCOL_VERSION,
-                        body: AdminResponseBody::NodeAddressClear {
-                            node: address_view(NodeAddressSource::Default, &["127.0.0.1:5022"]),
-                        },
+                        body: response.clone(),
                     },
                 );
+                assert!(read_frame(stream).expect("read trailing request").is_none());
             },
-            Some(&home),
-            &["node", "address", peer, clear],
+            None,
+            args,
         );
-        assert_eq!(cleared.status.code(), Some(0), "stderr: {}", cleared.stderr);
+        assert_eq!(run.status.code(), Some(0), "args {args:?}: {}", run.stderr);
         assert_eq!(
-            cleared.stdout,
-            format!("node: {id}\nsource: default\naddress: 127.0.0.1:5022\n")
+            run.stdout,
+            format!("node: {id}\nsource: {source}\naddress: {address}\n")
         );
+        assert!(run.stderr.is_empty());
     }
 }
 
 #[test]
-fn ambiguous_address_reference_sends_only_node_list_and_preserves_aliases() {
-    let home_root = tempfile::tempdir().expect("home temp dir");
-    let home = home_root.path().join("home");
-    let runtime = tempfile::tempdir().expect("runtime temp dir");
-    let id_a = node_id('a');
-    let id_b = node_id('b');
-    let set = run_cli_with_home(
-        runtime.path(),
-        Some(&home),
-        &["node", "alias", &id_a, "prod"],
-    );
-    assert_eq!(set.status.code(), Some(0), "stderr: {}", set.stderr);
-    let alias_path = home.join("aliases.toml");
-    let aliases = std::fs::read_to_string(&alias_path).expect("read alias file");
-
-    let cases: &[&[&str]] = &[
-        &["node", "address", "prod"],
-        &["node", "address", "prod", "127.0.0.1:5023"],
-        &["node", "address", "prod", ""],
-        &["node", "address", "prod", "--clear"],
+fn ambiguous_address_reference_returns_fixed_text_for_each_action() {
+    let cases: &[(&[&str], AdminRequestBody)] = &[
+        (
+            &["node", "address", "prod"],
+            AdminRequestBody::NodeAddressList {
+                peer: "prod".to_owned(),
+            },
+        ),
+        (
+            &["node", "address", "prod", "127.0.0.1:5023"],
+            AdminRequestBody::NodeAddressSet {
+                peer: "prod".to_owned(),
+                addresses: vec!["127.0.0.1:5023".to_owned()],
+            },
+        ),
+        (
+            &["node", "address", "prod", "--clear"],
+            AdminRequestBody::NodeAddressClear {
+                peer: "prod".to_owned(),
+            },
+        ),
+        (
+            &["node", "address", "prod", ""],
+            AdminRequestBody::NodeAddressClear {
+                peer: "prod".to_owned(),
+            },
+        ),
     ];
-    for args in cases {
+    for (args, expected_request) in cases {
         let run = run_cli_against_home(
             |stream| {
-                respond_node_list(stream, vec![summary('a', None), summary('b', Some("prod"))]);
+                assert_eq!(&read_request(stream).body, expected_request);
+                respond(
+                    stream,
+                    &AdminResponse::error(
+                        ADMIN_PROTOCOL_VERSION,
+                        AdminErrorCode::AmbiguousNodeReference,
+                        format!("PRIVATE_CANDIDATES {} {}", node_id('a'), node_id('b')),
+                    ),
+                );
                 assert!(read_frame(stream).expect("read trailing request").is_none());
             },
-            Some(&home),
+            None,
             args,
         );
         assert_eq!(run.status.code(), Some(5), "args {args:?}: {}", run.stderr);
-        assert!(run.stdout.is_empty(), "args {args:?}");
+        assert!(run.stdout.is_empty());
         assert_eq!(
             run.stderr,
-            format!("nexcab: ambiguous peer reference \"prod\": matches {id_a}, {id_b}\n"),
-            "args {args:?}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&alias_path).expect("read alias file"),
-            aliases,
-            "args {args:?}"
+            "nexcab: ambiguous node reference. Use the full node id (ambiguous_node_reference)\n",
+            "args {args:?}",
         );
     }
 }
@@ -414,8 +382,12 @@ fn usage_errors_exit_two_without_connecting() {
         assert!(run.stdout.is_empty(), "args {args:?}");
         assert!(run.stderr.contains("Usage: nexcab"), "args {args:?}");
     }
-    assert!(!home.path().join("aliases.lock").exists());
-    assert!(!home.path().join("aliases.toml").exists());
+    assert!(
+        std::fs::read_dir(home.path())
+            .expect("read isolated home")
+            .next()
+            .is_none()
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@
 
 - 服务组 `ServiceGroup` 与服务项 `ServiceEntry` 的字段结构、单组校验与跨组不变量校验；
 - 可见性、端点类型、健康检查声明与上游地址的解析和校验；
-- 主机名、HTTP 路径、服务组 ID 等跨模块共用的原始语法校验。
+- 节点 ID 与引用、本地别名、主机名、HTTP 路径和服务组 ID 的语法校验，以及默认节点显示名的计算。
 - 精确/前缀 HTTP 端点重叠判定；
 - 由全部服务组构建的确定性、不可变路由快照 `RouteSnapshot`，以及本地 HTTP 路径匹配 `match_http`。
 
@@ -49,6 +49,8 @@ assert!(snapshot.match_http("/api").is_none());
 | `EndpointType` | `http_path` / `tcp_port` 端点类型 |
 | `HealthCheck` | `Http { path }`、`Tcp { port, payload }` 声明；`validate` 仅校验声明，不执行探测 |
 | `Upstream` | `parse(raw, endpoint_type, entry_id)`、`display()`、`host()`、`port()`、`path()`、`is_https()`；HTTP 保留无路径与显式 `/` 的区别，`https://` 声明标记 TLS 上游，TCP 仅接受回环裸 `host:port` |
+| `is_node_id` / `is_short_node_id` | 64 位与 4 至 63 位小写十六进制 ID 语法。实际匹配与歧义判断由守护进程处理。 |
+| `validate_node_reference` / `validate_alias` / `default_node_name` | 用户输入、别名主机名规则和默认显示名 `node-<前八位>`。 |
 | `validate_hostname` | ASCII 主机名用点分隔，每段 1–63 个字母、数字或内部连字符，全名上限 253 字节。IP 字面量由调用方另行判断。 |
 | `validate_http_path` | 共享路径语法：以 `/` 开头、长度 ≤4096 字节、无空白/控制字符/`?`/`#`/反斜杠/点段，`%` 后必须有两个 ASCII 十六进制数字 |
 | `validate_group_id` | 服务组 ID：1..=250 字节 ASCII 字母数字及 `-_.`，首字节字母数字，不以 `.` 结尾，拒绝 Windows 保留设备名首段 |
@@ -64,7 +66,8 @@ assert!(snapshot.match_http("/api").is_none());
 
 | 文件 | 职责 |
 |---|---|
-| [`src/lib.rs`](src/lib.rs) | 全部领域类型、常量（`MAX_ID_BYTES`、`MAX_GROUP_ID_BYTES`、`MAX_NAME_BYTES`、`MAX_ENDPOINT_BYTES`、`MAX_HEALTH_PAYLOAD_BYTES`）、校验函数、`Upstream` 解析、`RouteSnapshot` 构建与匹配，以 |
+| [`src/reference.rs`](src/reference.rs) | 无状态的节点引用语法与名称规则 |
+| [`src/lib.rs`](src/lib.rs) | 服务领域类型、常量（`MAX_ID_BYTES`、`MAX_GROUP_ID_BYTES`、`MAX_NAME_BYTES`、`MAX_ENDPOINT_BYTES`、`MAX_HEALTH_PAYLOAD_BYTES`）、校验函数、`Upstream` 解析、`RouteSnapshot` 构建与匹配 |
 | [`Cargo.toml`](Cargo.toml) | 包元数据；无任何依赖 |
 
 关键实现细节：

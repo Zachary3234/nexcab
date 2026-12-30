@@ -10,7 +10,7 @@
 //! The owner publishes one shared `/v1/` HTTP entry backed by a local echo
 //! upstream and serves authorized business streams. The entry dials the owner,
 //! waits for the directory projection, and performs two requests through its
-//! local gateway (`/api/node:{owner_id}/...` and the display-name form). Swap
+//! local gateway (`/node:{owner_id}/api/...` and the display-name form). Swap
 //! the two machines' roles for the reverse direction.
 
 use std::collections::BTreeMap;
@@ -372,11 +372,11 @@ async fn entry_role(entry_key: NodeKeypair, owner_key: NodeKeypair, owner_addr: 
 
     for (target, expected) in [
         (
-            format!("/api/node:{}/v1/hello?x=1", owner_key.node_id()),
+            format!("/node:{}/api/v1/hello?x=1", owner_key.node_id()),
             "remote-echo:/v1/hello?x=1",
         ),
         (
-            "/api/node:node-owner/v1/hello?y=2".to_owned(),
+            "/node:node-owner/api/v1/hello?y=2".to_owned(),
             "remote-echo:/v1/hello?y=2",
         ),
     ] {

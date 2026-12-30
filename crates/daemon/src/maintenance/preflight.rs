@@ -301,6 +301,12 @@ fn source_database(ctx: &Context, checks: &mut Vec<Value>) -> Result<(Value, Str
     )?;
     checked(
         checks,
+        "database-alias-index",
+        has("indexes", LOCAL_ALIASES_INDEX),
+        "missing local alias index",
+    )?;
+    checked(
+        checks,
         "database-integrity",
         verify["integrity"] == json!(["ok"]),
         "integrity_check failed",
@@ -319,6 +325,12 @@ fn source_database(ctx: &Context, checks: &mut Vec<Value>) -> Result<(Value, Str
             format!("table {table} is missing"),
         )?;
     }
+    checked(
+        checks,
+        "database-alias-contract",
+        verify["local_aliases_valid"] == true,
+        "local alias contract is invalid",
+    )?;
     let id = verify["local_identity"][0].as_str().unwrap_or_default();
     checked(
         checks,

@@ -6,7 +6,7 @@
 
 - **节点协议 1.0**：4 字节大端长度前缀 + MessagePack 负载的有界节点帧；全部 14 类节点消息（`hello`、`session.ready`、`session.heartbeat`、`directory.sync`、`directory.update`、`health.report`、`service.invoke`、`service.accept`、`service.reject`、`relation.revoke`、`unlink.notify`、`tcp.open`、`tcp.accept`、`tcp.reject`）均使用强制显式外信封 `{"envelope":"nexcab.node.v1","message":{"type":"...","body":{...}}}`。
 - **入网协议 1.0**：独立 `enrollment` 模块的 7 类 `enroll.*` 控制消息，使用独立外信封 `{"envelope":"nexcab.enroll.v1","message":{"type":"enroll.*","body":{...}}}` 与独立 SSH 用户名角色；与 Ready `NodeMessage` 隔离，未知字段严格拒绝，状态响应执行整体状态与逐边聚合一致性校验。
-- **本机管理协议 1.0**：64 KiB 有界本机管理帧；请求与响应均使用强制显式外信封 `{"envelope":"nexcab.admin.v1","message":{"protocol":{"major":1,"minor":0},"body":{...}}}`；22 个请求操作、17 个类型化响应体、`Error` 错误出口与 24 个错误码全部属于 1.0 全集，无逐请求 minor 门限。
+- **本机管理协议 1.0**：64 KiB 有界本机管理帧；请求与响应均使用强制显式外信封 `{"envelope":"nexcab.admin.v1","message":{"protocol":{"major":1,"minor":0},"body":{...}}}`；25 个请求操作、18 个成功响应类型、`Error` 错误出口与 27 个错误码全部属于 1.0 全集，无逐请求 minor 门限。
 - **协议版本与能力**：节点协议基线 `1.0`，能力 `tcp`、`tcp.complete`、`websocket` 均从版本 1 声明与协商；节点、入网、管理协议版本各自独立，与软件版本解耦。
 
 边界之外：本 crate 只做消息模型、线格式编解码与协议层校验，不实现会话握手流程、连接管理、业务分发、持久化或 CLI 呈现；这些分别由 `nexcab-transport`、`nexcab-daemon`、`nexcab-gateway`、`nexcab-cli` 承担。
@@ -95,12 +95,14 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 |---|---|
 | `ADMIN_ENVELOPE` / `ADMIN_PROTOCOL_VERSION` | 外信封 `nexcab.admin.v1`；协议版本 `1.0` |
 | `AdminProtocolVersion` | 同 major 协商较小 minor；major 不同或 major 0 拒绝 |
-| `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`、`Invite`、`Link`、`Unlink`、`NodeList`、`NodeShow`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`、`TcpMappingList`、`TcpMappingShow`、`TcpMappingSetPort`、`TcpMappingSetAuto`；无逐请求 minor 门限 |
-| `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Invite`、`Linked`、`Unlinked`、`NodeList`、`NodeShow`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`、`TcpMappingList`、`TcpMappingShow`、`TcpMappingSetPort`、`TcpMappingSetAuto`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
-| `AdminErrorCode` | 24 个错误码：`incompatible_version`、`unsupported_request`、`internal`、`invalid_service`、`service_exists`、`service_not_found`、`service_conflict`、`commit_failed`、`reload_required`、`publication_failed`、`response_too_large`、`invalid_node_request`、`node_conflict`、`node_expired`、`node_token_invalid`、`node_identity_mismatch`、`node_not_found`、`node_network`、`invalid_tcp_request`、`tcp_target_not_found`、`tcp_target_not_tcp_port`、`tcp_port_conflict`、`tcp_port_unavailable`、`tcp_pool_exhausted` |
+| `AdminRequest` / `AdminRequestBody` | `Ping`、`Status`、`ServiceAdd`、`ServiceUpdate`、`ServiceRemove`、`ServiceEnable`、`ServiceDisable`、`ServiceList`、`ServiceShow`、`Reload`、`Invite`、`Link`、`Unlink`、`NodeList`、`NodeShow`、`NodeAliasShow`、`NodeAliasSet`、`NodeAliasClear`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`、`TcpMappingList`、`TcpMappingShow`、`TcpMappingSetPort`、`TcpMappingSetAuto`；无逐请求 minor 门限 |
+| `AdminResponse` / `AdminResponseBody` | `Pong`、`Status`、`ServiceChanged`、`ServiceList`、`ServiceShow`、`Invite`、`Linked`、`Unlinked`、`NodeList`、`NodeShow`、`NodeAlias`、`NodeAddressList`、`NodeAddressSet`、`NodeAddressClear`、`TcpMappingList`、`TcpMappingShow`、`TcpMappingSetPort`、`TcpMappingSetAuto`、`Error`；`AdminResponse::error(...)` 构造错误响应 |
+| `AdminErrorCode` | 27 个错误码：`incompatible_version`、`unsupported_request`、`internal`、`invalid_service`、`service_exists`、`service_not_found`、`service_conflict`、`commit_failed`、`reload_required`、`publication_failed`、`response_too_large`、`invalid_node_request`、`node_conflict`、`node_expired`、`node_token_invalid`、`node_identity_mismatch`、`node_not_found`、`node_network`、`ambiguous_node_reference`、`alias_conflict`、`alias_not_found`、`invalid_tcp_request`、`tcp_target_not_found`、`tcp_target_not_tcp_port`、`tcp_port_conflict`、`tcp_port_unavailable`、`tcp_pool_exhausted` |
 | 服务/节点/映射视图 | `ServiceGroupView`、`ServiceEntryView`、`ServiceHealthCheck`、`ServiceEndpointType`、`ServiceVisibility`、`NotificationStatus`、`ServiceChange`、`ServiceListResult`、`ServiceShowResult`、`NodeSummaryView`、`NodeDetailView`、`NodeConnectionState`、`NodeOfflineReason`、`NodeAddressView`、`NodeAddressSource`、`NodeInviteResult`、`NodeOperationView`、`NodeRelationView`、`NodeGrantView`、`TcpMappingView`、`MappingMode`、`MappingState` |
 | `encode_request` / `decode_request` / `encode_response` / `decode_response` | 命名 MessagePack 映射编解码；请求/响应强制外信封；外层失败返回 `AdminDecodeError::UnsupportedEnvelope`，内层畸形/未知类型/未知错误码返回 `InvalidMessage`；内层已知映射未知可选字段保持忽略 |
 | `AdminDecodeError` / `AdminEncodeError` | 解码与编码失败类型 |
+
+管理请求的 `peer` 与 TCP 映射请求的 `source_node_ref` 携带用户引用，解析与授权由守护进程完成。节点概要和详情中的 `name` 为必填显示名，`alias` 为可选本机别名。`NodeAlias` 返回解析后的完整节点 ID 与设置、查得或清除的别名。没有别名的查询响应省略 `alias`。
 
 管理协议的字段级线格式、错误码语义与 64 KiB 响应出口保证见[本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)；节点协议帧格式与样本见[节点协议帧规范](../../docs/protocols/2026-12-14-NexCab节点协议帧规范.md)和[协议版本兼容表](../../docs/protocols/2026-12-14-协议版本兼容表.md)。
 
@@ -151,7 +153,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 - 14 类节点消息的结构、强制外信封、内层命名映射编解码、原始形状校验、重复键拒绝、未知内层可选字段兼容、地址与字段校验。
 - 节点协议版本与能力协商规则（major 兼容、取较小 minor、最高共同能力版本）；`tcp:1`/`tcp.complete:1`/`websocket:1` 精确门限且无 minor 前提；无交集或旧 `tcp:3` 停用。
 - 入网协议 1.0 的 7 类控制消息外信封编解码、严格已知字段校验、版本错误分类、`pending`/`expired` 空状态与逐边聚合一致性校验。
-- 管理协议 1.0 的全部 22 个请求、17 个类型化响应体、错误出口与 24 个错误码；请求与响应强制外信封；协商同 major 取小、major 不同/0 拒绝。
+- 管理协议 1.0 的全部 25 个请求、18 个成功响应类型、错误出口与 27 个错误码；请求与响应强制外信封；协商同 major 取小、major 不同/0 拒绝。
 - 协议样本的完整帧十六进制 fixture 读取与往返/拒绝验证；旧平铺样本作为 `legacy_*` 固定外层拒绝输入保留。
 
 ## 部分实现 / 原型 / 未实现项

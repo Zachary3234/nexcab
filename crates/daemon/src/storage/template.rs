@@ -33,10 +33,14 @@ impl Token {
 
 /// Canonical DDL for each approved table. These strings mirror the production
 /// migration script and are compared token-for-token against stored catalog SQL.
-const CANONICAL_TABLES: [(&str, &str); 12] = [
+const CANONICAL_TABLES: [(&str, &str); 13] = [
     (
         "local_identity",
         "CREATE TABLE local_identity (node_id TEXT PRIMARY KEY NOT NULL)",
+    ),
+    (
+        "local_aliases",
+        "CREATE TABLE local_aliases (node_id TEXT PRIMARY KEY NOT NULL, alias TEXT NOT NULL)",
     ),
     (
         "directory_snapshots",
@@ -86,6 +90,8 @@ const CANONICAL_TABLES: [(&str, &str); 12] = [
 
 /// Canonical partial unique TCP mapping index definition.
 pub(super) const TCP_MAPPINGS_PORT_INDEX_DDL: &str = "CREATE UNIQUE INDEX tcp_mappings_port_unique ON tcp_mappings (assigned_port) WHERE assigned_port IS NOT NULL";
+pub(super) const LOCAL_ALIASES_INDEX_DDL: &str =
+    "CREATE UNIQUE INDEX local_aliases_alias_unique ON local_aliases(alias COLLATE NOCASE)";
 
 fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
     let bytes = sql.as_bytes();
@@ -289,7 +295,14 @@ pub(super) fn match_tcp_mapping_index_template(sql: &str) -> Result<(), String> 
     compare_tokens(&expected, &actual)
 }
 
-/// Returns whether `table` is one of the 12 complete v1 tables.
+/// Matches the stored local alias unique index definition.
+pub(super) fn match_local_aliases_index_template(sql: &str) -> Result<(), String> {
+    let expected = tokenize(LOCAL_ALIASES_INDEX_DDL)?;
+    let actual = tokenize(sql)?;
+    compare_tokens(&expected, &actual)
+}
+
+/// Returns whether `table` is part of the complete v1 schema.
 pub(super) fn is_known_table(table: &str) -> bool {
     CANONICAL_TABLES
         .iter()

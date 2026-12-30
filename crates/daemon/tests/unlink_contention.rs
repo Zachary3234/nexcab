@@ -1,4 +1,4 @@
-//! Admin unlink under external SQLite write-lock contention.
+//! Admin unlink and alias edits under external SQLite write-lock contention.
 //!
 //! Every test opens a second, independent `rusqlite::Connection` against the
 //! enrollment database and holds a real `BEGIN IMMEDIATE` write lock, which
@@ -698,7 +698,7 @@ fn unlink_contention_wait_releases_invoke_gate_without_publishing() {
 fn unlink_invalid_peer_or_direction_maps_to_invalid_node_request() {
     let harness = Harness::new();
     let error = harness
-        .roundtrip(|client| client.unlink("not-a-node-id", None))
+        .roundtrip(|client| client.unlink("bad\nref", None))
         .expect_err("invalid peer id");
     assert_eq!(admin_error_code(error), AdminErrorCode::InvalidNodeRequest);
 
@@ -706,4 +706,43 @@ fn unlink_invalid_peer_or_direction_maps_to_invalid_node_request() {
         .roundtrip(|client| client.unlink(PEER, Some("sideways")))
         .expect_err("invalid direction");
     assert_eq!(admin_error_code(error), AdminErrorCode::InvalidNodeRequest);
+}
+
+#[test]
+fn alias_change_resolves_inside_the_writer_after_contention() {
+    let harness = Harness::new();
+    harness.seed_active_relations();
+    harness
+        .roundtrip(|client| client.node_alias_set(PEER, "Source"))
+        .unwrap();
+    let db = harness.db.clone();
+    let (held_tx, held_rx) = mpsc::channel();
+    let locker = thread::spawn(move || {
+        let connection = rusqlite::Connection::open(db).unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        connection
+            .execute(
+                "UPDATE local_aliases SET alias='New' WHERE node_id=?1",
+                [PEER],
+            )
+            .unwrap();
+        held_tx.send(()).unwrap();
+        thread::sleep(SHORT_LOCK);
+        connection.execute_batch("COMMIT").unwrap();
+    });
+    held_rx.recv().unwrap();
+    let result = harness.roundtrip(|client| client.node_alias_set("source", "stale"));
+    locker.join().unwrap();
+    assert_eq!(
+        admin_error_code(result.unwrap_err()),
+        AdminErrorCode::NodeNotFound
+    );
+    assert_eq!(
+        harness
+            .roundtrip(|client| client.node_alias_show(PEER))
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("New")
+    );
 }

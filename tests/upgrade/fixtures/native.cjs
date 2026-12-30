@@ -87,7 +87,7 @@ const ENGINE = Object.freeze({
   TOOL: "nexcab update", UPGRADE_LOCK: ".upgrade-lock", READY_TIMEOUT_MS: 30000,
   APPLICATION_ID: 0x4e584342, probeInstanceLock, dbInfo, verifyDb,
   PROTECTED_TABLES: [
-    "directory_snapshots", "peers", "relations", "invites", "enrollment_operations",
+    "local_aliases", "directory_snapshots", "peers", "relations", "invites", "enrollment_operations",
     "grant_tombstones", "local_directory_publications", "remote_directory_watermarks",
     "remote_directory_projections", "peer_dial_addresses", "tcp_mappings",
   ],

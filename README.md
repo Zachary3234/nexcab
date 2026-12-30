@@ -49,6 +49,26 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 
 [命令行用法](crates/cli/README.md) · [网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约) · [升级、迁移与恢复](docs/deployment/2026-12-24-升级迁移与恢复指南.md)
 
+## 访问已加入的节点
+
+运行 `nexcab nodes` 查看节点 ID、显示名和状态。假设你要访问的节点 ID 以 `a3f8c` 开头，已经共享了 HTTP 路径 `/demo/` 和 TCP 服务 `mysql`，可以给它起一个只在本机生效的别名。
+
+```sh
+nexcab node alias a3f8c fe9
+nexcab nodes fe9
+nexcab services fe9:mysql
+```
+
+| 用途 | 本机 | 指定节点 |
+| --- | --- | --- |
+| HTTP 或 WebSocket | `/api/demo/` | `/node:fe9/api/demo/` |
+| TCP 浏览器跳转 | `/tcp/mysql` | `/node:fe9/tcp/mysql` |
+| 服务目录 | `/api/directory` | `/node:fe9/api/directory` 为预留路径，暂不可用 |
+
+将路径接在 `http://127.0.0.1:5080` 后即可访问。数据库客户端直接连接 `nexcab services fe9:mysql` 显示的本机映射端口。浏览器跳转只适用于使用 HTTP 的 TCP 服务。
+
+命令和网关都接受完整节点 ID、4 至 63 位小写十六进制 ID 前缀、显示名或本地别名。`fe9` 在这里是别名。匹配到多个节点时请使用完整 ID。用 `nexcab node alias fe9 --clear` 清除别名，节点关系和端口映射保持不变。
+
 ## 使用限制
 
 - 首发面向 Linux 和 Windows x86_64，macOS 尚未验证。

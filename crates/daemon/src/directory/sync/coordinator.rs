@@ -157,8 +157,7 @@ impl DirectorySyncCoordinator {
 
     /// Deterministic local display name used for directory snapshots.
     pub fn node_display_name(&self) -> String {
-        let prefix = &self.local_node_id[..self.local_node_id.len().min(8)];
-        format!("node-{prefix}")
+        nexcab_core::default_node_name(&self.local_node_id)
     }
 
     /// Returns the active outbound grant id for `peer`, if any.
@@ -193,24 +192,23 @@ impl DirectorySyncCoordinator {
         Ok(row.map(|(grant, epoch)| (grant, epoch.max(0) as u64)))
     }
 
-    /// Resolves a node display name to a unique source node id among known
-    /// remote directory projections.
-    pub fn resolve_display_name(&self, name: &str) -> Result<Option<String>, DirectorySyncError> {
+    /// Resolves a selector against one read snapshot, without granting access.
+    pub fn resolve_node_reference(
+        &self,
+        reference: &str,
+    ) -> Result<super::NodeResolution, DirectorySyncError> {
+        if nexcab_core::is_node_id(reference) {
+            return Ok(super::NodeResolution::Found(reference.to_owned()));
+        }
+        if nexcab_core::validate_node_reference(reference).is_err() {
+            return Ok(super::NodeResolution::NotFound);
+        }
         let state = self.state.lock().expect("directory sync state");
         let connection = state.connection.read()?;
-        let mut statement = connection.prepare(
-            "SELECT source_node_id FROM remote_directory_projections WHERE node_name = ?1",
-        )?;
-        let rows = statement.query_map(params![name], |row| row.get::<_, String>(0))?;
-        let mut matches = Vec::new();
-        for row in rows {
-            matches.push(row?);
-        }
-        if matches.len() == 1 {
-            Ok(matches.pop())
-        } else {
-            Ok(None)
-        }
+        Ok(crate::enrollment::reference::resolve_snapshot(
+            &connection,
+            reference,
+        )?)
     }
 
     fn active_grant(

@@ -281,7 +281,7 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
         // Both enrollment sources contribute in order. Invalid addresses and
         // repeated forms of the same IPv6 address do not reach the view.
         assert_eq!(
-            client.node_address_list(ACTIVE_A).expect("list"),
+            client.node_address_list("alpha-node").expect("list"),
             address_view(
                 ACTIVE_A,
                 NodeAddressSource::Default,
@@ -354,8 +354,8 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
         }
         assert_eq!(enrollment_snapshot(&db), baseline);
 
-        // Malformed peer ids and peers without an active relation are refused.
-        match client.node_address_list("not-a-node-id") {
+        // Malformed peer references and peers without an active relation are refused.
+        match client.node_address_list("bad\nref") {
             Err(AdminError::ServerError { code, message }) => {
                 assert_eq!(code, AdminErrorCode::InvalidNodeRequest);
                 assert_eq!(message, "invalid node request");
@@ -416,7 +416,7 @@ fn list_set_clear_preserve_enrollment_and_survive_restart() {
             "active relation list unchanged after restart"
         );
         assert_eq!(listed[0].node_id, ACTIVE_A);
-        assert_eq!(listed[0].name.as_deref(), Some("alpha-node"));
+        assert_eq!(listed[0].name, "alpha-node");
 
         // Clearing restores recorded enrollment addresses while enrollment
         // data remains untouched.

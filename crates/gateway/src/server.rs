@@ -226,13 +226,13 @@ impl GatewayServer {
         Arc::clone(&self.ws_entry_sessions)
     }
 
-    /// Attaches the cross-node router used for `/api/node:{node_ref}` routes.
+    /// Attaches the cross-node router used for `/node:{node_ref}/api` routes.
     pub fn with_remote_router(mut self, router: Arc<dyn RemoteNodeRouter>) -> Self {
         self.remote_router = Some(router);
         self
     }
 
-    /// Attaches the resolver used for `/tcp/node:{node_ref}/{service_id}`
+    /// Attaches the resolver used for `/node:{node_ref}/tcp/{service_id}`
     /// redirects. Without a resolver those requests return 501.
     pub fn with_tcp_entry_resolver(mut self, resolver: Arc<dyn TcpEntryResolver>) -> Self {
         self.tcp_resolver = Some(resolver);
@@ -970,7 +970,6 @@ async fn handle_hyper_request(
                                             request,
                                             stream,
                                             forwarded_target,
-                                            node_ref.clone(),
                                             guard,
                                         )
                                         .await
@@ -1024,6 +1023,8 @@ async fn handle_hyper_request(
             ),
             Some(resolver) => match resolver.resolve_entry(&node_ref, &service_id).await {
                 Ok(port) => tcp_redirect_response(&format!("http://127.0.0.1:{port}/")),
+                Err(TcpRedirectError::NodeNotFound) => node_not_found_response(),
+                Err(TcpRedirectError::AmbiguousNodeReference) => ambiguous_node_response(),
                 Err(TcpRedirectError::Unauthorized) => local_error_response(
                     403,
                     "Forbidden",
@@ -1036,7 +1037,7 @@ async fn handle_hyper_request(
                     "Not Found",
                     "text/plain; charset=utf-8",
                     &[],
-                    b"not found\n",
+                    b"service not found\n",
                 ),
                 Err(TcpRedirectError::Unavailable) => local_error_response(
                     503,
@@ -1422,6 +1423,8 @@ impl Body for GuardedBody {
 
 fn remote_error_response(error: RemoteRouteError) -> Response<BoxBody> {
     match error {
+        RemoteRouteError::NodeNotFound => node_not_found_response(),
+        RemoteRouteError::AmbiguousNodeReference => ambiguous_node_response(),
         RemoteRouteError::Unauthorized => local_error_response(
             403,
             "Forbidden",
@@ -1434,7 +1437,7 @@ fn remote_error_response(error: RemoteRouteError) -> Response<BoxBody> {
             "Not Found",
             "text/plain; charset=utf-8",
             &[],
-            b"not found\n",
+            b"service not found\n",
         ),
         RemoteRouteError::Unavailable => local_error_response(
             503,
@@ -1474,6 +1477,26 @@ fn remote_error_response(error: RemoteRouteError) -> Response<BoxBody> {
             b"websocket is not available for this service\n",
         ),
     }
+}
+
+fn node_not_found_response() -> Response<BoxBody> {
+    local_error_response(
+        404,
+        "Not Found",
+        "text/plain; charset=utf-8",
+        &[],
+        b"node not found\n",
+    )
+}
+
+fn ambiguous_node_response() -> Response<BoxBody> {
+    local_error_response(
+        409,
+        "Conflict",
+        "text/plain; charset=utf-8",
+        &[],
+        b"ambiguous node reference\n",
+    )
 }
 
 async fn proxy_service_hyper(
@@ -1754,7 +1777,6 @@ async fn forward_with_client(
         // synthesized chunked encoding.
         builder = builder.version(hyper::Version::HTTP_10);
     }
-    builder = builder.header("server", "nexcab-gateway");
     for (name, value) in upstream_response.headers() {
         let lower = name.as_str();
         if lower == "content-length"
@@ -1765,6 +1787,11 @@ async fn forward_with_client(
             continue;
         }
         builder = builder.header(name, value);
+    }
+    if let Some(headers) = builder.headers_mut() {
+        headers
+            .entry(hyper::header::SERVER)
+            .or_insert(HeaderValue::from_static("nexcab-gateway"));
     }
     match header_frame {
         Some(UpstreamFrame::ContentLength(length)) => {

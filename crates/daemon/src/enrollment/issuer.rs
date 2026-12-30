@@ -377,12 +377,7 @@ impl EnrollmentStore {
         tx.execute(
             "INSERT INTO peers (node_id, key, name, addresses) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(node_id) DO UPDATE SET key = excluded.key, addresses = excluded.addresses",
-            params![
-                applicant_node,
-                op.applicant_key,
-                applicant_node.chars().take(12).collect::<String>(),
-                applicant_addresses
-            ],
+            params![applicant_node, op.applicant_key, "", applicant_addresses],
         )?;
         for edge in op
             .grants

@@ -1,12 +1,11 @@
-//! Read-only node diagnostics exposed through the management interface.
+//! Node diagnostics, reference lookup and local alias management.
 //!
 //! Node diagnostics are derived from durable enrollment relations and the
 //! in-memory connection status published by the peer manager. Listing and
-//! showing only ever expose the node id, an existing safe display name, the
+//! showing only ever expose the node id, a safe display name, the local alias, the
 //! connection state and a closed categorized offline reason; addresses, pins,
 //! keys, tokens and raw transport errors are never included. The connection
-//! lifecycle itself is not modified: this module only reads the published
-//! snapshots.
+//! lifecycle itself is not modified by diagnostics or alias edits.
 
 use std::collections::BTreeMap;
 
@@ -14,17 +13,14 @@ use nexcab_protocol::admin::{
     NodeConnectionState, NodeDetailView, NodeOfflineReason, NodeSummaryView,
 };
 
+use crate::enrollment::reference::{AliasAction, AliasResult, NodeResolution, ReferenceError};
 use crate::peer::{OfflineReason, PeerConnectionState, PeerStatus};
+use crate::storage::scheduler::retry;
 
 use super::manager::NodeManager;
 use super::types::NodeError;
 
-pub(super) fn is_node_id(peer: &str) -> bool {
-    peer.len() == 64
-        && peer
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+use nexcab_core::is_node_id;
 
 fn offline_reason(reason: &OfflineReason) -> NodeOfflineReason {
     match reason {
@@ -60,23 +56,44 @@ fn connection_state(
     }
 }
 
-fn display_name(name: String) -> Option<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
-
 impl NodeManager {
+    pub(crate) fn resolve_node_reference(
+        &self,
+        reference: &str,
+    ) -> Result<NodeResolution, ReferenceError> {
+        Ok(self
+            .store
+            .lock()
+            .expect("enrollment store")
+            .resolve_node(reference)?)
+    }
+
+    pub(crate) fn node_alias(&self, reference: &str, action: AliasAction<'_>) -> AliasResult {
+        if nexcab_core::validate_node_reference(reference).is_err()
+            || matches!(action, AliasAction::Set(alias) if nexcab_core::validate_alias(alias).is_err())
+        {
+            return Err(ReferenceError::Invalid);
+        }
+        if matches!(action, AliasAction::Show) {
+            return self
+                .store
+                .lock()
+                .expect("enrollment store")
+                .alias(reference, &action)?;
+        }
+        self.write_retry().run(false, |repeated| {
+            retry::lock(&self.store, repeated)?.alias(reference, &action)
+        })?
+    }
+
     /// Returns safe summaries of nodes with at least one active relation,
     /// sorted by node id.
     pub fn node_list(&self) -> Result<Vec<NodeSummaryView>, NodeError> {
-        let nodes = {
-            let mut store = self.store.lock().expect("enrollment store");
-            store.active_relation_nodes()?
-        };
+        let nodes = self
+            .store
+            .lock()
+            .expect("enrollment store")
+            .active_nodes(None)?;
         let statuses: BTreeMap<String, PeerStatus> = self
             .peer_manager()
             .map(|manager| {
@@ -89,11 +106,12 @@ impl NodeManager {
             .unwrap_or_default();
         Ok(nodes
             .into_iter()
-            .map(|(node_id, name)| {
-                let (state, offline_reason) = connection_state(statuses.get(&node_id));
+            .map(|node| {
+                let (state, offline_reason) = connection_state(statuses.get(&node.id));
                 NodeSummaryView {
-                    node_id,
-                    name: display_name(name),
+                    node_id: node.id,
+                    name: node.name,
+                    alias: node.alias,
                     state,
                     offline_reason,
                 }
@@ -106,7 +124,7 @@ impl NodeManager {
     /// A peer without an active relation (never enrolled, revoked or unknown)
     /// is reported as [`NodeError::NotFound`]; malformed node ids are rejected
     /// as [`NodeError::InvalidRequest`]. The returned view is limited to the
-    /// allowlisted diagnostic fields (node id, existing safe name, state and
+    /// allowlisted diagnostic fields (node id, safe name, local alias, state and
     /// categorized offline reason).
     pub fn node_show(&self, peer: &str) -> Result<NodeDetailView, NodeError> {
         if !is_node_id(peer) {
@@ -114,24 +132,19 @@ impl NodeManager {
                 "peer must be 64 lowercase hex characters".to_owned(),
             ));
         }
-        let name = {
-            let mut store = self.store.lock().expect("enrollment store");
-            let has_active = store
-                .relations_for(peer)?
-                .into_iter()
-                .any(|record| record.state == "active");
-            if !has_active {
-                return Err(NodeError::NotFound(
-                    "no active relation for peer".to_owned(),
-                ));
-            }
-            store.peer_name(peer)?
-        };
+        let node = self
+            .store
+            .lock()
+            .expect("enrollment store")
+            .active_nodes(Some(peer))?
+            .pop()
+            .ok_or_else(|| NodeError::NotFound("no active relation for peer".to_owned()))?;
         let status = self.peer_manager().and_then(|manager| manager.status(peer));
         let (state, offline_reason) = connection_state(status.as_ref());
         Ok(NodeDetailView {
-            node_id: peer.to_owned(),
-            name,
+            node_id: node.id,
+            name: node.name,
+            alias: node.alias,
             state,
             offline_reason,
         })

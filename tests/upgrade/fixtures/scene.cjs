@@ -313,7 +313,7 @@ function configDigest(configPath) {
 
 
 // The full installed-scene fixture: install A, run the daemon, create real
-// business state (an invite), stop cleanly, and snapshot everything the tests
+// business state (an invite and a private alias), stop cleanly, and snapshot everything the tests
 // assert against. Returns the scene.
 async function setupScene(label, aVersion, { defaultHome = false } = {}) {
   const work = makeTempDir(label);
@@ -346,6 +346,8 @@ async function setupScene(label, aVersion, { defaultHome = false } = {}) {
     if (invite.status !== 0) {
       throw new Error(`creating business state failed: ${invite.stderr}`);
     }
+    const assigned = runInstalledCli(installDir, runtimeDir, ["node", "alias", "ab".repeat(32), "Edge.Lan"]);
+    if (assigned.status !== 0) throw new Error("creating a local alias failed: " + assigned.stderr);
     const dbPath = path.join(home, "data", "nexcab.sqlite");
     const configPath = path.join(home, "config.toml");
     const before = {
@@ -632,11 +634,13 @@ function makeVerifyFixture(label) {
     db.exec("PRAGMA journal_mode = DELETE; PRAGMA user_version = 1; PRAGMA application_id = " + ENGINE.APPLICATION_ID);
     db.exec(
       "CREATE TABLE local_identity (node_id TEXT PRIMARY KEY);" +
+      "CREATE TABLE local_aliases (node_id TEXT PRIMARY KEY NOT NULL, alias TEXT NOT NULL);" +
+      "CREATE UNIQUE INDEX local_aliases_alias_unique ON local_aliases(alias COLLATE NOCASE);" +
       "CREATE TABLE tcp_mappings (port INTEGER NOT NULL, node_id TEXT REFERENCES local_identity(node_id));" +
       "CREATE UNIQUE INDEX tcp_mappings_port_unique ON tcp_mappings (port);",
     );
     db.prepare("INSERT INTO local_identity VALUES (?)").run("fixture-node-id");
-    for (const table of PROTECTED_TABLES.filter((name) => name !== "tcp_mappings")) {
+    for (const table of PROTECTED_TABLES.filter((name) => name !== "tcp_mappings" && name !== "local_aliases")) {
       db.exec('CREATE TABLE "' + table + '" (id INTEGER PRIMARY KEY)');
     }
   });
@@ -1043,17 +1047,19 @@ async function setupBusinessScene(label) {
   if (installed.status !== 0) throw new Error(`install of A failed: ${installed.stderr}`);
   const installDir = path.join(prefix, "lib", "nexcab");
   const lockPath = path.join(home, "data", "nexcab.lock");
+  const peer = "ab".repeat(32);
   const daemon = startDaemon(installDir, home, runtimeDir);
   try {
     const status = await waitForStatus(installDir, runtimeDir);
     if (status.status !== 0) throw new Error(`business scene daemon did not become ready: ${status.stderr}`);
     const invite = runInstalledCli(installDir, runtimeDir, ["node", "invite", "--mode", "mutual", "--ttl", "600"]);
     if (invite.status !== 0) throw new Error(`business invite failed: ${invite.stderr}`);
+    const assigned = runInstalledCli(installDir, runtimeDir, ["node", "alias", peer, "Edge.Lan"]);
+    if (assigned.status !== 0) throw new Error("business alias failed: " + assigned.stderr);
   } finally {
     await stopDaemon(daemon, lockPath);
   }
   const dbPath = path.join(home, "data", "nexcab.sqlite");
-  const peer = "ab".repeat(32);
   const other = "cd".repeat(32);
   const grant = "ef".repeat(32);
   const entry = "fixed-entry";

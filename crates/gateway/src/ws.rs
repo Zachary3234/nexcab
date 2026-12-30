@@ -841,14 +841,12 @@ impl WsServerContext {
         request: Request<Incoming>,
         stream: Box<dyn RemoteStream>,
         target: String,
-        host_fallback: String,
         guard: WsSessionGuard,
     ) -> Response<BoxBody> {
         handle_remote_ws_upgrade(
             request,
             stream,
             target,
-            host_fallback,
             self.stop.clone(),
             Arc::clone(&self.admission),
             guard,
@@ -1688,7 +1686,6 @@ async fn handle_remote_ws_upgrade(
     mut request: Request<Incoming>,
     stream: Box<dyn RemoteStream>,
     target: String,
-    host_fallback: String,
     stop: watch::Receiver<bool>,
     admission: Arc<WsAdmission>,
     guard: WsSessionGuard,
@@ -1729,9 +1726,9 @@ async fn handle_remote_ws_upgrade(
         }
         headers.append(name.clone(), value.clone());
     }
-    let host = host_value.unwrap_or_else(|| {
-        HeaderValue::from_str(&host_fallback).unwrap_or_else(|_| HeaderValue::from_static("node"))
-    });
+    // The node selector is local metadata and must not become an owner-bound
+    // request header when the client omits Host.
+    let host = host_value.unwrap_or_else(|| HeaderValue::from_static("node"));
     headers.insert(hyper::header::HOST, host);
     headers.insert(
         hyper::header::UPGRADE,

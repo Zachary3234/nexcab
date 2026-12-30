@@ -1,4 +1,4 @@
-//! Cross-node service routing hooks used by `/api/node:{node_ref}` requests.
+//! Cross-node service routing hooks used by `/node:{node_ref}/api` requests.
 //!
 //! The gateway itself stays transport-agnostic: the daemon supplies a
 //! [`RemoteNodeRouter`] that performs entry-side authorization, remote
@@ -34,9 +34,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> RemoteStream for T {}
 /// Failure from entry-side routing or owner admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteRouteError {
+    /// The user-facing reference matched no node.
+    NodeNotFound,
+    /// The user-facing reference matched multiple distinct nodes.
+    AmbiguousNodeReference,
     /// Missing outbound relation, revoked grant or owner rejected as unauthorized.
     Unauthorized,
-    /// Unknown node reference, unmatched service or owner not found.
+    /// Unmatched service or owner-side service not found.
     NotFound,
     /// No ready session or unsynchronized remote directory.
     Unavailable,

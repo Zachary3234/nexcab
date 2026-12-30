@@ -15,8 +15,8 @@ use crate::enrollment::{EnrollmentError, EnrollmentStore};
 use crate::peer::effective_dial_addresses;
 
 use super::manager::NodeManager;
-use super::status::is_node_id;
 use super::types::{NodeError, now_secs};
+use nexcab_core::is_node_id;
 
 /// Maximum number of dial addresses accepted for one peer.
 pub const MAX_PEER_DIAL_ADDRESSES: usize = 16;

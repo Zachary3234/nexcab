@@ -13,6 +13,10 @@ const {
   parseShellCommand,
   run,
   dbSnapshot,
+  startDaemon,
+  waitForStatus,
+  runInstalledCli,
+  stopDaemon,
   buildLinuxPackage,
   extractArchive,
   runUpgrade,
@@ -250,7 +254,23 @@ test("restore CLI builds an isolated new root and preserves the current installa
       withoutPublication(backupState.tables),
       "new root preserves the backup business state",
     );
-    const record = fs.readFileSync(path.join(newPrefix, "lib", "nexcab", ".nexcab-install.env"), "utf8");
+    const restoredProgram = path.join(newPrefix, "lib", "nexcab");
+    const instance = startDaemon(restoredProgram, newHome, scene.runtimeDir);
+    try {
+      const ready = await waitForStatus(restoredProgram, scene.runtimeDir);
+      assert.equal(ready.status, 0, ready.stderr);
+      const lookup = runInstalledCli(restoredProgram, scene.runtimeDir, ["node", "alias", "edge.lan"]);
+      assert.equal(lookup.status, 0, lookup.stderr);
+      assert.equal(lookup.stdout.trim(), "alias: Edge.Lan node_id: " + "ab".repeat(32));
+      const clear = runInstalledCli(restoredProgram, scene.runtimeDir, ["node", "alias", "Edge.Lan", "--clear"]);
+      assert.equal(clear.status, 0, clear.stderr);
+      assert.equal(clear.stdout.trim(), "alias removed: Edge.Lan");
+    } finally {
+      await stopDaemon(instance, path.join(newHome, "data", "nexcab.lock"));
+    }
+    assert.equal(fileSha256(scene.dbPath), dbBefore, "restored alias writes are isolated");
+    assert.deepEqual(dbSnapshot(backupDb), backupState, "the backup is unchanged");
+    const record = fs.readFileSync(path.join(restoredProgram, ".nexcab-install.env"), "utf8");
     assert.match(record, new RegExp(`NEXCAB_HOME='${newHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`));
     assert.ok(fs.existsSync(backupDir), "backup preserved");
     assert.ok(!fs.existsSync(path.join(newHome, "services", "unlisted-service.toml")), "unlisted extra backup file is not copied into the restored root");

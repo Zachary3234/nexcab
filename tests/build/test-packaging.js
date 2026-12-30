@@ -561,7 +561,9 @@ upstream = "http://127.0.0.1:8080/"
   assert.match(blocked.stderr, /running instance holds the home lock/);
   assert.equal(await stopDaemon(direct), 0);
 
-  const files = ["identity/node_key", "config.toml", "aliases.toml", "services/web.toml"];
+  assert.equal(fs.existsSync(path.join(home, "aliases.toml")), false);
+  assert.equal(fs.existsSync(path.join(home, "aliases.lock")), false);
+  const files = ["identity/node_key", "config.toml", "services/web.toml"];
   const digests = () => files.map((file) => sha256(fs.readFileSync(path.join(home, file))));
   const before = digests();
   const db = path.join(home, "data", "nexcab.sqlite");
@@ -577,9 +579,12 @@ upstream = "http://127.0.0.1:8080/"
   const again = await waitForStatus(program, runtime, env);
   assert.equal(again.status, 0, again.stderr);
   assert.ok(again.stdout.includes(`node_id: ${nodeId}`));
-  const lookup = runInstalledCli(program, runtime, ["node", "alias", nodeId], env);
+  const lookup = runInstalledCli(program, runtime, ["node", "alias", "LOCAL-node"], {
+    ...env, NEXCAB_HOME: path.join(root, "unused-cli-home"),
+  });
   assert.equal(lookup.status, 0, lookup.stderr);
-  assert.match(lookup.stdout, /local-node/);
+  assert.equal(lookup.stdout.trim(), "alias: local-node node_id: " + nodeId);
+  assert.equal(fs.existsSync(path.join(root, "unused-cli-home")), false);
   const service = runInstalledCli(program, runtime, ["service", "list", "web"], env);
   assert.equal(service.status, 0, service.stderr);
   assert.match(service.stdout, /home-api/);

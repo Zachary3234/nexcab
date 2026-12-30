@@ -10,8 +10,7 @@ use std::thread;
 
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminRequest, AdminRequestBody, AdminResponse,
-    AdminResponseBody, NodeConnectionState, NodeGrantView, NodeInviteResult, NodeOperationView,
-    NodeRelationView, NodeSummaryView,
+    AdminResponseBody, NodeGrantView, NodeInviteResult, NodeOperationView, NodeRelationView,
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
 
@@ -49,8 +48,7 @@ fn run_cli(runtime_dir: &Path, home_dir: Option<&Path>, args: &[&str]) -> CliRun
     }
 }
 
-/// Runs one CLI invocation against a fake admin endpoint with an isolated
-/// alias home so peer reference resolution never touches the real user home.
+/// Runs one CLI invocation against an isolated fake admin endpoint.
 fn run_cli_against<F>(handler: F, args: &[&str]) -> CliRun
 where
     F: FnOnce(&mut UnixStream) + Send,
@@ -319,8 +317,8 @@ fn duplicate_single_value_options_exit_two_without_connecting_or_writing() {
             run.stderr
         );
         assert!(
-            !home.join("aliases.toml").exists(),
-            "rejected invocation must not write the alias store: {args:?}"
+            !home.exists(),
+            "rejected invocation must not create a home: {args:?}"
         );
     }
 }
@@ -639,112 +637,68 @@ fn membership_errors_use_fixed_text_and_never_echo_server_secrets() {
     }
 }
 
-fn summary(id: char, name: Option<&str>) -> NodeSummaryView {
-    NodeSummaryView {
-        node_id: node_id(id),
-        name: name.map(str::to_owned),
-        state: NodeConnectionState::Online,
-        offline_reason: None,
+#[test]
+fn revoke_sends_non_full_references_without_a_prior_query() {
+    for reference in ["Main Office", "aaaa", "NAS.Home"] {
+        let run = run_cli_against(
+            |stream| {
+                let request = read_request(stream);
+                assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
+                assert_eq!(
+                    request.body,
+                    AdminRequestBody::Unlink {
+                        peer: reference.to_owned(),
+                        direction: None
+                    },
+                );
+                respond(stream, &revoked_result());
+                assert!(read_frame(stream).expect("trailing request").is_none());
+            },
+            &["node", "revoke", reference],
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "ref {reference}: {}",
+            run.stderr
+        );
+        assert!(
+            run.stdout
+                .contains(&format!("relation: peer={}", node_id('b')))
+        );
+        assert!(run.stderr.is_empty());
     }
 }
 
 #[test]
-fn revoke_by_display_name_resolves_to_full_node_id() {
+fn ambiguous_revoke_reference_reports_no_private_candidates() {
     let run = run_cli_against(
         |stream| {
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::NodeList);
-            respond(
-                stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::NodeList {
-                        nodes: vec![summary('a', Some("gpu-01")), summary('b', Some("other"))],
-                    },
-                },
-            );
             let request = read_request(stream);
             assert_eq!(
                 request.body,
                 AdminRequestBody::Unlink {
-                    peer: node_id('a'),
-                    direction: None,
-                }
+                    peer: "prod".to_owned(),
+                    direction: None
+                },
             );
             respond(
                 stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::Unlinked {
-                        revoked: vec![NodeRelationView {
-                            peer: node_id('a'),
-                            direction: "outbound".to_owned(),
-                            state: "revoked".to_owned(),
-                            epoch: 1,
-                            grant_id: node_id('3'),
-                            operation_id: "op-2".to_owned(),
-                        }],
-                    },
-                },
+                &AdminResponse::error(
+                    ADMIN_PROTOCOL_VERSION,
+                    AdminErrorCode::AmbiguousNodeReference,
+                    format!("PRIVATE_CANDIDATES {} {}", node_id('a'), node_id('c')),
+                ),
             );
-            assert!(
-                read_frame(stream).expect("trailing request").is_none(),
-                "revoke must send exactly one unlink request"
-            );
+            assert!(read_frame(stream).expect("trailing request").is_none());
         },
-        &["node", "revoke", "gpu-01"],
+        &["node", "revoke", "prod"],
     );
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-    assert!(
-        run.stdout
-            .contains(&format!("relation: peer={}", node_id('a')))
-    );
-}
-
-#[test]
-fn ambiguous_revoke_reference_makes_no_change() {
-    let runtime = tempfile::tempdir().expect("runtime");
-    let home_root = tempfile::tempdir().expect("home temp dir");
-    let home = home_root.path().join("home");
-    let endpoint = endpoint_path(runtime.path());
-    std::fs::create_dir_all(endpoint.parent().expect("parent")).expect("endpoint dir");
-    let listener = std::os::unix::net::UnixListener::bind(&endpoint).expect("bind fake server");
-    let run = thread::scope(|scope| {
-        let handle = scope.spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let request = read_request(&mut stream);
-            assert_eq!(request.body, AdminRequestBody::NodeList);
-            respond(
-                &mut stream,
-                &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
-                    body: AdminResponseBody::NodeList {
-                        nodes: vec![summary('a', Some("prod")), summary('c', Some("prod"))],
-                    },
-                },
-            );
-            // No mutation request may follow an ambiguous reference.
-            assert!(
-                read_frame(&mut stream).expect("trailing request").is_none(),
-                "ambiguous revoke must not send an unlink request"
-            );
-        });
-        let run = run_cli(runtime.path(), Some(&home), &["node", "revoke", "prod"]);
-        handle.join().expect("fake server thread");
-        run
-    });
     assert_eq!(run.status.code(), Some(5), "stderr: {}", run.stderr);
     assert!(run.stdout.is_empty());
-    assert!(
-        run.stderr.contains("ambiguous peer reference"),
-        "{}",
-        run.stderr
-    );
-    assert!(run.stderr.contains(&node_id('a')), "{}", run.stderr);
-    assert!(run.stderr.contains(&node_id('c')), "{}", run.stderr);
-    assert!(
-        !home.join("aliases.toml").exists(),
-        "failed reference resolution must not write the alias store"
+    assert_eq!(
+        run.stderr,
+        "nexcab: ambiguous node reference. Use the full node id (ambiguous_node_reference)\n",
     );
 }
 
@@ -812,10 +766,7 @@ fn unknown_membership_commands_fail_before_connecting_or_resolving_peers() {
                 .starts_with(&format!("nexcab: unknown command or option: {}\n", args[0]))
         );
         assert!(!run.stderr.contains("SECRET"));
-        assert!(
-            !home.exists(),
-            "must not create a home or take the alias lock"
-        );
+        assert!(!home.exists(), "must not create a home");
     }
     for command in ["remove", "link", "unlink"] {
         let run = run_cli(runtime.path(), Some(&home), &["node", command, "SECRET"]);

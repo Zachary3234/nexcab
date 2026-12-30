@@ -243,7 +243,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         );
     }
     let invoke_router: Arc<dyn nexcab_gateway::RemoteNodeRouter> = runtime.invoke();
-    // The `/tcp/node:` redirect resolver reads the synchronized directories,
+    // The `/node:<ref>/tcp/` redirect resolver reads the synchronized directories,
     // the mapping command channel and the entry-side gate; it is read-only and
     // never changes routing, listeners or mappings.
     let tcp_resolver: Arc<dyn nexcab_gateway::TcpEntryResolver> =

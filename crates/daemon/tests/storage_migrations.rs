@@ -1,5 +1,5 @@
 //! Integration tests for complete SQLite v1 recognition, preflight, contracts,
-//! identity invariants, migration engine successor support, and TCP TEMP
+//! identity and alias invariants, migration engine successor support, and TCP TEMP
 //! schema rules.
 
 use std::fs;
@@ -82,14 +82,14 @@ fn canonical_ddl(path: &Path) -> Vec<(String, String)> {
     let connection = Connection::open(path).expect("open canonical fixture");
     let mut statement = connection
         .prepare(
-            "SELECT type, name, sql FROM main.sqlite_schema \
+            "SELECT name, sql FROM main.sqlite_schema \
              WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
              ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, rowid",
         )
         .expect("prepare ddl query");
     statement
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(2)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .expect("query ddl")
         .collect::<Result<Vec<_>, _>>()
@@ -204,9 +204,10 @@ fn fresh_database_has_complete_v1_marker_layout_and_integrity() {
         .expect("query tables")
         .collect::<Result<_, _>>()
         .expect("collect tables");
-    assert_eq!(tables.len(), 12);
+    assert_eq!(tables.len(), 13);
     for table in [
         "local_identity",
+        "local_aliases",
         "directory_snapshots",
         "peers",
         "relations",
@@ -250,6 +251,77 @@ fn fresh_database_has_complete_v1_marker_layout_and_integrity() {
             .local_node_id(),
         NODE_ID
     );
+}
+
+#[test]
+fn old_v1_without_aliases_is_rejected_without_migration() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = temp.path().join("old-v1.sqlite");
+    build_fixture(&path, |name, sql| {
+        (!matches!(name, "local_aliases" | "local_aliases_alias_unique")).then(|| sql.to_owned())
+    });
+    assert!(matches!(
+        expect_rejected_unchanged(&path),
+        StorageError::IncompatibleSchema {
+            table: "local_aliases",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn local_aliases_preserve_spelling_and_reject_case_variants() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let path = fresh_db(temp.path(), "aliases.sqlite");
+    let insert = "INSERT INTO local_aliases (node_id, alias) VALUES (?1, ?2)";
+    {
+        let (connection, _) = open_database(&path).expect("open database");
+        connection
+            .execute(insert, [NODE_ID, "NAS.Home"])
+            .expect("store alias");
+        let error = connection
+            .execute(insert, [OTHER_NODE_ID, "nas.home"])
+            .expect_err("case-insensitive duplicate");
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    }
+    let (connection, _) = open_database(&path).expect("reopen database");
+    let alias: String = connection
+        .query_row(
+            "SELECT alias FROM local_aliases WHERE node_id = ?1",
+            [NODE_ID],
+            |row| row.get(0),
+        )
+        .expect("read alias");
+    assert_eq!(alias, "NAS.Home");
+}
+
+#[test]
+fn malformed_alias_data_is_rejected_without_changes() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    for (file, node_id, alias) in [
+        ("bad-target.sqlite", "short", "NAS.Home"),
+        ("bad-alias.sqlite", NODE_ID, "127.0.0.1"),
+    ] {
+        let path = fresh_db(temp.path(), file);
+        let connection = Connection::open(&path).expect("open raw");
+        connection
+            .execute(
+                "INSERT INTO local_aliases (node_id, alias) VALUES (?1, ?2)",
+                [node_id, alias],
+            )
+            .expect("write invalid fixture");
+        drop(connection);
+        assert!(matches!(
+            expect_rejected_unchanged(&path),
+            StorageError::IncompatibleSchema {
+                table: "local_aliases",
+                ..
+            }
+        ));
+    }
 }
 
 #[test]
@@ -561,6 +633,12 @@ fn ddl_template_rejects_check_without_rowid_strict_named_and_index_variants() {
             Box::new(|name, _sql| {
                 (name == "tcp_mappings_port_unique")
                     .then(|| "CREATE UNIQUE INDEX tcp_mappings_port_unique ON tcp_mappings (assigned_port)".to_owned())
+            }),
+        ),
+        (
+            "wrong_alias_index_collation",
+            Box::new(|name, sql| {
+                (name == "local_aliases_alias_unique").then(|| sql.replace(" COLLATE NOCASE", ""))
             }),
         ),
         (

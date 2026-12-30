@@ -13,7 +13,7 @@ const TAG = "v0.1.0";
 const VERSIONS = {
   node: "1.0", enrollment: "1.0", admin: "1.0",
   capabilities: { tcp: 1, "tcp.complete": 1, websocket: 1 },
-  sqlite: { application_id: "0x4E584342", user_version: 1 }, aliases: 1,
+  sqlite: { application_id: "0x4E584342", user_version: 1 },
 };
 const PREFLIGHT = { none: "reset-available", "preflight-verified": "reset-reserved" };
 const VERIFY = { "tag-created": "reset-reserved" };

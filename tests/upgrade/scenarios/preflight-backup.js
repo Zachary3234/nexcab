@@ -6,6 +6,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
+const { withDatabase } = require("../fixtures/database.cjs");
 
 const {
   ENGINE,
@@ -139,6 +140,29 @@ test("preflight rejects an unknown or corrupt database", async () => {
   });
 });
 
+
+test("preflight rejects malformed local alias data or indexes before touching the source", async () => {
+  await withScene("reject-alias-state", "0.1.0", async (scene) => {
+    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+    const original = fs.readFileSync(scene.dbPath);
+    const installed = fileSha256(path.join(scene.installDir, "manifest.json"));
+    for (const [label, sql] of [
+      ["missing table", "DROP TABLE local_aliases"],
+      ["wrong index", "DROP INDEX local_aliases_alias_unique; CREATE INDEX local_aliases_alias_unique ON local_aliases(alias)"],
+      ["invalid name", "UPDATE local_aliases SET alias = '127.0.0.1'"],
+      ["invalid target", "UPDATE local_aliases SET node_id = 'unfinished'"],
+    ]) {
+      fs.writeFileSync(scene.dbPath, original);
+      withDatabase(scene.dbPath, {}, (db) => db.exec(sql));
+      const before = fileSha256(scene.dbPath);
+      const result = runUpgrade(extract, archive, scene, ["--dry-run"]);
+      assert.equal(result.status, ENGINE.EXIT_REJECTED, label + ": " + combinedOutput(result));
+      assert.equal(fileSha256(scene.dbPath), before, label + ": the source was modified");
+      assert.equal(fileSha256(path.join(scene.installDir, "manifest.json")), installed);
+    }
+  });
+});
 
 test("preflight rejects backup destinations under protected paths and keeps default backups", async () => {
   await withScene("backup-path", "0.1.0", async (scene) => {

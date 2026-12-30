@@ -653,7 +653,7 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         .expect("show b on a");
     assert_eq!(detail_b_on_a.state, NodeConnectionState::Online);
     assert_eq!(detail_b_on_a.node_id, node_b.node_id);
-    assert_eq!(detail_b_on_a.name, Some(node_b.node_id[..12].to_owned()));
+    assert_eq!(detail_b_on_a.name, format!("node-{}", &node_b.node_id[..8]));
     assert_eq!(detail_b_on_a.offline_reason, None);
     let listed_on_a = connect(&daemon_a.endpoint()).node_list().expect("list a");
     assert_eq!(listed_on_a.len(), 1);
@@ -666,16 +666,23 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         .expect("show a on b");
     assert_eq!(detail_a_on_b.node_id, node_a.node_id);
     assert_eq!(detail_a_on_b.state, NodeConnectionState::Online);
-    assert_eq!(
-        detail_a_on_b.name, None,
-        "applicant side records no peer name"
-    );
+    assert_eq!(detail_a_on_b.name, format!("node-{}", &node_a.node_id[..8]));
     assert_eq!(detail_a_on_b.offline_reason, None);
     let listed_on_b = connect(&daemon_b.endpoint()).node_list().expect("list b");
     assert_eq!(listed_on_b.len(), 1);
     assert_eq!(listed_on_b[0].node_id, node_a.node_id);
     assert_eq!(listed_on_b[0].state, NodeConnectionState::Online);
     assert_eq!(listed_on_b[0].offline_reason, None);
+
+    let (resolved, alias) = connect(&daemon_b.endpoint())
+        .node_alias_set(&detail_a_on_b.name, "Lab.Peer")
+        .expect("assign a local alias via display name");
+    assert_eq!(resolved, node_a.node_id);
+    assert_eq!(alias, "Lab.Peer");
+    assert_eq!(
+        connect(&daemon_a.endpoint()).node_list().unwrap()[0].alias,
+        None
+    );
 
     // Restart the active node: it reconnects using only persisted enrollment
     // state (the new config has no node.peers entry).
@@ -721,6 +728,11 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         .expect("status b after restart");
     assert_eq!(status_b.node_id, node_b.node_id);
     assert_eq!(status_b.schema_version, node_b.schema_version);
+    let restored = connect(&endpoint_b)
+        .node_show("LAB.peer")
+        .expect("restored local alias");
+    assert_eq!(restored.node_id, node_a.node_id);
+    assert_eq!(restored.alias.as_deref(), Some("Lab.Peer"));
     assert_ready_peer(
         &wait_peer_state(&home_b, &node_a.node_id, before_restart_b, "ready "),
         true,

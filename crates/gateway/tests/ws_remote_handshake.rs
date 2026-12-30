@@ -31,7 +31,7 @@ const RFC_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 /// below any hang.
 const BOUND: Duration = Duration::from_secs(10);
 /// The node reference the raw client requests (the mock router ignores it).
-const TARGET: &str = "/api/node:testnode/rt/";
+const TARGET: &str = "/node:testnode/api/rt/";
 
 /// How the loopback "owner" answers the forwarded upgrade request.
 #[derive(Clone, Copy)]
@@ -48,9 +48,8 @@ enum OwnerBehavior {
 
 /// Starts a loopback "owner" listener. Each accepted business stream has its
 /// upgrade request head read (bounded) and is then handled per `behavior`.
-/// The receiver yields one signal per connection after the request head was
-/// read, so a test can tell the exchange is in flight before firing stop.
-async fn start_owner(behavior: OwnerBehavior) -> (SocketAddr, mpsc::Receiver<()>) {
+/// The receiver yields each owner-bound request head for inspection.
+async fn start_owner(behavior: OwnerBehavior) -> (SocketAddr, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind owner");
     let addr = listener.local_addr().expect("owner addr");
     let (request_seen_tx, request_seen_rx) = mpsc::channel(4);
@@ -86,7 +85,7 @@ async fn start_owner(behavior: OwnerBehavior) -> (SocketAddr, mpsc::Receiver<()>
                         key = value.trim().to_owned();
                     }
                 }
-                let _ = tx.send(()).await;
+                let _ = tx.send(text).await;
                 match behavior {
                     OwnerBehavior::Stall => {
                         // Never respond: hold the stream open past every
@@ -346,6 +345,33 @@ async fn remote_ws_owner_contract_error_passes_through() {
         response.contains("websocket handshake rejected"),
         "body: {response}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_websocket_host_does_not_forward_the_node_selector() {
+    let (address, mut requests) = start_owner(OwnerBehavior::Forbidden).await;
+    let gateway = start_gateway(Arc::new(MockRouter { address }), None).await;
+    let mut client = TcpStream::connect(gateway.addr)
+        .await
+        .expect("connect gateway");
+    let raw = String::from_utf8(ws_request_head())
+        .expect("request head")
+        .replace("Host: gateway.test\r\n", "");
+    client
+        .write_all(raw.as_bytes())
+        .await
+        .expect("write handshake");
+
+    let head = tokio::time::timeout(BOUND, requests.recv())
+        .await
+        .expect("owner saw the upgrade request")
+        .expect("owner request head");
+    assert!(head.starts_with("GET /rt/ HTTP/1.1"), "request: {head}");
+    assert!(
+        head.lines()
+            .any(|line| line.eq_ignore_ascii_case("host: node"))
+    );
+    assert!(!head.contains("testnode"), "request: {head}");
 }
 
 /// A malformed/mismatched owner `101` (wrong accept value) is a bad gateway

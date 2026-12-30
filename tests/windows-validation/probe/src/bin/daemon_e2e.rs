@@ -753,16 +753,19 @@ fn main() {
                 &format!("status={} allow={:?}", post.status, post.headers.get("allow")),
             );
             let remote_dir = get(gateway, "/api/directory/some-node");
-            let node_prefix = get(gateway, "/api/node:abc/x");
+            let remote_directory = get(gateway, "/node:edge/api/directory");
+            let old_prefix = get(gateway, "/api/node:edge/x");
             report.case(
                 "reserved_remote_and_node_prefix",
                 remote_dir.status == 404
-                    && node_prefix.status == 501
+                    && remote_directory.status == 404
+                    && old_prefix.status == 404
                     && records_len(&upstream.records) == records_before,
                 &format!(
-                    "directory_child={} node_prefix={} upstream_records_delta={}",
+                    "directory_child={} remote_directory={} old_prefix={} upstream_records_delta={}",
                     remote_dir.status,
-                    node_prefix.status,
+                    remote_directory.status,
+                    old_prefix.status,
                     records_len(&upstream.records) - records_before
                 ),
             );
