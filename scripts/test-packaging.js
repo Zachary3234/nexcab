@@ -21,6 +21,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { parseToml } = require("./metadata");
 const { readTarGz, readZip, writeTarGz, writeZip } = require("./archive");
+const { windowsBuildEnvironment, checkWindowsRuntime } = require("./package");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const PACKAGE_JS = path.join(REPO_ROOT, "scripts", "package.js");
@@ -2010,6 +2011,44 @@ test("windows installer scripts verify common.ps1 before dot-sourcing (static; r
   }
 });
 
+test("native Windows build retains reproducible flags and adds static CRT", () => {
+  const flags = [
+    "--remap-path-prefix=C:\\build root=/src",
+    "-C", "link-arg=/Brepro",
+    "-C", "link-arg=/MAP:C:\\build root\\nexcab.map",
+  ];
+  const env = {
+    CARGO_ENCODED_RUSTFLAGS: flags.join("\x1f"),
+    RUSTFLAGS: "-C opt-level=1",
+  };
+  const configured = windowsBuildEnvironment(env);
+  assert.deepEqual(configured.CARGO_ENCODED_RUSTFLAGS.split("\x1f"), [
+    ...flags, "-C", "target-feature=+crt-static",
+  ]);
+  assert.equal(env.CARGO_ENCODED_RUSTFLAGS, flags.join("\x1f"));
+  assert.deepEqual(windowsBuildEnvironment({ RUSTFLAGS: "-C link-arg=/Brepro" })
+    .CARGO_ENCODED_RUSTFLAGS.split("\x1f"), ["-C", "link-arg=/Brepro", "-C", "target-feature=+crt-static"]);
+  assert.equal(windowsBuildEnvironment({}).CARGO_ENCODED_RUSTFLAGS, "-C\x1ftarget-feature=+crt-static");
+});
+
+test("native Windows DLL check rejects direct and delayed CRT imports and incomplete tool output", () => {
+  const report = (...lines) => [
+    "Dump of file C:\\build\\nexcabd.exe", "", "File Type: EXECUTABLE IMAGE",
+    "", "  Image has the following dependencies:", "", "    KERNEL32.dll",
+    "    api-ms-win-core-synch-l1-2-0.dll", ...lines, "", "  Summary", "", "    1000 .data",
+  ].join("\r\n");
+  assert.doesNotThrow(() => checkWindowsRuntime("nexcabd.exe", report()));
+  assert.throws(() => checkWindowsRuntime("nexcabd.exe", report(
+    "    VCRUNTIME140.dll",
+    "    api-ms-win-crt-runtime-l1-1-0.dll",
+    "", "  Image has the following delay load dependencies:", "", "    UCRTBASE.dll",
+  )), /nexcabd\.exe imports dynamic C runtime DLLs: VCRUNTIME140\.dll, api-ms-win-crt-runtime-l1-1-0\.dll, UCRTBASE\.dll/);
+  assert.throws(() => checkWindowsRuntime("nexcabd.exe", report().split("  Summary")[0]),
+    /could not read DLL dependencies from dumpbin for nexcabd\.exe/);
+  assert.throws(() => checkWindowsRuntime("nexcabd.exe", "KERNEL32.dll"),
+    /could not read DLL dependencies from dumpbin for nexcabd\.exe/);
+});
+
 test("windows package builds, verifies and ships the expected entries", async () => {
   const work = makeTempDir("package-windows");
   // The Windows archive is exercised with placeholder executables; real
@@ -2064,7 +2103,7 @@ test("windows package builds, verifies and ships the expected entries", async ()
   assert.match(readme, /程序目录与 home 须位于本机固定 NTFS 卷，安装和卸载均适用/);
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
   assert.match(dependencies, /Windows 安装使用 PowerShell[\s\S]*本机固定 NTFS 卷[\s\S]*\.NET Framework v4 的 csc\.exe/);
-  assert.match(dependencies, /VCRUNTIME140\.dll[\s\S]*UCRT/);
+  assert.match(dependencies, /由打包器原生构建的两个程序静态链接 Visual C\+\+ 运行库\s+和通用 C 运行库（UCRT），无需另装这两项运行库/);
   checkToolchainNotices(dependencies);
   assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
   assert.doesNotMatch(dependencies, /Koffi|glibc|flock/);
@@ -2084,6 +2123,7 @@ test("windows package builds, verifies and ships the expected entries", async ()
     "LICENSE",
   ]);
   const manifest = JSON.parse(readText("manifest.json"));
+  assert.equal(manifest.source.build.binary_source, "bin-dir");
   assert.equal(Object.hasOwn(manifest, "upgrade"), false);
   assert.deepEqual(new Set(manifest.files.map((entry) => entry.path)), expected);
   assert.equal(manifest.files.length, expected.size);

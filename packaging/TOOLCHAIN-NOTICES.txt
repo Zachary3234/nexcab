@@ -64,8 +64,9 @@ musl-1.2.6/src/thread/x86_64/__set_thread_area.s | notice=cad216cb970c
 musl-1.2.6/src/thread/x86_64/__unmapself.s | notice=cad216cb970c
 
 Windows MSVC 目标
-两个程序包含由 MSVC 工具链链接的启动代码，使用系统提供的 VCRUNTIME140.dll
-和通用 C 运行库（UCRT）。安装包不另附 Microsoft 运行库 DLL 或开发工具。
+两个程序包含 MSVC 14.44.35207 的启动代码与静态 Visual C++ 运行库，
+以及 Windows SDK 10.0.26100.0 的静态通用 C 运行库（UCRT）。
+程序使用 Windows 系统 DLL。安装包不另附 Microsoft 运行库 DLL 或开发工具。
 
 === 288ceccbec5d ===
 Copyright (c) 2016-2018 The gimli Developers

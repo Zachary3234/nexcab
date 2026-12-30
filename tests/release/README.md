@@ -37,7 +37,7 @@ node tests/release/notices.js
 
 上述命令只生成 Cargo 依赖声明，其中包含过程宏。发布负责人还要单独复核并维护 `TOOLCHAIN-NOTICES.txt`。两个文件共用文本编号，正文不得缺失或对应多个版本的内容。
 
-1. 按每个平台的实际编译器、目标和链接选项核对标准库与原生模块。保留链接记录，检查最终二进制的导入表与静态代码来源。Linux 首发的两个程序都应为 x86_64 静态 PIE，确认没有 ELF 解释器或共享库依赖。Windows 须分别核对程序的 DLL 导入以及运行库前置条件。
+1. 按每个平台的实际编译器、目标和链接选项核对标准库与原生模块。保留链接记录，检查最终二进制的导入表与静态代码来源。Linux 首发的两个程序都应为 x86_64 静态 PIE，确认没有 ELF 解释器或共享库依赖。Windows 须分别核对两个程序的 DLL 导入和链接映射，确认 Visual C++ 运行库及 UCRT 静态链接，并记录 Windows 系统 DLL。
 2. 根据编译器对应的官方发行清单验证 `rust-src` 的 SHA-256。核对 `library/Cargo.lock`、`library/vendor` 中的具体组件版本与许可文件，以及标准库自身的署名和例外。外部组件可用锁中摘要核实对应的 crates.io 归档。逐项比对原生运行库与启动对象的上游声明。以实际链接来源为准，同一构建环境可能包含多套库。
 3. 复算两份声明的文本索引，核对原始许可、署名和例外条款。归档中的独立声明文件可能无法覆盖源码内的所有署名。发现遗漏或新的上游修改时，先补齐并复核材料，再重新打包、验收和冻结。
 
@@ -131,7 +131,7 @@ node tests/release/preflight.js "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$SHA256
 在 Windows x64 的独立 x64 MSVC PowerShell 会话运行。首发快照配方使用
 `x86_64-pc-windows-msvc`、Rust/Cargo 1.100.0、MSVC 14.44.35207、Windows SDK
 10.0.26100.0 和 Node.js 22.14.0。`node`、`npm`、`cl.exe`、
-`link.exe`、`tar.exe` 和构建依赖所需的 `cmake` 须在该会话的 `PATH` 中。两轮使用相同的
+`link.exe`、`dumpbin.exe`、`tar.exe` 和构建依赖所需的 `cmake` 须在该会话的 `PATH` 中。两轮使用相同的
 工具安装、依赖归档与编译环境。进入会话前清除额外的 `CL`、`_CL_`、Cargo 编译器、
 目标和编译参数覆盖，并检查源码、祖先目录及 `CARGO_HOME` 没有额外的 Cargo 配置。
 
@@ -241,11 +241,14 @@ foreach ($lane in 'a', 'b') {
         & node scripts/package.js --verify $archive.FullName --platform windows --arch x86_64
         if ($LASTEXITCODE) { throw 'Windows package verification failed' }
         foreach ($name in 'nexcab', 'nexcabd') {
-            $version = & "$env:CARGO_TARGET_DIR\release\$name.exe" --version
+            $binary = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-msvc\release\$name.exe"
+            $version = & $binary --version
             if ($LASTEXITCODE -ne 0 -or @($version).Count -ne 1 -or $version -cne "$name 0.1.0+dev.unknown") {
                 throw "Unexpected native version: $name"
             }
             Write-Output "$lane $version"
+            & dumpbin.exe /nologo /dependents $binary
+            if ($LASTEXITCODE) { throw "Could not inspect DLL dependencies: $name" }
         }
         $checkPaths | & node - $archive.FullName $buildRoot $shortRoot
         if ($LASTEXITCODE) { throw 'Packaged binary path check failed' }
@@ -262,8 +265,12 @@ if ((Get-FileHash -LiteralPath $first.FullName).Hash -ne (Get-FileHash -LiteralP
 ```
 
 MSVC 同时映射构建根和可用的 8.3 路径别名。Rust 映射从宽到窄排列，链接使用
-`/Brepro`。路径检查直接读取 ZIP 中的 CLI 和守护进程，检查长短构建根的
-正斜杠和反斜杠写法，包括 ASCII 字节和 UTF-16LE。PowerShell 5.1 将 Node.js 源码经标准输入传入，
+`/Brepro`。打包器显式选择 `x86_64-pc-windows-msvc`，在环境变量提供的 Rust 参数后追加
+`-C target-feature=+crt-static`，并在归档前用 `dumpbin /dependents` 核对两个程序的
+DLL 依赖。此配方通过 `CARGO_ENCODED_RUSTFLAGS` 传入全部目标参数，Cargo 配置文件
+中的 `rustflags` 不再参与合并。候选与正式 Windows 包使用此原生构建入口。开发环境可通过 `--bin-dir`
+打包预构建程序，运行库要求以实际程序为准。路径检查直接读取 ZIP 中的 CLI 和守护进程，
+检查长短构建根的正斜杠和反斜杠写法，包括 ASCII 字节和 UTF-16LE。PowerShell 5.1 将 Node.js 源码经标准输入传入，
 归档与构建根各自作为参数传递。选择与虚拟前缀 `C:\build` 不相同且互不包含的构建根。
 
 另行保留双轮构建记录，绑定冻结源码归档 SHA-256、树指纹和 `Cargo.lock`，逐轮记录
@@ -271,5 +278,5 @@ MSVC 同时映射构建根和可用的 8.3 路径别名。Rust 映射从宽到�
 命令、`CL`/`_CL_`、按序解码的 `CARGO_ENCODED_RUSTFLAGS` 及影响构建的环境，
 包括工具及头文件和库搜索路径、离线设置、并行数、缓存与临时目录及 NASM 设置。
 这些来源证明和有效参数不会由打包器自动写全。保留两份原始 ZIP、各自的 `.sha256`
-旁车和原生版本输出。`--verify` 检查包与旁车的一致性。完整离线演练依赖独立验收
-摘要及受信记录，并按原规则核查包内容。
+旁车、原生版本输出及两个程序的 `dumpbin /dependents` 输出。`--verify` 检查包与旁车的
+一致性。完整离线演练依赖独立验收摘要及受信记录，并按原规则核查包内容。

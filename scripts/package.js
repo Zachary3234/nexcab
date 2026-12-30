@@ -19,6 +19,7 @@ const { parseStrictJson } = require("./metadata");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const VALID_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
+const WINDOWS_TARGET = "x86_64-pc-windows-msvc";
 
 class PackageError extends Error {}
 
@@ -159,10 +160,34 @@ function channelInfo(explicitVersion) {
   return { channel, head, tree, dirty };
 }
 
-function locateBinaries(options, platform, arch) {
+function windowsBuildEnvironment(env) {
+  const flags = env.CARGO_ENCODED_RUSTFLAGS ??
+    (env.RUSTFLAGS ?? env.CARGO_BUILD_RUSTFLAGS ?? "").split(/\s+/).filter(Boolean).join("\x1f");
+  // Cargo exposes crt-static to native build scripts through CARGO_CFG_TARGET_FEATURE.
+  return {
+    ...env,
+    CARGO_ENCODED_RUSTFLAGS: [flags, "-C", "target-feature=+crt-static"].filter(Boolean).join("\x1f"),
+  };
+}
+
+function checkWindowsRuntime(binary, output) {
+  const imports = /(?:^|\n)[ \t]*Image has the following dependencies:\r?\n([\s\S]*?)\r?\n[ \t]*Summary[ \t]*(?:\r?\n|$)/.exec(output);
+  const dlls = imports?.[1].split(/\r?\n/).map((line) => line.trim()).filter(
+    (line) => line && line !== "Image has the following delay load dependencies:",
+  );
+  if (!/^[ \t]*File Type: EXECUTABLE IMAGE[ \t]*\r?$/m.test(output) ||
+      !dlls?.length || !dlls.every((dll) => /^[A-Za-z0-9_.-]+\.dll$/i.test(dll))) {
+    fail(`could not read DLL dependencies from dumpbin for ${binary}`);
+  }
+  const runtime = dlls.filter((dll) => /^(?:api-ms-win-crt-|ext-ms-win-crt-|ucrtbase|vcruntime|msvc[prm]|concrt|vcomp|vccorlib)/i.test(dll));
+  if (runtime.length) fail(`${binary} imports dynamic C runtime DLLs: ${runtime.join(", ")}`);
+}
+
+function locateBinaries(options, platform) {
   const suffix = platform === "windows" ? ".exe" : "";
   const names = { nexcab: `nexcab${suffix}`, nexcabd: `nexcabd${suffix}` };
   let binaries;
+  let buildArgs;
   if (options.binDir) {
     if (!fs.existsSync(options.binDir)) fail(`--bin-dir does not exist: ${options.binDir}`);
     binaries = {};
@@ -173,11 +198,24 @@ function locateBinaries(options, platform, arch) {
       }
       binaries[key] = candidate;
     }
+    buildArgs = `prebuilt binaries from --bin-dir ${options.binDir}`;
   } else {
     if (options.skipBuild) fail("--skip-build requires --bin-dir");
-    const targetDir =
-      process.env.CARGO_TARGET_DIR || path.join(REPO_ROOT, "target");
-    run("cargo", ["build", "--locked", "--release", "--bins"]);
+    const cargoArgs = ["build", "--locked", "--release", "--bins"];
+    let targetDir = process.env.CARGO_TARGET_DIR || path.join(REPO_ROOT, "target");
+    let env = process.env;
+    if (platform === "windows") {
+      if (process.platform !== "win32" ||
+          !run("rustc", ["-vV"]).split(/\r?\n/).includes(`host: ${WINDOWS_TARGET}`)) {
+        fail(`Windows packaging requires a native ${WINDOWS_TARGET} toolchain`);
+      }
+      // An explicit target keeps the target CRT flags out of host build scripts and proc macros.
+      cargoArgs.push("--target", WINDOWS_TARGET);
+      targetDir = path.join(targetDir, WINDOWS_TARGET);
+      env = windowsBuildEnvironment(env);
+    }
+    run("cargo", cargoArgs, { env });
+    buildArgs = `cargo ${cargoArgs.join(" ")}`;
     binaries = {};
     for (const [key, name] of Object.entries(names)) {
       const candidate = path.join(targetDir, "release", name);
@@ -191,7 +229,7 @@ function locateBinaries(options, platform, arch) {
     const result = spawnSync(binary, ["--version"], { encoding: "utf8" });
     versions[key] = result.status === 0 ? (result.stdout || "").trim() : `unavailable (exit ${result.status})`;
   }
-  return { binaries, versions };
+  return { binaries, versions, buildArgs };
 }
 
 function isSafePackageRelative(name) {
@@ -440,8 +478,9 @@ nexcab 与 nexcabd 由 Rust workspace 构建。构建依赖（含补丁 crate）
 \`Cargo.lock\` 为准，生成本包时其 SHA-256 为 \`${lockSha256}\`。
 ${platform === "windows" ? `
 Windows 安装使用 PowerShell（含 Expand-Archive），程序目录与 home 使用
-本机固定 NTFS 卷。两个程序需要系统提供 x64 VCRUNTIME140.dll 和通用 C 运行库
-（UCRT），包内不提供这些运行库。注册服务另需系统 .NET Framework v4 的 csc.exe。` : `
+本机固定 NTFS 卷。由打包器原生构建的两个程序静态链接 Visual C++ 运行库
+和通用 C 运行库（UCRT），无需另装这两项运行库。程序使用 Windows 系统 DLL。
+注册服务另需系统 .NET Framework v4 的 csc.exe。` : `
 Linux 可执行文件的系统库要求取决于实际构建目标及链接方式。首发 Linux x86_64
 分发包使用 musl 静态链接。安装与卸载使用 Bash 和 \`flock\`。`}
 
@@ -485,7 +524,11 @@ async function buildArchive(options) {
   // Optional successor-upgrade declaration; null for a default build.
   const upgrade = loadUpgradeDescriptor(options.upgrade);
   const channel = channelInfo();
-  const { binaries, versions } = locateBinaries(options, platform, arch);
+  const windowsBuild = platform === "windows" && !options.binDir;
+  if (platform === "windows" && options.binDir && channel.channel !== "dev") {
+    fail("Windows candidate and release packages require a native build");
+  }
+  const { binaries, versions, buildArgs } = locateBinaries(options, platform);
   const lockPath = path.join(REPO_ROOT, "Cargo.lock");
   const lockSha256 = fileSha256(lockPath);
   const rustc = run("rustc", ["--version"]).trim();
@@ -503,12 +546,16 @@ async function buildArchive(options) {
     fs.mkdirSync(path.join(staging, "bin"), { recursive: true });
     const suffix = platform === "windows" ? ".exe" : "";
     for (const [key, name] of Object.entries({ nexcab: `nexcab${suffix}`, nexcabd: `nexcabd${suffix}` })) {
-      fs.copyFileSync(binaries[key], path.join(staging, "bin", name));
-      fs.chmodSync(path.join(staging, "bin", name), 0o755);
+      const staged = path.join(staging, "bin", name);
+      fs.copyFileSync(binaries[key], staged);
+      fs.chmodSync(staged, 0o755);
+      if (windowsBuild) {
+        const output = run("dumpbin.exe", ["/nologo", "/dependents", staged], {
+          env: { ...process.env, VSLANG: "1033" },
+        });
+        checkWindowsRuntime(name, output);
+      }
     }
-    const buildArgs = options.binDir
-      ? `prebuilt binaries from --bin-dir ${options.binDir}`
-      : "cargo build --locked --release --bins";
     const manifest = {
       product: "nexcab",
       version,
@@ -721,7 +768,7 @@ async function main() {
 
 // The offline checker renders the canonical document from trusted source
 // inputs. Importing this module must never build or extract a package.
-module.exports = { dependenciesText };
+module.exports = { dependenciesText, windowsBuildEnvironment, checkWindowsRuntime };
 
 if (require.main === module) {
   main().catch((error) => {
