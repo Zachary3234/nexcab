@@ -24,8 +24,8 @@
 # and home values are stored as UTF-8 base64 so non-ASCII characters, spaces
 # and quotes round-trip losslessly through the uninstaller and diagnostics.
 #
-# The home directory (%LOCALAPPDATA%\nexcab\home by default) is only created
-# by the daemon; this installer never touches it.
+# The first nonempty value of -HomeDir or NEXCAB_HOME selects the home.
+# The default is %LOCALAPPDATA%\nexcab\home. The daemon creates it if missing.
 #
 # Windows behaviour is verified only on a real Windows host; this script is
 # packaging source reviewed by text and syntax checks on other platforms.
@@ -185,8 +185,12 @@ if (-not $Prefix) {
     $Prefix = Join-Path $base 'Programs\nexcab'
 }
 if (-not $HomeDir) {
-    $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
-    $HomeDir = Join-Path $base 'nexcab\home'
+    $HomeDir = if ($env:NEXCAB_HOME) {
+        $env:NEXCAB_HOME
+    } else {
+        $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
+        Join-Path $base 'nexcab\home'
+    }
 }
 foreach ($path in @($Prefix, $HomeDir)) {
     if ($path.Contains('"')) {

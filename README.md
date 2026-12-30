@@ -41,6 +41,8 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 .\bin\nexcabd.exe --home "$env:LOCALAPPDATA\nexcab-trial"
 ```
 
+Windows 上若要让前台和服务共用数据，可在安装和启动前将 `NEXCAB_HOME` 设为同一绝对路径，并省略显式目录参数。两者的[默认目录](docs/deployment/2026-12-24-首次部署与安装指南.md)不同。
+
 在浏览器打开 `http://127.0.0.1:5080/api/directory`。全新目录首次启动时，`services` 列表应为空。
 
 保持守护进程运行。要添加第一个服务，在另一个终端按[配置示例](crates/daemon/README.md#服务文件示例)准备一份 `web.toml`。用解压目录 `bin` 下的 `nexcab` 执行 `nexcab service add web.toml`，再刷新目录。**同名文件会整组替换已有服务组**。试用结束后，回到第一个终端按 Ctrl+C 停止。

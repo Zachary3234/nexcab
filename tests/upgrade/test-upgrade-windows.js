@@ -13,6 +13,31 @@ const project = path.resolve(__dirname, "../..");
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const windowsOnly = { skip: process.platform !== "win32" && "requires native Windows binaries" };
 
+test("Windows installer uses NEXCAB_HOME before the default and validates the selected home", () => {
+  const readSource = (name) => fs.readFileSync(path.join(project, "scripts/build/packaging/windows", name), "utf8");
+  const install = readSource("install.ps1");
+  const selection = /if \(-not \$HomeDir\) \{\s*\$HomeDir = if \(\$env:NEXCAB_HOME\) \{\s*\$env:NEXCAB_HOME\s*\} else \{[\s\S]*?Join-Path \$base 'nexcab\\home'/;
+  assert.ok(selection.test(install), "the environment fallback must run only when -HomeDir is empty");
+  const steps = [
+    "$HomeDir = if ($env:NEXCAB_HOME)",
+    "foreach ($path in @($Prefix, $HomeDir))",
+    `$path.Contains('"')`,
+    "$HomeDir = Assert-NexcabCanonicalWindowsPath $HomeDir",
+    "Assert-NexcabInstallLayout $Prefix $HomeDir",
+    "Open-NexcabPrefixLease $Prefix",
+    "Test-ExactPath $record.HomeDir $HomeDir",
+    "Open-NexcabExistingHomeLease $HomeDir",
+    "UTF8.GetBytes($HomeDir)",
+    `$serviceExe + '" "' + $daemonExe + '" "' + $HomeDir`,
+  ].map((step) => install.indexOf(step));
+  assert.ok(steps.every((index, i) => index >= 0 && (i === 0 || index > steps[i - 1])),
+    "the same selected home must be checked before acquiring leases, writing the record, or registering the service");
+  const service = readSource("nexcab-service.ps1");
+  assert.match(service, /\$homeDir = \(Read-NexcabInstallRecord \$prefix\)\.HomeDir[\s\S]*?Test-ExactPath \$Segments\[2\] \$homeDir/);
+  assert.ok(readSource("NexCabService.cs").includes(String.raw`"\"" + daemonPath + "\" --home \"" + homePath + "\""`),
+    "the service wrapper must pass its registered home explicitly to the daemon");
+});
+
 function fixture(t, version) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nx-zip-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -30,11 +55,12 @@ function fixture(t, version) {
   assert.equal(packed.status, 0, packed.stderr || packed.stdout);
   const original = fs.readFileSync(path.join(dist, fs.readdirSync(dist).find((name) => name.endsWith(".zip"))));
   fs.writeFileSync(archive, original);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !["PATH", "LOCALAPPDATA"].includes(key.toUpperCase())));
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !["PATH", "LOCALAPPDATA", "NEXCAB_HOME"].includes(key.toUpperCase())));
   env.LOCALAPPDATA = root;
   env.PATH = path.join(process.env.SystemRoot, "System32");
-  const run = (program, args) => {
-    const result = spawnSync(program, args, { cwd: root, env, encoding: "utf8", timeout: 120000 });
+  const run = (program, args, extraEnv = {}) => {
+    const result = spawnSync(program, args, { cwd: root, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 120000 });
     assert.ifError(result.error);
     return result;
   };
@@ -109,14 +135,82 @@ test("Windows nexcab update uses the verified sibling and preserves literal argu
   check(/inconsistent checksum for bin\/nexcabd\.exe/i);
 });
 
+test("Windows installation selects the requested home and maintenance honors its record", windowsOnly, (t) => {
+  const { root, destination, original, extract, run } = fixture(t);
+  const unpacked = extract(sha256(original));
+  assert.equal(unpacked.status, 0, unpacked.stderr);
+  const shell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const invoke = (script, args, env) => run(shell, ["-NoProfile", "-NonInteractive", "-File", script, ...args], env);
+  const install = (prefix, env, home) => invoke(path.join(destination, "install.ps1"), [
+    "-Prefix", prefix, "-NoService", ...(home ? ["-HomeDir", home] : []),
+  ], env);
+  const expect = (result, status) => assert.equal(result.status, status, result.stdout + result.stderr);
+  const defaultHome = path.join(root, "nexcab", "home");
+  const envHome = path.join(root, "env home [fixture] $");
+  const explicitHome = path.join(root, "explicit home");
+  const otherHome = path.join(root, "other home");
+  const changedEnv = { NEXCAB_HOME: otherHome };
+  const unsafePrefix = path.join(root, "unsafe-prefix");
+  for (const [invalid, error] of [[path.join(unsafePrefix, "data"), /must not overlap/i], [" ", /unsafe Windows path/i]]) {
+    const rejected = install(unsafePrefix, { NEXCAB_HOME: invalid });
+    expect(rejected, 1);
+    assert.match(rejected.stderr, error);
+    assert.equal(fs.existsSync(unsafePrefix), false);
+    assert.equal(fs.existsSync(unsafePrefix + ".nexcab-upgrade-state"), false);
+  }
+
+  for (const [label, env, explicit, home] of [
+    ["unset", {}, undefined, defaultHome],
+    ["empty", { NEXCAB_HOME: "" }, undefined, defaultHome],
+    ["environment", { NEXCAB_HOME: envHome }, undefined, envHome],
+    ["explicit", { NEXCAB_HOME: envHome }, explicitHome, explicitHome],
+  ]) {
+    const prefix = path.join(root, `programs-${label}`);
+    expect(install(prefix, env, explicit), 0);
+    const record = path.join(prefix, ".nexcab-install.env");
+    const originalRecord = fs.readFileSync(record, "utf8");
+    const encodedHome = /^NEXCAB_HOME_B64=(.+)$/m.exec(originalRecord)?.[1];
+    assert.ok(encodedHome, label);
+    assert.equal(Buffer.from(encodedHome, "base64").toString("utf8"), home, label);
+    assert.equal(fs.existsSync(home), false, label);
+
+    if (label === "unset" || label === "environment") {
+      const mismatch = install(prefix, changedEnv);
+      expect(mismatch, 1);
+      assert.match(mismatch.stderr, /recorded home must match/i);
+      assert.equal(fs.readFileSync(record, "utf8"), originalRecord);
+    }
+
+    if (label !== "environment") continue;
+    fs.mkdirSync(home);
+    const sentinel = path.join(home, "retained.txt");
+    fs.writeFileSync(sentinel, "user data");
+    expect(install(prefix, changedEnv, home), 0);
+    assert.equal(fs.readFileSync(record, "utf8"), originalRecord);
+
+    const result = run(path.join(destination, "bin/nexcab.exe"), ["update", "--status", "--prefix", prefix, "--json"], changedEnv);
+    expect(result, 0);
+    assert.equal(JSON.parse(result.stdout).facts.home, home);
+    const diagnosis = invoke(path.join(prefix, "service/diagnose.ps1"), [], changedEnv);
+    expect(diagnosis, 0);
+    assert.ok(diagnosis.stdout.split(/\r?\n/).includes(`home: ${home}`), diagnosis.stdout);
+    const removed = invoke(path.join(destination, "uninstall.ps1"), ["-Prefix", prefix], changedEnv);
+    expect(removed, 0);
+    assert.ok(removed.stdout.split(/\r?\n/).includes(`  home: ${home}`), removed.stdout);
+    assert.equal(fs.existsSync(prefix), false);
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "user data");
+    assert.equal(fs.existsSync(otherHome), false);
+  }
+});
+
 test("Windows installation and removal protect the recorded home from overlapping layouts", windowsOnly, (t) => {
   // The release-candidate label is fixture metadata, never a published artifact.
   const { root, destination, original, extract, run } = fixture(t, "0.1.0-rc.1");
   const unpacked = extract(sha256(original));
   assert.equal(unpacked.status, 0, unpacked.stderr);
   const shell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
-  // The default home would be nested in this prefix. Omitted -HomeDir must
-  // resolve to the recorded path instead.
+  // The default home would be nested in this prefix. The uninstaller must
+  // use the recorded path when -HomeDir is omitted.
   const prefix = path.join(root, "nexcab");
   const home = prefix + "-data";
   const call = (script, ...args) => run(shell, [
