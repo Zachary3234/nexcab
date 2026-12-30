@@ -4,11 +4,11 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 
 ## 开始任务
 
-- 按任务范围工作，保留他人未提交的改动。缺少必要协议或需要架构裁决时，说明阻塞点与所需输入，不自行猜测契约。
+- 保留他人未提交的改动。授权范围和现行契约内的实现细节自行决定。缺少必要协议或需要用户裁决时，说明影响与建议，继续不依赖该决定的工作。开发协作和验证按[开发技能](.agents/skills/nexcab-develop/SKILL.md)中的行为风险分级，遵守明确指定的验收要求。
 - 修改模块前阅读对应 `crates/*/README.md`；涉及接口或协议时，先核对相关契约。
 - 修改产品、协议、能力、格式版本或发布相关清单前，先读[版本与发布规则](docs/development/2026-12-24-版本与发布规则.md)与[首次部署版本契约](docs/architecture/2026-12-24-首次部署版本契约.md)；普通变更默认不动版本，版本仅在发布准备时由发布负责人变更。
-- 工程文档入口为 [docs/README.md](docs/README.md)，长期记录入口为 [.agents/notes/README.md](.agents/notes/README.md)。涉及提案、设计实施或架构替换时，按[提案与决策流转](.agents/notes/README.md#提案与决策流转)核对相关记录。
-- 接手任务时，若 `.agents/work/` 已有记录，先读其 README 与指定任务书；新克隆不会有现成记录，属正常情况。需要创建或维护本机计划、任务、实施、评审与交接记录时，先读 [nexcab-work 技能](.agents/skills/nexcab-work/SKILL.md)，按需初始化并遵循其目录、忽略与记录规则；计划放 `plans/`，新会话交接放 `handoffs/`，均位于 `.agents/work/` 下。
+- 工程文档入口为 [docs/README.md](docs/README.md)，长期记录入口为 [.agents/notes/README.md](.agents/notes/README.md)。维护提案、决策、知识和归档时按 [nexcab-notes](.agents/skills/nexcab-notes/SKILL.md) 执行。
+- 续接已有工作时，若 `.agents/work/` 下已有看板，先读对应条目和指定任务书，核对实际状态。新任务可直接使用会话说明，跨会话或需要留证时再落盘。需要创建或维护本机计划、任务、实施、评审与交接记录时，先读 [nexcab-work 技能](.agents/skills/nexcab-work/SKILL.md)，按需初始化并遵循其目录、忽略与记录规则；计划放 `plans/`，新会话交接放 `handoffs/`，均位于 `.agents/work/` 下。
 
 ## 目录与验证
 
@@ -17,13 +17,13 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 - `tests/` 存放各类回归、测试夹具和独立验证项目。升级场景与夹具集中在 `tests/upgrade/`。
 - `scripts/build/packaging/` 只放随包交付的 Linux、Windows 安装维护文件与第三方声明。
 - 项目语言工具链限 Rust 和 Node.js，测试、发布与内嵌脚本也遵守此约束。沿用 Bash、PowerShell 及系统原生构建工具作为平台入口。npm 开发依赖锁定精确版本，安装用 `npm ci --ignore-scripts --no-audit --no-fund`，不得让离线升级依赖开发环境。
-- `.agents/skills/`：按需加载的项目技能。
+- 按任务选择 [nexcab-build](.agents/skills/nexcab-build/SKILL.md) 处理源码构建、缓存与开发包，[nexcab-test](.agents/skills/nexcab-test/SKILL.md) 选择回归与隔离验证，[nexcab-release](.agents/skills/nexcab-release/SKILL.md) 核对版本影响与受控制品。
 
 Rust 最低版本以 `Cargo.toml` 的 `rust-version` 为准，Node.js 要求以 `package.json` 为准。使用已有工具链，宿主依赖与临时目录遵守上级规范。
 
 使用 [Bash 或 PowerShell 构建入口](docs/development/2026-12-30-源码构建与自动打包.md)时自动准备 russh。直接调用 Cargo 前先完成 `node scripts/build/prepare-russh.js`。已缓存原始归档时可加 `--offline`。
 
-Rust 变更按影响范围先做定向验证，交付前执行与 [.github/workflows/ci.yml](.github/workflows/ci.yml) 一致的工作区检查：
+Rust 变更迭代时按影响范围做定向验证，交付前由集成负责人在最终候选上集中执行与 [.github/workflows/ci.yml](.github/workflows/ci.yml) 一致的工作区检查：
 
 ```sh
 cargo fmt --all -- --check
@@ -56,7 +56,7 @@ node --test tests/checks/test-docs.js
 ## 语言与文档
 
 - 源代码、脚本、配置及文档代码示例中的注释使用英文，包括 Rust 文档注释与 CI 工作流；包描述使用英文。中文用于 Markdown 指南、README 和项目记录。
-- 代码、注释与文档描述现状。提案分开记录裁决状态与实现摘要，通过后继续留在提案目录，实施完成后改写为决策或并入已有决策。放弃的提案及因架构或需求变化失效的决策移入归档。入库内容不追加变更流水、修订历史或验收流水，变更历史由 Git 承担。
+- 代码、注释与文档描述现状。入库内容不追加变更流水、修订历史或验收流水，变更历史由 Git 承担。
 - 文档命名、标题、链接与归档规则见 [docs/README.md](docs/README.md) 和 [.agents/notes/README.md](.agents/notes/README.md)，不在本文件重复维护。
 - 不在代码、文档或任务记录中写入密钥与凭据。
 
