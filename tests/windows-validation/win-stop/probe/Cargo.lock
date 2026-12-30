@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-client"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "nexcab-platform",
  "nexcab-protocol",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-platform"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "windows-sys",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-protocol"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "rmp",
  "rmp-serde",
