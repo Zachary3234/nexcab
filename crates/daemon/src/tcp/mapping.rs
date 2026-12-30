@@ -382,7 +382,7 @@ fn check_write_preconditions(connection: &Connection) -> Result<(), TcpMappingEr
 
 /// Loads every mapping row ordered by `(source_node_id, entry_id)`.
 pub fn load_all_mappings(connection: &Connection) -> Result<Vec<TcpMapping>, TcpMappingError> {
-    let mut statement = connection.prepare(SELECT_ALL_MAPPINGS_SQL)?;
+    let mut statement = connection.prepare_cached(SELECT_ALL_MAPPINGS_SQL)?;
     let rows = statement.query_map([], decode_row_columns)?;
     let mut mappings = Vec::new();
     for row in rows {

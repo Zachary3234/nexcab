@@ -341,11 +341,12 @@ impl DirectorySyncCoordinator {
 
     fn publication_row(&self, connection: &Connection) -> rusqlite::Result<Option<PublicationRow>> {
         connection
-            .query_row(
+            .prepare_cached(
                 "SELECT version, digest, snapshot FROM local_directory_publications WHERE node_id = ?1",
-                params![self.local_node_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
+            )?
+            .query_row(params![self.local_node_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()
     }
 

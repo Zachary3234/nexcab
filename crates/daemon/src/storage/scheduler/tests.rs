@@ -790,7 +790,15 @@ fn readers_pin_distinct_committed_snapshots_without_occupying_the_writer() {
         next.join().unwrap();
         releases.pop().unwrap().send(()).unwrap();
         let fresh = Database::attached(queue, Role::Sync);
-        assert_eq!(count(&fresh.read().unwrap()), 1);
+        // Only the released slot can be reused. Its cached schema probe must
+        // establish a new snapshot before any application query runs.
+        let reused = fresh.read().unwrap();
+        assert_eq!(
+            reused.transaction_state(rusqlite::DEFAULT_NAME).unwrap(),
+            TransactionState::Read
+        );
+        assert_eq!(count(&reused), 1);
+        drop(reused);
         for release in releases {
             release.send(()).unwrap();
         }

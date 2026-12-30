@@ -123,7 +123,7 @@ impl EnrollmentStore {
         connection: &Connection,
         peer: Option<&str>,
     ) -> Result<Vec<ActiveNode>, EnrollmentError> {
-        let mut stmt = connection.prepare(ACTIVE_NODES)?;
+        let mut stmt = connection.prepare_cached(ACTIVE_NODES)?;
         let rows = stmt.query_map([peer], active_node)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

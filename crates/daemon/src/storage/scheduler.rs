@@ -272,7 +272,9 @@ impl Database {
         }
         // BEGIN alone does not establish the snapshot. Pin it now so every
         // statement in the lease sees the same committed main database.
-        access.execute_batch("SELECT 1 FROM main.sqlite_schema LIMIT 1")?;
+        access
+            .prepare_cached("SELECT 1 FROM main.sqlite_schema LIMIT 1")?
+            .exists([])?;
         access.check()?;
         Ok(access)
     }

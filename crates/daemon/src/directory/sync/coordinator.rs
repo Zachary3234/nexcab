@@ -203,12 +203,11 @@ impl DirectorySyncCoordinator {
         let grant: Option<String> = self
             .connection
             .read()?
-            .query_row(
+            .prepare_cached(
                 "SELECT grant_id FROM relations \
                  WHERE peer = ?1 AND direction = ?2 AND state = 'active'",
-                params![peer, direction],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![peer, direction], |row| row.get(0))
             .optional()?;
         Ok(grant)
     }

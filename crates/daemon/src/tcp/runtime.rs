@@ -87,7 +87,7 @@ fn desired_mappings(
     use crate::storage::decode_snapshot;
     use nexcab_protocol::message::{EndpointType, NodeMessage};
 
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT p.source_node_id, p.snapshot, p.grant_id FROM remote_directory_projections p
          JOIN relations r ON r.peer = p.source_node_id AND r.direction = 'outbound'
            AND r.state = 'active' AND r.grant_id = p.grant_id
