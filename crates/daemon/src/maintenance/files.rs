@@ -21,7 +21,10 @@ pub(super) fn file_sha(path: &Path) -> Result<String> {
             path.display()
         )));
     }
-    let mut file = File::open(path)?;
+    hash_handle(&mut File::open(path)?)
+}
+
+fn hash_handle(file: &mut File) -> Result<String> {
     let mut chunk = [0_u8; 64 * 1024];
     let mut hasher = Sha256::new();
     loop {
@@ -32,6 +35,29 @@ pub(super) fn file_sha(path: &Path) -> Result<String> {
         hasher.update(&chunk[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Reuse an outer handle for both observations. On Unix even closing a
+/// second read-only descriptor could release SQLite's process-wide locks.
+pub(super) fn managed_hash(path: &Path, file: &mut File) -> Result<String> {
+    use std::io::Seek as _;
+    #[cfg(unix)]
+    let same_file = {
+        use std::os::unix::fs::MetadataExt;
+        let original = file.metadata()?;
+        let current = fs::symlink_metadata(path)?;
+        current.is_file() && original.dev() == current.dev() && original.ino() == current.ino()
+    };
+    #[cfg(windows)]
+    let same_file = {
+        use nexcab_platform::paths::windows_acl::{file_identity, opened_file_identity};
+        file_identity(path)? == opened_file_identity(file)?
+    };
+    if !same_file {
+        return Err(blocked("managed database file changed during inspection"));
+    }
+    file.rewind()?;
+    hash_handle(file)
 }
 
 pub(super) fn exists(path: &Path) -> bool {

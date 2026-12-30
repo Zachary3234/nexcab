@@ -178,7 +178,10 @@ pub enum EnrollmentError {
 
 impl EnrollmentError {
     pub(crate) fn is_sqlite_contention(&self) -> bool {
-        matches!(self, Self::Sqlite(error) if retry::busy(error))
+        matches!(
+            self,
+            Self::Sqlite(error) | Self::Storage(StorageError::Sqlite(error)) if retry::busy(error)
+        )
     }
 }
 

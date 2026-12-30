@@ -220,7 +220,7 @@ impl TcpEntryResolver for DaemonTcpEntryResolver {
             }
             let mapping = match self.mappings.lookup(&source_node_id, service_id).await {
                 Ok(Some(mapping)) => mapping,
-                // No mapping record for the entry on this node.
+                // A revoked grant also hides its old mapping row.
                 Ok(None) => return Err(TcpRedirectError::NotFound),
                 // Overloaded or closed command channel.
                 Err(_) => return Err(TcpRedirectError::Unavailable),
@@ -234,7 +234,10 @@ impl TcpEntryResolver for DaemonTcpEntryResolver {
             // Entry-side gate: protocol capability, Ready session generation,
             // outbound grant, synchronized owner projection and shared
             // `tcp_port` entry, as a point-in-time check.
-            match self.tcp.redirect_gate(&source_node_id, service_id, true) {
+            match self
+                .tcp
+                .redirect_gate(&source_node_id, service_id, true, &mapping.grant_id, port)
+            {
                 Ok(()) => Ok(port),
                 Err(EntryDenial::Unauthorized) => Err(TcpRedirectError::Unauthorized),
                 Err(EntryDenial::NotFound) => Err(TcpRedirectError::NotFound),
@@ -789,7 +792,7 @@ mod tcp_resolver_tests {
     };
     use nexcab_protocol::version::{NegotiatedCapabilities, ProtocolVersion};
 
-    use super::{DaemonTcpEntryResolver, TcpRedirectError};
+    use super::{DaemonTcpEntryResolver, EntryDenial, TcpRedirectError};
     use crate::config::TcpPool;
     use crate::directory_sync::DirectorySyncCoordinator;
     use crate::node::session::NegotiatedSession;
@@ -1090,7 +1093,7 @@ mod tcp_resolver_tests {
             resolver.resolve_entry(REMOTE_NODE, "echo").await,
             Ok(fixture.pool_port)
         );
-        // Without an active outbound grant the entry is unauthorized.
+        // Revoked mappings disappear from lookup, even with a Ready session.
         let connection = rusqlite::Connection::open(&fixture.path).expect("mapping database");
         connection
             .execute(
@@ -1098,10 +1101,24 @@ mod tcp_resolver_tests {
                 rusqlite::params![REMOTE_NODE],
             )
             .expect("delete relation");
-        assert_eq!(
-            resolver.resolve_entry(REMOTE_NODE, "echo").await,
-            Err(TcpRedirectError::Unauthorized)
-        );
+        for entry in ["echo", "missing"] {
+            assert_eq!(
+                resolver.resolve_entry(REMOTE_NODE, entry).await,
+                Err(TcpRedirectError::NotFound)
+            );
+        }
+        // Revocation between lookup and the final gate still denies an
+        // already selected mapping as unauthorized.
+        assert!(matches!(
+            fixture.coordinator.redirect_gate(
+                REMOTE_NODE,
+                "echo",
+                true,
+                GRANT_ID,
+                fixture.pool_port
+            ),
+            Err(EntryDenial::Unauthorized)
+        ));
         // Restoring the grant recovers the redirect.
         connection
             .execute(

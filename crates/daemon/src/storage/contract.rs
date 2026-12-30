@@ -70,7 +70,7 @@ fn incompatible(table: &'static str, reason: impl Into<String>) -> StorageError 
 }
 
 /// Validates the complete v1 schema and identity and alias invariants.
-pub(super) fn validate_full_v1(connection: &Connection) -> Result<(), StorageError> {
+pub fn validate_full_v1(connection: &Connection) -> Result<(), StorageError> {
     let catalog = load_catalog(connection)?;
     for row in &catalog {
         if !is_allowed_catalog_row(row) {
@@ -89,6 +89,23 @@ pub(super) fn validate_full_v1(connection: &Connection) -> Result<(), StorageErr
     validate_alias_data(connection)?;
     validate_statements(connection)?;
     Ok(())
+}
+
+/// Validates the TCP mapping layout and port uniqueness for offline maintenance.
+/// Stale authorization IDs are allowed until the live coordinator reconciles them.
+pub fn validate_tcp_mappings(connection: &Connection) -> Result<(), StorageError> {
+    let catalog = load_catalog(connection)?;
+    if catalog
+        .iter()
+        .any(|row| row.table_name == TCP_MAPPINGS_TABLE && !is_allowed_catalog_row(row))
+    {
+        return Err(incompatible(
+            TCP_MAPPINGS_TABLE,
+            "unexpected TCP mapping schema object",
+        ));
+    }
+    validate_table(connection, &catalog, TCP_MAPPINGS_TABLE)?;
+    validate_tcp_mapping_index(connection, &catalog)
 }
 
 /// Checks the schema, indexes, and stored rows for the local alias table.
@@ -635,12 +652,12 @@ fn validate_statements(connection: &Connection) -> Result<(), StorageError> {
         (
             "tcp_mappings",
             &[
-                "INSERT INTO tcp_mappings (source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(source_node_id, entry_id) DO UPDATE SET assigned_port = excluded.assigned_port, mode = excluded.mode, state = excluded.state, last_error = excluded.last_error, updated_at = excluded.updated_at",
-                "SELECT source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
-                "SELECT source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at FROM tcp_mappings ORDER BY source_node_id, entry_id",
-                "UPDATE tcp_mappings SET assigned_port = ?3, state = 'active', last_error = NULL, updated_at = ?4 WHERE source_node_id = ?1 AND entry_id = ?2 AND assigned_port IS NULL AND mode = 'auto'",
-                "UPDATE tcp_mappings SET state = ?3, last_error = ?4, updated_at = ?5 WHERE source_node_id = ?1 AND entry_id = ?2 AND assigned_port = ?6",
-                "DELETE FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
+                "INSERT INTO tcp_mappings (source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(source_node_id, entry_id) DO UPDATE SET assigned_port = excluded.assigned_port, mode = excluded.mode, state = excluded.state, last_error = excluded.last_error, updated_at = excluded.updated_at WHERE tcp_mappings.grant_id = excluded.grant_id",
+                "SELECT source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
+                "SELECT source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at FROM tcp_mappings ORDER BY source_node_id, entry_id",
+                "UPDATE tcp_mappings SET assigned_port = ?3, state = 'active', last_error = NULL, updated_at = ?4 WHERE source_node_id = ?1 AND entry_id = ?2 AND assigned_port IS NULL AND mode = 'auto' AND grant_id = ?5",
+                "UPDATE tcp_mappings SET state = ?3, last_error = ?4, updated_at = ?5 WHERE source_node_id = ?1 AND entry_id = ?2 AND assigned_port = ?6 AND grant_id = ?7",
+                "DELETE FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2 AND grant_id = ?3",
                 "SELECT assigned_port FROM tcp_mappings WHERE assigned_port IS NOT NULL",
             ],
         ),
@@ -734,6 +751,7 @@ pub(super) fn expected_columns(table: &str) -> &'static [(&'static str, &'static
         "tcp_mappings" => &[
             ("source_node_id", "TEXT", true, 1),
             ("entry_id", "TEXT", true, 2),
+            ("grant_id", "TEXT", true, 0),
             ("assigned_port", "INTEGER", false, 0),
             ("mode", "TEXT", true, 0),
             ("state", "TEXT", true, 0),

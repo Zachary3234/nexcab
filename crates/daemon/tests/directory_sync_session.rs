@@ -13,19 +13,16 @@ use nexcab_core::{
     Visibility,
 };
 use nexcab_daemon::config::NodeMode;
-use nexcab_daemon::directory_sync::{DirectorySyncCoordinator, SyncState, content_digest};
+use nexcab_daemon::directory_sync::{DirectorySyncCoordinator, SyncState};
 use nexcab_daemon::peer::{
     DialCredential, PeerConnectionState, PeerDirectory, PeerEnvironment, PeerManager,
     PeerRuntimeConfig,
 };
 use nexcab_daemon::session::{HandshakeConfig, SessionDispatcher};
-use nexcab_protocol::message::{
-    DirectoryEntry, DirectoryUpdate, EndpointType, NodeMessage, ServiceStatus, ServiceSummary,
-    encode_inner_message,
-};
+use nexcab_daemon::storage::{create_database, open_database};
 use nexcab_protocol::version::CapabilityMap;
 use nexcab_transport::{NodeKeypair, PublicKey, ServerConfig, TransportListener};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use tokio::task::JoinHandle;
 
 const BOUND: Duration = Duration::from_secs(15);
@@ -35,8 +32,7 @@ const GRANT: &str = "c7d8e9f00123456789abcdef0123456789abcdef0123456789abcdef012
 /// it; the store requires an existing database and never creates one.
 fn ensure_database(path: &Path, node_id: &str) {
     if !path.exists() {
-        nexcab_daemon::storage::create_database(path, node_id)
-            .expect("create complete v1 database fixture");
+        create_database(path, node_id).expect("create complete v1 database fixture");
     }
 }
 
@@ -103,7 +99,7 @@ fn runtime_config() -> PeerRuntimeConfig {
 }
 
 fn set_relation(path: &Path, peer: &str, direction: &str, grant_id: &str) {
-    let connection = Connection::open(path).expect("open db");
+    let (connection, _) = open_database(path).expect("open relation fixture");
     connection
         .execute(
             "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
@@ -536,42 +532,6 @@ async fn owner_pushes_online_changes_until_empty_snapshot_on_same_generation() {
     node_a.stop().await;
 }
 
-fn directory_entry(entry_id: &str, name: &str, endpoint: &str) -> DirectoryEntry {
-    DirectoryEntry {
-        service: ServiceSummary {
-            entry_id: entry_id.to_owned(),
-            name: name.to_owned(),
-            endpoint_type: EndpointType::HttpPath,
-            endpoint: Some(endpoint.to_owned()),
-            group_id: "g".to_owned(),
-            group_name: "Group".to_owned(),
-        },
-        status: ServiceStatus::Unknown,
-        last_updated: 0,
-    }
-}
-
-fn write_local_publication(path: &Path, node_id: &str, version: u64, entries: Vec<DirectoryEntry>) {
-    let update = DirectoryUpdate {
-        node_id: node_id.to_owned(),
-        node_name: "node-a".to_owned(),
-        version,
-        entries,
-        grant_id: None,
-    };
-    let digest = content_digest(&update);
-    let encoded =
-        encode_inner_message(&NodeMessage::DirectoryUpdate(update)).expect("encode snapshot");
-    let connection = Connection::open(path).expect("open owner db");
-    connection
-        .execute(
-            "UPDATE local_directory_publications \
-             SET version = ?1, digest = ?2, snapshot = ?3 WHERE node_id = ?4",
-            params![version as i64, digest, encoded, node_id],
-        )
-        .expect("restore owner publication row");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_after_owner_version_rollback_logs_sanitized_diagnostic() {
     let temp = tempfile::tempdir().expect("temp");
@@ -588,6 +548,25 @@ async fn reconnect_after_owner_version_rollback_logs_sanitized_diagnostic() {
     coord_a
         .publish_shared("node-a", &snapshot("api", "API v1"))
         .expect("publish v1");
+    // Capture a consistent owner snapshot without an extra startup
+    // publication, which would itself advance the version.
+    let restored = temp.path().join("restored.sqlite");
+    ensure_database(&restored, &id_a);
+    {
+        use rusqlite::backup::{Backup, StepResult};
+        let (source, _) = open_database(&db_a).expect("read v1");
+        let (mut destination, _) = open_database(&restored).expect("backup target");
+        let backup = Backup::new(&source, &mut destination).expect("back up v1");
+        assert!(matches!(backup.step(-1).unwrap(), StepResult::Done));
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !temp
+                .path()
+                .join(format!("restored.sqlite{suffix}"))
+                .exists()
+        );
+    }
 
     ensure_database(&db_b, &id_b);
     let coord_b = Arc::new(DirectorySyncCoordinator::open(&db_b, &id_b).expect("coord b"));
@@ -651,12 +630,14 @@ async fn reconnect_after_owner_version_rollback_logs_sanitized_diagnostic() {
     // below B's durable watermark. Reconnect leads to a full resync response
     // carrying the lower version.
     node_a.stop().await;
-    write_local_publication(
-        &db_a,
-        &id_a,
-        2,
-        vec![directory_entry("api", "API v2 restored", "/api/")],
-    );
+    drop(node_a);
+    coord_a.close().expect("close v3");
+    drop(coord_a);
+    let coord_a = Arc::new(DirectorySyncCoordinator::open(&restored, &id_a).expect("restore v1"));
+    let (_, regressed) = coord_a
+        .publish_at_startup("node-a", &snapshot("api", "API v2 restored"))
+        .expect("publish restored v2");
+    assert_eq!(regressed.version, 2);
     let mut node_a = TestNode::new(key_a.clone(), Arc::clone(&coord_a));
     node_a.directory.set(&id_b, passive_env(&key_b));
     addr_a = node_a.listen(vec![key_b.public_key().clone()]).await;
@@ -710,15 +691,17 @@ async fn reconnect_after_owner_version_rollback_logs_sanitized_diagnostic() {
     // response with the equal watermark version and content re-enables synced
     // routing.
     node_a.stop().await;
-    write_local_publication(
-        &db_a,
-        &id_a,
-        3,
-        vec![
-            directory_entry("api", "API v3", "/api/"),
-            directory_entry("metrics", "Metrics", "/metrics/"),
-        ],
-    );
+    drop(node_a);
+    coord_a.close().expect("close restored v2");
+    drop(coord_a);
+    let coord_a = Arc::new(DirectorySyncCoordinator::open(&restored, &id_a).expect("reopen v2"));
+    let (_, recovered) = coord_a
+        .publish_at_startup(
+            "node-a",
+            &snapshot2(("api", "API v3"), Some(("metrics", "Metrics"))),
+        )
+        .expect("recover v3");
+    assert_eq!(recovered.version, 3);
     let mut node_a = TestNode::new(key_a.clone(), Arc::clone(&coord_a));
     node_a.directory.set(&id_b, passive_env(&key_b));
     addr_a = node_a.listen(vec![key_b.public_key().clone()]).await;

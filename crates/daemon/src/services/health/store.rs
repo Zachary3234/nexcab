@@ -1,7 +1,5 @@
 //! Projection and grant lookups backing health report and view validation.
 
-use std::collections::BTreeSet;
-
 use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_inner_message};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -22,10 +20,10 @@ pub(super) fn current_outbound_grant(
     Ok(grant)
 }
 
-pub(super) fn current_projection_version(
+pub(super) fn current_projection(
     connection: &Connection,
     source: &str,
-) -> Result<Option<u64>, HealthError> {
+) -> Result<Option<DirectoryUpdate>, HealthError> {
     let row: Option<(i64, Vec<u8>)> = connection
         .query_row(
             "SELECT version, snapshot FROM remote_directory_projections \
@@ -47,39 +45,10 @@ pub(super) fn current_projection_version(
                     source: source.to_owned(),
                 });
             }
-            Ok(Some(version))
+            Ok(Some(update))
         }
         _ => Err(HealthError::ProjectionCorrupt {
             source: source.to_owned(),
         }),
     }
-}
-
-pub(super) fn projection_entry_ids(
-    connection: &Connection,
-    source: &str,
-) -> Result<BTreeSet<String>, HealthError> {
-    let snapshot: Option<Vec<u8>> = connection
-        .query_row(
-            "SELECT snapshot FROM remote_directory_projections WHERE source_node_id = ?1",
-            params![source],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(snapshot) = snapshot else {
-        return Ok(BTreeSet::new());
-    };
-    let update: DirectoryUpdate = match decode_inner_message(&snapshot)? {
-        NodeMessage::DirectoryUpdate(update) => update,
-        _ => {
-            return Err(HealthError::ProjectionCorrupt {
-                source: source.to_owned(),
-            });
-        }
-    };
-    Ok(update
-        .entries
-        .into_iter()
-        .map(|entry| entry.service.entry_id)
-        .collect())
 }

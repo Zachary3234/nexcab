@@ -538,6 +538,7 @@ fn publish_directory_at_startup_until_retries_contention_and_publishes_once() {
         )
         .expect("read version");
     assert_eq!(version, 1);
+    drop(connection);
     let published_lines = read_log(&home_path)
         .lines()
         .filter(|line| line.contains("directory published:"))
@@ -581,8 +582,57 @@ fn new_database_binds_local_identity_and_creates_owner_only_lock() {
         .expect("marker");
     assert_eq!(version, 1);
     assert_eq!(marker, 1_314_407_234);
-    assert_no_sidecars(&db_path(&home));
+    let [journal, wal, shm] = sidecar_paths(&db_path(&home));
+    assert!(!journal.exists());
+    assert!(wal.is_file() && shm.is_file());
+    drop(connection);
     runtime.shutdown().expect("shutdown");
+    assert_no_sidecars(&db_path(&home));
+}
+
+#[test]
+fn shutdown_cannot_certify_a_clean_database_while_an_external_snapshot_survives() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let home = temp.path().join("wal-reader");
+    write_isolated_daemon_config(&home);
+    let mut runtime = DaemonRuntime::initialize(Some(&home)).expect("initialize");
+    let path = db_path(&home);
+    let observer = Connection::open(&path).expect("external reader");
+    observer
+        .execute_batch("BEGIN DEFERRED; SELECT node_id FROM local_identity")
+        .expect("pin WAL snapshot");
+    runtime
+        .publish_directory_at_startup()
+        .expect("commit with reader");
+    runtime
+        .shutdown()
+        .expect_err("reader prevents final cleanup");
+    let [journal, wal, shm] = sidecar_paths(&path);
+    assert!(!journal.exists());
+    assert!(wal.is_file() && shm.is_file());
+    observer
+        .execute_batch("ROLLBACK")
+        .expect("release snapshot");
+    drop(observer);
+    assert_no_sidecars(&path);
+    let clean = DatabasePreflight::open(&path).expect("closed cleanly");
+    assert_eq!(clean.schema_version(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_database_can_reopen_with_its_private_staging_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let (home, expected) = make_initialized_home(temp.path(), "published");
+    let db = db_path(&home);
+    let staging = db.with_file_name(".nexcab-tmp-residual.tmp");
+    fs::hard_link(&db, &staging).unwrap();
+    let mut runtime = DaemonRuntime::initialize(Some(&home)).unwrap();
+    assert_eq!(runtime.node_id(), expected);
+    runtime.publish_directory_at_startup().unwrap();
+    runtime.shutdown().unwrap();
+    assert!(staging.is_file());
+    assert_no_sidecars(&db);
 }
 
 #[test]
@@ -807,6 +857,31 @@ fn structure_failure_precedes_missing_identity() {
     assert_eq!(fs::read(db_path(&home)).expect("db"), db_before);
 }
 
+#[cfg(unix)]
+#[test]
+fn existing_database_with_group_access_is_rejected_before_startup_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (home, _) = make_initialized_home(temp.path(), "private-store");
+    let path = db_path(&home);
+    let original = fs::read(&path).unwrap();
+    let log = read_log(&home);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let failure = initialize_home_preserving_cleanup(&home).unwrap_err();
+    assert!(matches!(
+        failure,
+        RuntimeError::Storage(StoreError::Storage(StorageError::ConnectionConfig { .. }))
+    ));
+    assert_eq!(read_log(&home), log);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_no_sidecars(&path);
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
 #[test]
 fn existing_sidecar_rejected_without_log_changes_and_orphan_sidecar_before_layout() {
     let temp = tempfile::tempdir().expect("temp directory");
@@ -1003,6 +1078,7 @@ fn post_first_visible_listener_failure_preserves_database_config_and_log() {
         matches!(error, RuntimeError::NodeService(_)),
         "unexpected error: {error:?}"
     );
+    assert_no_sidecars(&db_path(&home));
     assert_eq!(
         fs::read(home.join("config.toml")).expect("config"),
         config_before
@@ -1018,15 +1094,19 @@ fn post_first_visible_listener_failure_preserves_database_config_and_log() {
         .expect("identity still valid")
         .node_id()
         .to_owned();
+    drop(listener);
+    let mut restarted = DaemonRuntime::initialize(Some(&home)).expect("retry after port free");
+    assert_eq!(restarted.node_id(), node_id);
+    restarted.shutdown().expect("shutdown");
+    assert_no_sidecars(&db_path(&home));
+
     let connection = Connection::open(db_path(&home)).expect("open db");
     let stored: String = connection
         .query_row("SELECT node_id FROM local_identity", [], |row| row.get(0))
         .expect("local_identity");
     assert_eq!(stored, node_id);
+    drop(connection);
     assert_no_sidecars(&db_path(&home));
-    drop(listener);
-    let mut restarted = DaemonRuntime::initialize(Some(&home)).expect("retry after port free");
-    restarted.shutdown().expect("shutdown");
 }
 
 #[test]
@@ -1052,6 +1132,7 @@ fn new_partial_layout_preserves_existing_config_identity_and_rejects_invalid_con
         .query_row("SELECT node_id FROM local_identity", [], |row| row.get(0))
         .expect("local_identity");
     assert_eq!(stored, node_id);
+    drop(connection);
     runtime.shutdown().expect("shutdown");
 
     let broken = temp.path().join("broken-new");
@@ -1239,14 +1320,20 @@ fn component_connection_object_continuity_mismatch_is_rejected() {
     .expect("b");
     let preflight = DatabasePreflight::open(&path_a).expect("preflight");
     let object = preflight.file_identity();
-    let registration = register_database_identity(&path_a, object);
+    assert!(register_database_identity(&path_a, object).is_err());
+    let (writer, _, _) = DatabasePreflight::open(&path_a)
+        .expect("second offline preflight")
+        .into_connection()
+        .expect("start WAL session");
+    let registration = register_database_identity(&path_a, object).expect("live registration");
     #[cfg(windows)]
     {
-        // SQLite denies deletion until the preflight connection closes.
+        // The active writer pins the database object on Windows.
         let error = fs::remove_file(&path_a).expect_err("open database is pinned");
         assert_eq!(error.raw_os_error(), Some(32));
-        drop(preflight);
     }
+    drop(writer);
+    assert_no_sidecars(&path_a);
     fs::remove_file(&path_a).expect("remove a");
     fs::rename(&path_b, &path_a).expect("replace path with b");
     let error = open_component_database(&path_a, None).expect_err("wrong object rejected");
@@ -1254,13 +1341,10 @@ fn component_connection_object_continuity_mismatch_is_rejected() {
         matches!(error, StorageError::FileIdentityMismatch { .. }),
         "unexpected error: {error:?}"
     );
-    #[cfg(not(windows))]
-    {
-        let error = preflight
-            .into_connection()
-            .expect_err("main connection recheck rejects");
-        assert!(matches!(error, StorageError::FileIdentityMismatch { .. }));
-    }
+    let error = preflight
+        .into_connection()
+        .expect_err("main connection recheck rejects");
+    assert!(matches!(error, StorageError::FileIdentityMismatch { .. }));
     assert!(open_database(&path_a).is_err());
     drop(registration);
 }

@@ -2,7 +2,8 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use super::EnrollmentStore;
+use crate::storage::scheduler::{Database, retry};
+
 use super::codec::{
     aggregate_grant_states, decode_grants, edge_direction_local, encode_grants,
     encode_operation_metadata, parse_operation_metadata, validate_direction_for_mode,
@@ -12,6 +13,28 @@ use super::types::{
     ApplicantOperationRecord, EnrollmentError, GrantRef, GrantResult, GrantState, InviteMode,
     OperationView, PendingApplicantOperation,
 };
+use super::{EnrollmentReader, EnrollmentStore, ReadSource};
+
+impl EnrollmentReader {
+    pub(crate) fn applicant_operation_by_token_digest(
+        &self,
+        local_node: &str,
+        token_digest: &str,
+        repeated: bool,
+    ) -> Result<Option<ApplicantOperationRecord>, EnrollmentError> {
+        match &self.0 {
+            ReadSource::Attached(database) => {
+                EnrollmentStore::applicant_operation_by_token_digest_in(
+                    database,
+                    local_node,
+                    token_digest,
+                )
+            }
+            ReadSource::Locked(store) => retry::lock(store, repeated)?
+                .applicant_operation_by_token_digest(local_node, token_digest),
+        }
+    }
+}
 
 impl EnrollmentStore {
     /// Restricted recovery query for a bound operation. Expired uncommitted
@@ -388,7 +411,15 @@ impl EnrollmentStore {
         local_node: &str,
         token_digest: &str,
     ) -> Result<Option<ApplicantOperationRecord>, EnrollmentError> {
-        let connection = self.database.read()?;
+        Self::applicant_operation_by_token_digest_in(&self.database, local_node, token_digest)
+    }
+
+    fn applicant_operation_by_token_digest_in(
+        database: &Database,
+        local_node: &str,
+        token_digest: &str,
+    ) -> Result<Option<ApplicantOperationRecord>, EnrollmentError> {
+        let connection = database.read()?;
         let mut statement = connection.prepare(
             "SELECT id, applicant, applicant_key, state, mode, grants, result \
              FROM enrollment_operations WHERE applicant = ?1 AND result LIKE '%token_digest=%' \
@@ -466,8 +497,28 @@ impl EnrollmentStore {
         status_grants: &[GrantResult],
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
+        self.applicant_apply_recovered_status_tracked(
+            operation_id,
+            local_node,
+            issuer_node,
+            status_grants,
+            now,
+            &mut Vec::new(),
+        )
+    }
+
+    pub(crate) fn applicant_apply_recovered_status_tracked(
+        &mut self,
+        operation_id: &str,
+        local_node: &str,
+        issuer_node: &str,
+        status_grants: &[GrantResult],
+        now: u64,
+        retired: &mut Vec<super::RelationRecord>,
+    ) -> Result<OperationView, EnrollmentError> {
         let mut connection = self.checked_writer()?;
         let tx = Self::begin_write(&mut connection)?;
+        let previous = Self::relations_at(&tx, issuer_node)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -673,7 +724,7 @@ impl EnrollmentStore {
             ],
         )?;
         Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
-        tx.commit()?;
+        *retired = Self::commit_relations(tx, issuer_node, previous)?;
         Ok(view_for(&op))
     }
 

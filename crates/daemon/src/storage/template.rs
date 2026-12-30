@@ -84,7 +84,7 @@ const CANONICAL_TABLES: [(&str, &str); 13] = [
     ),
     (
         "tcp_mappings",
-        "CREATE TABLE tcp_mappings (source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL), CHECK ((state = 'unallocated') = (assigned_port IS NULL)))",
+        "CREATE TABLE tcp_mappings (source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, grant_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL), CHECK ((state = 'unallocated') = (assigned_port IS NULL)))",
     ),
 ];
 
@@ -324,7 +324,7 @@ mod tests {
         );
         assert!(match_table_template(
             "tcp_mappings",
-            "CREATE TABLE tcp_mappings (-- comment\n source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL), CHECK ((state = 'unallocated') = (assigned_port IS NULL)))"
+            "CREATE TABLE tcp_mappings (-- comment\n source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, grant_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL), CHECK ((state = 'unallocated') = (assigned_port IS NULL)))"
         )
         .is_ok());
         assert!(match_tcp_mapping_index_template(
@@ -356,9 +356,9 @@ mod tests {
             );
         }
         let rejected_tcp = [
-            "CREATE TABLE tcp_mappings (source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL))",
-            "CREATE TABLE tcp_mappings (source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL), CHECK ((state = 'unallocated') = (assigned_port IS NULL)), CHECK (0))",
-            "CREATE TABLE tcp_mappings (source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, CONSTRAINT pk PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL), CHECK ((state = 'unallocated') = (assigned_port IS NULL)))",
+            "CREATE TABLE tcp_mappings (source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, grant_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL))",
+            "CREATE TABLE tcp_mappings (source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, grant_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL), CHECK ((state = 'unallocated') = (assigned_port IS NULL)), CHECK (0))",
+            "CREATE TABLE tcp_mappings (source_node_id TEXT NOT NULL, entry_id TEXT NOT NULL, grant_id TEXT NOT NULL, assigned_port INTEGER, mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')), state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')), last_error TEXT, updated_at INTEGER NOT NULL, CONSTRAINT pk PRIMARY KEY (source_node_id, entry_id), CHECK (assigned_port IS NULL OR (assigned_port >= 1 AND assigned_port <= 65535)), CHECK (mode = 'auto' OR assigned_port IS NOT NULL), CHECK ((state = 'unallocated') = (assigned_port IS NULL)))",
         ];
         for sql in rejected_tcp {
             assert!(match_table_template("tcp_mappings", sql).is_err());

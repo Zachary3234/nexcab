@@ -1,6 +1,6 @@
 //! Relation queries, revocation, and enrollment-derived dial hints.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::EnrollmentStore;
 use super::codec::{
@@ -77,13 +77,10 @@ impl EnrollmentStore {
             params![peer, direction, grant_id],
         )?;
         if direction == "outbound" {
-            // Projection and reservations share the authorizing transaction.
+            // Revoke visibility in this transaction. Only the mapping owner
+            // may reconcile the derived reservation for the retired grant.
             tx.execute(
                 "DELETE FROM remote_directory_projections WHERE source_node_id = ?1",
-                params![peer],
-            )?;
-            tx.execute(
-                "DELETE FROM tcp_mappings WHERE source_node_id = ?1",
                 params![peer],
             )?;
         }
@@ -202,6 +199,13 @@ impl EnrollmentStore {
     /// Returns relations for one peer.
     pub fn relations_for(&mut self, peer: &str) -> Result<Vec<RelationRecord>, EnrollmentError> {
         let connection = self.database.read()?;
+        Self::relations_at(&connection, peer)
+    }
+
+    pub(crate) fn relations_at(
+        connection: &Connection,
+        peer: &str,
+    ) -> Result<Vec<RelationRecord>, EnrollmentError> {
         let mut statement = connection.prepare(
             "SELECT peer, direction, state, epoch, grant_id, operation_id FROM relations \
              WHERE peer = ?1 ORDER BY direction",
@@ -222,6 +226,35 @@ impl EnrollmentStore {
         Ok(rows)
     }
 
+    /// Keep authorization and visibility atomic. Only return retired grants
+    /// after commit, so a failed replacement cannot tear down a live tunnel.
+    pub(super) fn commit_relations(
+        tx: super::Write<'_>,
+        peer: &str,
+        mut previous: Vec<RelationRecord>,
+    ) -> Result<Vec<RelationRecord>, EnrollmentError> {
+        let current = Self::relations_at(&tx, peer)?;
+        previous.retain(|old| {
+            matches!(old.state.as_str(), "active" | "offline")
+                && !current.iter().any(|new| {
+                    new.direction == old.direction
+                        && new.grant_id == old.grant_id
+                        && matches!(new.state.as_str(), "active" | "offline")
+                })
+        });
+        for edge in &previous {
+            if edge.direction == Direction::Outbound {
+                tx.execute(
+                    "DELETE FROM remote_directory_projections
+                     WHERE source_node_id = ?1 AND grant_id = ?2",
+                    params![peer, edge.grant_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(previous)
+    }
+
     /// Enrollment-derived dial hints for `peer`.
     ///
     /// Reads the issuer-side `peers` row (key and any stored addresses) and
@@ -233,10 +266,17 @@ impl EnrollmentStore {
         local_node: &str,
         peer: &str,
     ) -> Result<PeerDialHints, EnrollmentError> {
+        let connection = self.database.read()?;
+        Self::peer_dial_hints_at(&connection, local_node, peer)
+    }
+
+    pub(crate) fn peer_dial_hints_at(
+        connection: &Connection,
+        local_node: &str,
+        peer: &str,
+    ) -> Result<PeerDialHints, EnrollmentError> {
         let mut hints = PeerDialHints::default();
-        let peer_row: Option<(String, String)> = self
-            .database
-            .read()?
+        let peer_row: Option<(String, String)> = connection
             .query_row(
                 "SELECT key, addresses FROM peers WHERE node_id = ?1",
                 params![peer],
@@ -250,7 +290,6 @@ impl EnrollmentStore {
             push_address_hints(&mut hints.addresses, &addresses);
         }
         let results: Vec<String> = {
-            let connection = self.database.read()?;
             let mut statement = connection.prepare(
                 "SELECT result FROM enrollment_operations WHERE applicant = ?1 AND state = 'committed' ORDER BY updated_at DESC",
             )?;
@@ -286,6 +325,12 @@ impl EnrollmentStore {
     /// Returns peers that currently have at least one active relation.
     pub fn active_relation_peers(&mut self) -> Result<Vec<String>, EnrollmentError> {
         let connection = self.database.read()?;
+        Self::active_relation_peers_at(&connection)
+    }
+
+    pub(crate) fn active_relation_peers_at(
+        connection: &Connection,
+    ) -> Result<Vec<String>, EnrollmentError> {
         let mut statement = connection
             .prepare("SELECT DISTINCT peer FROM relations WHERE state = 'active' ORDER BY peer")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -316,5 +361,181 @@ fn push_address_hints(target: &mut Vec<String>, text: &str) {
         if !part.is_empty() && !target.iter().any(|existing| existing == part) {
             target.push(part.to_owned());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+    use super::super::Write;
+    use super::{Direction, EnrollmentError, EnrollmentStore, RelationRecord};
+    use crate::storage::MIGRATIONS;
+
+    fn fixture(projection_grant: &str) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(MIGRATIONS[0].sql).unwrap();
+        db.execute_batch(
+            "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id)
+             VALUES ('peer', 'outbound', 'active', 3, 'old-grant', 'old-operation'),
+                    ('peer', 'inbound', 'active', 8, 'reverse-grant', 'reverse-operation');
+             INSERT INTO remote_directory_watermarks (source_node_id, version, digest)
+             VALUES ('peer', 7, 'digest');
+             INSERT INTO tcp_mappings
+                 (source_node_id, entry_id, grant_id, assigned_port, mode, state, updated_at)
+             VALUES ('peer', 'tcp-service', 'old-grant', 50123, 'manual', 'active', 1);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO remote_directory_projections
+                 (source_node_id, node_name, version, grant_id, snapshot)
+             VALUES ('peer', 'Owner', 7, ?1, x'0102')",
+            params![projection_grant],
+        )
+        .unwrap();
+        db
+    }
+
+    fn replace_outbound(db: &mut Connection) -> Result<Vec<RelationRecord>, EnrollmentError> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = EnrollmentStore::relations_at(&tx, "peer")?;
+        tx.execute(
+            "UPDATE relations SET grant_id = 'new-grant', operation_id = 'new-operation',
+                 epoch = epoch + 1
+             WHERE peer = 'peer' AND direction = 'outbound'",
+            [],
+        )?;
+        EnrollmentStore::commit_relations(Write::standalone(tx), "peer", previous)
+    }
+
+    fn projection(db: &Connection) -> Option<(String, i64, Vec<u8>)> {
+        db.query_row(
+            "SELECT grant_id, version, snapshot FROM remote_directory_projections
+             WHERE source_node_id = 'peer'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn assert_old_mapping(db: &Connection) {
+        let mapping: (String, i64, String, String) = db
+            .query_row(
+                "SELECT grant_id, assigned_port, mode, state FROM tcp_mappings
+                 WHERE source_node_id = 'peer' AND entry_id = 'tcp-service'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            mapping,
+            ("old-grant".into(), 50123, "manual".into(), "active".into())
+        );
+    }
+
+    #[test]
+    fn replacing_outbound_retires_only_that_grant_and_removes_its_projection() {
+        let mut db = fixture("old-grant");
+        let previous = EnrollmentStore::relations_at(&db, "peer").unwrap();
+        let old_outbound = previous
+            .iter()
+            .find(|edge| edge.direction == Direction::Outbound)
+            .unwrap();
+        let retired = replace_outbound(&mut db).unwrap();
+        assert_eq!(retired.as_slice(), std::slice::from_ref(old_outbound));
+
+        let current = EnrollmentStore::relations_at(&db, "peer").unwrap();
+        let mut expected = previous.clone();
+        let outbound = expected
+            .iter_mut()
+            .find(|edge| edge.direction == Direction::Outbound)
+            .unwrap();
+        outbound.grant_id = "new-grant".into();
+        outbound.operation_id = "new-operation".into();
+        outbound.epoch += 1;
+        assert_eq!(current, expected);
+
+        assert_eq!(projection(&db), None);
+        let watermark: (i64, String) = db
+            .query_row(
+                "SELECT version, digest FROM remote_directory_watermarks
+                 WHERE source_node_id = 'peer'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(watermark, (7, "digest".into()));
+        assert_old_mapping(&db);
+    }
+
+    #[test]
+    fn retiring_an_old_grant_preserves_a_projection_for_the_new_grant() {
+        let mut db = fixture("new-grant");
+        let existing = projection(&db);
+
+        let retired = replace_outbound(&mut db).unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].grant_id, "old-grant");
+        assert_eq!(projection(&db), existing);
+        assert_old_mapping(&db);
+    }
+
+    #[test]
+    fn projection_cleanup_failure_rolls_back_the_replacement() {
+        let mut db = fixture("old-grant");
+        let previous = EnrollmentStore::relations_at(&db, "peer").unwrap();
+        let existing = projection(&db);
+        // FAIL preserves changes made before the trigger error, so the caller
+        // must roll back both the relationship update and projection deletion.
+        db.execute_batch(
+            "CREATE TRIGGER fail_projection_cleanup AFTER DELETE ON remote_directory_projections
+             BEGIN
+                 SELECT RAISE(FAIL, 'projection cleanup failed');
+             END;",
+        )
+        .unwrap();
+
+        let error = replace_outbound(&mut db).unwrap_err();
+        assert!(matches!(
+            error,
+            EnrollmentError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message)))
+                if message == "projection cleanup failed"
+        ));
+        assert_eq!(
+            EnrollmentStore::relations_at(&db, "peer").unwrap(),
+            previous
+        );
+        assert_eq!(projection(&db), existing);
+        assert_old_mapping(&db);
+    }
+
+    #[test]
+    fn changing_state_within_the_same_grant_keeps_its_projection() {
+        let mut db = fixture("old-grant");
+        let existing = projection(&db);
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let previous = EnrollmentStore::relations_at(&tx, "peer").unwrap();
+        tx.execute(
+            "UPDATE relations SET state = 'offline'
+             WHERE peer = 'peer' AND direction = 'outbound'",
+            [],
+        )
+        .unwrap();
+
+        let retired =
+            EnrollmentStore::commit_relations(Write::standalone(tx), "peer", previous).unwrap();
+        assert!(retired.is_empty());
+        let current = EnrollmentStore::relations_at(&db, "peer").unwrap();
+        let outbound = current
+            .iter()
+            .find(|edge| edge.direction == Direction::Outbound)
+            .unwrap();
+        assert_eq!(outbound.state, "offline");
+        assert_eq!(outbound.grant_id, "old-grant");
+        assert_eq!(projection(&db), existing);
+        assert_old_mapping(&db);
     }
 }

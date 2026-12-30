@@ -13,7 +13,10 @@ use nexcab_protocol::admin::{
     NodeConnectionState, NodeDetailView, NodeOfflineReason, NodeSummaryView,
 };
 
-use crate::enrollment::reference::{AliasAction, AliasResult, NodeResolution, ReferenceError};
+use crate::enrollment::EnrollmentStore;
+use crate::enrollment::reference::{
+    AliasAction, AliasResult, NodeResolution, ReferenceError, resolve_snapshot,
+};
 use crate::peer::{OfflineReason, PeerConnectionState, PeerStatus};
 use crate::storage::scheduler::retry;
 
@@ -62,10 +65,8 @@ impl NodeManager {
         reference: &str,
     ) -> Result<NodeResolution, ReferenceError> {
         Ok(self
-            .store
-            .lock()
-            .expect("enrollment store")
-            .resolve_node(reference)?)
+            .reads
+            .read(|connection| Ok(resolve_snapshot(connection, reference)?))?)
     }
 
     pub(crate) fn node_alias(&self, reference: &str, action: AliasAction<'_>) -> AliasResult {
@@ -76,10 +77,8 @@ impl NodeManager {
         }
         if matches!(action, AliasAction::Show) {
             return self
-                .store
-                .lock()
-                .expect("enrollment store")
-                .alias(reference, &action)?;
+                .reads
+                .read(|connection| EnrollmentStore::alias_at(connection, reference))?;
         }
         self.write_retry().run(false, |repeated| {
             retry::lock(&self.store, repeated)?.alias(reference, &action)
@@ -90,10 +89,8 @@ impl NodeManager {
     /// sorted by node id.
     pub fn node_list(&self) -> Result<Vec<NodeSummaryView>, NodeError> {
         let nodes = self
-            .store
-            .lock()
-            .expect("enrollment store")
-            .active_nodes(None)?;
+            .reads
+            .read(|connection| EnrollmentStore::active_nodes_at(connection, None))?;
         let statuses: BTreeMap<String, PeerStatus> = self
             .peer_manager()
             .map(|manager| {
@@ -133,10 +130,8 @@ impl NodeManager {
             ));
         }
         let node = self
-            .store
-            .lock()
-            .expect("enrollment store")
-            .active_nodes(Some(peer))?
+            .reads
+            .read(|connection| EnrollmentStore::active_nodes_at(connection, Some(peer)))?
             .pop()
             .ok_or_else(|| NodeError::NotFound("no active relation for peer".to_owned()))?;
         let status = self.peer_manager().and_then(|manager| manager.status(peer));

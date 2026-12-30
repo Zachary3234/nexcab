@@ -116,6 +116,54 @@ fn r04_injection_child_driver() {
 }
 
 #[test]
+fn partial_reader_pool_failure_leaves_a_reopenable_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let runtime = temp.path().join("runtime");
+    write_private_dir(&home);
+    write_private_dir(&runtime);
+    write_private_file(
+        &home.join("config.toml"),
+        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
+    );
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "app::tests::r04_injection_child_driver",
+            "--nocapture",
+        ])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("CAB008_R04_CHILD_HOME", &home)
+        .env("CAB008_R04_FAULT", "second_reader")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_exit(&mut child, Duration::from_secs(10));
+    let mut error = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{error}");
+    assert!(error.contains("second reader unavailable"), "{error}");
+    assert!(home.join("data/nexcab.sqlite").is_file());
+    for suffix in ["-journal", "-wal", "-shm"] {
+        assert!(
+            !home
+                .join(format!("data/nexcab.sqlite{suffix}"))
+                .try_exists()
+                .unwrap()
+        );
+    }
+    let mut reopened = crate::runtime::DaemonRuntime::initialize(Some(&home)).unwrap();
+    reopened.shutdown().unwrap();
+}
+
+#[test]
 fn r04_blocked_admin_residual_frame_with_gateway_panic_exits_cleanly() {
     let temp = tempfile::tempdir().expect("temp");
     let home = temp.path().join("home");

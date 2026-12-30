@@ -568,14 +568,17 @@ fn dispatch_request(
         AdminRequestBody::Unlink { peer, direction } => match nodes {
             Some(nodes) => match nodes.unlink(&peer, direction.as_deref()) {
                 Ok(revoked) => {
-                    if direction.as_deref() != Some("inbound") {
+                    for record in revoked
+                        .iter()
+                        .filter(|record| record.direction == "outbound")
+                    {
+                        // A replacement may already have synced while the IPC
+                        // reply was queued. Clear only the retired grant.
                         if let Some(health) = health {
-                            // Revoked outbound health must disappear even when
-                            // the reverse edge keeps the session open.
-                            health.revoke_outbound(&peer);
+                            health.retire_grant(&record.peer, &record.grant_id);
                         }
                         if let Some(coordinator) = directory_sync {
-                            coordinator.observe_outbound_revocation(&peer);
+                            coordinator.observe_outbound_revocation(&record.peer, &record.grant_id);
                         }
                     }
                     AdminResponse {
@@ -2119,6 +2122,7 @@ mod tests {
         let row = |source: &str, entry: &str, port: Option<u16>| tcp_mapping::TcpMapping {
             source_node_id: source.to_owned(),
             entry_id: entry.to_owned(),
+            grant_id: "c".repeat(64),
             assigned_port: port,
             mode: tcp_mapping::MappingMode::Auto,
             state: tcp_mapping::MappingState::Active,

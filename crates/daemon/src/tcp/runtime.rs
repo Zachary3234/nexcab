@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+#[cfg(test)]
 use rusqlite::Connection;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -14,12 +16,11 @@ use super::forward::TcpCoordinator;
 use super::listener::{
     AllocationError, AllocationOutcome, AllocationSource, BoundLoopback, ConnectionGate,
     ConnectionSink, DirectoryListeners, ListenerRegistry, LoopbackBinder, MappingKey,
-    RevokeOutcome,
 };
 use super::management::{TcpMappingCommand, TcpMappingCommandFailure};
 use super::mapping::{
-    self, AutoAllocation, MappingCommandError, MappingCommandOutcome, MappingDb, RowOutcome,
-    TcpMapping, TcpMappingError,
+    self, AutoAllocation, MappingCommandError, MappingCommandOutcome, MappingDb, TcpMapping,
+    TcpMappingError,
 };
 use crate::config::TcpPool;
 use crate::storage::StorageError;
@@ -64,32 +65,6 @@ fn mapping_refusal(failure: StorageError) -> TcpMappingError {
     TcpMappingError::Preconditions(failure.to_string())
 }
 
-fn invalidation_failure(outcome: &RevokeOutcome, incomplete: &str) -> Option<AllocationError> {
-    // A real batch failure or incomplete cleanup for another reason keeps
-    // priority if shutdown happens during the same refresh.
-    if let Some(failure) = outcome
-        .errors
-        .iter()
-        .find(|failure| failure.message != SCHEDULING_CLOSED)
-    {
-        return Some(failure.clone());
-    }
-    if outcome.pending_cleanup.is_empty() {
-        return outcome.errors.first().cloned();
-    }
-    let cancelled = outcome.pending_cleanup.iter().all(|key| {
-        outcome
-            .failed
-            .iter()
-            .any(|(failed, failure)| failed == key && failure.message == SCHEDULING_CLOSED)
-    });
-    Some(if cancelled {
-        AllocationError::new(SCHEDULING_CLOSED)
-    } else {
-        error(incomplete)
-    })
-}
-
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -105,107 +80,111 @@ fn allocation(value: AutoAllocation<BoundLoopback>) -> AllocationOutcome {
         }
     }
 }
-fn rows(values: Vec<RowOutcome<BoundLoopback>>) -> Vec<(MappingKey, AllocationOutcome)> {
-    values
-        .into_iter()
-        .map(|value| match value {
-            RowOutcome::Bound { mapping, handle } => (
-                MappingKey::new(mapping.source_node_id, mapping.entry_id),
-                AllocationOutcome::Bound { handle },
-            ),
-            RowOutcome::Unbound { mapping } => (
-                MappingKey::new(mapping.source_node_id, mapping.entry_id),
-                AllocationOutcome::Unbound,
-            ),
-            RowOutcome::Failed {
-                source_node_id,
-                entry_id,
-                error: failure,
-            } => (
-                MappingKey::new(source_node_id, entry_id),
-                AllocationOutcome::Failed {
-                    error: error(failure),
-                },
-            ),
-        })
-        .collect()
+fn desired_mappings(
+    connection: &rusqlite::Connection,
+    source: Option<&str>,
+) -> Result<BTreeSet<MappingKey>, TcpMappingError> {
+    use crate::storage::decode_snapshot;
+    use nexcab_protocol::message::{EndpointType, NodeMessage};
+
+    let mut statement = connection.prepare(
+        "SELECT p.source_node_id, p.snapshot, p.grant_id FROM remote_directory_projections p
+         JOIN relations r ON r.peer = p.source_node_id AND r.direction = 'outbound'
+           AND r.state = 'active' AND r.grant_id = p.grant_id
+         WHERE ?1 IS NULL OR p.source_node_id = ?1",
+    )?;
+    let rows = statement.query_map([source], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut desired = BTreeSet::new();
+    for row in rows {
+        let (source, bytes, grant) = row?;
+        let NodeMessage::DirectoryUpdate(update) = decode_snapshot(&bytes)
+            .map_err(|failure| TcpMappingError::Preconditions(failure.to_string()))?
+        else {
+            return Err(TcpMappingError::Preconditions(
+                "invalid directory projection".into(),
+            ));
+        };
+        if update.node_id != source {
+            return Err(TcpMappingError::Preconditions(
+                "directory source mismatch".into(),
+            ));
+        }
+        desired.extend(
+            update
+                .entries
+                .into_iter()
+                .filter(|entry| entry.service.endpoint_type == EndpointType::TcpPort)
+                .map(|entry| MappingKey::for_grant(&source, entry.service.entry_id, &grant)),
+        );
+    }
+    Ok(desired)
 }
+
+/// Only queue pressure and temporary database contention can recover
+/// without repairing an unreadable directory or its schema.
+#[derive(Debug)]
+pub(crate) struct RefreshFailure {
+    cause: AllocationError,
+    retry: bool,
+}
+
+fn transient_read(error: &rusqlite::Error) -> bool {
+    scheduler::retry::busy(error)
+        || error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+}
+
+impl From<StorageError> for RefreshFailure {
+    fn from(failure: StorageError) -> Self {
+        let retry = matches!(
+            scheduler::refusal(&failure),
+            Some(
+                Refusal::Full
+                    | Refusal::Occupied
+                    | Refusal::Waiting
+                    | Refusal::Expired
+                    | Refusal::Timeout
+                    | Refusal::Space
+                    | Refusal::Backlog
+            )
+        ) || matches!(&failure, StorageError::Sqlite(error) if transient_read(error));
+        Self {
+            cause: allocation_refusal(failure),
+            retry,
+        }
+    }
+}
+
+impl From<TcpMappingError> for RefreshFailure {
+    fn from(failure: TcpMappingError) -> Self {
+        let retry = matches!(&failure, TcpMappingError::Sqlite(error) if transient_read(error));
+        Self {
+            cause: error(failure),
+            retry,
+        }
+    }
+}
+
 impl Allocator {
     pub(crate) fn scheduler(&self) -> &Arc<Scheduler> {
         self.database.scheduler()
     }
 
-    fn desired(&mut self) -> Result<Vec<MappingKey>, AllocationError> {
-        use crate::storage::decode_snapshot;
-        use nexcab_protocol::message::{EndpointType as WireEndpointType, NodeMessage};
-        let snapshots = {
-            let access = self.database.read().map_err(allocation_refusal)?;
-            let mut statement = access.prepare("SELECT p.source_node_id, p.snapshot, p.grant_id FROM remote_directory_projections p JOIN relations r ON r.peer = p.source_node_id AND r.direction = 'outbound' AND r.state = 'active' AND r.grant_id = p.grant_id").map_err(error)?;
-            let snapshots = statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(error)?;
-            snapshots.collect::<Result<Vec<_>, _>>().map_err(error)?
-        };
-        let mut desired = Vec::new();
-        let mut expected_sources = Vec::new();
-        for (source, bytes, grant) in snapshots {
-            let NodeMessage::DirectoryUpdate(update) = decode_snapshot(&bytes).map_err(error)?
-            else {
-                return Err(error("invalid directory projection"));
-            };
-            if update.node_id != source {
-                return Err(error("directory source mismatch"));
-            }
-            expected_sources.push((source.clone(), bytes, grant));
-            desired.extend(
-                update
-                    .entries
-                    .into_iter()
-                    .filter(|entry| entry.service.endpoint_type == WireEndpointType::TcpPort)
-                    .map(|entry| MappingKey::new(source.clone(), entry.service.entry_id)),
-            );
+    pub(crate) fn attached(pool: TcpPool, scheduler: &Arc<Scheduler>) -> Self {
+        Self {
+            database: Database::attached(scheduler, Role::Mapping),
+            binder: LoopbackBinder,
+            pool,
         }
-        let access = self.database.write().map_err(allocation_refusal)?;
-        access.check().map_err(allocation_refusal)?;
-        access.execute_batch("DELETE FROM temp.tcp_expected_keys; DELETE FROM temp.tcp_expected_sources; INSERT OR IGNORE INTO temp.tcp_fence_enabled VALUES (1);").map_err(error)?;
-        for (source, snapshot, grant) in expected_sources {
-            access
-                .execute(
-                    "INSERT INTO temp.tcp_expected_sources VALUES (?1, ?2, ?3)",
-                    rusqlite::params![source, snapshot, grant],
-                )
-                .map_err(error)?;
-        }
-        for key in &desired {
-            access
-                .execute(
-                    "INSERT INTO temp.tcp_expected_keys VALUES (?1, ?2)",
-                    rusqlite::params![key.source_node_id, key.entry_id],
-                )
-                .map_err(error)?;
-        }
-        Ok(desired)
     }
-    fn trim(&mut self, desired: &[MappingKey]) -> Result<(), AllocationError> {
-        for row in self.all_mappings()? {
-            let key = MappingKey::new(row.source_node_id, row.entry_id);
-            if !desired.contains(&key) {
-                self.remove_mapping(&key)?;
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn attached(
-        connection: Connection,
-        pool: TcpPool,
-        scheduler: &Arc<Scheduler>,
-    ) -> Self {
+
+    #[cfg(test)]
+    fn from_connection(connection: Connection, pool: TcpPool, scheduler: &Arc<Scheduler>) -> Self {
         Self {
             database: Database::new(connection, scheduler, Role::Mapping),
             binder: LoopbackBinder,
@@ -215,13 +194,25 @@ impl Allocator {
 
     #[cfg(test)]
     pub(crate) fn open(path: &Path, pool: TcpPool) -> Result<Self, AllocationError> {
-        let (connection, _) = crate::storage::open_tcp_mapping_database(path).map_err(error)?;
-        Ok(Self::attached(connection, pool, &Arc::default()))
+        let (connection, _) = crate::storage::open_database(path).map_err(error)?;
+        Ok(Self::from_connection(connection, pool, &Arc::default()))
     }
 
-    fn all_mappings(&self) -> Result<Vec<TcpMapping>, AllocationError> {
+    fn desired(&self) -> Result<BTreeSet<MappingKey>, AllocationError> {
         let access = self.database.read().map_err(allocation_refusal)?;
-        mapping::load_all_mappings(&access).map_err(error)
+        desired_mappings(&access, None).map_err(error)
+    }
+
+    fn snapshot(&self) -> Result<(BTreeSet<MappingKey>, Vec<MappingKey>), RefreshFailure> {
+        let access = self.database.read()?;
+        let desired = desired_mappings(&access, None)?;
+        // Decode the complete stored rows before reconciling. A malformed
+        // mapping is a fatal snapshot error, not a transient cleanup failure.
+        let actual = mapping::load_all_mappings(&access)?
+            .iter()
+            .map(TcpMapping::key)
+            .collect();
+        Ok((desired, actual))
     }
 
     fn allocation<T>(
@@ -241,128 +232,129 @@ impl Allocator {
             }
         })
     }
+
+    fn allocate_keys(
+        &mut self,
+        keys: impl IntoIterator<Item = MappingKey>,
+        operation: impl Fn(
+            &mut MappingDb<'_>,
+            &mut LoopbackBinder,
+            TcpPool,
+            &MappingKey,
+            i64,
+        ) -> Result<Option<AutoAllocation<BoundLoopback>>, TcpMappingError>,
+    ) -> Vec<(MappingKey, AllocationOutcome)> {
+        keys.into_iter()
+            .filter_map(|key| {
+                let outcome = self.allocation(|database, binder, pool| {
+                    operation(database, binder, pool, &key, now())
+                });
+                match outcome {
+                    Ok(Some(result)) => Some((key, allocation(result))),
+                    Ok(None) => None,
+                    Err(error) => Some((key, AllocationOutcome::Failed { error })),
+                }
+            })
+            .collect()
+    }
 }
+
 impl AllocationSource for Allocator {
     fn allocate(&mut self, key: &MappingKey) -> Result<AllocationOutcome, AllocationError> {
         self.allocation(|database, binder, pool| {
-            mapping::allocate_auto_with(
-                database,
-                binder,
-                pool,
-                &key.source_node_id,
-                &key.entry_id,
-                now(),
-            )
+            mapping::allocate_auto_with(database, binder, pool, key, now())
         })
         .map(allocation)
     }
 
     fn rebind(&mut self, key: &MappingKey) -> Result<AllocationOutcome, AllocationError> {
         self.allocation(|database, binder, pool| {
-            mapping::rebind_mapping_with(
-                database,
-                binder,
-                pool,
-                &key.source_node_id,
-                &key.entry_id,
-                now(),
-            )
+            mapping::rebind_mapping_with(database, binder, pool, key, now())
         })
         .map(allocation)
     }
 
     fn restore_all(&mut self) -> Result<Vec<(MappingKey, AllocationOutcome)>, AllocationError> {
-        self.allocation(|database, binder, pool| {
-            mapping::restore_all_with(database, binder, pool, now())
-        })
-        .map(rows)
+        let desired = self.desired()?;
+        Ok(self.allocate_keys(desired, mapping::restore_grant_with))
     }
 
     fn retry_unallocated(
         &mut self,
     ) -> Result<Vec<(MappingKey, AllocationOutcome)>, AllocationError> {
-        self.allocation(|database, binder, pool| {
-            mapping::retry_unallocated_with(database, binder, pool, now())
-        })
-        .map(rows)
+        let desired = self.desired()?;
+        Ok(self.allocate_keys(desired, mapping::retry_unallocated_grant_with))
     }
 
     fn retry_keys(
         &mut self,
         keys: &[MappingKey],
     ) -> Result<Vec<(MappingKey, AllocationOutcome)>, AllocationError> {
-        let targets: Vec<(String, String)> = keys
-            .iter()
-            .map(|key| (key.source_node_id.clone(), key.entry_id.clone()))
-            .collect();
-        self.allocation(|database, binder, pool| {
-            mapping::retry_unallocated_keys_with(database, binder, pool, &targets, now())
-        })
-        .map(rows)
+        let desired = self.desired()?;
+        let keys = keys.iter().filter(|key| desired.contains(*key)).cloned();
+        Ok(self.allocate_keys(keys, mapping::retry_unallocated_grant_with))
     }
 
     fn remove_mapping(&mut self, key: &MappingKey) -> Result<bool, AllocationError> {
-        self.allocation(|database, _, _| {
-            mapping::remove_mapping_with(database, &key.source_node_id, &key.entry_id)
-        })
+        self.allocation(|database, _, _| mapping::remove_mapping_with(database, key))
     }
 
     fn reserved_port(&self, key: &MappingKey) -> Result<Option<u16>, AllocationError> {
         let access = self.database.read().map_err(allocation_refusal)?;
-        mapping::load_mapping(&access, &key.source_node_id, &key.entry_id)
+        mapping::load_mapping_for_grant(&access, key)
             .map(|row| row.and_then(|row| row.assigned_port))
             .map_err(error)
     }
 }
 
 impl Allocator {
-    /// Read-only full listing; never binds, allocates or retries.
-    pub(crate) fn list_mappings(&self) -> Result<Vec<TcpMapping>, TcpMappingError> {
+    fn list_mappings(&self) -> Result<Vec<TcpMapping>, TcpMappingError> {
         let access = self.database.read().map_err(mapping_refusal)?;
-        mapping::load_all_mappings(&access)
+        let desired = desired_mappings(&access, None)?;
+        let mut mappings = mapping::load_all_mappings(&access)?;
+        mappings.retain(|row| desired.contains(&row.key()));
+        Ok(mappings)
     }
-    /// Read-only single-row lookup; never binds, allocates or retries.
-    pub(crate) fn lookup_mapping(
+
+    fn lookup_mapping(
         &self,
         source_node_id: &str,
         entry_id: &str,
     ) -> Result<Option<TcpMapping>, TcpMappingError> {
         let access = self.database.read().map_err(mapping_refusal)?;
-        mapping::load_mapping(&access, source_node_id, entry_id)
+        let Some(row) = mapping::load_mapping(&access, source_node_id, entry_id)? else {
+            return Ok(None);
+        };
+        let desired = desired_mappings(&access, Some(source_node_id))?;
+        Ok(desired.contains(&row.key()).then_some(row))
     }
-    /// Manual port assignment: binds the port, commits the row, and hands
-    /// back the fresh handle for the caller to install.
-    pub(crate) fn set_manual_port(
+
+    fn set_manual_port(
         &mut self,
-        source_node_id: &str,
-        entry_id: &str,
+        key: &MappingKey,
         port: u16,
         listener_bound: bool,
     ) -> Result<MappingCommandOutcome<BoundLoopback>, MappingCommandError> {
         mapping::set_manual_port_with(
             &mut MappingDb::scheduled(&mut self.database),
             &mut self.binder,
-            source_node_id,
-            entry_id,
+            key,
             port,
             now(),
             listener_bound,
         )
     }
-    /// Restore automatic allocation: keeps an in-pool bound port or rebinds
-    /// from the pool, and hands back the fresh handle for the caller.
-    pub(crate) fn restore_auto(
+
+    fn restore_auto(
         &mut self,
-        source_node_id: &str,
-        entry_id: &str,
+        key: &MappingKey,
         listener_bound: bool,
     ) -> Result<MappingCommandOutcome<BoundLoopback>, MappingCommandError> {
         mapping::restore_auto_with(
             &mut MappingDb::scheduled(&mut self.database),
             &mut self.binder,
             self.pool,
-            source_node_id,
-            entry_id,
+            key,
             now(),
             listener_bound,
         )
@@ -371,7 +363,6 @@ impl Allocator {
 
 struct Connections {
     coordinator: Arc<TcpCoordinator>,
-    active: Arc<Mutex<BTreeMap<MappingKey, (u64, u64)>>>,
     stopped: AtomicBool,
     capacity: Arc<Semaphore>,
     tasks: Mutex<JoinSet<()>>,
@@ -381,7 +372,8 @@ impl ConnectionGate for Connections {
     fn admit(&self, key: &MappingKey) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && self
-                .active
+                .coordinator
+                .active_mappings
                 .lock()
                 .is_ok_and(|active| active.contains_key(key))
     }
@@ -398,7 +390,8 @@ impl ConnectionSink for Connections {
         }
         let coordinator = Arc::clone(&self.coordinator);
         let expected = self
-            .active
+            .coordinator
+            .active_mappings
             .lock()
             .expect("tcp active mappings")
             .get(&key)
@@ -410,12 +403,7 @@ impl ConnectionSink for Connections {
             async move {
                 let _permit = permit;
                 coordinator
-                    .serve_local_connection_at_revision(
-                        key.source_node_id,
-                        key.entry_id,
-                        expected,
-                        stream,
-                    )
+                    .serve_local_connection_at_revision(key, expected, stream)
                     .await;
             },
             &self.runtime,
@@ -431,7 +419,7 @@ pub(crate) struct TcpRuntime {
     diagnostics: VecDeque<(MappingKey, AllocationError)>,
     grace_stop: tokio::sync::watch::Sender<bool>,
     grace_task: Option<tokio::task::JoinHandle<()>>,
-    invalidations: BTreeMap<String, u64>,
+    reconcile_pending: bool,
     entry_invalidations: BTreeMap<MappingKey, u64>,
     stop_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -474,7 +462,6 @@ impl TcpRuntime {
         let capacity = coordinator.limits().global_in_flight;
         let connections = Arc::new(Connections {
             coordinator,
-            active: Arc::new(Mutex::new(BTreeMap::new())),
             stopped: AtomicBool::new(false),
             capacity: Arc::new(Semaphore::new(capacity)),
             tasks: Mutex::new(JoinSet::new()),
@@ -489,10 +476,14 @@ impl TcpRuntime {
             diagnostics: VecDeque::new(),
             grace_stop: tokio::sync::watch::channel(false).0,
             grace_task: None,
-            invalidations: BTreeMap::new(),
+            reconcile_pending: false,
             entry_invalidations: BTreeMap::new(),
             stop_task: None,
         };
+        service
+            .connections
+            .coordinator
+            .attach_mapping_listeners(&service.listeners.registry_handle());
         if let Some(mut shutdown) = shutdown {
             let registry = service.listeners.registry_handle();
             let connections = Arc::clone(&service.connections);
@@ -532,59 +523,16 @@ impl TcpRuntime {
                 }
             }
         }));
-        let initialized = async {
-            let source_revisions = service.connections.coordinator.invalidated_sources();
-            let entry_revisions = service.connections.coordinator.invalidated_entries();
-            let desired = service.allocator.desired()?;
-            service
-                .invalidate_sources(&source_revisions, &entry_revisions)
-                .await?;
-            service.allocator.trim(&desired)?;
-            let stamps: BTreeMap<_, _> = desired
-                .iter()
-                .map(|key| {
-                    (
-                        key.clone(),
-                        (
-                            source_revisions
-                                .get(&key.source_node_id)
-                                .copied()
-                                .unwrap_or(0),
-                            entry_revisions.get(key).copied().unwrap_or(0),
-                        ),
-                    )
-                })
-                .collect();
-            let restored = service.listeners.restore(&mut service.allocator).await?;
-            for (key, _) in &restored.installed {
-                if let Some(stamp) = stamps.get(key) {
-                    service
-                        .connections
-                        .active
-                        .lock()
-                        .expect("tcp active mappings")
-                        .insert(key.clone(), *stamp);
-                }
-            }
-            let attempted = restored
-                .installed
-                .iter()
-                .map(|(key, _)| key.clone())
-                .chain(restored.unbound.iter().cloned())
-                .chain(restored.failed.iter().map(|(key, _)| key.clone()))
-                .collect();
-            service.record_failures(restored.failed);
-            service.refresh_skipping(attempted).await?;
-            Ok::<(), AllocationError>(())
-        }
-        .await;
-        if let Err(error) = initialized {
+        if let Err(failure) = service.refresh().await {
             service.shutdown().await;
-            return Err(error);
+            return Err(failure.cause);
         }
         Ok(service)
     }
-    fn record_failures(&mut self, failures: Vec<(MappingKey, AllocationError)>) {
+    fn record_failures(
+        &mut self,
+        failures: impl IntoIterator<Item = (MappingKey, AllocationError)>,
+    ) {
         for (key, mut failure) in failures {
             // Keep diagnostic memory bounded independently of directory size.
             failure.message = failure.message.chars().take(256).collect();
@@ -594,170 +542,103 @@ impl TcpRuntime {
             self.diagnostics.push_back((key, failure));
         }
     }
-    async fn invalidate_sources(
-        &mut self,
-        sources: &BTreeMap<String, u64>,
-        entries: &BTreeMap<MappingKey, u64>,
-    ) -> Result<(), AllocationError> {
-        for (source, revision) in sources.clone() {
-            if self.invalidations.get(&source) == Some(&revision) {
-                continue;
-            }
-            self.connections
-                .active
-                .lock()
-                .expect("tcp active mappings")
-                .retain(|key, _| key.source_node_id != source);
-            let outcome = self
-                .listeners
-                .retire_source(&source, &mut self.allocator)
-                .await;
-            // Retry rows can lose a concurrent projection fence without
-            // invalidating successful cleanup of this source or entry.
-            let failure = invalidation_failure(&outcome, "TCP revocation cleanup incomplete");
-            self.record_failures(outcome.failed);
-            if let Some(failure) = failure {
-                return Err(failure);
-            }
-            // Startup can contain persisted rows not yet known to listeners.
-            for row in self.allocator.all_mappings()? {
-                if row.source_node_id == source {
-                    self.allocator
-                        .remove_mapping(&MappingKey::new(row.source_node_id, row.entry_id))?;
-                }
-            }
-            self.invalidations.insert(source, revision);
-        }
-        for (key, revision) in entries.clone() {
-            if self.entry_invalidations.get(&key) == Some(&revision) {
-                continue;
-            }
-            self.connections
-                .active
-                .lock()
-                .expect("tcp active mappings")
-                .remove(&key);
-            let outcome = self.listeners.retire_entry(&key, &mut self.allocator).await;
-            // Retry rows can lose a concurrent projection fence without
-            // invalidating successful cleanup of this source or entry.
-            let failure = invalidation_failure(&outcome, "TCP entry cleanup incomplete");
-            self.record_failures(outcome.failed);
-            if let Some(failure) = failure {
-                return Err(failure);
-            }
-            self.allocator.remove_mapping(&key)?;
-            self.entry_invalidations.insert(key, revision);
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn refresh(&mut self) -> Result<(), AllocationError> {
-        self.refresh_skipping(BTreeSet::new()).await
-    }
-
-    async fn refresh_skipping(
-        &mut self,
-        attempted: BTreeSet<MappingKey>,
-    ) -> Result<(), AllocationError> {
-        let source_revisions = self.connections.coordinator.invalidated_sources();
-        let entry_revisions = self.connections.coordinator.invalidated_entries();
-        let desired = self.allocator.desired()?;
-        self.invalidate_sources(&source_revisions, &entry_revisions)
-            .await?;
-        let stamps: BTreeMap<_, _> = desired
-            .iter()
-            .map(|key| {
-                (
-                    key.clone(),
-                    (
-                        source_revisions
-                            .get(&key.source_node_id)
-                            .copied()
-                            .unwrap_or(0),
-                        entry_revisions.get(key).copied().unwrap_or(0),
-                    ),
-                )
-            })
+    pub(crate) async fn refresh(&mut self) -> Result<(), RefreshFailure> {
+        let coordinator = Arc::clone(&self.connections.coordinator);
+        let sources = coordinator.invalidated_sources();
+        let entries = coordinator.invalidated_entries();
+        let (mut desired, actual) = self.allocator.snapshot()?;
+        desired.retain(|key| {
+            !sources.contains_key(&(key.source_node_id.clone(), key.grant_id.clone()))
+        });
+        let mut stale: BTreeSet<_> = actual
+            .into_iter()
+            .filter(|key| !desired.contains(key))
             .collect();
-        // Remove admission before asynchronous listener cleanup begins.
+        // A removal followed by reappearance can arrive as one watch update.
+        // Retire that grant's old row and listener before allocating it again.
+        stale.extend(
+            entries
+                .iter()
+                .filter(|(key, revision)| self.entry_invalidations.get(*key) != Some(*revision))
+                .map(|(key, _)| key.clone()),
+        );
+        self.entry_invalidations = entries.clone();
         self.connections
-            .active
+            .coordinator
+            .active_mappings
             .lock()
             .expect("tcp active mappings")
-            .retain(|key, _| desired.contains(key));
+            .retain(|key, _| desired.contains(key) && !stale.contains(key));
+        self.listeners.queue_cleanup(stale);
+        let desired: Vec<_> = desired.into_iter().collect();
         let outcome = self
             .listeners
-            .apply_snapshot_skipping(&desired, &mut self.allocator, attempted)
+            .reconcile(&desired, &mut self.allocator)
             .await;
-        let mut active = self.connections.active.lock().expect("tcp active mappings");
-        for row in self
-            .listeners
-            .known_mappings()
-            .into_iter()
-            .filter(|row| row.port.is_some())
-        {
-            if let Some(stamp) = stamps.get(&row.key) {
-                active.entry(row.key).or_insert(*stamp);
-            }
+        let installed = self.listeners.registry().active();
+        for listener in installed {
+            let key = listener.key;
+            let stamp = (0, entries.get(&key).copied().unwrap_or_default());
+            coordinator.admit_mapping_listener(&key, stamp);
         }
-        drop(active);
-        self.record_failures(outcome.failed);
-        if let Some(failure) = outcome.errors.into_iter().next() {
-            return Err(failure);
+        self.reconcile_pending = !outcome.pending_cleanup.is_empty()
+            || !outcome.failed.is_empty()
+            || !outcome.errors.is_empty();
+        let cancelled = outcome
+            .failed
+            .iter()
+            .map(|(_, error)| error)
+            .chain(&outcome.errors)
+            .any(|error| error.message == SCHEDULING_CLOSED);
+        self.record_failures(
+            outcome.failed.into_iter().chain(
+                outcome
+                    .errors
+                    .into_iter()
+                    .map(|error| (MappingKey::new("", ""), error)),
+            ),
+        );
+        if cancelled {
+            return Err(RefreshFailure::from(StorageError::from(Refusal::Closed)));
         }
         Ok(())
     }
+
     #[cfg(test)]
     pub(crate) fn grace_task_id(&self) -> Option<tokio::task::Id> {
         self.grace_task.as_ref().map(tokio::task::JoinHandle::id)
     }
 
-    /// Admits the given keys with the current directory revision stamps, the
-    /// same stamps a directory refresh would record for them.
-    ///
-    /// Management commands install listeners without waiting for the next
-    /// directory refresh, so the admission gate must learn about freshly
-    /// listened keys immediately; otherwise new local connections are
-    /// rejected until a later refresh re-populates the gate. Keys that are
-    /// no longer desired are not admitted; the next refresh releases them.
-    fn admit_listened_keys(&mut self, keys: &[MappingKey]) -> Result<(), AllocationError> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let source_revisions = self.connections.coordinator.invalidated_sources();
-        let entry_revisions = self.connections.coordinator.invalidated_entries();
-        let desired = self.allocator.desired()?;
-        let mut active = self.connections.active.lock().expect("tcp active mappings");
-        for key in keys {
-            if !desired.contains(key) {
-                continue;
-            }
-            active.insert(
-                key.clone(),
-                (
-                    source_revisions
-                        .get(&key.source_node_id)
-                        .copied()
-                        .unwrap_or(0),
-                    entry_revisions.get(key).copied().unwrap_or(0),
-                ),
-            );
-        }
-        Ok(())
+    fn current_mapping(&self, key: &MappingKey) -> bool {
+        let (source_revision, entry_revision) = self.connections.coordinator.mapping_revision(key);
+        source_revision == 0
+            && self
+                .entry_invalidations
+                .get(key)
+                .copied()
+                .unwrap_or_default()
+                == entry_revision
+            && !self.listeners.cleanup_pending_for(key)
     }
 
-    /// Runs the post-command bounded retry pass and immediately admits the
-    /// keys whose listeners it installed.
     async fn retry_and_admit_listeners(&mut self) {
+        let coordinator = Arc::clone(&self.connections.coordinator);
+        let entries = &self.entry_invalidations;
         let outcome = self
             .listeners
             .retry_listener_less(&mut self.allocator)
             .await;
-        let keys: Vec<MappingKey> = outcome.installed.into_iter().map(|(key, _)| key).collect();
-        // A failed admission read leaves the keys un-admitted until the next
-        // directory refresh re-populates the gate; the triggering command
-        // already succeeded.
-        let _ = self.admit_listened_keys(&keys);
+        for (key, _) in outcome.installed {
+            coordinator
+                .admit_mapping_listener(&key, (0, entries.get(&key).copied().unwrap_or_default()));
+        }
+        self.reconcile_pending |= !outcome.failed.is_empty() || outcome.batch_error.is_some();
+        for key in outcome.failed {
+            self.record_failures([(key, error("TCP mapping retry failed"))]);
+        }
+        if let Some(failure) = outcome.batch_error {
+            self.record_failures([(MappingKey::new("", ""), failure)]);
+        }
     }
 
     /// Executes one management command sent over the bounded channel and
@@ -780,6 +661,10 @@ impl TcpRuntime {
                 let result = self
                     .allocator
                     .list_mappings()
+                    .map(|mut rows| {
+                        rows.retain(|row| self.current_mapping(&row.key()));
+                        rows
+                    })
                     .map_err(|failure| TcpMappingCommandFailure::Operation(failure.into()));
                 let _ = reply.send(result);
                 Ok(())
@@ -792,6 +677,7 @@ impl TcpRuntime {
                 let result = self
                     .allocator
                     .lookup_mapping(&source_node_id, &entry_id)
+                    .map(|row| row.filter(|row| self.current_mapping(&row.key())))
                     .map_err(|failure| TcpMappingCommandFailure::Operation(failure.into()));
                 let _ = reply.send(result);
                 Ok(())
@@ -820,44 +706,8 @@ impl TcpRuntime {
         port: u16,
         reply: std::sync::mpsc::Sender<Result<TcpMapping, TcpMappingCommandFailure>>,
     ) -> Result<(), String> {
-        let key = MappingKey::new(source_node_id.clone(), entry_id.clone());
-        let listener_bound = self.listeners.registry().active_port(&key).is_some();
-        let outcome =
-            self.allocator
-                .set_manual_port(&source_node_id, &entry_id, port, listener_bound);
-        let mut succeeded = false;
-        match outcome {
-            Ok(MappingCommandOutcome::Rebound { mapping, handle }) => {
-                // The row is committed: install the new listener first, then
-                // stop the old one and await its release.
-                if let Err(failure) = self.listeners.replace_listener(key.clone(), handle).await {
-                    // A post-commit listener failure is fatal for the
-                    // mapping worker; report the committed row best effort.
-                    let _ = reply.send(Ok(mapping));
-                    return Err(failure.message);
-                }
-                // The admission gate must know the freshly listened key
-                // before the reply, so a client that connects immediately
-                // after the command is not rejected.
-                let _ = self.admit_listened_keys(std::slice::from_ref(&key));
-                let _ = reply.send(Ok(mapping));
-                succeeded = true;
-            }
-            Ok(MappingCommandOutcome::KeptListener { mapping })
-            | Ok(MappingCommandOutcome::Unchanged { mapping }) => {
-                let _ = reply.send(Ok(mapping));
-                succeeded = true;
-            }
-            Err(failure) => {
-                let _ = reply.send(Err(TcpMappingCommandFailure::Operation(failure)));
-            }
-        }
-        if succeeded {
-            // One bounded retry pass over known `unallocated` rows after
-            // every successful manual command.
-            self.retry_and_admit_listeners().await;
-        }
-        Ok(())
+        self.change_mapping(&source_node_id, &entry_id, Some(port), reply)
+            .await
     }
 
     async fn run_set_auto(
@@ -866,40 +716,62 @@ impl TcpRuntime {
         entry_id: String,
         reply: std::sync::mpsc::Sender<Result<TcpMapping, TcpMappingCommandFailure>>,
     ) -> Result<(), String> {
-        let key = MappingKey::new(source_node_id.clone(), entry_id.clone());
-        let listener_bound = self.listeners.registry().active_port(&key).is_some();
-        let outcome = self
-            .allocator
-            .restore_auto(&source_node_id, &entry_id, listener_bound);
-        let mut succeeded = false;
-        match outcome {
+        self.change_mapping(&source_node_id, &entry_id, None, reply)
+            .await
+    }
+
+    async fn change_mapping(
+        &mut self,
+        source_node_id: &str,
+        entry_id: &str,
+        port: Option<u16>,
+        reply: std::sync::mpsc::Sender<Result<TcpMapping, TcpMappingCommandFailure>>,
+    ) -> Result<(), String> {
+        let coordinator = Arc::clone(&self.connections.coordinator);
+        let target = {
+            let _admission = coordinator.lock_admission();
+            self.allocator
+                .lookup_mapping(source_node_id, entry_id)
+                .map_err(MappingCommandError::from)
+                .and_then(|row| {
+                    let row = row
+                        .filter(|row| self.current_mapping(&row.key()))
+                        .ok_or(MappingCommandError::Missing)?;
+                    let key = row.key();
+                    let stamp = coordinator.mapping_revision(&key);
+                    let listener_bound = self.listeners.registry().active_port(&key).is_some();
+                    Ok((key, stamp, listener_bound))
+                })
+        };
+        let (key, stamp, listener_bound) = match target {
+            Ok(target) => target,
+            Err(failure) => {
+                let _ = reply.send(Err(TcpMappingCommandFailure::Operation(failure)));
+                return Ok(());
+            }
+        };
+        let outcome = match port {
+            Some(port) => self.allocator.set_manual_port(&key, port, listener_bound),
+            None => self.allocator.restore_auto(&key, listener_bound),
+        };
+        let mapping = match outcome {
             Ok(MappingCommandOutcome::Rebound { mapping, handle }) => {
-                // The row is committed: install the new listener first, then
-                // stop the old one and await its release, releasing the old
-                // port.
                 if let Err(failure) = self.listeners.replace_listener(key.clone(), handle).await {
                     let _ = reply.send(Ok(mapping));
                     return Err(failure.message);
                 }
-                // The admission gate must know the freshly listened key
-                // before the reply, so a client that connects immediately
-                // after the command is not rejected.
-                let _ = self.admit_listened_keys(std::slice::from_ref(&key));
-                let _ = reply.send(Ok(mapping));
-                succeeded = true;
+                coordinator.admit_mapping_listener(&key, stamp);
+                mapping
             }
             Ok(MappingCommandOutcome::KeptListener { mapping })
-            | Ok(MappingCommandOutcome::Unchanged { mapping }) => {
-                let _ = reply.send(Ok(mapping));
-                succeeded = true;
-            }
+            | Ok(MappingCommandOutcome::Unchanged { mapping }) => mapping,
             Err(failure) => {
                 let _ = reply.send(Err(TcpMappingCommandFailure::Operation(failure)));
+                return Ok(());
             }
-        }
-        if succeeded {
-            self.retry_and_admit_listeners().await;
-        }
+        };
+        let _ = reply.send(Ok(mapping));
+        self.retry_and_admit_listeners().await;
         Ok(())
     }
 
@@ -945,10 +817,8 @@ pub(crate) struct MappingWorker {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
-enum MappingWorkerFailure {
-    Refresh(AllocationError),
-    Command(String),
-}
+const INITIAL_REFRESH_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_REFRESH_BACKOFF: Duration = Duration::from_secs(1);
 
 fn scheduler_cancelled(scheduler: &Scheduler, failure: &AllocationError) -> bool {
     failure.message == SCHEDULING_CLOSED && scheduler.check() == Err(Refusal::Closed)
@@ -979,12 +849,10 @@ impl MappingWorker {
 
     /// Spawns the worker with a bounded management command channel receiver.
     ///
-    /// The main loop selects in the order stop > command > refresh: a stop
-    /// request always wins, management commands are answered before the next
-    /// directory refresh, and refresh keeps its existing coalescing and
-    /// error semantics. When the worker stops or is dropped, unanswered
-    /// commands fail with an error (their reply senders are dropped) without
-    /// blocking exit.
+    /// Stop takes priority. A pending refresh gets a turn after at most one
+    /// command, so continuous management traffic cannot starve reconciliation.
+    /// Failed reconciliation runs again with bounded backoff or on fresh
+    /// directory data. Unanswered commands release their reply senders at stop.
     pub(crate) fn spawn(
         allocator: Allocator,
         coordinator: Arc<TcpCoordinator>,
@@ -1026,9 +894,10 @@ impl MappingWorker {
                             return Err(reason.to_string());
                         }
                         ready_tx.send_replace(Some(Ok(())));
-                        // Once every sender is gone the command branch is
-                        // dropped; refreshing must keep working.
                         let mut commands_open = true;
+                        let mut after_command = false;
+                        let mut backoff = INITIAL_REFRESH_BACKOFF;
+                        let mut retry_at = service.reconcile_pending.then(|| tokio::time::Instant::now() + backoff);
                         let result = loop {
                             if *stop_rx.borrow() {
                                 break Ok(());
@@ -1037,56 +906,63 @@ impl MappingWorker {
                                 wait_for_worker_stop(&mut commands, &mut stop_rx).await;
                                 break Ok(());
                             }
-                            if commands_open {
+                            let refresh_due = refresh_rx.has_changed().unwrap_or_default()
+                                || retry_at.is_some_and(|deadline| deadline <= tokio::time::Instant::now());
+                            if !after_command || !refresh_due {
                                 tokio::select! {
                                     biased;
                                     _ = stop_rx.changed() => break Ok(()),
-                                    command = commands.recv() => match command {
-                                        Some(command) => {
-                                            if let Err(failure) =
-                                                service.run_mapping_command(command).await
-                                            {
-                                                break Err(MappingWorkerFailure::Command(failure));
-                                            }
-                                            // A continuously ready command queue must not
-                                            // starve coalesced directory updates.
-                                            if !*stop_rx.borrow() && refresh_rx.has_changed().unwrap_or(false) {
-                                                refresh_rx.borrow_and_update();
-                                                if let Err(failure) = service.refresh().await {
-                                                    break Err(MappingWorkerFailure::Refresh(failure));
+                                    command = commands.recv(), if commands_open => {
+                                        if let Some(command) = command {
+                                            if let Err(failure) = service.run_mapping_command(command).await {
+                                                if scheduler.check() == Err(Refusal::Closed) {
+                                                    continue;
                                                 }
+                                                break Err(failure);
                                             }
+                                            after_command = true;
+                                            if service.reconcile_pending && retry_at.is_none() {
+                                                retry_at = Some(tokio::time::Instant::now() + backoff);
+                                            }
+                                        } else {
+                                            commands_open = false;
                                         }
-                                        None => commands_open = false,
-                                    },
+                                        continue;
+                                    }
                                     changed = refresh_rx.changed() => {
                                         if changed.is_err() { break Ok(()); }
-                                        if let Err(failure) = service.refresh().await {
-                                            break Err(MappingWorkerFailure::Refresh(failure));
-                                        }
                                     }
+                                    _ = async {
+                                        match retry_at {
+                                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                            None => std::future::pending::<()>().await,
+                                        }
+                                    } => {}
                                 }
+                            }
+                            if *stop_rx.borrow() {
+                                break Ok(());
+                            }
+                            after_command = false;
+                            refresh_rx.borrow_and_update();
+                            if let Err(failure) = service.refresh().await {
+                                if scheduler_cancelled(&scheduler, &failure.cause) {
+                                    wait_for_worker_stop(&mut commands, &mut stop_rx).await;
+                                    break Ok(());
+                                }
+                                if !failure.retry {
+                                    break Err(failure.cause.to_string());
+                                }
+                                service.record_failures([(MappingKey::new("", ""), failure.cause)]);
+                                service.reconcile_pending = true;
+                            }
+                            if service.reconcile_pending {
+                                retry_at = Some(tokio::time::Instant::now() + backoff);
+                                backoff = (backoff * 2).min(MAX_REFRESH_BACKOFF);
                             } else {
-                                tokio::select! {
-                                    biased;
-                                    _ = stop_rx.changed() => break Ok(()),
-                                    changed = refresh_rx.changed() => {
-                                        if changed.is_err() { break Ok(()); }
-                                        if let Err(failure) = service.refresh().await {
-                                            break Err(MappingWorkerFailure::Refresh(failure));
-                                        }
-                                    }
-                                }
+                                retry_at = None;
+                                backoff = INITIAL_REFRESH_BACKOFF;
                             }
-                        };
-                        let result = match result {
-                            Err(MappingWorkerFailure::Refresh(failure)) if scheduler_cancelled(&scheduler, &failure) => {
-                                wait_for_worker_stop(&mut commands, &mut stop_rx).await;
-                                Ok(())
-                            }
-                            Err(MappingWorkerFailure::Refresh(failure)) => Err(failure.to_string()),
-                            Err(MappingWorkerFailure::Command(failure)) => Err(failure),
-                            Ok(()) => Ok(()),
                         };
                         service.shutdown().await;
                         result
@@ -1138,9 +1014,7 @@ impl MappingWorker {
     }
 
     pub(crate) fn request_stop(&self) {
-        if self.ready.borrow().is_none() {
-            self.scheduler.close();
-        }
+        self.scheduler.close();
         self.stop.send_replace(true);
     }
 
@@ -1179,6 +1053,14 @@ mod tests {
     };
     use rusqlite::params;
     use tokio::io::AsyncReadExt;
+
+    const SOURCE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const GRANT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const NEW_GRANT: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    fn key(source: &str, entry: &str) -> MappingKey {
+        MappingKey::for_grant(source, entry, GRANT)
+    }
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -1298,13 +1180,13 @@ mod tests {
 
             let pool = fixture.pool();
             let other_port = fixture.pool().start;
-            let (mut mapping_connection, _) =
-                crate::storage::open_tcp_mapping_database(&fixture.path).unwrap();
+            let (mut mapping_connection, _) = crate::storage::open_database(&fixture.path).unwrap();
             let before: Vec<_> = [("tcp", pool.start), ("tcp-second", other_port)]
                 .into_iter()
                 .map(|(entry, port)| TcpMapping {
                     source_node_id: source.clone(),
                     entry_id: entry.to_owned(),
+                    grant_id: grant.clone(),
                     assigned_port: Some(port),
                     mode: mapping::MappingMode::Auto,
                     state: mapping::MappingState::Conflict,
@@ -1326,7 +1208,7 @@ mod tests {
                  BEGIN IMMEDIATE;",
                 )
                 .unwrap();
-            let allocator = Allocator::attached(mapping_connection, pool, &Arc::default());
+            let allocator = Allocator::from_connection(mapping_connection, pool, &Arc::default());
             Self {
                 _fixture: fixture,
                 outside,
@@ -1541,10 +1423,7 @@ mod tests {
         let fixture = Fixture::new();
         fixture.publish();
         let pool = fixture.pool();
-        let key = MappingKey::new(
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "tcp",
-        );
+        let key = key(SOURCE, "tcp");
         let mut runtime = TcpRuntime::start(&fixture.path, pool, fixture.coordinator.clone())
             .await
             .unwrap();
@@ -1573,19 +1452,55 @@ mod tests {
         restored.shutdown().await;
     }
 
+    #[test]
+    fn malformed_mapping_snapshot_is_not_retried_as_cleanup() {
+        let fixture = Fixture::new();
+        fixture.publish();
+        let allocator = Allocator::open(&fixture.path, fixture.pool()).unwrap();
+        let connection = Connection::open(&fixture.path).unwrap();
+        // An INTEGER affinity column can keep a fractional value passing
+        // a range constraint. Reading only the key would miss this failure.
+        connection.execute(
+            "INSERT INTO tcp_mappings VALUES (?1, 'tcp', ?2, 50000.5, 'auto', 'active', NULL, 0)",
+            params![SOURCE, GRANT],
+        ).unwrap();
+        assert!(!allocator.snapshot().unwrap_err().retry);
+        connection.execute("DELETE FROM relations", []).unwrap();
+        assert!(!allocator.snapshot().unwrap_err().retry);
+        assert_eq!(count_mapping_rows(&connection, SOURCE, "tcp"), 1);
+    }
+
     #[tokio::test]
     async fn production_trim_and_committed_revocation_remove_persistent_mapping() {
         let fixture = Fixture::new();
+        fixture.publish();
         let pool = fixture.pool();
-        let stale = MappingKey::new("stale", "gone");
         let mut allocator = Allocator::open(&fixture.path, pool).unwrap();
-        drop(allocator.allocate(&stale).unwrap());
-        drop(allocator);
-        let mut runtime = TcpRuntime::start(&fixture.path, pool, fixture.coordinator.clone())
+        let stale = allocator.desired().unwrap().into_iter().next().unwrap();
+        let connection = Connection::open(&fixture.path).unwrap();
+        connection
+            .execute("UPDATE relations SET state = 'revoked'", [])
+            .unwrap();
+        let task = allocator.allocate(&stale).unwrap();
+        assert!(matches!(&task, AllocationOutcome::Bound { .. }));
+        drop(task);
+        assert!(
+            mapping::load_mapping(&connection, SOURCE, "tcp")
+                .unwrap()
+                .is_some()
+        );
+        assert!(allocator.lookup_mapping(SOURCE, "tcp").unwrap().is_none());
+        let mut runtime = TcpRuntime::start_with_allocator(allocator, fixture.coordinator.clone())
             .await
             .unwrap();
-        assert!(runtime.allocator.list_mappings().unwrap().is_empty());
-        fixture.publish();
+        assert!(
+            mapping::load_mapping(&connection, SOURCE, "tcp")
+                .unwrap()
+                .is_none()
+        );
+        connection
+            .execute("UPDATE relations SET state = 'active'", [])
+            .unwrap();
         runtime.refresh().await.unwrap();
         assert_eq!(runtime.listeners.known_mappings().len(), 1);
         let mut events = fixture.directory.subscribe_projection();
@@ -1618,7 +1533,7 @@ mod tests {
         let source = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let mut allocator = Allocator::open(&fixture.path, pool).unwrap();
         assert!(matches!(
-            allocator.allocate(&MappingKey::new(source, "tcp")).unwrap(),
+            allocator.allocate(&key(source, "tcp")).unwrap(),
             AllocationOutcome::Unbound
         ));
         allocator.database.write().unwrap().execute_batch("CREATE TABLE allocation_attempts (count INTEGER NOT NULL); INSERT INTO allocation_attempts VALUES (0); CREATE TRIGGER count_mapping_attempt AFTER UPDATE ON tcp_mappings BEGIN UPDATE allocation_attempts SET count=count+1; END;").unwrap();
@@ -1643,7 +1558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_invalidation_does_not_consume_a_later_revision() {
+    async fn coalesced_entry_removal_retires_the_listener_until_reconciliation() {
         let fixture = Fixture::new();
         fixture
             .directory
@@ -1656,8 +1571,6 @@ mod tests {
         let mut runtime = TcpRuntime::start(&fixture.path, pool, fixture.coordinator.clone())
             .await
             .unwrap();
-        let sources = fixture.coordinator.invalidated_sources();
-        let entries = fixture.coordinator.invalidated_entries();
         let mut update = fixture.directory.projection(source).unwrap().unwrap();
         update.grant_id = Some(grant.into());
         let original = update.entries.clone();
@@ -1673,26 +1586,30 @@ mod tests {
             .directory
             .apply_snapshot(source, 1, grant, &update)
             .unwrap();
-        runtime
-            .invalidate_sources(&sources, &entries)
-            .await
-            .unwrap();
-        let key = MappingKey::new(source, "tcp");
-        assert_ne!(
-            runtime.entry_invalidations.get(&key),
-            fixture.coordinator.invalidated_entries().get(&key)
+        let key = key(source, "tcp");
+        assert_eq!(runtime.listeners.registry().active_port(&key), None);
+        assert!(
+            mapping::load_mapping(&Connection::open(&fixture.path).unwrap(), source, "tcp")
+                .unwrap()
+                .is_some()
         );
         runtime.refresh().await.unwrap();
-        let expected = fixture.coordinator.mapping_revision(source, "tcp");
+        let expected = fixture.coordinator.mapping_revision(&key);
         assert_eq!(
-            runtime.connections.active.lock().unwrap().get(&key),
+            runtime
+                .connections
+                .coordinator
+                .active_mappings
+                .lock()
+                .unwrap()
+                .get(&key),
             Some(&expected)
         );
         runtime.shutdown().await;
     }
 
     #[tokio::test]
-    async fn production_entry_removal_retries_waiting_sibling_with_current_fence() {
+    async fn production_entry_removal_retries_waiting_sibling() {
         let fixture = Fixture::new();
         fixture
             .directory
@@ -1715,8 +1632,8 @@ mod tests {
         let mut runtime = TcpRuntime::start(&fixture.path, pool, fixture.coordinator.clone())
             .await
             .unwrap();
-        let removed = MappingKey::new(source, "tcp");
-        let retained = MappingKey::new(source, "waiting");
+        let removed = key(source, "tcp");
+        let retained = key(source, "waiting");
         assert_eq!(
             runtime.listeners.known_port(&removed),
             Some(Some(pool.start))
@@ -1759,10 +1676,10 @@ mod tests {
         let mut pool = fixture.pool();
         pool.end = pool.start + 16;
         let mut allocator = Allocator::open(&fixture.path, pool).unwrap();
-        drop(allocator.allocate(&MappingKey::new(source, "bad")).unwrap());
-        drop(allocator.allocate(&MappingKey::new(source, "tcp")).unwrap());
+        drop(allocator.allocate(&key(source, "bad")).unwrap());
+        drop(allocator.allocate(&key(source, "tcp")).unwrap());
         let good_port = allocator
-            .reserved_port(&MappingKey::new(source, "tcp"))
+            .reserved_port(&key(source, "tcp"))
             .unwrap()
             .unwrap();
         allocator.database.write().unwrap().execute_batch("CREATE TRIGGER fail_bad_restore BEFORE UPDATE ON tcp_mappings WHEN NEW.entry_id = 'bad' BEGIN SELECT RAISE(ABORT, 'injected row failure'); END;").unwrap();
@@ -1770,9 +1687,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            runtime
-                .listeners
-                .known_port(&MappingKey::new(source, "tcp")),
+            runtime.listeners.known_port(&key(source, "tcp")),
             Some(Some(good_port))
         );
         assert!(
@@ -1831,7 +1746,7 @@ mod tests {
             .unwrap();
         fixture
             .coordinator
-            .invalidate_remote_entries_locked(source, &["tcp".to_owned()]);
+            .invalidate_remote_entries_locked(source, GRANT, &["tcp".to_owned()]);
         worker.refresh();
         // Listener release proves the worker entered invalidation cleanup;
         // its subsequent row DELETE must wait for our writer transaction.
@@ -1858,26 +1773,21 @@ mod tests {
                 .unwrap(),
             0
         );
+        // Stop cancels the queued deletion even while the outside writer
+        // holds its transaction and releases the other listener as well.
+        tokio::time::timeout(Duration::from_secs(1), worker.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(30), worker.shutdown())
-                .await
-                .is_err()
+            mapping::load_mapping(&connection, source, "tcp")
+                .unwrap()
+                .is_some()
         );
-        assert!(
-            worker.join.is_some(),
-            "a timed out wait must retain the thread owner"
-        );
-        assert!(!worker.join.as_ref().unwrap().is_finished());
-        // The independent node stop watcher closes remaining sockets even
-        // though the mapping worker cannot yet return from SQLite.
         super::super::listener::bind_loopback(other_port)
             .unwrap()
             .release();
         connection.execute_batch("ROLLBACK").unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), worker.shutdown())
-            .await
-            .unwrap()
-            .unwrap();
         super::super::listener::bind_loopback(pool.start)
             .unwrap()
             .release();
@@ -1890,8 +1800,8 @@ mod tests {
         let fixture = Fixture::new();
         fixture.publish();
         let scheduler = Arc::new(Scheduler::default());
-        let (connection, _) = crate::storage::open_tcp_mapping_database(&fixture.path).unwrap();
-        let allocator = Allocator::attached(connection, fixture.pool(), &scheduler);
+        let (connection, _) = crate::storage::open_database(&fixture.path).unwrap();
+        let allocator = Allocator::from_connection(connection, fixture.pool(), &scheduler);
         let (handle, commands) = super::super::management::command_channel();
         let mut worker = MappingWorker::spawn(allocator, fixture.coordinator.clone(), commands)
             .expect("spawn worker");
@@ -1907,7 +1817,7 @@ mod tests {
             .unwrap();
         fixture
             .coordinator
-            .invalidate_remote_entries_locked(source, &["tcp".to_owned()]);
+            .invalidate_remote_entries_locked(source, GRANT, &["tcp".to_owned()]);
         worker.refresh();
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -1939,83 +1849,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revocation_revision_removes_manual_mapping_before_same_key_reauthorization() {
+    async fn failed_cleanup_retries_and_reauthorization_allocates_a_fresh_row() {
         let fixture = Fixture::new();
         fixture.publish();
+        let mut update = fixture.directory.projection(SOURCE).unwrap().unwrap();
         let pool = fixture.pool();
-        let source = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let key = MappingKey::new(source, "tcp");
-        let mut service = TcpRuntime::start(&fixture.path, pool, fixture.coordinator.clone())
-            .await
-            .unwrap();
-        service
-            .allocator
-            .database
-            .write()
-            .unwrap()
-            .execute("UPDATE tcp_mappings SET mode='manual'", [])
-            .unwrap();
-        fixture.coordinator.publish_outbound_revocation_locked(
-            source,
-            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            tokio::time::Instant::now(),
-        );
-        // The watch can merge revoke and reauthorization. The desired SQL
-        // projection remains identical, but its old manual mapping must die.
-        service.refresh().await.unwrap();
-        let row = service
-            .allocator
-            .lookup_mapping(source, "tcp")
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.mode, mapping::MappingMode::Auto);
-        assert_eq!(
-            service.connections.active.lock().unwrap().get(&key),
-            Some(&(1, 0))
-        );
-        fixture
-            .coordinator
-            .invalidate_remote_entries_locked(source, &["tcp".to_owned()]);
-        service
-            .allocator
-            .database
-            .write()
-            .unwrap()
-            .execute("UPDATE tcp_mappings SET mode='manual'", [])
-            .unwrap();
-        service.refresh().await.unwrap();
-        let row = service
-            .allocator
-            .lookup_mapping(source, "tcp")
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.mode, mapping::MappingMode::Auto);
-        assert_eq!(
-            service.connections.active.lock().unwrap().get(&key),
-            Some(&(1, 1))
-        );
-        service.shutdown().await;
-    }
+        let (handle, commands) = super::super::management::command_channel();
+        let mut worker = MappingWorker::spawn_with_commands(
+            fixture.path.clone(),
+            pool,
+            fixture.coordinator.clone(),
+            commands,
+        )
+        .unwrap();
+        worker.ready().await.unwrap();
 
-    #[test]
-    fn production_allocator_sql_fence_rejects_stale_grant_and_projection() {
-        let fixture = Fixture::new();
-        fixture.publish();
-        let mut allocator = Allocator::open(&fixture.path, fixture.pool()).unwrap();
-        let desired = allocator.desired().unwrap();
+        let manual_port = free_manual_port();
+        handle.set_port(SOURCE, "tcp", manual_port).await.unwrap();
         let connection = Connection::open(&fixture.path).unwrap();
         connection
-            .execute("UPDATE relations SET state='revoked'", [])
+            .execute_batch(
+                "CREATE TRIGGER fail_mapping_cleanup BEFORE DELETE ON tcp_mappings
+             BEGIN SELECT RAISE(ABORT, 'cleanup unavailable'); END;",
+            )
             .unwrap();
-        assert!(allocator.allocate(&desired[0]).is_err());
+        connection.execute(
+            "UPDATE relations SET grant_id = ?1, epoch = 2 WHERE peer = ?2 AND direction = 'outbound'",
+            params![NEW_GRANT, SOURCE],
+        ).unwrap();
+        {
+            let _admission = fixture.coordinator.lock_admission();
+            fixture.coordinator.publish_outbound_revocation_locked(
+                SOURCE,
+                GRANT,
+                tokio::time::Instant::now(),
+            );
+        }
+        update.grant_id = Some(NEW_GRANT.into());
+        update.version = 2;
+        fixture
+            .directory
+            .apply_snapshot(SOURCE, 1, NEW_GRANT, &update)
+            .unwrap();
+        worker.refresh();
+
+        let old = mapping::load_mapping(&connection, SOURCE, "tcp")
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.grant_id, GRANT);
+        assert_eq!(old.mode, mapping::MappingMode::Manual);
+        assert!(handle.lookup(SOURCE, "tcp").await.unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(bound) = super::super::listener::bind_loopback(manual_port) {
+                    bound.release();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
         connection
-            .execute("UPDATE relations SET state='active'", [])
+            .execute_batch("DROP TRIGGER fail_mapping_cleanup")
             .unwrap();
-        connection
-            .execute("DELETE FROM remote_directory_projections", [])
-            .unwrap();
-        assert!(allocator.allocate(&desired[0]).is_err());
-        assert!(mapping::load_all_mappings(&connection).unwrap().is_empty());
+        // No fresh notification follows the failure. The retry timer must
+        // observe the replacement grant and allocate it in the auto pool.
+        let current = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(row) = handle.lookup(SOURCE, "tcp").await.unwrap() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(current.grant_id, NEW_GRANT);
+        assert_eq!(current.mode, mapping::MappingMode::Auto);
+        assert_eq!(current.assigned_port, Some(pool.start));
+
+        // A late old grant notification cannot retire the replacement.
+        {
+            let _admission = fixture.coordinator.lock_admission();
+            fixture.coordinator.publish_outbound_revocation_locked(
+                SOURCE,
+                GRANT,
+                tokio::time::Instant::now(),
+            );
+        }
+        worker.refresh();
+        assert_eq!(handle.lookup(SOURCE, "tcp").await.unwrap(), Some(current));
+        assert!(super::super::listener::bind_loopback(pool.start).is_err());
+        worker.shutdown().await.unwrap();
     }
 
     /// A free loopback port outside the fixture pool range. The pool ports
@@ -2033,106 +1960,40 @@ mod tests {
         panic!("no free loopback port for the manual-port test");
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn mapping_refresh_survives_saturated_sync_reads() {
-        use crate::directory_sync::{DirectorySyncCoordinator, retry_sqlite_until};
-        use std::sync::mpsc;
-        use std::task::{Context, Waker};
-        use tokio::time::{Duration, Instant, timeout};
-
+    #[tokio::test]
+    async fn mapping_refresh_commits_with_an_old_directory_reader() {
         let fixture = Fixture::new();
         let pool = fixture.pool();
-        let scheduler = Arc::new(Scheduler::default());
-        let database = crate::storage::preflight_database(&fixture.path).unwrap();
-        let sync = DirectorySyncCoordinator::open_attached(
-            &fixture.path,
-            fixture.directory.local_node_id(),
-            &database.file_identity(),
-            &scheduler,
+        let (handle, commands) = super::super::management::command_channel();
+        let mut worker = MappingWorker::spawn_with_commands(
+            fixture.path.clone(),
+            pool,
+            fixture.coordinator.clone(),
+            commands,
         )
         .unwrap();
-        let (connection, _) = crate::storage::open_tcp_mapping_database(&fixture.path).unwrap();
-        let allocator = Allocator::attached(connection, pool, &scheduler);
-        let (handle, commands) = crate::tcp::management::command_channel();
-        let mut worker = MappingWorker::spawn(allocator, fixture.coordinator.clone(), commands)
-            .expect("spawn worker");
-        worker.ready().await.expect("worker ready");
+        worker.ready().await.unwrap();
+        let reader = read_only_mapping_connection(&fixture.path);
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(count_mapping_rows(&reader, SOURCE, "tcp"), 0);
         fixture.publish();
-
-        let holder = Database::new(
-            Connection::open(&fixture.path).unwrap(),
-            &scheduler,
-            Role::Enrollment,
-        );
-        let (held, ready) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let _access = holder.read().expect("hold non-mapping turn");
-            held.send(()).unwrap();
-            let _ = released.recv_timeout(Duration::from_secs(10));
-        });
-        ready.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        let peer = "b".repeat(64);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // Poll each request through admission while the holder is still active.
-        let mut reads = Vec::new();
-        for _ in 0..4 {
-            let mut read = Box::pin(retry_sqlite_until(deadline, || sync.projection(&peer)));
-            if read
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-            {
-                reads.push(read);
-            }
-        }
-
-        let waiting = scheduler.waiting();
         worker.refresh();
-        let queued = timeout(Duration::from_secs(2), async {
-            tokio::select! {
-                _ = worker.completion() => false,
-                () = async {
-                    while scheduler.waiting() <= waiting {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                } => true,
+        let current = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(row) = handle.lookup(SOURCE, "tcp").await.unwrap() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
-        .await;
-
-        // Release the turn and join the worker before asserting its outcome.
-        release.send(()).unwrap();
-        holder.join().unwrap();
-        let read_count = reads.len();
-        let mut projections = Vec::new();
-        for read in reads {
-            projections.push(read.await);
-        }
-        let lookup = timeout(Duration::from_secs(2), handle.lookup(&peer, "tcp")).await;
-        worker
-            .shutdown()
-            .await
-            .expect("mapping worker survives saturated directory reads");
-
-        assert_eq!(read_count, 3, "only three general slots remain");
-        assert_eq!(waiting, 3);
-        assert!(queued.expect("mapping refresh scheduled behind the holder"));
-        for projection in projections {
-            assert!(projection.unwrap().is_some());
-        }
-        let row = lookup
-            .expect("lookup completed")
-            .expect("worker answered after refresh")
-            .expect("refresh allocated a mapping");
-        assert_eq!(row.state, mapping::MappingState::Active);
-        assert_eq!(row.assigned_port, Some(pool.start));
-        let reader = read_only_mapping_connection(&fixture.path);
-        assert_eq!(
-            mapping::load_mapping(&reader, &peer, "tcp").unwrap(),
-            Some(row)
-        );
+        .await
+        .unwrap();
+        assert_eq!(current.grant_id, GRANT);
+        assert_eq!(current.assigned_port, Some(pool.start));
+        assert_eq!(count_mapping_rows(&reader, SOURCE, "tcp"), 0);
+        reader.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(count_mapping_rows(&reader, SOURCE, "tcp"), 1);
+        worker.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -2144,41 +2005,33 @@ mod tests {
         fixture.publish();
         let pool = fixture.pool();
         let scheduler = Arc::new(Scheduler::default());
-        let (mapping, _) = crate::storage::open_tcp_mapping_database(&fixture.path).unwrap();
-        let allocator = Allocator::attached(mapping, pool, &scheduler);
+        let (mapping, _) = crate::storage::open_database(&fixture.path).unwrap();
+        let mut allocator = Allocator::from_connection(mapping, pool, &scheduler);
+        let busy = allocator.database.observe_mapping_begin_busy();
         let (sender, commands) =
             tokio::sync::mpsc::channel(super::super::management::MAPPING_COMMAND_QUEUE_CAPACITY);
         let mut worker = MappingWorker::spawn(allocator, fixture.coordinator.clone(), commands)
             .expect("spawn worker");
         worker.ready().await.expect("worker ready");
 
-        let peer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let peer = SOURCE;
         let reader = read_only_mapping_connection(&fixture.path);
         let before = mapping::load_mapping(&reader, peer, "tcp")
             .unwrap()
             .unwrap();
-        let holding = Database::new(
-            Connection::open(&fixture.path).unwrap(),
-            &scheduler,
-            Role::Sync,
-        );
-        let (held_tx, held_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let _access = holding.read().unwrap();
-            held_tx.send(()).unwrap();
-            let _ = release_rx.recv();
-        });
-        held_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-
+        let outside = Connection::open(&fixture.path).unwrap();
+        outside.execute_batch("BEGIN IMMEDIATE").unwrap();
+        {
+            let _admission = fixture.coordinator.lock_admission();
+            fixture
+                .coordinator
+                .invalidate_remote_entries_locked(peer, GRANT, &["tcp".to_owned()]);
+        }
         worker.refresh();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while scheduler.waiting() == 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("refresh queued on scheduler");
+        tokio::time::timeout(Duration::from_secs(1), busy)
+            .await
+            .unwrap()
+            .unwrap();
         let requested_port = free_manual_port();
         let (reply, pending) = mpsc::channel();
         sender
@@ -2213,8 +2066,7 @@ mod tests {
             .await
             .expect("worker stops while another role still owns its turn")
             .expect("scheduler closure is an orderly stop");
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
+        outside.execute_batch("ROLLBACK").unwrap();
     }
 
     #[tokio::test]

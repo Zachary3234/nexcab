@@ -7,12 +7,16 @@ const MANIFEST: &str = "metadata.json";
 pub(super) const BACKUP_DB: &str = "home/data/nexcab.sqlite";
 pub(super) const BACKUP_CONFIG: &str = "home/config.toml";
 
+pub(super) fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+    let mut path = db.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 pub(super) fn sidecar_paths(db: &Path) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
-    SIDECARS.iter().map(move |&suffix| {
-        let mut path = db.as_os_str().to_os_string();
-        path.push(suffix);
-        (suffix, PathBuf::from(path))
-    })
+    SIDECARS
+        .iter()
+        .map(move |&suffix| (suffix, sidecar_path(db, suffix)))
 }
 
 pub(super) fn check_companions(db: &Path, label: &str) -> Result<()> {
@@ -363,6 +367,11 @@ pub(super) fn verify(ctx: &Context, ledger: &Value) -> Result<Value> {
 
 pub(super) fn verify_database(db: &Path, version: i64, node_id: &str, label: &str) -> Result<()> {
     let info = db_info(db)?;
+    check_header(&info, version, label)?;
+    check_verified(&verify_db(db)?, version, node_id, label)
+}
+
+fn check_header(info: &Value, version: i64, label: &str) -> Result<()> {
     if info["user_version"] != version {
         return Err(blocked(format!(
             "{label} schema check failed: user_version is {}, expected {version}",
@@ -371,14 +380,17 @@ pub(super) fn verify_database(db: &Path, version: i64, node_id: &str, label: &st
     }
     if info["magic_ok"] != true
         || info["application_id"] != APPLICATION_ID
-        || info["read_version"] != 1
-        || info["write_version"] != 1
+        || info["read_version"] != 2
+        || info["write_version"] != 2
     {
         return Err(blocked(format!(
             "{label} application id or journal mode is unsafe"
         )));
     }
-    let checked = verify_db(db)?;
+    Ok(())
+}
+
+fn check_verified(checked: &Value, version: i64, node_id: &str, label: &str) -> Result<()> {
     if checked["integrity"] != json!(["ok"]) {
         return Err(blocked(format!("{label} failed integrity_check")));
     }
@@ -400,6 +412,11 @@ pub(super) fn verify_database(db: &Path, version: i64, node_id: &str, label: &st
             return Err(blocked(format!("{label}: table {table} is missing")));
         }
     }
+    if checked["mapping_grants_valid"] != true {
+        return Err(blocked(format!(
+            "{label}: TCP mapping grant contract is invalid"
+        )));
+    }
     if checked["local_aliases_valid"] != true {
         return Err(blocked(format!("{label}: local alias contract is invalid")));
     }
@@ -408,7 +425,55 @@ pub(super) fn verify_database(db: &Path, version: i64, node_id: &str, label: &st
             "{label}: local_identity changed or does not match the recorded node id"
         )));
     }
+    if version == 1 && checked["full_v1_valid"] != true {
+        return Err(blocked(format!(
+            "{label}: complete schema v1 contract is invalid"
+        )));
+    }
     Ok(())
+}
+
+/// Check the file hash on both sides of an attributed, committed WAL
+/// snapshot. A main-file hash alone cannot identify pending committed frames.
+pub(super) fn verified_baseline(
+    ctx: &Context,
+    schema: i64,
+    node_id: &str,
+    label: &str,
+    managed: bool,
+) -> Result<(String, Option<String>)> {
+    let db = &ctx.db_path;
+    let live = service::probe_lock(&ctx.lock_path)?;
+    if !live {
+        check_companions(db, label)?;
+        verify_database(db, schema, node_id, label)?;
+        let digest = file_sha(db)?;
+        check_companions(db, label)?;
+        if service::probe_lock(&ctx.lock_path)? {
+            return Err(blocked("instance started during offline verification"));
+        }
+        return Ok((digest, None));
+    }
+    if !managed {
+        return Err(blocked(
+            "database owner cannot be attributed to a verified managed service",
+        ));
+    }
+    let info = db_info(db)?;
+    check_header(&info, schema, label)?;
+    if !plain_file(db) {
+        return Err(blocked("unsafe managed database path"));
+    }
+    let mut file = fs::File::open(db)?;
+    let before = managed_hash(db, &mut file)?;
+    let state = service::managed_database(ctx, &info, true, |state| {
+        check_verified(&state.checked, schema, node_id, label)?;
+        if managed_hash(db, &mut file)? != before || state.snapshot.is_none() {
+            return Err(blocked("database changed during managed verification"));
+        }
+        Ok(())
+    })?;
+    Ok((before, state.snapshot))
 }
 
 fn contains(values: &Value, expected: &str) -> bool {
@@ -452,6 +517,28 @@ mod tests {
             .unwrap();
         let error = verify_database(&backup, 1, &node_id, "backup").unwrap_err();
         assert!(error.message.contains("local alias index is missing"));
+    }
+
+    #[test]
+    fn backup_refuses_unbound_tcp_mappings_with_a_v1_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old-mappings.sqlite");
+        let node_id = "a".repeat(64);
+        nexcab_daemon::storage::create_database(&path, &node_id).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE tcp_mappings DROP COLUMN grant_id")
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = verify_database(&path, 1, &node_id, "fixture").unwrap_err();
+        assert_eq!(error.code, 3);
+        assert!(
+            error
+                .message
+                .contains("TCP mapping grant contract is invalid")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[test]

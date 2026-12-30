@@ -11,12 +11,12 @@ use nexcab_platform::AdminEndpoint;
 
 use crate::admin::AdminServer;
 use crate::gateway::{GATEWAY_STARTUP_TIMEOUT, GatewayService};
-use crate::runtime::{DaemonRuntime, STARTUP_PUBLICATION_TIMEOUT};
+use crate::runtime::{DaemonRuntime, STARTUP_PUBLICATION_TIMEOUT, StartupCleanup};
 
 #[cfg(windows)]
 use super::EXIT_FAILURE;
 use super::serve::{observe_node_failure, serve_loop};
-use super::shutdown::finalize_daemon;
+use super::shutdown::{finalize_daemon, finalize_initialization_failure};
 use super::signals::{install_shutdown_handlers, shutdown_event_stats, shutdown_requested};
 #[cfg(test)]
 use crate::app::test_hooks;
@@ -85,6 +85,15 @@ fn startup_abort(
     stage: &str,
     detail: Option<String>,
 ) -> ExitCode {
+    let message = startup_abort_message(&coordinator, stage, detail);
+    finalize_daemon(coordinator, runtime, server, gateway, Some(message))
+}
+
+fn startup_abort_message(
+    coordinator: &StopCoordinator,
+    stage: &str,
+    detail: Option<String>,
+) -> String {
     coordinator.observe_signal();
     if !coordinator.is_stopped() {
         coordinator.request_stop(StopCause::StartupFailure);
@@ -106,7 +115,7 @@ fn startup_abort(
     if let Some(detail) = detail {
         message.push_str(&format!(": {detail}"));
     }
-    finalize_daemon(coordinator, runtime, server, gateway, Some(message))
+    message
 }
 
 fn flush_startup_log(
@@ -156,23 +165,23 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
 
     #[cfg(test)]
     test_hooks::barrier("initialize");
-    let mut runtime =
-        match DaemonRuntime::initialize_process(home.as_deref(), Arc::clone(&coordinator)) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                if startup_stop_observed(&coordinator, None) {
-                    return startup_abort(
-                        coordinator,
-                        None,
-                        None,
-                        None,
-                        "initialize",
-                        Some(error.to_string()),
-                    );
-                }
-                return finalize_daemon(coordinator, None, None, None, Some(error.to_string()));
-            }
-        };
+    let mut cleanup = StartupCleanup::default();
+    let mut runtime = match DaemonRuntime::initialize_process(
+        home.as_deref(),
+        Arc::clone(&coordinator),
+        &mut cleanup,
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let error = error.to_string();
+            let message = if startup_stop_observed(&coordinator, cleanup.runtime.as_ref()) {
+                startup_abort_message(&coordinator, "initialize", Some(error))
+            } else {
+                error
+            };
+            return finalize_initialization_failure(coordinator, cleanup, message);
+        }
+    };
     runtime
         .nodes()
         .attach_unlink_stop_check(enrollment_write_stop_check(

@@ -9,7 +9,7 @@
 
 - 常规端到端用例使用真实安装包、`nexcab update` 和配套的原生守护进程，覆盖预检、一致性备份、暂存、同卷切换、验证与隔离恢复。通过 CLI 写入本机别名，检查同版本升级保留原拼写、完整 ID 和映射，在恢复副本中查询并清除后核对原库与备份。畸形别名数据和同名错误索引须在切换前拒绝。命令行用例验证 `--recover` 续做及 `--restore` 恢复到独立目录。
 - 确定性中断用例通过 [native.cjs](fixtures/native.cjs) 启动 Linux 上用 Cargo 生成的 `nexcabd` 单测二进制。该二进制执行相同的 Rust 维护流程，在指定步骤保存前后暂停或结束。发布包只包含普通构建的两个程序。
-- [database.cjs](fixtures/database.cjs) 和 [journal.cjs](fixtures/journal.cjs) 构造并读取 SQLite 业务状态，模拟保留待提交写事务的进程。验证备份和暂存时也通过文件、账本和退出码观察结果。
+- [database.cjs](fixtures/database.cjs) 构造 SQLite 业务状态，在实例停机后通过隔离副本查询。[wal.cjs](fixtures/wal.cjs) 构造已提交且尚未回写主库的 WAL，用于核对伴生文件拒绝与证据保全。验证备份和暂存时也通过文件、账本和退出码观察结果。
 - [network.cjs](fixtures/network.cjs) 提供测试回环地址上的 HTTP 与套接字进程。Linux 的 `flock --no-fork` 可让测试进程同时持有真实实例锁和网关监听，供归属核对。
 - [status-pipe.rs](fixtures/status-pipe.rs) 在 Linux 上即时构建，验证超过单页管道容量的状态报告。
 

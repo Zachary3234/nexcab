@@ -3,7 +3,7 @@
 use nexcab_gateway::{RemoteNodeRouter, RemoteRouteError, RemoteStream};
 use nexcab_protocol::message::{NodeMessage, ServiceInvoke, ServiceRejectCode, UpgradeKind};
 
-use crate::directory_sync::{DirectorySyncError, NodeResolution, SyncState, retry_sqlite_until};
+use crate::directory_sync::{DirectorySyncError, NodeResolution, retry_sqlite_until};
 use crate::session::read_node_message;
 use tokio::time::Instant;
 
@@ -26,16 +26,10 @@ impl InvocationCoordinator {
         }
     }
 
-    async fn match_remote_entry(
-        &self,
-        peer: &str,
+    fn match_remote_entry(
+        update: &nexcab_protocol::message::DirectoryUpdate,
         service_path: &str,
-        deadline: Instant,
-    ) -> Result<Option<String>, RemoteRouteError> {
-        let projection = route_read(deadline, || self.directory_sync.projection(peer)).await?;
-        let Some(update) = projection else {
-            return Ok(None);
-        };
+    ) -> Option<String> {
         for entry in &update.entries {
             if entry.service.endpoint_type != nexcab_protocol::message::EndpointType::HttpPath {
                 continue;
@@ -49,10 +43,10 @@ impl InvocationCoordinator {
                 service_path == endpoint
             };
             if matched {
-                return Ok(Some(endpoint.to_owned()));
+                return Some(endpoint.to_owned());
             }
         }
-        Ok(None)
+        None
     }
 
     /// Resolves one cross-node invocation target: peer id, outbound grant,
@@ -64,10 +58,8 @@ impl InvocationCoordinator {
         requires_websocket: bool,
         deadline: Instant,
     ) -> Result<ResolvedInvocation, RemoteRouteError> {
-        let outbound = route_read(deadline, || {
-            self.directory_sync.active_outbound_grant(&peer)
-        })
-        .await?;
+        let (outbound, projection, confirmed) =
+            route_read(deadline, || self.directory_sync.outbound_projection(&peer)).await?;
         let Some(grant_id) = outbound else {
             return Err(RemoteRouteError::Unauthorized);
         };
@@ -77,16 +69,13 @@ impl InvocationCoordinator {
         let Some(generation) = peers.current_generation(&peer) else {
             return Err(RemoteRouteError::Unavailable);
         };
-        let status = route_read(deadline, || self.directory_sync.sync_status(&peer)).await?;
-        if status.state != SyncState::Synced || status.generation != Some(generation) {
+        if confirmed != Some(generation) {
             return Err(RemoteRouteError::Unavailable);
         }
-        let Some(registered_path) = self
-            .match_remote_entry(&peer, service_path, deadline)
-            .await?
-        else {
-            return Err(RemoteRouteError::NotFound);
-        };
+        let registered_path = projection
+            .as_ref()
+            .and_then(|update| Self::match_remote_entry(update, service_path))
+            .ok_or(RemoteRouteError::NotFound)?;
         if requires_websocket {
             let websocket_enabled = self.websocket_enabled(&peer);
             if !self.generation_is_current(&peer, generation) {

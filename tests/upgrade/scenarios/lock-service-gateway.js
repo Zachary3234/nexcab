@@ -4,12 +4,14 @@
 
 const { spawn, spawnSync } = require("node:child_process");
 const assert = require("node:assert");
+const { once } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
 
 const {
   ENGINE,
+  FIXTURE_NODE_ID,
   callNative,
   fileSha256,
   run,
@@ -75,6 +77,43 @@ function listenerMatches(port, host, pid) {
   const address = host.includes(":") ? "[" + host + "]:" + port : host + ":" + port;
   return callNative({ op: "service-listener", address, pid });
 }
+
+async function stopDatabaseHolder(holder) {
+  if (!holder.pid || holder.exitCode !== null || holder.signalCode !== null) return;
+  holder.kill("SIGTERM");
+  try {
+    await waitChildExit(holder, 5000);
+  } catch (error) {
+    killHolder(holder);
+    throw error;
+  }
+}
+
+
+async function withManagedVerifyFixture(label, options, managedListener, check) {
+  const f = makeSystemdVerifyFixture(label, { ...options, managedListener });
+  await withStartedHolder(f.holder, () => check(f));
+}
+
+async function withStartedHolder(holder, check) {
+  try {
+    // A failed spawn emits error without a PID or an exit event.
+    await once(holder, "spawn");
+    await check();
+  } finally {
+    await stopDatabaseHolder(holder);
+  }
+}
+
+test("managed holder reports spawn failure without waiting for an exit event", async () => {
+  const missing = path.join(makeTempDir("missing-holder"), "missing");
+  const holder = spawn(missing, [], { stdio: "ignore", detached: true });
+  await assert.rejects(
+    withStartedHolder(holder, () => assert.fail("unstarted holder was used")),
+    { code: "ENOENT" },
+  );
+  assert.equal(holder.pid, undefined);
+});
 
 
 test("stopUserService confirms only stop rc 0, a not-running unit and a free lock", async () => {
@@ -267,7 +306,7 @@ test("systemd verification failure after a confirmed stop keeps manual state and
     upgradeDeclaration: null,
     service: { managed_by_systemd: true, active: "active" },
     targetVersion: "0.1.0",
-    nodeId: "fixture-node-id",
+    nodeId: FIXTURE_NODE_ID,
     config: { daemon: { gateway: "127.0.0.1:0" } },
   };
   const realPath = process.env.PATH;
@@ -335,32 +374,30 @@ test("a daemon that exits during the readiness wait fails promptly (no full-time
 
 
 test("systemd verification path checks status identity/schema, service list and gateway listen", async () => {
-  const { server, port } = await listenEphemeral();
-  try {
-    const f = makeSystemdVerifyFixture("sysd-verify-ok", {
-      statusFields: {
-        software_version: "0.1.0",
-        node_id: "fixture-node-id",
-        schema_version: "1",
-      },
-      gateway: `127.0.0.1:${port}`,
-    });
+  const port = await closedPort();
+  await withManagedVerifyFixture("sysd-verify-ok", {
+    statusFields: {
+      software_version: "0.1.0",
+      node_id: FIXTURE_NODE_ID,
+      schema_version: "1",
+    },
+    gateway: `127.0.0.1:${port}`,
+  }, { host: "127.0.0.1", port }, (f) => {
     const { thrown, result } = runSystemdVerify(f);
     assert.ok(!thrown, `systemd verification should succeed: ${thrown && thrown.message}`);
     assert.equal(result, undefined);
     assert.equal(f.ledger.steps.verified && f.ledger.steps.verified.outcome, "ok");
     assert.ok(f.ledger.post_verified_db_sha256, "verified database baseline recorded");
+    assert.match(f.ledger.post_verified_snapshot_sha256, /^[0-9a-f]{64}$/, "verified online WAL snapshot recorded");
     assert.match(f.stub.readLog(), /start nexcab\.service/);
-  } finally {
-    await closeServer(server);
-  }
+  });
 
   const failureCases = [
     {
       label: "service list unreachable",
       fixture: () =>
         makeSystemdVerifyFixture("sysd-verify-list", {
-          statusFields: { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" },
+          statusFields: { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" },
           serviceListStatus: 1,
         }),
       expect: /service list is not reachable/,
@@ -369,7 +406,7 @@ test("systemd verification path checks status identity/schema, service list and 
       label: "gateway not listening",
       fixture: async () =>
         makeSystemdVerifyFixture("sysd-verify-gateway", {
-          statusFields: { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" },
+          statusFields: { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" },
           gateway: `127.0.0.1:${await closedPort()}`,
         }),
       expect: /gateway port .* is not listening/,
@@ -386,7 +423,7 @@ test("systemd verification path checks status identity/schema, service list and 
       label: "missing schema version",
       fixture: () =>
         makeSystemdVerifyFixture("sysd-verify-schema", {
-          statusFields: { software_version: "0.1.0", node_id: "fixture-node-id" },
+          statusFields: { software_version: "0.1.0", node_id: FIXTURE_NODE_ID },
         }),
       expect: /did not report a schema version/,
     },
@@ -413,7 +450,7 @@ test("systemd verification path checks status identity/schema, service list and 
 
 test("the database gate rejects a managed start without requesting a stop", () => {
   const f = makeSystemdVerifyFixture("sysd-db-before-start", {
-    statusFields: { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" },
+    statusFields: { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" },
   });
   f.stub = makeSystemctlStub(path.join(f.dir, "observe-only"), { active: "active" });
   const companion = f.dbPath + "-journal";
@@ -432,7 +469,7 @@ test("the database gate rejects a managed start without requesting a stop", () =
 
 
 test("managed readiness cannot publish verification with invalid database evidence", async () => {
-  const statusFields = { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" };
+  const statusFields = { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" };
   const { server, port } = await listenEphemeral();
   try {
     for (const { name, code, problem } of [
@@ -441,7 +478,7 @@ test("managed readiness cannot publish verification with invalid database eviden
         code: [
           'const { DatabaseSync } = require("node:sqlite");',
           'const db = new DatabaseSync(process.argv[1], { enableForeignKeyConstraints: false });',
-          'db.exec("INSERT INTO tcp_mappings VALUES (12001, \'missing-identity\')");',
+          'db.exec("PRAGMA synchronous = FULL; CREATE TABLE fixture_fk (node_id TEXT REFERENCES local_identity(node_id)); INSERT INTO fixture_fk VALUES (\'missing-identity\')");',
           'db.close();',
         ].join("\n"),
         problem: /post-verification database failed foreign_key_check/,
@@ -699,7 +736,7 @@ test("active managed service holding the instance lock is allowed into the stop 
     const pidFile = path.join(holderDir, "daemon.pid");
     const stateFile = path.join(holderDir, "active");
     fs.writeFileSync(stateFile, "active\n");
-    const holder = spawn("flock", ["-xnF", scene.lockPath, process.execPath, NETWORK_FIXTURE, "hold", pidFile], { stdio: "ignore" });
+    const holder = spawn("flock", ["-xnF", scene.lockPath, process.execPath, NETWORK_FIXTURE, "hold", pidFile, scene.dbPath], { stdio: "ignore" });
     let sleepHolder = null;
     try {
       await waitFor(() => fs.existsSync(pidFile) && ENGINE.probeInstanceLock(scene.lockPath) === "held", 15000, "active holder did not take the lock");
@@ -757,36 +794,29 @@ test("active managed service holding the instance lock is allowed into the stop 
       assert.equal(readLedger(scene).phase, "completed");
       assert.match(readFileIfExists(path.join(scene.work, "stub-match", "calls.log")), /stop nexcab\.service/);
     } finally {
-      killHolder(holder);
       if (sleepHolder) killHolder(sleepHolder);
+      await stopDatabaseHolder(holder);
     }
   });
 });
 
 
 test("gateway verification supports default 5080, IPv6, explicit addresses and rejects unrelated listeners", async () => {
-  const statusFields = { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" };
+  const statusFields = { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" };
 
-  const runSuccessWithListener = async ({ host, port, gateway, config }) => {
-    const f = makeSystemdVerifyFixture(`gw-${host.replace(/[^a-z0-9]/gi, "")}-${port}`, {
+  const runSuccessWithListener = ({ host, port, gateway, config }) =>
+    withManagedVerifyFixture(`gw-${host.replace(/[^a-z0-9]/gi, "")}-${port}`, {
       statusFields,
       gateway: gateway || `${host}:${port}`,
       config,
-      mainPid: process.pid,
+    }, { host, port }, (f) => {
+      const { thrown } = runSystemdVerify(f);
+      assert.ok(!thrown, `gateway verification should succeed for ${gateway || f.preflight.config.daemon.gateway || "default"}: ${thrown && thrown.message}`);
     });
-    const { thrown } = runSystemdVerify(f);
-    assert.ok(!thrown, `gateway verification should succeed for ${gateway || "default"}: ${thrown && thrown.message}`);
-  };
 
   // Explicit IPv4 address.
-  {
-    const { server, port } = await listenOn("127.0.0.1", 0);
-    try {
-      await runSuccessWithListener({ host: "127.0.0.1", port });
-    } finally {
-      await closeServer(server);
-    }
-  }
+  await runSuccessWithListener({ host: "127.0.0.1", port: await closedPort() });
+
   // IPv6 loopback [::1]:port (skipped only when the host lacks IPv6).
   let v6;
   try {
@@ -795,20 +825,13 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
     v6 = null;
   }
   if (v6) {
-    try {
-      await runSuccessWithListener({ host: "::1", port: v6.port, gateway: `[::1]:${v6.port}` });
-    } finally {
-      await closeServer(v6.server);
-    }
+    await closeServer(v6.server);
+    await runSuccessWithListener({ host: "::1", port: v6.port, gateway: `[::1]:${v6.port}` });
   }
   // Explicit wildcard maps the connect probe to loopback.
   {
-    const { server, port } = await listenOn("127.0.0.1", 0);
-    try {
-      await runSuccessWithListener({ host: "0.0.0.0", port, gateway: `0.0.0.0:${port}` });
-    } finally {
-      await closeServer(server);
-    }
+    const port = await closedPort();
+    await runSuccessWithListener({ host: "127.0.0.1", port, gateway: `0.0.0.0:${port}` });
   }
   // Default 5080: occupied by our listener succeeds; after closing it the
   // missing default listener fails verification (not skipped).
@@ -819,15 +842,12 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
     defaultServer = null;
   }
   if (defaultServer) {
-    try {
-      await runSuccessWithListener({
-        host: "127.0.0.1",
-        port: 5080,
-        config: { daemon: { port: 0 } },
-      });
-    } finally {
-      await closeServer(defaultServer.server);
-    }
+    await closeServer(defaultServer.server);
+    await runSuccessWithListener({
+      host: "127.0.0.1",
+      port: 5080,
+      config: { daemon: { port: 0 } },
+    });
     const f = makeSystemdVerifyFixture("gw-default-missing", {
       statusFields,
       config: { daemon: { port: 0 } },
@@ -1020,12 +1040,12 @@ test("active managed service holding the instance lock and listening on configur
       const readyFile = path.join(dir, "ready");
       const stateFile = path.join(dir, "active");
       fs.writeFileSync(stateFile, "active\n");
-      const holder = spawn("flock", ["-xnF", scene.lockPath, process.execPath, NETWORK_FIXTURE, "hold", pidFile, readyFile, JSON.stringify(ports)], { stdio: "ignore" });
+      const holder = spawn("flock", ["-xnF", scene.lockPath, process.execPath, NETWORK_FIXTURE, "hold", pidFile, scene.dbPath, readyFile, JSON.stringify(ports)], { stdio: "ignore" });
       try {
         await waitFor(() => fs.existsSync(readyFile) && ENGINE.probeInstanceLock(scene.lockPath) === "held",
           15000, "active holder did not acquire the lock/bind ports");
       } catch (error) {
-        killHolder(holder);
+        await stopDatabaseHolder(holder);
         throw error;
       }
       const pid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
@@ -1053,7 +1073,7 @@ test("active managed service holding the instance lock and listening on configur
       return { holder, pid, makeStub };
     };
     const waitFree = async (items) => {
-      for (const item of items) killHolder(item.holder);
+      for (const item of items) await stopDatabaseHolder(item.holder);
       await waitFor(() => ENGINE.probeInstanceLock(scene.lockPath) === "free", 15000, "holder lock did not release");
     };
 
@@ -1129,14 +1149,14 @@ test("active managed service holding the instance lock and listening on configur
         fs.writeFileSync(configPath, originalConfig);
       }
     } finally {
-      for (const item of holders) killHolder(item.holder);
+      for (const item of holders) await stopDatabaseHolder(item.holder);
     }
   });
 });
 
 
 test("gateway socket ownership matches the configured bind address across same-port addresses", async () => {
-  const statusFields = { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" };
+  const statusFields = { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" };
   const spawnListener = async (host, port) => {
     const child = spawn(process.execPath, [NETWORK_FIXTURE, "listen", host, String(port)], { stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
@@ -1156,29 +1176,27 @@ test("gateway socket ownership matches the configured bind address across same-p
   // Sibling processes on the same port cannot satisfy each other's address proof.
   {
     const port = await freeGatewayPort();
-    const configured = await spawnListener("127.0.0.1", port);
-    let foreign;
+    const foreign = await spawnListener("127.0.0.2", port);
     try {
-      foreign = await spawnListener("127.0.0.2", port);
-      assert.ok(listenerMatches(port, "127.0.0.1", configured.pid), "configured address listener matched");
-      assert.ok(!listenerMatches(port, "127.0.0.1", foreign.pid), "different IPv4 address on the same port must not match");
-      assert.ok(listenerMatches(port, "127.0.0.2", foreign.pid), "foreign address matched on its own address");
-      assert.ok(!listenerMatches(port, "127.0.0.2", configured.pid), "configured listener is not attributed to the foreign address");
       const gateway = "127.0.0.1:" + port;
-      const f = makeSystemdVerifyFixture("gw-diff-address-fail", {
-        statusFields, gateway, mainPid: foreign.pid,
+      await withManagedVerifyFixture("gw-diff-address-ok", {
+        statusFields, gateway,
+      }, { host: "127.0.0.1", port }, (configured) => {
+        const success = runSystemdVerify(configured);
+        assert.ok(!success.thrown, "configured-address listener should verify: " + (success.thrown && success.thrown.message));
+        assert.ok(listenerMatches(port, "127.0.0.1", configured.holder.pid), "configured address listener matched");
+        assert.ok(!listenerMatches(port, "127.0.0.1", foreign.pid), "different IPv4 address on the same port must not match");
+        assert.ok(listenerMatches(port, "127.0.0.2", foreign.pid), "foreign address matched on its own address");
+        assert.ok(!listenerMatches(port, "127.0.0.2", configured.holder.pid), "configured listener is not attributed to the foreign address");
+        const f = makeSystemdVerifyFixture("gw-diff-address-fail", {
+          statusFields, gateway, mainPid: foreign.pid,
+        });
+        const { thrown } = runSystemdVerify(f);
+        assert.ok(thrown instanceof Error, "different-address listener must not pass ownership verification");
+        assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL);
+        assert.match(thrown.message, /different local address|unrelated process/i);
       });
-      const { thrown } = runSystemdVerify(f);
-      assert.ok(thrown instanceof Error, "different-address listener must not pass ownership verification");
-      assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL);
-      assert.match(thrown.message, /different local address|unrelated process/i);
-      const ok = makeSystemdVerifyFixture("gw-diff-address-ok", {
-        statusFields, gateway, mainPid: configured.pid,
-      });
-      const success = runSystemdVerify(ok);
-      assert.ok(!success.thrown, "configured-address listener should verify: " + (success.thrown && success.thrown.message));
     } finally {
-      killHolder(configured);
       killHolder(foreign);
     }
   }
@@ -1242,7 +1260,7 @@ test("ledger no-service policy is honored on re-entry even when --service is pas
     upgradeDeclaration: null,
     service: { ownership: "owned", managed_by_systemd: true, active: "active", enabled: "enabled" },
     targetVersion: "0.2.0",
-    nodeId: "fixture-node-id",
+    nodeId: FIXTURE_NODE_ID,
     config: { daemon: { gateway: `127.0.0.1:${port}` } },
   };
   f.ledger.service = preflight.service;
@@ -1268,7 +1286,7 @@ test("ledger no-service policy is honored on re-entry even when --service is pas
 
 test("gateway port 0 is a configuration failure and never skipped during verification", () => {
   const f = makeSystemdVerifyFixture("gw-port-zero", {
-    statusFields: { software_version: "0.1.0", node_id: "fixture-node-id", schema_version: "1" },
+    statusFields: { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" },
     gateway: "127.0.0.1:0",
     mainPid: process.pid,
   });

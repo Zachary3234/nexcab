@@ -15,7 +15,9 @@ use nexcab_gateway::{
 
 use crate::admin::AdminServer;
 use crate::gateway::GatewayService;
-use crate::runtime::{DaemonRuntime, wait_for_thread};
+use crate::runtime::{
+    DaemonRuntime, RuntimeError, StartupCleanup, StartupStorage, wait_for_thread,
+};
 
 use super::signals::shutdown_event_stats;
 use super::{EXIT_FAILURE, EXIT_OK};
@@ -35,9 +37,35 @@ const SHUTDOWN_EXIT_RESERVE: Duration = Duration::from_millis(20);
 /// and all failure causes/bits are preserved in diagnostics and exit status.
 pub(super) fn finalize_daemon(
     coordinator: Arc<StopCoordinator>,
+    runtime: Option<DaemonRuntime>,
+    server: Option<AdminServer>,
+    gateway: Option<GatewayService>,
+    startup_failure: Option<String>,
+) -> ExitCode {
+    finalize(coordinator, runtime, server, gateway, None, startup_failure)
+}
+
+pub(super) fn finalize_initialization_failure(
+    coordinator: Arc<StopCoordinator>,
+    cleanup: StartupCleanup,
+    error: String,
+) -> ExitCode {
+    finalize(
+        coordinator,
+        cleanup.runtime,
+        None,
+        None,
+        cleanup.storage,
+        Some(error),
+    )
+}
+
+fn finalize(
+    coordinator: Arc<StopCoordinator>,
     mut runtime: Option<DaemonRuntime>,
     mut server: Option<AdminServer>,
     mut gateway: Option<GatewayService>,
+    startup_storage: Option<StartupStorage>,
     startup_failure: Option<String>,
 ) -> ExitCode {
     if startup_failure.is_some() {
@@ -252,12 +280,19 @@ pub(super) fn finalize_daemon(
     let storage_deadline = total_deadline - SHUTDOWN_EXIT_RESERVE;
     let mut storage_close_error: Option<String> = None;
     let mut storage_unjoined = false;
-    if let Some(mut runtime) = runtime.take() {
-        let closables = runtime.take_closables();
+    let closables = runtime.as_mut().map(DaemonRuntime::take_closables);
+    if closables.is_some() || startup_storage.is_some() {
         match std::thread::Builder::new()
             .name("nexcab-storage-close".to_owned())
-            .spawn(move || closables.close_storage_and_log())
-        {
+            .spawn(move || {
+                let result = match closables {
+                    Some(closables) => closables.close_storage_and_log(),
+                    None => startup_storage
+                        .expect("startup storage")
+                        .close_storage_and_log(),
+                };
+                (Instant::now(), result)
+            }) {
             Ok(handle) => {
                 if !wait_for_thread(storage_deadline, || handle.is_finished()) {
                     storage_unjoined = true;
@@ -267,15 +302,8 @@ pub(super) fn finalize_daemon(
                             .to_owned(),
                     );
                 } else {
-                    match handle.join() {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            storage_close_error = Some(format!("runtime shutdown failed: {error}"));
-                        }
-                        Err(_) => {
-                            storage_close_error = Some("storage close thread panicked".to_owned());
-                        }
-                    }
+                    storage_close_error =
+                        completed_storage_close(t0, storage_deadline, handle.join());
                 }
             }
             Err(error) => {
@@ -283,6 +311,7 @@ pub(super) fn finalize_daemon(
             }
         }
     }
+    drop(runtime);
     let log_sync_incomplete = storage_unjoined;
     if let Some(error) = storage_close_error.as_ref() {
         coordinator.mark_failure(FAILURE_CLEANUP);
@@ -336,7 +365,9 @@ pub(super) fn finalize_daemon(
         eprintln!("nexcabd: {message}");
     }
     if coordinator.has_failure()
-        && (startup_failure.is_none() || coordinator.failures() & FAILURE_LOG_FLUSH != 0)
+        && (startup_failure.is_none()
+            || coordinator.failures() & FAILURE_LOG_FLUSH != 0
+            || storage_close_error.is_some())
     {
         eprintln!(
             "nexcabd: gateway shutdown budget: {final_failure_summary} admin_released_at_t0={:?} released_at_t0={:?}",
@@ -378,6 +409,30 @@ pub(super) fn finalize_daemon(
     }
 }
 
+fn completed_storage_close(
+    t0: Instant,
+    deadline: Instant,
+    outcome: std::thread::Result<(Instant, Result<(), RuntimeError>)>,
+) -> Option<String> {
+    let Ok((finished, result)) = outcome else {
+        return Some("storage close thread panicked".to_owned());
+    };
+    if deadline_exceeded(finished, deadline) {
+        let late = format!(
+            "storage/log close completed after budget: storage_closed_at_t0={:?} storage_deadline={:?}",
+            elapsed_since(t0, finished),
+            elapsed_since(t0, deadline)
+        );
+        return Some(match result {
+            Ok(()) => late,
+            Err(error) => format!("{late}; {error}"),
+        });
+    }
+    result
+        .err()
+        .map(|error| format!("runtime shutdown failed: {error}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_shutdown_summary(
     coordinator: &StopCoordinator,
@@ -414,4 +469,26 @@ fn format_shutdown_summary(
         cleanup_error.unwrap_or("none"),
         log_sync_incomplete,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_close_uses_the_worker_completion_at_its_own_deadline() {
+        let t0 = Instant::now();
+        let total = total_deadline_for(t0);
+        let deadline = total - SHUTDOWN_EXIT_RESERVE;
+
+        let joined = |finished| completed_storage_close(t0, deadline, Ok((finished, Ok(()))));
+        assert!(joined(deadline - Duration::from_millis(1)).is_none());
+        assert!(joined(deadline).is_none());
+
+        let finished = deadline + Duration::from_millis(2);
+        assert!(finished < total);
+        let error = joined(finished).unwrap();
+        assert!(error.contains("storage/log close completed after budget"));
+        assert!(error.contains("storage_closed_at_t0=182ms"));
+    }
 }

@@ -11,7 +11,7 @@ fn verify_reports_integrity_foreign_keys_and_identity_from_read_only_files() {
     let connection = Connection::open(&source).unwrap();
     connection
         .execute_batch(
-            "PRAGMA foreign_keys=OFF;
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF;
              CREATE TABLE local_identity (node_id TEXT PRIMARY KEY);
              INSERT INTO local_identity VALUES ('node');
              CREATE TABLE related (node_id TEXT REFERENCES local_identity(node_id));
@@ -97,6 +97,7 @@ fn maintenance_backup_requires_a_fresh_destination_and_preserves_the_frozen_dige
             .execute(sql, params![number, text, rusqlite::types::Null])
             .unwrap();
     }
+    connection.execute_batch("PRAGMA journal_mode=WAL").unwrap();
     drop(connection);
     let before = fs::read(&source).unwrap();
     let source_digest = db_digest(&source).unwrap();
@@ -127,7 +128,7 @@ fn maintenance_backup_requires_a_fresh_destination_and_preserves_the_frozen_dige
 }
 
 #[test]
-fn read_only_database_verification_refuses_wal_without_creating_companions() {
+fn offline_verification_reads_clean_wal_and_preserves_unowned_companions() {
     let root = tempdir().unwrap();
     let source = root.path().join("wal.sqlite");
     let connection = Connection::open(&source).unwrap();
@@ -141,6 +142,31 @@ fn read_only_database_verification_refuses_wal_without_creating_companions() {
     drop(connection);
     let before = fs::read(&source).unwrap();
     assert_eq!(&before[18..20], &[2, 2]);
+    assert_eq!(verify_db(&source).unwrap()["integrity"], json!(["ok"]));
+    assert_eq!(db_digest(&source).unwrap()["tables"]["t"]["rows"], 0);
+    assert_eq!(fs::read(&source).unwrap(), before);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+
+    let wal = root.path().join("wal.sqlite-wal");
+    fs::write(&wal, b"unowned").unwrap();
+    assert!(verify_db(&source).is_err());
+    assert!(db_digest(&source).is_err());
+    assert_eq!(fs::read(&source).unwrap(), before);
+    assert_eq!(fs::read(&wal).unwrap(), b"unowned");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn offline_verification_rejects_development_rollback_journals() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("rollback.sqlite");
+    nexcab_daemon::storage::create_database(&source, &"a".repeat(64)).unwrap();
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=DELETE")
+        .unwrap();
+    let before = fs::read(&source).unwrap();
+    assert_eq!(&before[18..20], &[1, 1]);
     assert!(verify_db(&source).is_err());
     assert!(db_digest(&source).is_err());
     assert_eq!(fs::read(&source).unwrap(), before);

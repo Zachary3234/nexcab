@@ -1,4 +1,4 @@
-//! Bounded FIFO for the five connections of a running daemon.
+//! Admission metadata only. No connection or filesystem I/O under this lock.
 
 use std::collections::VecDeque;
 use std::sync::{
@@ -8,17 +8,13 @@ use std::sync::{
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use crate::runtime::RuntimeFiles;
 use nexcab_gateway::{StopCause, StopCoordinator};
 
-use super::{Refusal, Role, retry};
+use super::{Budget, Refusal, Role, pool::Pool, retry};
 
-// Waiting outside business locks allows several callers on a single role.
-// Keep capacity for the one mapping worker and, until the daemon publishes,
-// for its startup thread. A slot never grants priority over a FIFO waiter.
-const CAPACITY: usize = 5;
-const MAPPING: usize = CAPACITY - 1;
-const PUBLICATION: usize = MAPPING - 1;
+pub(super) const READERS: usize = 4;
+const WRITE_CAPACITY: usize = 5;
+const READ_CAPACITY: usize = READERS + 5;
 
 #[derive(Clone, Copy)]
 pub(super) enum Request {
@@ -36,25 +32,88 @@ impl From<Role> for Request {
     }
 }
 
-#[derive(Default, Debug)]
-struct State {
-    owner: Option<ThreadId>,
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Lane {
+    Writer,
+    Reader,
+}
+
+pub(super) enum Admission {
+    Acquired,
+    Notified,
+    Refused(Refusal),
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct Line {
+    active: Vec<Option<(ThreadId, Instant)>>,
     waiting: VecDeque<ThreadId>,
-    occupied: [bool; CAPACITY],
+    occupied: Vec<bool>,
+}
+
+impl Line {
+    fn new(concurrency: usize, capacity: usize) -> Self {
+        Self {
+            active: vec![None; concurrency],
+            occupied: vec![false; capacity],
+            waiting: VecDeque::new(),
+        }
+    }
+
+    // Reserve admission, never priority, for the mapping worker and startup.
+    fn slot(&self, request: Request, starting: bool) -> Option<usize> {
+        let mapping = self.occupied.len() - 1;
+        let mut range = match request {
+            Request::Mapping => mapping..mapping + 1,
+            Request::Publication if starting => mapping - 1..mapping,
+            _ if starting => 0..mapping - 1,
+            _ => 0..mapping,
+        };
+        range.find(|&i| !self.occupied[i])
+    }
+
+    fn idle(&self) -> Option<usize> {
+        self.active.iter().position(Option::is_none)
+    }
+
+    fn holds(&self, caller: ThreadId) -> bool {
+        self.active.iter().flatten().any(|(id, _)| *id == caller)
+    }
+
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        self.occupied.iter().filter(|used| **used).count() - self.active.iter().flatten().count()
+    }
+}
+
+#[derive(Debug)]
+struct State {
+    writer: Line,
+    reader: Line,
     published: bool,
     sealed: Option<Refusal>,
     starting: Option<Instant>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            writer: Line::new(1, WRITE_CAPACITY),
+            reader: Line::new(READERS, READ_CAPACITY),
+            published: false,
+            sealed: None,
+            starting: None,
+        }
+    }
+}
+
 impl State {
-    fn slot(&self, request: Request, daemon: bool) -> Result<usize, Refusal> {
-        let mut range = match request {
-            Request::Mapping => MAPPING..CAPACITY,
-            Request::Publication if daemon && !self.published => PUBLICATION..MAPPING,
-            _ if daemon && !self.published => 0..PUBLICATION,
-            _ => 0..MAPPING,
-        };
-        range.find(|&i| !self.occupied[i]).ok_or(Refusal::Full)
+    fn line(&mut self, lane: Lane) -> &mut Line {
+        match lane {
+            Lane::Writer => &mut self.writer,
+            Lane::Reader => &mut self.reader,
+        }
     }
 }
 
@@ -93,7 +152,7 @@ pub(crate) struct Scheduler {
     available: tokio::sync::Notify,
     process: OnceLock<Arc<StopCoordinator>>,
     node_failed: OnceLock<Arc<AtomicBool>>,
-    pub(super) files: std::sync::Weak<RuntimeFiles>,
+    pub(super) pool: Option<Pool>,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -104,18 +163,25 @@ impl std::fmt::Debug for Scheduler {
     }
 }
 
-#[must_use]
+#[derive(Clone, Copy)]
+pub(super) struct Ticket {
+    lane: Lane,
+    slot: usize,
+}
+
 // A turn belongs to its acquiring thread and must not travel with a future.
-pub(super) struct Turn<'a>(
-    &'a Scheduler,
-    usize,
-    std::marker::PhantomData<std::rc::Rc<()>>,
-);
+#[must_use]
+pub(super) struct Turn<'a> {
+    pub(super) scheduler: &'a Scheduler,
+    pub(super) index: usize,
+    ticket: Ticket,
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
 
 impl Scheduler {
-    pub(crate) fn for_files(files: &Arc<RuntimeFiles>) -> Self {
+    pub(super) fn pooled(pool: Pool) -> Self {
         Self {
-            files: Arc::downgrade(files),
+            pool: Some(pool),
             ..Self::default()
         }
     }
@@ -138,8 +204,6 @@ impl Scheduler {
         if let Some(reason) = state.sealed {
             return Some(reason);
         }
-        // The process signal handler only writes an atomic flag. Never call
-        // a user-provided stop predicate while holding the queue lock.
         if let Some(process) = self.process.get() {
             if crate::app::shutdown_requested() {
                 process.request_stop(StopCause::Signal);
@@ -161,32 +225,68 @@ impl Scheduler {
             .then_some(Refusal::Expired)
     }
 
+    fn idle(&self, lane: Lane, line: &Line) -> Option<usize> {
+        if matches!(lane, Lane::Reader)
+            && self.pool.as_ref().is_some_and(Pool::throttled)
+            && line.active.iter().any(Option::is_some)
+        {
+            None
+        } else {
+            line.idle()
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn enter(
         &self,
         limit: Instant,
-        budget: Option<super::Budget>,
+        budget: Option<Budget>,
     ) -> Result<Turn<'_>, Refusal> {
-        self.enter_inner(Request::Ordinary, limit, budget, None)
+        self.enter_inner(Lane::Writer, Request::Ordinary, limit, budget, None)
     }
 
     pub(super) fn acquire(
         self: &Arc<Self>,
+        lane: Lane,
         request: Request,
-        budget: Option<super::Budget>,
+        budget: Option<Budget>,
     ) -> Result<Turn<'_>, Refusal> {
-        self.enter_inner(request, retry::fallback(request), budget, Some(self))
+        let started = Instant::now();
+        let result = self.enter_inner(lane, request, retry::fallback(request), budget, Some(self));
+        if let Some(pool) = &self.pool {
+            let outcome = match result.as_ref() {
+                Ok(_) => Admission::Acquired,
+                // The deferred ticket records the outcome when its wait ends.
+                Err(Refusal::Waiting) => return result,
+                Err(reason) => Admission::Refused(*reason),
+            };
+            pool.metrics.admission(lane, started.elapsed(), outcome);
+        }
+        result
     }
 
     pub(crate) fn published(&self) {
         self.state.lock().expect("database queue").published = true;
     }
 
+    pub(super) fn oldest(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .expect("database queue")
+            .reader
+            .active
+            .iter()
+            .flatten()
+            .map(|(_, since)| *since)
+            .min()
+    }
+
     fn enter_inner(
         &self,
+        lane: Lane,
         request: Request,
         limit: Instant,
-        budget: Option<super::Budget>,
+        budget: Option<Budget>,
         queue: Option<&Arc<Self>>,
     ) -> Result<Turn<'_>, Refusal> {
         let caller = thread::current().id();
@@ -194,34 +294,36 @@ impl Scheduler {
         if let Some(reason) = self.refusal(&state) {
             return Err(reason);
         }
-        if state.owner == Some(caller) {
+        if state.writer.holds(caller) || state.reader.holds(caller) {
             return Err(Refusal::Reentrant);
         }
-        let slot = state.slot(request, self.process.get().is_some())?;
-        let idle = state.owner.is_none() && state.waiting.is_empty();
-        if idle && let Some(budget) = budget {
+        if let Some(budget) = budget {
             budget.check()?;
         }
-        state.occupied[slot] = true;
-        if idle {
-            state.owner = Some(caller);
-            return Ok(Turn(self, slot, std::marker::PhantomData));
-        }
-        // Never retain a turn across a business-lock reacquisition or await.
-        // The caller retries admission only after dropping all of its guards.
-        if let Some(queue) = queue
-            && retry::defer(queue, slot)
+        let reserve =
+            matches!(lane, Lane::Writer) && self.process.get().is_some() && !state.published;
+        let line = state.line(lane);
+        let slot = line.slot(request, reserve).ok_or(Refusal::Full)?;
+        let ticket = Ticket { lane, slot };
+        let mut immediate = self.idle(lane, line).is_some() && line.waiting.is_empty();
+        line.occupied[slot] = true;
+        // Never reserve a turn while reacquiring business locks or awaiting.
+        if !immediate
+            && let Some(queue) = queue
+            && retry::defer(queue, ticket)
         {
             return Err(Refusal::Waiting);
         }
         let deadline = budget.map_or(limit, |b| b.deadline.min(limit));
-        state.waiting.push_back(caller);
+        line.waiting.push_back(caller);
         loop {
             let now = Instant::now();
             let refused = self.refusal(&state);
-            if refused.is_some() || now >= deadline {
-                state.waiting.retain(|id| *id != caller);
-                state.occupied[slot] = false;
+            let wake = state.starting.map_or(deadline, |end| end.min(deadline));
+            let line = state.line(lane);
+            if refused.is_some() || (!immediate && now >= deadline) {
+                line.waiting.retain(|id| *id != caller);
+                line.occupied[slot] = false;
                 drop(state);
                 self.wake();
                 let timeout = if budget.is_some_and(|b| now >= b.deadline) {
@@ -231,14 +333,19 @@ impl Scheduler {
                 };
                 return Err(refused.unwrap_or(timeout));
             }
-            if state.owner.is_none() && state.waiting.front() == Some(&caller) {
-                state.waiting.pop_front();
-                state.owner = Some(caller);
-                return Ok(Turn(self, slot, std::marker::PhantomData));
+            if line.waiting.front() == Some(&caller)
+                && let Some(index) = self.idle(lane, line)
+            {
+                line.waiting.pop_front();
+                line.active[index] = Some((caller, now));
+                return Ok(Turn {
+                    scheduler: self,
+                    index,
+                    ticket,
+                    _local: std::marker::PhantomData,
+                });
             }
-            // The admin thread can itself be waiting for a mapping reply, so
-            // observing process stop cannot depend on it reaching finalize.
-            let wake = state.starting.map_or(deadline, |end| end.min(deadline));
+            immediate = false;
             state = self
                 .changed
                 .wait_timeout(
@@ -272,90 +379,122 @@ impl Scheduler {
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         let state = self.state.lock().unwrap();
-        state.occupied.into_iter().filter(|used| *used).count() - usize::from(state.owner.is_some())
+        state.writer.queued() + state.reader.queued()
     }
 }
 
 impl Turn<'_> {
     pub(super) fn check(&self) -> Result<(), Refusal> {
-        self.0.check()
+        self.scheduler.check()
     }
 
     pub(super) fn quarantine(&self) {
-        self.0.state.lock().expect("database queue").sealed = Some(Refusal::Dirty);
-        self.0.wake();
+        self.scheduler.state.lock().expect("database queue").sealed = Some(Refusal::Dirty);
+        self.scheduler.wake();
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().expect("database queue");
-        state.owner = None;
-        state.occupied[self.1] = false;
+        let mut state = self.scheduler.state.lock().expect("database queue");
+        let line = state.line(self.ticket.lane);
+        line.active[self.index] = None;
+        line.occupied[self.ticket.slot] = false;
         if thread::panicking() {
             state.sealed = Some(Refusal::Dirty);
         }
         drop(state);
-        self.0.wake();
+        self.scheduler.wake();
     }
 }
 
-/// A bounded interest in an idle queue, never a reservation. A reserved
-/// turn here could deadlock a synchronous caller holding a business lock.
-pub(super) struct Waiting(pub(super) Arc<Scheduler>, pub(super) usize);
+pub(super) struct Waiting {
+    scheduler: Arc<Scheduler>,
+    ticket: Ticket,
+    since: Instant,
+    result: Option<Result<(), Refusal>>,
+}
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.state.lock().expect("database queue").occupied[self.1] = false;
+        let mut state = self.scheduler.state.lock().expect("database queue");
+        state.line(self.ticket.lane).occupied[self.ticket.slot] = false;
+        drop(state);
+        if let Some(pool) = &self.scheduler.pool {
+            let outcome = match self.result {
+                Some(Ok(())) => Admission::Notified,
+                Some(Err(reason)) => Admission::Refused(reason),
+                None => Admission::Cancelled,
+            };
+            pool.metrics
+                .admission(self.ticket.lane, self.since.elapsed(), outcome);
+        }
     }
 }
 
 impl Waiting {
-    fn ready(&self, state: &State, end: Instant) -> Result<bool, Refusal> {
-        if let Some(reason) = self.0.refusal(state) {
+    pub(super) fn new(scheduler: Arc<Scheduler>, ticket: Ticket) -> Self {
+        Self {
+            scheduler,
+            ticket,
+            since: Instant::now(),
+            result: None,
+        }
+    }
+
+    fn ready(&self, state: &mut State, end: Instant) -> Result<bool, Refusal> {
+        if let Some(reason) = self.scheduler.refusal(state) {
             return Err(reason);
         }
         if Instant::now() >= end {
             return Err(Refusal::Expired);
         }
-        Ok(state.owner.is_none() && state.waiting.is_empty())
+        let line = state.line(self.ticket.lane);
+        Ok(self.scheduler.idle(self.ticket.lane, line).is_some() && line.waiting.is_empty())
     }
 
-    pub(super) fn wait(self, end: Instant, stop: &impl Fn() -> bool) -> Result<(), Refusal> {
-        loop {
+    pub(super) fn wait(mut self, end: Instant, stop: &impl Fn() -> bool) -> Result<(), Refusal> {
+        let result = loop {
             if stop() {
-                return Err(Refusal::Closed);
+                break Err(Refusal::Closed);
             }
-            let state = self.0.state.lock().expect("database queue");
-            if self.ready(&state, end)? {
-                return Ok(());
+            let mut state = self.scheduler.state.lock().expect("database queue");
+            match self.ready(&mut state, end) {
+                Ok(false) => drop(
+                    self.scheduler
+                        .changed
+                        .wait_timeout(state, retry::delay(end))
+                        .expect("database queue"),
+                ),
+                ready => break ready.map(|_| ()),
             }
-            let delay = retry::delay(end);
-            drop(
-                self.0
-                    .changed
-                    .wait_timeout(state, delay)
-                    .expect("database queue"),
-            );
-        }
+        };
+        self.result = Some(result);
+        result
     }
 
     pub(super) async fn wait_async(
-        self,
+        mut self,
         end: Instant,
         stop: &impl Fn() -> bool,
     ) -> Result<(), Refusal> {
-        loop {
+        let result = loop {
             if stop() {
-                return Err(Refusal::Closed);
+                break Err(Refusal::Closed);
             }
-            // Subscribe before the check, including when the holder just
-            // finished. Atomic signal flags alone do not notify the queue.
-            let wake = self.0.available.notified();
-            if self.ready(&self.0.state.lock().expect("database queue"), end)? {
-                return Ok(());
+            let wake = self.scheduler.available.notified();
+            let ready = self.ready(
+                &mut self.scheduler.state.lock().expect("database queue"),
+                end,
+            );
+            match ready {
+                Ok(false) => {
+                    let _ = tokio::time::timeout(retry::delay(end), wake).await;
+                }
+                ready => break ready.map(|_| ()),
             }
-            let _ = tokio::time::timeout(retry::delay(end), wake).await;
-        }
+        };
+        self.result = Some(result);
+        result
     }
 }

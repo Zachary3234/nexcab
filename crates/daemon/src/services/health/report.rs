@@ -1,6 +1,6 @@
 //! Health coordinator lifecycle, report intake, probe bookkeeping and report building.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -9,11 +9,11 @@ use nexcab_protocol::message::{
     HealthReport, NodeMessage, ServiceHealth, ServiceStatus, encode_message,
 };
 
+use crate::storage::open_database;
 use crate::storage::scheduler::{Database, Role, Scheduler};
-use crate::storage::{FileIdentity, open_component_database, open_database};
 
 use super::probe::{ProbeState, ProbeTracker};
-use super::store::{current_outbound_grant, current_projection_version, projection_entry_ids};
+use super::store::{current_outbound_grant, current_projection};
 use super::types::{
     HEALTH_REPORT_TTL_MS, HealthCoordinator, HealthError, HealthLogSink, HealthState, HealthView,
     PeerHealth, ReportOutcome,
@@ -37,17 +37,11 @@ impl HealthCoordinator {
         ))
     }
 
-    pub(crate) fn open_attached(
-        path: &Path,
+    pub(crate) fn attached(
         local_node_id: impl Into<String>,
-        expected: &FileIdentity,
         scheduler: &std::sync::Arc<Scheduler>,
-    ) -> Result<Self, HealthError> {
-        let (connection, _) = open_component_database(path, Some(expected))?;
-        Ok(Self::from_database(
-            Database::new(connection, scheduler, Role::Health),
-            local_node_id,
-        ))
+    ) -> Self {
+        Self::from_database(Database::attached(scheduler, Role::Health), local_node_id)
     }
 
     fn from_database(connection: Database, local_node_id: impl Into<String>) -> Self {
@@ -93,6 +87,16 @@ impl HealthCoordinator {
     /// Returns the interval between outgoing owner health reports.
     pub fn report_interval(&self) -> Duration {
         self.report_interval
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_reads_busy(&self, active: bool) {
+        self.state
+            .lock()
+            .expect("health state")
+            .connection
+            .read_busy
+            .store(active, std::sync::atomic::Ordering::Release);
     }
 
     /// Returns the local node id.
@@ -150,8 +154,18 @@ impl HealthCoordinator {
 
     /// Clears health for a peer whose outbound grant was revoked.
     pub fn revoke_outbound(&self, peer: &str) {
+        self.clear_outbound(peer, None);
+    }
+
+    pub(crate) fn retire_grant(&self, peer: &str, grant_id: &str) {
+        self.clear_outbound(peer, Some(grant_id));
+    }
+
+    fn clear_outbound(&self, peer: &str, retired: Option<&str>) {
         let mut state = self.state.lock().expect("health state");
-        if let Some(peer_health) = state.peers.get_mut(peer) {
+        if let Some(peer_health) = state.peers.get_mut(peer)
+            && retired.is_none_or(|grant| peer_health.grant_id.as_deref() == Some(grant))
+        {
             peer_health.views.clear();
             peer_health.last_seq = None;
             peer_health.grant_id = None;
@@ -225,10 +239,12 @@ impl HealthCoordinator {
         };
 
         let mut state = self.state.lock().expect("health state");
-        let active_grant = current_outbound_grant(&*state.connection.read()?, peer)?;
+        let connection = state.connection.read()?;
+        let active_grant = current_outbound_grant(&connection, peer)?;
         match active_grant {
             Some(active) if active == grant_id => {}
             Some(active) => {
+                drop(connection);
                 self.log(&format!(
                     "health: report rejected peer={peer} generation={generation} error=grant_mismatch"
                 ));
@@ -238,6 +254,7 @@ impl HealthCoordinator {
                 });
             }
             None => {
+                drop(connection);
                 self.log(&format!(
                     "health: report rejected peer={peer} generation={generation} error=unauthorized"
                 ));
@@ -248,10 +265,13 @@ impl HealthCoordinator {
             }
         }
 
-        let current_version = current_projection_version(&*state.connection.read()?, peer)?
-            .ok_or_else(|| HealthError::NoDirectory {
+        let projection =
+            current_projection(&connection, peer)?.ok_or_else(|| HealthError::NoDirectory {
                 peer: peer.to_owned(),
             })?;
+
+        drop(connection);
+        let current_version = projection.version;
 
         {
             let peer_health = state
@@ -316,7 +336,11 @@ impl HealthCoordinator {
             }
         }
 
-        let known = projection_entry_ids(&*state.connection.read()?, peer)?;
+        let known: BTreeSet<_> = projection
+            .entries
+            .into_iter()
+            .map(|entry| entry.service.entry_id)
+            .collect();
         let mut updated = 0usize;
         let mut ignored_unknown = 0usize;
         let mut statuses: Vec<String> = Vec::new();

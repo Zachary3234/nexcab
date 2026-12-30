@@ -390,8 +390,11 @@ fn run_attempt(attempt: usize, window_guard: Duration) -> AttemptOutcome {
 
     let Some(retry_seen) = wait_for_retry_phase(&home, &mut daemon, &reader, seed_version) else {
         // Lost race: release the lock, stop the ready daemon, retry.
-        let _ = lock.execute_batch("ROLLBACK");
-        let _ = daemon.stop();
+        lock.execute_batch("ROLLBACK")
+            .expect("release racing writer");
+        drop(reader);
+        lock.close().expect("close external connection");
+        assert!(daemon.stop().success(), "clean stop after lost race");
         return AttemptOutcome::RaceLost;
     };
     assert!(
@@ -470,7 +473,10 @@ fn run_attempt(attempt: usize, window_guard: Duration) -> AttemptOutcome {
         "the seed run and the recovery each publish exactly once"
     );
 
-    // Clean stop and endpoint release.
+    // Close both external handles before requesting a clean WAL shutdown.
+    // The separate lifecycle case checks refusal with an outstanding reader.
+    drop(reader);
+    lock.close().expect("close external connection");
     let exit = daemon.stop();
     assert!(
         exit.success(),

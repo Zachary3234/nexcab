@@ -1,7 +1,7 @@
 //! Issuer-side preparation, confirmation, and operation views.
 
 use nexcab_transport::random_hex;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 
 use super::EnrollmentStore;
 use super::codec::{
@@ -177,8 +177,31 @@ impl EnrollmentStore {
         applicant_addresses: &str,
         now: u64,
     ) -> Result<OperationView, EnrollmentError> {
+        self.confirm_operation_tracked(
+            applicant_node,
+            issuer_node,
+            operation_id,
+            confirmed,
+            applicant_addresses,
+            now,
+            &mut Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn confirm_operation_tracked(
+        &mut self,
+        applicant_node: &str,
+        issuer_node: &str,
+        operation_id: &str,
+        confirmed: &[GrantRef],
+        applicant_addresses: &str,
+        now: u64,
+        retired: &mut Vec<super::RelationRecord>,
+    ) -> Result<OperationView, EnrollmentError> {
         let mut connection = self.checked_writer()?;
         let tx = Self::begin_write(&mut connection)?;
+        let previous = Self::relations_at(&tx, applicant_node)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -415,7 +438,7 @@ impl EnrollmentStore {
             "UPDATE invites SET state = 'consumed' WHERE operation_id = ?1",
             params![operation_id],
         )?;
-        tx.commit()?;
+        *retired = Self::commit_relations(tx, applicant_node, previous)?;
         if overall == GrantState::Committed {
             Ok(view_for(&op))
         } else {
@@ -426,10 +449,8 @@ impl EnrollmentStore {
     /// Returns the operation view stored under `operation_id` (issuer or
     /// applicant side) for diagnostics and restart tests.
     pub fn operation_view(&mut self, operation_id: &str) -> Result<OperationView, EnrollmentError> {
-        let mut connection = self.database.write()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let op = Self::load_op(&tx, operation_id)?.ok_or(EnrollmentError::NotFound)?;
-        tx.commit()?;
+        let connection = self.database.read()?;
+        let op = Self::load_op(&connection, operation_id)?.ok_or(EnrollmentError::NotFound)?;
         drop(connection);
         Ok(view_for(&op))
     }

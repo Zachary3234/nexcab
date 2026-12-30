@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use crate::config::NodeMode;
-use crate::enrollment::{EnrollmentError, EnrollmentStore, PeerDialHints};
+use crate::enrollment::{EnrollmentError, EnrollmentReader, EnrollmentStore, PeerDialHints};
 #[cfg(test)]
 use crate::storage::scheduler::Refusal;
 use crate::storage::scheduler::retry::{self, Limit};
@@ -92,7 +92,7 @@ pub trait RemoteRevocationHandler: Send + Sync {
 
 /// Directory backed by the daemon configuration and enrollment store.
 pub struct StorePeerDirectory {
-    store: Arc<Mutex<EnrollmentStore>>,
+    reads: EnrollmentReader,
     local_node_id: String,
     mode: NodeMode,
 }
@@ -101,7 +101,7 @@ impl StorePeerDirectory {
     /// Creates a store-backed directory for the local node.
     pub fn new(store: Arc<Mutex<EnrollmentStore>>, local_node_id: String, mode: NodeMode) -> Self {
         Self {
-            store,
+            reads: EnrollmentReader::new(&store),
             local_node_id,
             mode,
         }
@@ -110,11 +110,7 @@ impl StorePeerDirectory {
 
 impl PeerDirectory for StorePeerDirectory {
     fn checked_peers(&self) -> Result<Vec<String>, EnrollmentError> {
-        let mut store = self
-            .store
-            .lock()
-            .map_err(|_| EnrollmentError::Conflict("enrollment store unavailable".into()))?;
-        store.active_relation_peers()
+        self.reads.read(EnrollmentStore::active_relation_peers_at)
     }
 
     fn checked_environment(&self, peer: &str) -> Result<PeerEnvironment, EnrollmentError> {
@@ -122,16 +118,19 @@ impl PeerDirectory for StorePeerDirectory {
     }
 
     fn checked_address_policy(&self, peer: &str) -> Result<PolicyEnvironment, EnrollmentError> {
-        let mut store = self
-            .store
-            .lock()
-            .map_err(|_| EnrollmentError::Conflict("enrollment store unavailable".into()))?;
-        let relations = store.relations_for(peer)?;
-        let hints = store.peer_dial_hints(&self.local_node_id, peer)?;
-        let overrides = store.peer_address_override(peer)?;
+        let (has_active_grant, hints, overrides) = self.reads.read(|connection| {
+            let relations = EnrollmentStore::relations_at(connection, peer)?;
+            let hints = EnrollmentStore::peer_dial_hints_at(connection, &self.local_node_id, peer)?;
+            let overrides = EnrollmentStore::peer_address_override_at(connection, peer)?;
+            Ok((
+                relations.iter().any(|record| record.state == "active"),
+                hints,
+                overrides,
+            ))
+        })?;
         let env = PeerEnvironment {
             mode: self.mode,
-            has_active_grant: relations.iter().any(|record| record.state == "active"),
+            has_active_grant,
             addresses: effective_dial_addresses(&hints.addresses, overrides.as_deref()),
             credential: resolve_credential(&hints),
         };
@@ -144,42 +143,27 @@ impl PeerDirectory for StorePeerDirectory {
     }
 
     fn environment(&self, peer: &str) -> PeerEnvironment {
-        let (has_active_grant, hints, override_addresses) = {
-            let mut store = match self.store.lock() {
-                Ok(store) => store,
-                Err(_) => {
-                    return PeerEnvironment {
-                        mode: self.mode,
-                        has_active_grant: false,
-                        addresses: Vec::new(),
-                        credential: None,
-                    };
-                }
-            };
-            let grant = store
-                .relations_for(peer)
+        let snapshot = self.reads.read(|connection| {
+            let grant = EnrollmentStore::relations_at(connection, peer)
                 .map(|relations| relations.iter().any(|record| record.state == "active"))
                 .unwrap_or(false);
-            let hints = store
-                .peer_dial_hints(&self.local_node_id, peer)
+            let hints = EnrollmentStore::peer_dial_hints_at(connection, &self.local_node_id, peer)
                 .unwrap_or_default();
-            let override_addresses = match store.peer_address_override(peer) {
-                Ok(value) => value,
-                Err(_) => {
-                    // The committed override state cannot be read. Pause
-                    // dialing instead of treating the error as "no override"
-                    // and falling back to enrollment addresses.
-                    return PeerEnvironment {
-                        mode: self.mode,
-                        has_active_grant: grant,
-                        addresses: Vec::new(),
-                        credential: resolve_credential(&hints),
-                    };
-                }
+            let override_addresses = EnrollmentStore::peer_address_override_at(connection, peer);
+            Ok((grant, hints, override_addresses))
+        });
+        let Ok((has_active_grant, hints, override_addresses)) = snapshot else {
+            return PeerEnvironment {
+                mode: self.mode,
+                has_active_grant: false,
+                addresses: Vec::new(),
+                credential: None,
             };
-            (grant, hints, override_addresses)
         };
-        let addresses = effective_dial_addresses(&hints.addresses, override_addresses.as_deref());
+        // Unavailable override state pauses dialing.
+        let addresses = override_addresses
+            .map(|addresses| effective_dial_addresses(&hints.addresses, addresses.as_deref()))
+            .unwrap_or_default();
         let credential = resolve_credential(&hints);
         PeerEnvironment {
             mode: self.mode,

@@ -354,13 +354,25 @@ pub(in crate::maintenance) fn verify(
                 return Err(blocked(detail));
             }
         }
-        check_database(&ctx.db_path, &expected, "post-verification database")?;
-        let digest = file_sha(&ctx.db_path)?;
-        backup::check_companions(&ctx.db_path, "post-verification database")?;
+        let (digest, snapshot) = backup::verified_baseline(
+            ctx,
+            i64::try_from(expected.schema).map_err(|_| blocked("invalid verification schema"))?,
+            expected.node_id,
+            "post-verification database",
+            managed,
+        )?;
+        if managed && snapshot.is_none() {
+            return Err(blocked(
+                "the verified managed service released its instance lock",
+            ));
+        }
         if !managed && let Some(artifacts) = ledger["artifacts"].as_object_mut() {
             artifacts.remove("verify_pid");
         }
         ledger["post_verified_db_sha256"] = json!(digest);
+        if let Some(snapshot) = snapshot {
+            ledger["post_verified_snapshot_sha256"] = json!(snapshot);
+        }
         step_result(
             ctx,
             ledger,

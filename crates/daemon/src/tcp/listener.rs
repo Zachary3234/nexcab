@@ -64,21 +64,31 @@ const INITIAL_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(5);
 /// Upper bound for the accept error backoff.
 const MAX_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 
-/// Stable mapping key: owner node id plus the service entry id on that node.
+/// Identity of a listener on a remote service and outbound grant.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MappingKey {
     /// Owner node identifier (64 lowercase hex characters).
     pub source_node_id: String,
     /// Service entry identifier inside the owner node.
     pub entry_id: String,
+    pub(super) grant_id: String,
 }
 
 impl MappingKey {
     /// Creates a mapping key from its owner node id and entry id.
     pub fn new(source_node_id: impl Into<String>, entry_id: impl Into<String>) -> Self {
+        Self::for_grant(source_node_id, entry_id, "")
+    }
+
+    pub(super) fn for_grant(
+        source_node_id: impl Into<String>,
+        entry_id: impl Into<String>,
+        grant_id: impl Into<String>,
+    ) -> Self {
         Self {
             source_node_id: source_node_id.into(),
             entry_id: entry_id.into(),
+            grant_id: grant_id.into(),
         }
     }
 }

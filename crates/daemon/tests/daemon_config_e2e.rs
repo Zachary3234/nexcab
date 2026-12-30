@@ -570,6 +570,84 @@ fn wait_directory_watermark(home: &Path, owner: &str, version: i64) {
     }
 }
 
+fn peer_transition_tail(log: &str, peer: &str) -> String {
+    use std::fmt::Write as _;
+
+    let prefix = format!("INFO peer {peer} ");
+    let mut entries: Vec<_> = log
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            let (timestamp, message) = line.split_once(' ')?;
+            let timestamp = timestamp.parse::<u64>().ok()?;
+            let mut fields = message.strip_prefix(prefix.as_str())?.split_whitespace();
+            // Only emit known categories and parsed numbers from peer transitions.
+            let event = match fields.next()? {
+                event @ ("state=ready"
+                | "state=connecting"
+                | "state=offline:stopped"
+                | "state=offline:passive_only"
+                | "state=offline:no_active_grant"
+                | "state=offline:missing_address"
+                | "state=offline:missing_credential"
+                | "state=offline:dial_failed"
+                | "state=offline:handshake_failed"
+                | "state=offline:credential_rejected"
+                | "state=offline:protocol_incompatible"
+                | "state=offline:heartbeat_expired"
+                | "state=offline:session_closed"
+                | "session_end=peer_closed"
+                | "session_end=local_closed"
+                | "session_end=control_protocol"
+                | "session_end=control_frame"
+                | "session_end=heartbeat_send"
+                | "session_end=directory_task"
+                | "session_end=directory_busy"
+                | "session_end=directory_sqlite"
+                | "session_end=directory_storage"
+                | "session_end=directory_admission"
+                | "session_end=directory_capacity") => event,
+                _ => return None,
+            };
+            let mut entry = format!("{timestamp} {event}");
+            for field in fields {
+                if let Some((
+                    name @ ("generation" | "attempt" | "dial_attempts" | "retry_ms"
+                    | "last_heartbeat_seq"),
+                    value,
+                )) = field.split_once('=')
+                    && let Ok(value) = value.parse::<u64>()
+                {
+                    let _ = write!(entry, " {name}={value}");
+                }
+            }
+            Some(entry)
+        })
+        .take(8)
+        .collect();
+    entries.reverse();
+    entries.join("\n")
+}
+
+#[test]
+fn peer_transition_tail_keeps_only_bounded_categorical_context() {
+    let mut log = (1..=8)
+        .map(|generation| {
+            format!("1 INFO peer test state=ready generation={generation} address=ignored\n")
+        })
+        .collect::<String>();
+    log.push_str("2 INFO peer unrelated state=connecting\n");
+    log.push_str("3 INFO peer test session_end=unexpected generation=8\n");
+    log.push_str("4 INFO peer test session_end=directory_busy generation=8 details=ignored\n");
+    log.push_str("5 INFO peer test state=offline:session_closed attempt=ignored retry_ms=1\n");
+    let tail = peer_transition_tail(&log, "test");
+    let expected = (3..=8)
+        .map(|generation| format!("1 state=ready generation={generation}\n"))
+        .collect::<String>()
+        + "4 session_end=directory_busy generation=8\n5 state=offline:session_closed retry_ms=1";
+    assert_eq!(tail, expected);
+}
+
 #[test]
 fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_restart() {
     let _serial = serial();
@@ -648,30 +726,63 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
     wait_directory_watermark(&home_a, &node_b.node_id, version_b);
     wait_directory_watermark(&home_b, &node_a.node_id, version_a);
 
+    let assert_peer_state = |phase: &str, state, expected, reason: Option<NodeOfflineReason>| {
+        assert_eq!(
+            state,
+            expected,
+            "{phase}: state={state}, offline_reason={}\n\
+             A (passive) peer transitions, oldest first:\n{}\n\
+             B (active) peer transitions, oldest first:\n{}",
+            reason.map(NodeOfflineReason::as_str).unwrap_or("none"),
+            peer_transition_tail(&read_log(&home_a), &node_b.node_id),
+            peer_transition_tail(&read_log(&home_b), &node_a.node_id),
+        );
+    };
+
     let detail_b_on_a = connect(&daemon_a.endpoint())
         .node_show(&node_b.node_id)
         .expect("show b on a");
-    assert_eq!(detail_b_on_a.state, NodeConnectionState::Online);
+    assert_peer_state(
+        "initial enrollment, A node_show",
+        detail_b_on_a.state,
+        NodeConnectionState::Online,
+        detail_b_on_a.offline_reason,
+    );
     assert_eq!(detail_b_on_a.node_id, node_b.node_id);
     assert_eq!(detail_b_on_a.name, format!("node-{}", &node_b.node_id[..8]));
     assert_eq!(detail_b_on_a.offline_reason, None);
     let listed_on_a = connect(&daemon_a.endpoint()).node_list().expect("list a");
     assert_eq!(listed_on_a.len(), 1);
     assert_eq!(listed_on_a[0].node_id, node_b.node_id);
-    assert_eq!(listed_on_a[0].state, NodeConnectionState::Online);
+    assert_peer_state(
+        "initial enrollment, A node_list",
+        listed_on_a[0].state,
+        NodeConnectionState::Online,
+        listed_on_a[0].offline_reason,
+    );
     assert_eq!(listed_on_a[0].offline_reason, None);
 
     let detail_a_on_b = connect(&daemon_b.endpoint())
         .node_show(&node_a.node_id)
         .expect("show a on b");
     assert_eq!(detail_a_on_b.node_id, node_a.node_id);
-    assert_eq!(detail_a_on_b.state, NodeConnectionState::Online);
+    assert_peer_state(
+        "initial enrollment, B node_show",
+        detail_a_on_b.state,
+        NodeConnectionState::Online,
+        detail_a_on_b.offline_reason,
+    );
     assert_eq!(detail_a_on_b.name, format!("node-{}", &node_a.node_id[..8]));
     assert_eq!(detail_a_on_b.offline_reason, None);
     let listed_on_b = connect(&daemon_b.endpoint()).node_list().expect("list b");
     assert_eq!(listed_on_b.len(), 1);
     assert_eq!(listed_on_b[0].node_id, node_a.node_id);
-    assert_eq!(listed_on_b[0].state, NodeConnectionState::Online);
+    assert_peer_state(
+        "initial enrollment, B node_list",
+        listed_on_b[0].state,
+        NodeConnectionState::Online,
+        listed_on_b[0].offline_reason,
+    );
     assert_eq!(listed_on_b[0].offline_reason, None);
 
     let (resolved, alias) = connect(&daemon_b.endpoint())
@@ -697,7 +808,12 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         .expect("list a after b stopped");
     assert_eq!(offline_nodes.len(), 1);
     let offline_on_a = &offline_nodes[0];
-    assert_eq!(offline_on_a.state, NodeConnectionState::Offline);
+    assert_peer_state(
+        "B stopped, A node_list",
+        offline_on_a.state,
+        NodeConnectionState::Offline,
+        offline_on_a.offline_reason,
+    );
     assert_eq!(offline_on_a.node_id, node_b.node_id);
     assert!(
         matches!(
@@ -753,12 +869,22 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
         .expect("show b after restart");
     assert_eq!(recovered_on_a.node_id, node_b.node_id);
     assert_eq!(recovered_on_a.name, detail_b_on_a.name);
-    assert_eq!(recovered_on_a.state, NodeConnectionState::Online);
+    assert_peer_state(
+        "B restarted, A node_show",
+        recovered_on_a.state,
+        NodeConnectionState::Online,
+        recovered_on_a.offline_reason,
+    );
     assert_eq!(recovered_on_a.offline_reason, None);
     let listed_after_recovery = connect(&daemon_a.endpoint()).node_list().expect("list a");
     assert_eq!(listed_after_recovery.len(), 1);
     assert_eq!(listed_after_recovery[0].node_id, node_b.node_id);
-    assert_eq!(listed_after_recovery[0].state, NodeConnectionState::Online);
+    assert_peer_state(
+        "B restarted, A node_list",
+        listed_after_recovery[0].state,
+        NodeConnectionState::Online,
+        listed_after_recovery[0].offline_reason,
+    );
     assert_eq!(listed_after_recovery[0].offline_reason, None);
 
     // Revoking the last edge hides the peer from both diagnostics.

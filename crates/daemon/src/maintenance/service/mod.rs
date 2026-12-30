@@ -238,6 +238,60 @@ pub(super) fn holder_matches(ctx: &Context, service: &Value) -> bool {
         && platform::holder_matches(ctx)
 }
 
+/// Attribute live WAL companions to the same managed instance on both
+/// sides of the snapshot. Never use this path for a backup or cutover.
+pub(super) fn managed_database(
+    ctx: &Context,
+    info: &Value,
+    include_digest: bool,
+    observe: impl FnOnce(&database::ManagedEvidence) -> Result<()>,
+) -> Result<database::ManagedEvidence> {
+    let owner = || -> Result<u32> {
+        let service = inspect(ctx)?;
+        let pid = platform::managed_pid(ctx).filter(|_| service["active"] == "active");
+        if !probe_lock(&ctx.lock_path)? || !holder_matches(ctx, &service) {
+            return Err(blocked(
+                "database lock cannot be attributed to the managed service",
+            ));
+        }
+        pid.ok_or_else(|| blocked("the managed service has no confirmed pid"))
+    };
+    let private = |path: &Path| -> Result<()> {
+        if !plain_file(path) || canonical(path)? != path || private_mode(path)? != "0600" {
+            return Err(blocked(
+                "missing or unsafe managed database or companion file",
+            ));
+        }
+        Ok(())
+    };
+    let files = || -> Result<()> {
+        private(&ctx.db_path)?;
+        for (suffix, path) in backup::sidecar_paths(&ctx.db_path) {
+            if suffix == "-journal" {
+                if exists(&path) {
+                    return Err(blocked("managed database has a rollback journal"));
+                }
+            } else {
+                private(&path)?;
+            }
+        }
+        Ok(())
+    };
+    let pid = owner()?;
+    files()?;
+    database::managed(&ctx.db_path, info, include_digest, |evidence| {
+        files()?;
+        #[cfg(all(test, target_os = "linux"))]
+        super::fixture::point("managed-wal-owner-recheck");
+        if owner()? != pid {
+            return Err(blocked(
+                "managed service changed during database inspection",
+            ));
+        }
+        observe(evidence)
+    })
+}
+
 pub(super) fn stop(ctx: &Context) -> Result<()> {
     platform::stop(ctx, STOP_TIMEOUT)
 }

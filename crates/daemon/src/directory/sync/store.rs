@@ -5,22 +5,22 @@ use nexcab_protocol::message::{DirectoryUpdate, NodeMessage};
 use crate::storage::decode_snapshot;
 use rusqlite::params;
 
-use super::types::{CoordinatorState, DirectorySyncError, PublishedDirectory};
+use super::types::{DirectorySyncError, PublishedDirectory, SyncEntry};
 
 pub(super) fn ensure_generation(
-    state: &CoordinatorState,
+    entry: &SyncEntry,
     peer: &str,
     generation: u64,
 ) -> Result<(), DirectorySyncError> {
-    let Some(fence) = state.peers.get(peer) else {
+    let Some(expected) = entry.generation else {
         return Err(DirectorySyncError::NotReady {
             peer: peer.to_owned(),
         });
     };
-    if fence.generation != generation {
+    if expected != generation {
         return Err(DirectorySyncError::GenerationMismatch {
             peer: peer.to_owned(),
-            expected: fence.generation,
+            expected,
             actual: generation,
         });
     }

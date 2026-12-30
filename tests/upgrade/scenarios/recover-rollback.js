@@ -4,8 +4,10 @@
 
 const { spawn } = require("node:child_process");
 const assert = require("node:assert");
+const { once } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
 const { test } = require("node:test");
 
 const {
@@ -16,6 +18,7 @@ const {
   extractArchive,
   buildSuccessorPackage,
   freeGatewayPort,
+  runInstalledCli,
   runUpgrade,
   setupScene,
   parseUpgradeJson,
@@ -26,10 +29,11 @@ const {
   recoverArgs,
   sampleSceneState,
   spawnUpgradeChild,
+  spawnNative,
   killProcessGroup,
   waitChildExit,
   programLayout,
-  JOURNAL_WRITER,
+  WAL_WRITER,
   readMarker,
   withScene,
   stubVerificationDaemon,
@@ -63,28 +67,12 @@ function interruptUpgrade(extract, archive, scene, point) {
   return expectInterruption(child, point);
 }
 
-// Regression for the review finding: a write that lives only in a database
-// companion file (-wal/-shm/-journal) while the main database digest stays
-// at the recorded baseline is evidence of possible writes, NOT proof of no
-// writes. The evidence decision must keep the scene stopped (exit 4,
-// needs-manual) instead of rolling back to the old database.
-//
-// Construction (test orchestration only; no production hook): the successor
-// package B rejects the migrated v2 database fail-closed, so verification
-// always fails. The test waits for the cutover commit point, then drives a
-// Node.js writer that opens an explicit write transaction on the live
-// database and keeps it open: the pending marker row sits in the companion
-// file while the main database file bytes remain identical to the recorded
-// baseline. The production storage contract enforces rollback-journal mode
-// (the preflight database-journal check), so the companion surfaces as
-// -journal; the evidence decision
-// treats -wal/-shm/-journal identically, which is what this test pins down.
-// After the tool exits, the test commits the pending write through the
-// same writer and reads it back with an independent reader, proving the
-// write was neither discarded nor rolled back.
-test("verification failure with a companion-file-only write keeps the scene stopped (no rollback)", async () => {
-  await withScene("journal-sidecar", "0.1.0", async (scene) => {
-    const bArchive = buildSuccessorPackage(scene.work, "journal-sidecar", {
+// A committed WAL write can leave the main file digest at the cutover
+// baseline. Keep the writer open with automatic checkpointing disabled until
+// verification has refused the companions and preserved the committed frames.
+test("verification refuses a committed WAL write and preserves the switched database", async () => {
+  await withScene("wal-sidecar", "0.1.0", async (scene) => {
+    const bArchive = buildSuccessorPackage(scene.work, "wal-sidecar", {
       version: "0.2.0",
       fromVersions: ["0.1.0"],
       schemaFrom: 1,
@@ -96,9 +84,10 @@ test("verification failure with a companion-file-only write keeps the scene stop
     // Run the upgrade in the background so the test can interleave the write
     // during the verification window.
     // Synchronize after the switch commits and its guard is removed.
+    const writerReady = path.join(scene.work, "wal-writer-ready");
     const upgrade = spawnUpgradeChild(bExtract, bArchive, scene, {
       NEXCAB_FIXTURE_POINT: "guard-removed",
-      TEST_JOURNAL: `${scene.dbPath}-journal`,
+      TEST_JOURNAL: writerReady,
     });
     let upgradeOut = "";
     upgrade.stdout.on("data", (chunk) => { upgradeOut += chunk; });
@@ -119,29 +108,23 @@ test("verification failure with a companion-file-only write keeps the scene stop
       const baseline = readLedger(scene).post_migration_db_sha256;
       assert.ok(baseline, "the no-write baseline digest is recorded in the ledger");
 
-      // Open a write transaction on the live database and keep it open:
-      // the pending write lives in the companion file, the main database
-      // bytes stay at the baseline digest.
-      const marker = `journal-marker-${process.pid}-${Date.now()}`;
-      writer = spawn(process.execPath, [JOURNAL_WRITER, scene.dbPath, marker], {
+      const marker = `wal-marker-${process.pid}-${Date.now()}`;
+      writer = spawn(process.execPath, [WAL_WRITER, scene.dbPath, marker, writerReady], {
         stdio: ["pipe", "pipe", "pipe"],
       });
       let writerOut = "";
       writer.stdout.on("data", (chunk) => { writerOut += chunk; });
       writer.stderr.resume();
-      await waitFor(() => writerOut.includes("txn-open"), 60000, "the test writer did not open its write transaction");
+      await waitFor(() => writerOut.includes("wal-ready"), 60000, "the test writer did not commit to the WAL");
 
-      // Pin down the regression premise: a companion file is present AND
-      // the main database digest is unchanged (exactly the state the old
-      // evidence check misread as "no new writes").
-      assert.ok(
-        fs.existsSync(`${scene.dbPath}-journal`) || fs.existsSync(`${scene.dbPath}-wal`),
-        "the write transaction left a database companion file",
-      );
+      const wal = `${scene.dbPath}-wal`;
+      assert.ok(fs.statSync(wal).size > 32, "the WAL contains committed frames");
+      assert.ok(fs.existsSync(`${scene.dbPath}-shm`), "the WAL index is present");
+      const walDigest = fileSha256(wal);
       assert.equal(
         fileSha256(scene.dbPath),
         baseline,
-        "the main database digest stayed at the baseline while the write was pending in the companion file",
+        "the committed write has not checkpointed to the main database",
       );
 
       // The upgrade must now fail verification and keep the scene stopped.
@@ -150,6 +133,7 @@ test("verification failure with a companion-file-only write keeps the scene stop
       const report = parseUpgradeJson(upgradeOut);
       assert.equal(report && report.exit_class, ENGINE.EXIT_MANUAL);
       assert.match(report.message || "", /companion file/i, "the failure names the companion-file evidence");
+      assert.equal(fileSha256(wal), walDigest, "verification preserved the committed WAL frames");
 
       const ledger = readLedger(scene);
       assert.equal(ledger && ledger.phase, "needs-manual", "the ledger marks the operation needs-manual, not rolled-back");
@@ -164,9 +148,8 @@ test("verification failure with a companion-file-only write keeps the scene stop
       assert.equal(fs.readdirSync(path.join(scene.prefix, "backups")).length, 1, "the backup is kept");
       assert.equal(ENGINE.probeInstanceLock(scene.lockPath), "free", "the instance stays stopped");
 
-      // The pending write was not discarded: commit it through the same
-      // writer and read it back with an independent reader.
-      writer.stdin.write("commit\n");
+      // Close the last SQLite writer normally, then inspect its checkpoint.
+      writer.stdin.write("close\n");
       writer.stdin.end();
       const writerExit = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`the writer did not finish in time: ${writerOut}`)), 60000);
@@ -176,7 +159,7 @@ test("verification failure with a companion-file-only write keeps the scene stop
         });
       });
       assert.equal(writerExit, 0, `the writer failed: ${writerOut}`);
-      assert.match(writerOut, /marker-count 1\b/, "the pending marker row survived the verification failure");
+      assert.match(writerOut, /marker-count 1\b/, "the committed marker row survived the verification failure");
       assert.equal(readMarker(scene.dbPath), marker, "an independent reader sees the preserved write");
       writer = null;
     } finally {
@@ -529,6 +512,144 @@ test("active-service verified recovery completes read-only without stopping the 
     }
   });
 });
+
+
+async function refuseManagedWalChange(duringObservation) {
+  const timing = duringObservation ? "during-observation" : "before-recovery";
+  await withScene(`service-verified-wal-${timing}`, "0.1.0", async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
+    const configHome = path.join(scene.homeRoot, ".config");
+    const inheritedConfigHome = process.env.XDG_CONFIG_HOME;
+    let preparing;
+    try {
+      // The fixture writes its stub unit before awaiting daemon readiness.
+      process.env.XDG_CONFIG_HOME = configHome;
+      preparing = prepareActiveServiceScene(scene, "verified-wal");
+    } finally {
+      if (inheritedConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = inheritedConfigHome;
+    }
+    const active = await preparing;
+    const serviceEnv = {
+      PATH: `${active.stub.binDir}:${process.env.PATH}`,
+      XDG_CONFIG_HOME: configHome,
+      XDG_RUNTIME_DIR: active.runtimeDir,
+    };
+    let recoveryChild;
+    try {
+      const child = spawnServiceUpgradeChild(bExtract, bArchive, scene, true, active.runtimeDir, active.stub, {
+        ...serviceEnv,
+        NEXCAB_FIXTURE_POINT: "verified",
+      });
+      await expectInterruption(child, "verified", 190000);
+      const interrupted = readLedger(scene);
+      assert.equal(interrupted.phase, "in-progress");
+      assert.ok(interrupted.steps.verified.result_at && !interrupted.steps.completed);
+      assert.match(interrupted.post_verified_snapshot_sha256, /^[0-9a-f]{64}$/);
+      const pid = active.stub.readPid();
+      assert.ok(pid, "verified managed service running");
+      assert.equal(ENGINE.probeInstanceLock(scene.lockPath), "held");
+
+      const wal = scene.dbPath + "-wal";
+      const shm = scene.dbPath + "-shm";
+      const initialWal = fileSha256(wal);
+      const baseline = interrupted.post_verified_db_sha256;
+      assert.equal(fileSha256(scene.dbPath), baseline);
+      const shmInode = fs.statSync(shm).ino;
+      const stateBefore = sampleSceneState(scene);
+      const layoutBefore = programLayout(scene);
+      const lifecycleCalls = () => active.stub.readLog().match(/(?:start|stop) nexcab\.service/g) || [];
+      const callsBefore = lifecycleCalls();
+      const nodeId = "91".repeat(32);
+      const alias = "wal-after-verified.lan";
+      const readAlias = (db) => db.prepare("SELECT alias FROM local_aliases WHERE node_id = ?").get(nodeId)?.alias;
+      const ready = path.join(scene.work, "owner-recheck");
+      const proceed = path.join(scene.work, "owner-recheck-proceed");
+      let stdout = "";
+      let stderr = "";
+      let closed;
+      if (duringObservation) {
+        recoveryChild = spawnNative(recoverArgs(scene), {
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            HOME: scene.homeRoot,
+            ...serviceEnv,
+            NEXCAB_FIXTURE_POINT: "managed-wal-owner-recheck",
+            TEST_FIXTURE_READY: ready,
+            TEST_FIXTURE_CONTINUE: proceed,
+          },
+        });
+        recoveryChild.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+        recoveryChild.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+        closed = once(recoveryChild, "close");
+        await waitFor(
+          () => fs.existsSync(ready) || recoveryChild.exitCode !== null || recoveryChild.signalCode !== null,
+          30000,
+          "recovery did not reach the post-snapshot ownership check",
+        );
+        assert.ok(fs.existsSync(ready), stdout + stderr);
+      }
+
+      const write = runInstalledCli(scene.installDir, active.runtimeDir, ["node", "alias", nodeId, alias]);
+      assert.equal(write.status, 0, combinedOutput(write));
+      const walDigest = fileSha256(wal);
+      if (recoveryChild) fs.writeFileSync(proceed, "");
+      assert.notEqual(walDigest, initialWal, "the WAL changed");
+      assert.ok(fs.statSync(wal).size > 32, "the committed write left WAL frames");
+      assert.equal(fileSha256(scene.dbPath), baseline, "the committed write has not reached the main file");
+
+      let recover;
+      if (recoveryChild) {
+        const { code } = await waitChildExit(recoveryChild, 30000);
+        await closed;
+        recover = { status: code, stdout, stderr };
+      } else {
+        recover = runUpgradeTool(bExtract, recoverArgs(scene), scene, serviceEnv);
+      }
+      assert.equal(recover.status, ENGINE.EXIT_MANUAL, combinedOutput(recover));
+      assert.match(combinedOutput(recover), duringObservation
+        ? /managed database changed during inspection/
+        : /live database no longer matches the recorded post-verification baseline/);
+      const manual = readLedger(scene);
+      assert.equal(manual.phase, "needs-manual");
+      assert.equal(manual.failure.step, "recover");
+      assert.ok(manual.failure.manual_path);
+      assert.deepEqual(manual.steps.verified, interrupted.steps.verified);
+      assert.ok(!manual.steps.completed);
+      assert.equal(manual.post_verified_db_sha256, baseline);
+      assert.equal(manual.post_verified_snapshot_sha256, interrupted.post_verified_snapshot_sha256);
+
+      assert.deepEqual(sampleSceneState(scene), stateBefore, "the main database, program and backup are preserved");
+      assert.deepEqual(programLayout(scene), layoutBefore, "retained program artifacts are untouched");
+      assert.equal(fileSha256(wal), walDigest, "the committed WAL frames are untouched");
+      assert.equal(fs.statSync(shm).ino, shmInode, "the existing WAL index is preserved");
+      assert.equal(active.stub.readPid(), pid, "the managed PID is unchanged");
+      assert.equal(ENGINE.probeInstanceLock(scene.lockPath), "held");
+      assert.deepEqual(lifecycleCalls(), callsBefore, "recovery did not start or stop the service");
+
+      const reader = new DatabaseSync(scene.dbPath, { readOnly: true });
+      try {
+        assert.equal(readAlias(reader), alias, "an independent reader sees the retained committed row");
+      } finally {
+        reader.close();
+      }
+    } finally {
+      if (recoveryChild && recoveryChild.exitCode === null && recoveryChild.signalCode === null) {
+        killProcessGroup(recoveryChild);
+        await waitChildExit(recoveryChild, 5000);
+      }
+      await active.stub.stopDaemon().catch(() => {});
+      stopTestDaemonPid(active.daemon.pid);
+      await waitFor(() => ENGINE.probeInstanceLock(scene.lockPath) === "free", 15000, "lock did not free").catch(() => {});
+    }
+  });
+}
+
+test("active-service verified recovery refuses a WAL-only commit before recovery", () => refuseManagedWalChange(false));
+test("active-service verified recovery refuses a WAL-only commit during the ownership recheck", () => refuseManagedWalChange(true));
 
 
 test("active-service verified recovery refuses an untrusted lock holder as manual", async () => {

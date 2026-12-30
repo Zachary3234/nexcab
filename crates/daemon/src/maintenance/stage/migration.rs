@@ -15,11 +15,21 @@ pub(super) fn apply(db: &Path, from: i64, to: i64, declaration: &Value) -> Resul
         .as_array()
         .filter(|_| declaration["driver"] == "builtin")
         .ok_or_else(|| blocked("migration must declare the builtin driver and a plan"))?;
+    backup::check_companions(db, "staged database")?;
     let mut connection = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(Duration::from_secs(5))?;
+    let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(blocked("staged database requires WAL"));
+    }
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    let full: i64 = connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    if full != 2 {
+        return Err(blocked("staged database requires synchronous FULL"));
+    }
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
@@ -88,6 +98,8 @@ pub(super) fn apply(db: &Path, from: i64, to: i64, declaration: &Value) -> Resul
         }
     }
     connection.execute_batch("COMMIT")?;
+    connection.close().map_err(|(_, error)| error)?;
+    backup::check_companions(db, "staged database")?;
     Ok(())
 }
 
@@ -150,7 +162,10 @@ mod tests {
             let path = directory.path().join("stage.sqlite");
             Connection::open(&path)
                 .unwrap()
-                .execute_batch("CREATE TABLE original (value TEXT); PRAGMA user_version = 1;")
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+                     CREATE TABLE original (value TEXT); PRAGMA user_version = 1;",
+                )
                 .unwrap();
             Self {
                 _directory: directory,
@@ -210,6 +225,7 @@ mod tests {
             "CREATE TABLE changes (duplicate TEXT)",
             "COMMIT; CREATE TABLE unauthorised (value TEXT)",
             "PRAGMA journal_mode = WAL",
+            "PRAGMA journal_mode = DELETE",
             "ATTACH DATABASE ':memory:' AS other",
             "CREATE TEMP TABLE work (value TEXT)",
             "CREATE VIRTUAL TABLE search USING fts5(value)",

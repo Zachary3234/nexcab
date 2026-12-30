@@ -21,7 +21,7 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("db.sqlite");
         crate::storage::create_database(&database, LOCAL).unwrap();
-        let writer = Connection::open(&database).unwrap();
+        let (writer, _) = crate::storage::open_database(&database).unwrap();
         writer
             .execute(
                 "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id)
@@ -82,9 +82,25 @@ upstream = "http://127.0.0.1:1/"
 }
 
 #[tokio::test]
+async fn uncommitted_revocation_does_not_block_a_wal_snapshot() {
+    let fixture = Fixture::new(Duration::from_secs(1));
+    fixture
+        .writer
+        .execute_batch("BEGIN IMMEDIATE; UPDATE relations SET state = 'revoked', epoch = 2")
+        .unwrap();
+    drop(fixture.admit().await.unwrap());
+    fixture.writer.execute_batch("COMMIT").unwrap();
+    assert!(matches!(
+        fixture.admit().await,
+        Err(AdmitError::Unauthorized)
+    ));
+    assert_eq!(fixture.invoke.in_flight(), 0);
+}
+
+#[tokio::test]
 async fn owner_waits_for_sqlite_contention_before_admitting() {
     let fixture = Fixture::new(Duration::from_secs(1));
-    fixture.writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    fixture.invoke.directory_sync.fail_reads_busy(true);
     let request = fixture.admit();
     tokio::pin!(request);
     assert!(
@@ -92,7 +108,7 @@ async fn owner_waits_for_sqlite_contention_before_admitting() {
             .await
             .is_err()
     );
-    fixture.writer.execute_batch("ROLLBACK").unwrap();
+    fixture.invoke.directory_sync.fail_reads_busy(false);
     drop(request.await.unwrap());
     assert_eq!(fixture.invoke.in_flight(), 0);
 }
@@ -109,7 +125,7 @@ async fn owner_rechecks_contended_grant_after_queueing() {
             .is_err()
     );
 
-    fixture.writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    fixture.invoke.directory_sync.fail_reads_busy(true);
     drop(occupying);
     assert!(
         timeout_at(Instant::now() + Duration::from_millis(25), &mut request)
@@ -121,8 +137,9 @@ async fn owner_rechecks_contended_grant_after_queueing() {
     let _revocation = gate.try_lock().unwrap();
     fixture
         .writer
-        .execute_batch("UPDATE relations SET state = 'revoked', epoch = 2; COMMIT")
+        .execute_batch("UPDATE relations SET state = 'revoked', epoch = 2")
         .unwrap();
+    fixture.invoke.directory_sync.fail_reads_busy(false);
     drop(_revocation);
     assert!(matches!(request.await, Err(AdmitError::Unauthorized)));
     assert_eq!(fixture.invoke.in_flight(), 0);
@@ -139,10 +156,10 @@ async fn owner_sqlite_deadline_releases_queued_permit() {
             .await
             .is_err()
     );
-    fixture.writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    fixture.invoke.directory_sync.fail_reads_busy(true);
     drop(occupying);
     assert!(matches!(request.await, Err(AdmitError::Deadline)));
     assert_eq!(fixture.invoke.in_flight(), 0);
-    fixture.writer.execute_batch("ROLLBACK").unwrap();
+    fixture.invoke.directory_sync.fail_reads_busy(false);
     drop(fixture.admit().await.unwrap());
 }

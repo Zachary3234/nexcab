@@ -442,7 +442,13 @@ test('moving protected tools and package assets requires approval for both sides
     'scripts/release/custody.js', 'tests/release/test-summary.js', 'package-lock.json', 'package.json',
     'crates/daemon/src/storage.rs', 'crates/daemon/src/storage/scheduler/pool.rs',
     'crates/daemon/src/storage/volume.rs', 'crates/daemon/src/storage/fence.rs',
+    'crates/daemon/src/maintenance.rs', 'crates/platform/src/paths.rs',
     'crates/daemon/src/maintenance/database.rs', 'crates/daemon/src/maintenance/service/verify.rs',
+    'crates/daemon/src/maintenance/files.rs', 'crates/daemon/src/maintenance/service/mod.rs',
+    'crates/daemon/src/maintenance/service/windows_path.rs', 'crates/daemon/src/maintenance/restore.rs',
+    'crates/daemon/src/maintenance/switch.rs', 'crates/daemon/src/maintenance/stage.rs',
+    'scripts/release/check.cjs', 'tests/release/check.mjs', 'tests/build/container.cjs',
+    'crates/daemon/src/storage/nested\u2028path/state.rs', 'scripts/release/nested\u2028path/cli.cjs',
     'crates/daemon/src/maintenance/preflight/space.rs', 'crates/daemon/src/maintenance/backup.rs',
     'crates/daemon/src/maintenance/stage/migration.rs', 'crates/daemon/src/maintenance/recovery.rs',
   ]) {

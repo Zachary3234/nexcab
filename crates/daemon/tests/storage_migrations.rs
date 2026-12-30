@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use nexcab_daemon::directory_store::{DirectoryStore, StoreError};
 use nexcab_daemon::storage::{
     APPLICATION_ID, DatabasePreflight, FileIdentity, MIGRATIONS, Migration, MigrationContract,
-    SCHEMA_VERSION, StorageError, TargetState, TempPolicy, create_database, inspect_target,
-    migrate, open_database, open_tcp_mapping_database, schema_version, verify_write_preconditions,
+    SCHEMA_VERSION, StorageError, TargetState, create_database, inspect_target, migrate,
+    open_database, schema_version, verify_write_preconditions,
 };
 use nexcab_protocol::framing::NodeFrameDecoder;
 use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message, encode_message};
@@ -102,7 +102,7 @@ fn build_fixture(path: &Path, mut mutate: impl FnMut(&str, &str) -> Option<Strin
     let ddl = canonical_ddl(&template);
     let connection = Connection::open(path).expect("create fixture");
     connection
-        .execute_batch("PRAGMA foreign_keys = ON;")
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
         .expect("foreign keys");
     let mut local_identity_created = false;
     for (name, sql) in &ddl {
@@ -164,6 +164,12 @@ fn fresh_database_has_complete_v1_marker_layout_and_integrity() {
     create_database(&path, NODE_ID).expect("create database");
     assert_no_sidecars(&path);
 
+    let header = fs::read(&path).expect("read raw database");
+    assert_eq!(&header[..16], b"SQLite format 3\0");
+    assert_eq!(&header[18..20], &[2, 2]);
+    assert_eq!(&header[68..72], &[0x4e, 0x58, 0x43, 0x42]);
+    assert_eq!(&header[60..64], &1_i32.to_be_bytes());
+
     let (connection, version) = open_database(&path).expect("open existing database");
     assert_eq!(version, SCHEMA_VERSION);
     assert_eq!(version, 1);
@@ -185,17 +191,10 @@ fn fresh_database_has_complete_v1_marker_layout_and_integrity() {
     let query_only: i64 = connection
         .query_row("PRAGMA query_only", [], |row| row.get(0))
         .expect("query_only");
-    assert_eq!(journal.to_ascii_lowercase(), "delete");
+    assert_eq!(journal.to_ascii_lowercase(), "wal");
     assert_eq!(synchronous, 2);
     assert_eq!(foreign_keys, 1);
     assert_eq!(query_only, 0);
-
-    let header = fs::read(&path).expect("read raw database");
-    assert_eq!(&header[..16], b"SQLite format 3\0");
-    assert_eq!(header[18], 1);
-    assert_eq!(header[19], 1);
-    assert_eq!(&header[68..72], &[0x4e, 0x58, 0x43, 0x42]);
-    assert_eq!(&header[60..64], &1_i32.to_be_bytes());
 
     let tables: Vec<String> = connection
         .prepare("SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
@@ -245,6 +244,7 @@ fn fresh_database_has_complete_v1_marker_layout_and_integrity() {
         })
         .expect("identity row");
     assert_eq!(identity, NODE_ID);
+    drop(connection);
     assert_eq!(
         DatabasePreflight::open(&path)
             .expect("preflight")
@@ -355,6 +355,7 @@ fn directory_store_roundtrips_inner_snapshot_encoding_without_wire_envelope() {
     let decoded = nexcab_daemon::storage::decode_snapshot(&blob).expect("decode inner snapshot");
     assert_eq!(decoded, NodeMessage::DirectoryUpdate(update.clone()));
 
+    drop(connection);
     let reopened = DirectoryStore::open(&path).expect("reopen store");
     assert_eq!(
         reopened
@@ -404,10 +405,12 @@ fn prototype_v1_through_v5_databases_are_rejected_without_changes() {
         let temp = tempfile::tempdir().expect("temp dir");
         let path = temp.path().join(format!("prototype-v{version}.sqlite"));
         let connection = Connection::open(&path).expect("create prototype");
+        connection.execute_batch("PRAGMA journal_mode=WAL").unwrap();
         connection.execute_batch(sql).expect("prototype schema");
         connection
             .execute_batch(&format!("PRAGMA user_version = {version};"))
             .expect("prototype version");
+        drop(connection);
         let error = expect_rejected_unchanged(&path);
         assert!(
             matches!(error, StorageError::UnknownFormatMarker { found: 0, .. }),
@@ -416,12 +419,44 @@ fn prototype_v1_through_v5_databases_are_rejected_without_changes() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn writable_by_group_never_masks_format_errors_or_admits_a_writer() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = fresh_db(temp.path(), "ordered.sqlite");
+    let preflight = DatabasePreflight::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+    assert!(
+        matches!(preflight.into_connection(), Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    assert_no_sidecars(&path);
+    assert!(
+        matches!(expect_rejected_unchanged(&path), StorageError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection.execute("DROP TABLE local_identity", []).unwrap();
+    }
+    assert_no_sidecars(&path);
+    let error = expect_rejected_unchanged(&path);
+    assert!(
+        matches!(error, StorageError::IncompatibleSchema { .. }),
+        "format error expected: {error:?}"
+    );
+}
+
 #[test]
 fn header_priority_empty_truncated_wal_marker_and_version_branches() {
     let temp = tempfile::tempdir().expect("temp dir");
     // Empty file.
     let empty = temp.path().join("empty.sqlite");
     fs::write(&empty, b"").expect("write empty");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o660)).unwrap();
+    }
     let error = expect_rejected_unchanged(&empty);
     assert!(matches!(error, StorageError::EmptyDatabaseFile { .. }));
 
@@ -437,20 +472,20 @@ fn header_priority_empty_truncated_wal_marker_and_version_branches() {
     let error = expect_rejected_unchanged(&garbage);
     assert!(matches!(error, StorageError::TruncatedOrNotSqlite { .. }));
 
-    // WAL header + future version: journal mode diagnostic wins (step 5 before 7).
-    let wal = fresh_db(temp.path(), "wal.sqlite");
-    let mut bytes = fs::read(&wal).expect("read");
-    bytes[18] = 2;
-    bytes[19] = 2;
+    // An old rollback journal header is rejected before a future schema version.
+    let legacy = fresh_db(temp.path(), "legacy.sqlite");
+    let mut bytes = fs::read(&legacy).expect("read");
+    bytes[18] = 1;
+    bytes[19] = 1;
     bytes[60..64].copy_from_slice(&6_i32.to_be_bytes());
-    fs::write(&wal, bytes).expect("patch wal header");
-    let error = expect_rejected_unchanged(&wal);
+    fs::write(&legacy, bytes).expect("patch rollback header");
+    let error = expect_rejected_unchanged(&legacy);
     assert!(
         matches!(
             error,
             StorageError::UnsupportedJournalMode {
-                write_version: 2,
-                read_version: 2,
+                write_version: 1,
+                read_version: 1,
                 ..
             }
         ),
@@ -554,6 +589,19 @@ type SchemaMutation = Box<dyn Fn(&str, &str) -> Option<String>>;
 #[test]
 fn ddl_template_rejects_check_without_rowid_strict_named_and_index_variants() {
     let cases: Vec<(&str, SchemaMutation)> = vec![
+        (
+            "mapping_without_grant",
+            Box::new(|name, sql| {
+                (name == "tcp_mappings").then(|| sql.replace("grant_id TEXT NOT NULL,", ""))
+            }),
+        ),
+        (
+            "nullable_mapping_grant",
+            Box::new(|name, sql| {
+                (name == "tcp_mappings")
+                    .then(|| sql.replace("grant_id TEXT NOT NULL", "grant_id TEXT"))
+            }),
+        ),
         (
             "removed_relations_check",
             Box::new(|name, sql| {
@@ -831,7 +879,8 @@ fn legacy_prototype_layouts_are_never_accepted_or_migrated() {
     let connection = Connection::open(&path).expect("create");
     connection
         .execute_batch(
-            "CREATE TABLE IF NOT EXISTS directory_snapshots (
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS directory_snapshots (
                 node_id TEXT PRIMARY KEY NOT NULL,
                 node_name TEXT NOT NULL,
                 version INTEGER NOT NULL,
@@ -842,6 +891,7 @@ fn legacy_prototype_layouts_are_never_accepted_or_migrated() {
     connection
         .execute_batch("PRAGMA user_version = 0;")
         .expect("historical version");
+    drop(connection);
     let error = expect_rejected_unchanged(&path);
     assert!(matches!(
         error,
@@ -987,43 +1037,33 @@ fn successor_migration_on_real_v1_reopen_rejects_future_version_unchanged() {
 }
 
 #[test]
-fn connection_preconditions_and_tcp_temp_whitelist_are_enforced() {
+fn write_preconditions_require_empty_temp_full_wal_and_foreign_keys() {
     let temp = tempfile::tempdir().expect("temp dir");
     let path = fresh_db(temp.path(), "preconditions.sqlite");
     let (connection, _) = open_database(&path).expect("open");
-    verify_write_preconditions(&connection, TempPolicy::Empty).expect("empty temp ok");
-    connection
-        .execute_batch("PRAGMA foreign_keys = OFF;")
-        .expect("fk off");
-    assert!(verify_write_preconditions(&connection, TempPolicy::Empty).is_err());
-    connection
-        .execute_batch("PRAGMA foreign_keys = ON;")
-        .expect("fk on");
-    connection
-        .execute_batch("CREATE TEMP TABLE unexpected (x TEXT);")
-        .expect("temp object");
-    assert!(verify_write_preconditions(&connection, TempPolicy::Empty).is_err());
-    assert!(verify_write_preconditions(&connection, TempPolicy::TcpFence).is_err());
-    drop(connection);
-
-    let (connection, version) = open_tcp_mapping_database(&path).expect("open tcp mapping");
-    assert_eq!(version, 1);
-    verify_write_preconditions(&connection, TempPolicy::TcpFence).expect("whitelist ok");
-    assert!(verify_write_preconditions(&connection, TempPolicy::Empty).is_err());
-    // Unexpected extra TEMP object is rejected without deleting approved ones.
-    connection
-        .execute_batch("CREATE TEMP TABLE extra_temp (x TEXT);")
-        .expect("extra temp");
-    assert!(verify_write_preconditions(&connection, TempPolicy::TcpFence).is_err());
-    connection
-        .execute_batch("DROP TABLE extra_temp;")
-        .expect("drop extra");
-    verify_write_preconditions(&connection, TempPolicy::TcpFence).expect("restored whitelist");
-    // A legitimate mapping write commits through the fence.
+    verify_write_preconditions(&connection).expect("clean connection");
+    for (alter, restore) in [
+        ("PRAGMA foreign_keys=OFF", "PRAGMA foreign_keys=ON"),
+        ("PRAGMA synchronous=NORMAL", "PRAGMA synchronous=FULL"),
+        ("PRAGMA query_only=ON", "PRAGMA query_only=OFF"),
+        (
+            "CREATE TEMP TABLE unexpected(x)",
+            "DROP TABLE temp.unexpected",
+        ),
+        (
+            "CREATE TEMP VIEW shadow AS SELECT 1",
+            "DROP VIEW temp.shadow",
+        ),
+    ] {
+        connection.execute_batch(alter).unwrap();
+        assert!(verify_write_preconditions(&connection).is_err(), "{alter}");
+        connection.execute_batch(restore).unwrap();
+        verify_write_preconditions(&connection).expect("restored preconditions");
+    }
     connection
         .execute(
-            "INSERT INTO tcp_mappings (source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at) VALUES (?1, ?2, NULL, 'auto', 'unallocated', 'pool_exhausted', 1)",
-            rusqlite::params![NODE_ID, "entry"],
+            "INSERT INTO tcp_mappings (source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at) VALUES (?1, ?2, ?3, NULL, 'auto', 'unallocated', 'pool_exhausted', 1)",
+            rusqlite::params![NODE_ID, "entry", "test-grant"],
         )
         .expect("mapping write");
     let count: i64 = connection

@@ -2,7 +2,7 @@
 
 use nexcab_protocol::message::ServiceStatus;
 
-use super::store::{current_outbound_grant, current_projection_version};
+use super::store::{current_outbound_grant, current_projection};
 use super::types::{
     HealthCoordinator, HealthState, HealthView, ReadAuthorization, monotonic_now_ms,
 };
@@ -65,8 +65,8 @@ impl HealthCoordinator {
             Ok(grant) => grant,
             Err(_) => return ReadAuthorization::Hidden,
         };
-        let current_version = match current_projection_version(&connection, peer) {
-            Ok(version) => version,
+        let current_version = match current_projection(&connection, peer) {
+            Ok(projection) => projection.map(|update| update.version),
             Err(_) => return ReadAuthorization::Hidden,
         };
         drop(connection);

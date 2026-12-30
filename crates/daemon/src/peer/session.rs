@@ -1,6 +1,6 @@
 //! Ready-session event loop for heartbeats, directory sync, health, and streams.
 
-use nexcab_protocol::message::RelationRevoke;
+use nexcab_protocol::message::{HealthReport, RelationRevoke};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use crate::health::{
     HealthCoordinator, HealthError, ReportOutcome, monotonic_now_ms, wall_clock_ms,
 };
 use crate::invoke::InvocationCoordinator;
-use crate::session::{DispatchedSession, SessionEvent, write_node_message};
+use crate::session::{CloseReason, DispatchedSession, SessionEvent, write_node_message};
 use crate::tcp::forward::TcpCoordinator;
 
 use super::driver::DriverEvent;
@@ -97,7 +97,7 @@ pub(super) async fn run_ready_session(
     if let Some(coordinator) = &tcp {
         coordinator.on_session_ready(&peer_id, generation, &negotiated);
     }
-    loop {
+    let cause = loop {
         tokio::select! {
             _ = close_rx.recv() => {
                 if let Some(coordinator) = &directory_sync {
@@ -148,7 +148,7 @@ pub(super) async fn run_ready_session(
                     while pulls.join_next().await.is_some() {}
                     let _ = dispatched.close().await;
                     let _ = events_tx
-                        .send(DriverEvent::SessionClosed { io_id, generation })
+                        .send(DriverEvent::SessionClosed { io_id, generation, cause: "heartbeat_send" })
                         .await;
                     return;
                 }
@@ -156,7 +156,7 @@ pub(super) async fn run_ready_session(
             }
             _ = wait_push(&mut push_rx), if directory_sync.is_some() => {
                 if let Some(coordinator) = &directory_sync {
-                    push_directory_snapshot(&dispatched, coordinator, &peer_id).await;
+                    push_directory_snapshot(&dispatched, coordinator, &peer_id, generation).await;
                 }
             }
             _ = tokio::time::sleep_until(next_health_report), if health.is_some() => {
@@ -166,6 +166,7 @@ pub(super) async fn run_ready_session(
                         directory,
                         health_coordinator,
                         &peer_id,
+                        generation,
                         &mut health_sequence,
                     )
                     .await;
@@ -190,13 +191,13 @@ pub(super) async fn run_ready_session(
                 let _ = dispatched.send_relation_revoke(&message).await;
             }
             Some(result) = pulls.join_next(), if !pulls.is_empty() => {
-                if directory_task_failed(result) {
-                    break;
+                if let Some(cause) = directory_task_failure(result) {
+                    break cause;
                 }
             }
             Some(result) = directory_updates.join_next(), if !directory_updates.is_empty() => {
-                if directory_task_failed(result) {
-                    break;
+                if let Some(cause) = directory_task_failure(result) {
+                    break cause;
                 }
             }
             _ = inbound_invocations.join_next(), if !inbound_invocations.is_empty() => {}
@@ -304,7 +305,7 @@ pub(super) async fn run_ready_session(
                                     // older pushes are ignored without raising
                                     // a rollback alarm.
                                     if directory_updates.len() >= MAX_DIRECTORY_APPLIES {
-                                        break;
+                                        break "directory_capacity";
                                     }
                                     let coordinator = Arc::clone(coordinator);
                                     let deadline = tokio::time::Instant::now() + super::config::DIRECTORY_SYNC_TIMEOUT;
@@ -341,12 +342,9 @@ pub(super) async fn run_ready_session(
                                 // Revocation drops the projection but a reverse grant can
                                 // keep this session alive. Only a report validated against
                                 // the current grant can request a missing snapshot.
-                                if matches!(
-                                    outcome,
-                                    Ok(ReportOutcome::FutureVersion { .. })
-                                        | Err(HealthError::NoDirectory { .. })
-                                ) && pulls.is_empty()
-                                {
+                                if pulls.is_empty() && needs_directory_pull(
+                                    directory, &peer_node_id, event_generation, &report, outcome,
+                                ) {
                                     spawn_directory_pull(
                                         &dispatched,
                                         directory,
@@ -377,7 +375,13 @@ pub(super) async fn run_ready_session(
                                 .await;
                         }
                     }
-                    SessionEvent::Closed { .. } => {
+                    SessionEvent::Closed { reason, .. } => {
+                        let cause = match reason {
+                            CloseReason::PeerClosed => "peer_closed",
+                            CloseReason::LocalClosed => "local_closed",
+                            CloseReason::ProtocolError(_) => "control_protocol",
+                            CloseReason::ControlFrame(_) => "control_frame",
+                        };
                         if let Some(coordinator) = &directory_sync {
                             coordinator.on_session_closed(&peer_id, generation);
                         }
@@ -399,14 +403,14 @@ pub(super) async fn run_ready_session(
                         pulls.abort_all();
                         while pulls.join_next().await.is_some() {}
                         let _ = events_tx
-                            .send(DriverEvent::SessionClosed { io_id, generation })
+                            .send(DriverEvent::SessionClosed { io_id, generation, cause })
                             .await;
                         return;
                     }
                 }
             }
         }
-    }
+    };
     // Failed directory commits retire the session so the next generation pulls
     // again; a failed write never publishes success or leaves a detached retry.
     if let Some(coordinator) = &directory_sync {
@@ -431,46 +435,219 @@ pub(super) async fn run_ready_session(
     while pulls.join_next().await.is_some() {}
     let _ = dispatched.close().await;
     let _ = events_tx
-        .send(DriverEvent::SessionClosed { io_id, generation })
+        .send(DriverEvent::SessionClosed {
+            io_id,
+            generation,
+            cause,
+        })
         .await;
+}
+
+fn needs_directory_pull(
+    directory: &DirectorySyncCoordinator,
+    peer: &str,
+    generation: u64,
+    report: &HealthReport,
+    outcome: Result<ReportOutcome, HealthError>,
+) -> bool {
+    match outcome {
+        Ok(ReportOutcome::FutureVersion { .. }) => true,
+        Err(HealthError::NoDirectory { .. }) => {
+            // NoDirectory follows source and grant validation. A confirmed
+            // empty directory intentionally has no visible projection.
+            report.grant_id.as_deref().is_some_and(|grant| {
+                !report.services.is_empty()
+                    || !directory.confirmed_empty_snapshot(
+                        peer,
+                        generation,
+                        grant,
+                        report.directory_version,
+                    )
+            })
+        }
+        _ => false,
+    }
 }
 
 async fn wait_push(push_rx: &mut mpsc::Receiver<()>) {
     let _ = push_rx.recv().await;
 }
 
-fn directory_task_failed(
+fn directory_task_failure(
     result: Result<Result<(), DirectorySyncError>, tokio::task::JoinError>,
-) -> bool {
-    matches!(
-        result,
-        Err(_)
-            | Ok(Err(
-                DirectorySyncError::Sqlite(_) | DirectorySyncError::Storage(_)
-            ))
-    )
+) -> Option<&'static str> {
+    match result {
+        Err(_) => Some("directory_task"),
+        Ok(Err(error)) if error.is_sqlite_contention() => Some("directory_busy"),
+        Ok(Err(DirectorySyncError::Sqlite(_))) => Some("directory_sqlite"),
+        Ok(Err(DirectorySyncError::Storage(error))) => {
+            if crate::storage::scheduler::refusal(&error).is_some() {
+                Some("directory_admission")
+            } else {
+                Some("directory_storage")
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod directory_result_tests {
     use super::*;
+
+    #[test]
+    fn only_the_confirmed_empty_snapshot_coalesces_an_empty_report() {
+        use crate::storage::{create_database, open_database};
+        use nexcab_protocol::message::{DirectoryUpdate, ServiceHealth, ServiceStatus};
+
+        let local = "a".repeat(64);
+        let peer = "b".repeat(64);
+        let grant = "c".repeat(64);
+        let replacement = "d".repeat(64);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("node.sqlite");
+        create_database(&path, &local).unwrap();
+        let (db, _) = open_database(&path).unwrap();
+        db.execute(
+            "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id)
+             VALUES (?1, 'outbound', 'active', 1, ?2, 'op-test')",
+            [&peer, &grant],
+        )
+        .unwrap();
+        let directory = DirectorySyncCoordinator::open(&path, &local).unwrap();
+        let health = HealthCoordinator::open(&path, &local).unwrap();
+        let mut snapshot = DirectoryUpdate {
+            node_id: peer.clone(),
+            node_name: "node-bbbbbbbb".into(),
+            entries: vec![],
+            version: 2,
+            grant_id: Some(grant.clone()),
+        };
+        let mut report = HealthReport {
+            node_id: peer.clone(),
+            directory_version: 2,
+            services: vec![],
+            report_seq: Some(1),
+            grant_id: Some(grant.clone()),
+        };
+        let should_pull = |generation, report: &HealthReport| {
+            let result =
+                health.apply_report(&peer, generation, report.grant_id.as_deref(), report, 1);
+            assert!(matches!(&result, Err(HealthError::NoDirectory { .. })));
+            needs_directory_pull(&directory, &peer, generation, report, result)
+        };
+
+        directory.on_session_ready(&peer, 1);
+        health.on_session_ready(&peer, 1);
+        assert!(should_pull(1, &report));
+        directory
+            .apply_snapshot(&peer, 1, &grant, &snapshot)
+            .unwrap();
+        assert!(!should_pull(1, &report));
+        assert!(directory.projection(&peer).unwrap().is_none());
+        assert!(!directory.confirmed_empty_snapshot(&peer, 2, &grant, 2));
+        assert!(!directory.confirmed_empty_snapshot(&peer, 1, &replacement, 2));
+
+        report.directory_version = 3;
+        assert!(should_pull(1, &report));
+        report.directory_version = 2;
+        report.services.push(ServiceHealth {
+            entry_id: "api".into(),
+            status: ServiceStatus::Unknown,
+        });
+        assert!(should_pull(1, &report));
+        report.services.clear();
+        assert!(needs_directory_pull(
+            &directory,
+            &peer,
+            1,
+            &report,
+            Ok(ReportOutcome::FutureVersion {
+                current: 1,
+                reported: 2
+            })
+        ));
+
+        // Reconnect keeps the watermark but must obtain a fresh confirmation.
+        directory.on_session_closed(&peer, 1);
+        assert!(!directory.confirmed_empty_snapshot(&peer, 1, &grant, 2));
+        directory.on_session_ready(&peer, 2);
+        health.on_session_ready(&peer, 2);
+        assert!(should_pull(2, &report));
+        directory.apply_push(&peer, 2, &grant, &snapshot).unwrap();
+        directory.on_session_closed(&peer, 1);
+        assert!(!should_pull(2, &report));
+
+        // A rollback blocks the old confirmation until another full snapshot.
+        snapshot.version = 1;
+        assert!(matches!(
+            directory
+                .apply_snapshot(&peer, 2, &grant, &snapshot)
+                .unwrap(),
+            crate::directory_sync::ApplyOutcome::OwnerRollback { .. }
+        ));
+        assert!(should_pull(2, &report));
+        snapshot.version = 2;
+        directory
+            .apply_snapshot(&peer, 2, &grant, &snapshot)
+            .unwrap();
+        assert!(!should_pull(2, &report));
+
+        // On a live reverse session a replacement outbound edge must re-pull.
+        db.execute(
+            "UPDATE relations SET grant_id = ?1 WHERE peer = ?2",
+            [&replacement, &peer],
+        )
+        .unwrap();
+        directory.observe_outbound_revocation(&peer, &grant);
+        assert!(!directory.confirmed_empty_snapshot(&peer, 2, &grant, 2));
+        let old = health.apply_report(&peer, 2, Some(&grant), &report, 2);
+        assert!(matches!(&old, Err(HealthError::GrantMismatch { .. })));
+        assert!(!needs_directory_pull(&directory, &peer, 2, &report, old));
+        report.grant_id = Some(replacement.clone());
+        assert!(should_pull(2, &report));
+        snapshot.grant_id = Some(replacement.clone());
+        directory
+            .apply_snapshot(&peer, 2, &replacement, &snapshot)
+            .unwrap();
+        assert!(!should_pull(2, &report));
+        directory.observe_outbound_revocation(&peer, &grant);
+        assert!(
+            !should_pull(2, &report),
+            "late retirement must preserve the replacement"
+        );
+    }
+
     #[test]
     fn late_revoked_grant_is_confined_to_directory_stream() {
-        assert!(!directory_task_failed(Ok(Err(
-            DirectorySyncError::Unauthorized {
+        assert!(
+            directory_task_failure(Ok(Err(DirectorySyncError::Unauthorized {
                 peer: "peer".into(),
                 grant_id: Some("old".into())
-            }
-        ))));
-        assert!(!directory_task_failed(Ok(Err(
-            DirectorySyncError::GenerationMismatch {
+            })))
+            .is_none()
+        );
+        assert!(
+            directory_task_failure(Ok(Err(DirectorySyncError::GenerationMismatch {
                 peer: "peer".into(),
                 expected: 2,
                 actual: 1
-            }
-        ))));
-        assert!(directory_task_failed(Ok(Err(DirectorySyncError::Sqlite(
-            rusqlite::Error::InvalidQuery
-        )))));
+            })))
+            .is_none()
+        );
+        assert_eq!(
+            directory_task_failure(Ok(Err(DirectorySyncError::Sqlite(
+                rusqlite::Error::InvalidQuery
+            )))),
+            Some("directory_sqlite")
+        );
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("not for logs".to_owned()),
+        );
+        assert_eq!(
+            directory_task_failure(Ok(Err(DirectorySyncError::Sqlite(busy)))),
+            Some("directory_busy")
+        );
     }
 }

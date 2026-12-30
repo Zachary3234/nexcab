@@ -14,10 +14,12 @@ use nexcab_core::{
 use nexcab_daemon::directory_sync::{
     ApplyOutcome, DirectorySyncCoordinator, DirectorySyncError, PublishOutcome, SyncState,
 };
+use nexcab_daemon::storage::{create_database, open_database, open_offline_reader};
+use nexcab_platform::paths::InstanceLock;
 use nexcab_protocol::message::{
     DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
 };
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 const PEER_A: &str = "a3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567";
 const PEER_B: &str = "b4e9d3e20123456789abcdef0123456789abcdef0123456789abcdef01234567";
@@ -29,14 +31,13 @@ fn coordinator(path: &Path, node_id: &str) -> DirectorySyncCoordinator {
     // The coordinator requires an existing complete v1 database; restart
     // scenarios reuse the same path, so create it only when missing.
     if !path.exists() {
-        nexcab_daemon::storage::create_database(path, node_id)
-            .expect("create complete v1 database fixture");
+        create_database(path, node_id).expect("create complete v1 database fixture");
     }
     DirectorySyncCoordinator::open(path, node_id).expect("open coordinator")
 }
 
 fn set_relation(path: &Path, peer: &str, direction: &str, state: &str, grant_id: &str) {
-    let connection = Connection::open(path).expect("open db for relation");
+    let (connection, _) = open_database(path).expect("open relation fixture");
     connection
         .execute(
             "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
@@ -703,6 +704,58 @@ fn owner_serves_only_matching_inbound_grant_and_current_generation() {
 }
 
 #[test]
+fn a_live_watermark_reader_does_not_block_an_empty_directory_commit() {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sync.sqlite");
+    let coord = setup_consumer(&path, PEER_A, 1, GRANT_1);
+    // The ordinary two-daemon restart case reads committed watermarks via
+    // a separate read-only connection. Keep that snapshot open across the
+    // writer's commit so the coverage does not depend on polling speed.
+    let mut reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    reader.busy_timeout(Duration::ZERO).unwrap();
+    let observed = |connection: &Connection| -> Option<i64> {
+        connection
+            .query_row(
+                "SELECT version FROM remote_directory_watermarks WHERE source_node_id = ?1",
+                [PEER_A],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    };
+    let first = reader.transaction().unwrap();
+    assert_eq!(observed(&first), None);
+    let update = update(PEER_A, 2, Some(GRANT_1), vec![]);
+    coord.apply_snapshot(PEER_A, 1, GRANT_1, &update).unwrap();
+    assert_eq!(coord.sync_status(PEER_A).unwrap().state, SyncState::Synced);
+    assert_eq!(observed(&first), None);
+    first.commit().unwrap();
+    assert_eq!(observed(&reader), Some(2));
+
+    // A later Ready generation still has to confirm even an equal version.
+    coord.on_session_closed(PEER_A, 1);
+    coord.on_session_ready(PEER_A, 2);
+    let second = reader.transaction().unwrap();
+    assert_eq!(observed(&second), Some(2));
+    assert!(matches!(
+        coord.apply_snapshot(PEER_A, 2, GRANT_1, &update).unwrap(),
+        ApplyOutcome::Synced { version: 2, .. }
+    ));
+    let mut newer = update;
+    newer.version = 3;
+    coord.apply_snapshot(PEER_A, 2, GRANT_1, &newer).unwrap();
+    let status = coord.sync_status(PEER_A).unwrap();
+    assert_eq!(status.generation, Some(2));
+    assert_eq!(status.state, SyncState::Synced);
+    assert_eq!(status.watermark.unwrap().version, 3);
+    assert!(status.projection_version.is_none());
+    assert_eq!(observed(&second), Some(2));
+    second.commit().unwrap();
+    assert_eq!(observed(&reader), Some(3));
+}
+
+#[test]
 fn disconnect_keeps_watermark_offline_and_equal_version_reconnect_resyncs() {
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("sync.sqlite");
@@ -1159,15 +1212,13 @@ fn publication_failure_marks_remote_unavailable_and_recovers_on_retry() {
     );
 
     // Inject a SQLite write failure for the publication upsert.
-    {
-        let connection = Connection::open(&path).expect("open db");
-        connection
-            .execute_batch(
-                "CREATE TRIGGER fail_publication BEFORE INSERT ON local_directory_publications \
-                 BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;",
-            )
-            .expect("create failure trigger");
-    }
+    let (injection, _) = open_database(&path).expect("open publication fault injector");
+    injection
+        .execute_batch(
+            "CREATE TRIGGER fail_publication BEFORE INSERT ON local_directory_publications \
+             BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;",
+        )
+        .expect("create failure trigger");
     let error = coord
         .publish_shared("node-a", &changed)
         .expect_err("injected write failure must fail the publication");
@@ -1191,12 +1242,10 @@ fn publication_failure_marks_remote_unavailable_and_recovers_on_retry() {
     // Recovery: remove the failure and retry. Even publishing the content that
     // matches the persisted old row forces a fresh higher version because the
     // coordinator is in the unavailable state.
-    {
-        let connection = Connection::open(&path).expect("open db");
-        connection
-            .execute_batch("DROP TRIGGER fail_publication;")
-            .expect("drop failure trigger");
-    }
+    injection
+        .execute_batch("DROP TRIGGER fail_publication;")
+        .expect("drop failure trigger");
+    drop(injection);
     let (outcome, _) = coord
         .publish_shared("node-a", &original)
         .expect("recovery publish");
@@ -1241,7 +1290,7 @@ fn version_exhaustion_fails_publish_and_keeps_remote_unavailable() {
         .expect("startup v1");
     // Exhaust the version space directly in the isolated test database.
     {
-        let connection = Connection::open(&path).expect("open db");
+        let (connection, _) = open_database(&path).expect("open version fixture");
         connection
             .execute(
                 "UPDATE local_directory_publications SET version = ?1 WHERE node_id = ?2",
@@ -1267,15 +1316,6 @@ fn version_exhaustion_fails_publish_and_keeps_remote_unavailable() {
         .expect_err("startup rebuild at max version must fail");
     assert!(matches!(error, DirectorySyncError::VersionExhausted { .. }));
     assert!(!coord.publication_available());
-    let persisted: i64 = Connection::open(&path)
-        .expect("open db")
-        .query_row(
-            "SELECT version FROM local_directory_publications WHERE node_id = ?1",
-            params![PEER_A],
-            |row| row.get(0),
-        )
-        .expect("read version");
-    assert_eq!(persisted, i64::MAX);
     let serve_error = coord
         .serve_directory_sync(PEER_B, 1, GRANT_1)
         .expect_err("exhausted publication must not serve old snapshot");
@@ -1283,6 +1323,8 @@ fn version_exhaustion_fails_publish_and_keeps_remote_unavailable() {
         serve_error,
         DirectorySyncError::PublicationUnavailable { .. }
     ));
+    coord.close().expect("close coordinator");
+    assert_eq!(offline_publication_state(&path, PEER_A), (i64::MAX, 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,59 +1336,37 @@ fn version_exhaustion_fails_publish_and_keeps_remote_unavailable() {
 // start with `SQLITE_BUSY` instead of retrying.
 // ---------------------------------------------------------------------------
 
-/// Returns the persisted owner publication version, or fails the test when
-/// the row is missing.
-fn persisted_publication_version(path: &Path, node_id: &str) -> i64 {
-    let connection = Connection::open(path).expect("open db for version read");
+/// Reads the durable version and row count once all fixture writers close.
+fn offline_publication_state(path: &Path, node_id: &str) -> (i64, i64) {
+    let _lock = InstanceLock::acquire(&path.with_extension("lock")).expect("fixture instance lock");
+    let connection = open_offline_reader(path).expect("open offline publication reader");
     connection
         .query_row(
-            "SELECT version FROM local_directory_publications WHERE node_id = ?1",
-            params![node_id],
-            |row| row.get(0),
+            "SELECT MAX(version), COUNT(*) FROM local_directory_publications WHERE node_id = ?1",
+            [node_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .expect("read persisted version")
+        .expect("read persisted publication")
 }
 
-/// Returns the number of persisted owner publication rows for `node_id`.
-fn publication_row_count(path: &Path, node_id: &str) -> i64 {
-    let connection = Connection::open(path).expect("open db for row count");
-    connection
-        .query_row(
-            "SELECT COUNT(*) FROM local_directory_publications WHERE node_id = ?1",
-            params![node_id],
-            |row| row.get(0),
-        )
-        .expect("read row count")
-}
-
-/// Spawns an external writer that holds a `BEGIN IMMEDIATE` write lock on the
-/// same database for `hold`, exactly like a concurrent SQLite writer. The
-/// first receiver resolves once the lock is held; the second resolves once
-/// the transaction is released.
-fn spawn_write_lock(
-    path: &Path,
-    hold: Duration,
-) -> (
-    mpsc::Receiver<()>,
-    mpsc::Receiver<()>,
-    thread::JoinHandle<()>,
-) {
+/// Holds a real database write lock until the test observes the first retry
+/// or completes a cancellation while the lock is still held.
+fn spawn_write_lock(path: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>, thread::JoinHandle<()>) {
     let (held_tx, held_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let path = path.to_path_buf();
     let handle = thread::spawn(move || {
-        let connection = Connection::open(&path).expect("open lock connection");
+        let (connection, _) = open_database(&path).expect("open external fixture writer");
         connection
             .execute_batch("BEGIN IMMEDIATE")
             .expect("acquire BEGIN IMMEDIATE write lock");
         held_tx.send(()).expect("signal write lock held");
-        thread::sleep(hold);
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
         connection
             .execute_batch("ROLLBACK")
             .expect("release write lock");
-        done_tx.send(()).expect("signal write lock released");
     });
-    (held_rx, done_rx, handle)
+    (held_rx, release_tx, handle)
 }
 
 fn await_write_lock(held_rx: mpsc::Receiver<()>) {
@@ -1355,23 +1375,18 @@ fn await_write_lock(held_rx: mpsc::Receiver<()>) {
         .expect("external write lock acquired within timeout");
 }
 
-fn await_write_lock_release(done_rx: mpsc::Receiver<()>, handle: thread::JoinHandle<()>) {
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("external write lock released within timeout");
-    handle.join().expect("write lock thread");
+fn observe_publication_contention(coord: &DirectorySyncCoordinator) -> mpsc::Receiver<()> {
+    let (observed_tx, observed_rx) = mpsc::sync_channel(1);
+    coord.set_log_sink(Arc::new(move |line| {
+        if line.contains("startup directory publication contended") {
+            let _ = observed_tx.try_send(());
+        }
+    }));
+    observed_rx
 }
 
-// Integration coverage of the bounded startup publication entry under the
-// default rusqlite busy policy (5000 ms): an external writer holding the
-// database write lock longer than the busy timeout makes the first attempt
-// fail with lock contention, and the bounded entry retries or cancels as
-// configured. The deterministic zero-wait variants (the production policy
-// installed by `attach_tcp`) live in the crate's `directory::sync::publish`
-// unit tests.
-
 #[test]
-fn startup_publish_until_retries_past_busy_timeout_and_persists_once() {
+fn startup_publish_until_retries_after_writer_contention_and_persists_once() {
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("sync.sqlite");
     let coord = coordinator(&path, PEER_A);
@@ -1389,11 +1404,16 @@ fn startup_publish_until_retries_past_busy_timeout_and_persists_once() {
         PublishOutcome::Published { version: 1, .. }
     ));
 
-    // Hold the write lock past the 5000 ms default busy timeout so the first
-    // attempt fails with lock contention instead of waiting the lock out.
-    let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_millis(6000));
+    let observed = observe_publication_contention(&coord);
+    let (held_rx, release_tx, handle) = spawn_write_lock(&path);
     await_write_lock(held_rx);
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let releaser = thread::spawn(move || {
+        observed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bounded retry observed writer contention");
+        release_tx.send(()).expect("release external writer");
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
     let (outcome, published) = coord
         .publish_at_startup_until("node-a", &content, deadline, || false)
         .expect("bounded retry must succeed once the lock releases")
@@ -1403,15 +1423,16 @@ fn startup_publish_until_retries_past_busy_timeout_and_persists_once() {
         PublishOutcome::Published { version: 2, .. }
     ));
     assert_eq!(published.version, 2);
-    assert_eq!(persisted_publication_version(&path, PEER_A), 2);
-    assert_eq!(publication_row_count(&path, PEER_A), 1);
     assert!(coord.publication_available());
     assert!(coord.publication_failure().is_none());
-    await_write_lock_release(done_rx, handle);
+    releaser.join().expect("release on contention");
+    handle.join().expect("write lock thread");
+    coord.close().expect("close coordinator");
+    assert_eq!(offline_publication_state(&path, PEER_A), (2, 1));
 }
 
 #[test]
-fn startup_publish_until_stop_predicate_cancels_wait_under_busy_timeout() {
+fn startup_publish_until_stop_predicate_cancels_wait_under_writer_contention() {
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("sync.sqlite");
     let coord = coordinator(&path, PEER_A);
@@ -1429,17 +1450,20 @@ fn startup_publish_until_stop_predicate_cancels_wait_under_busy_timeout() {
         PublishOutcome::Published { version: 1, .. }
     ));
 
-    let (held_rx, done_rx, handle) = spawn_write_lock(&path, Duration::from_millis(6000));
+    let observed = observe_publication_contention(&coord);
+    let (held_rx, release_tx, handle) = spawn_write_lock(&path);
     await_write_lock(held_rx);
     let stop = Arc::new(AtomicBool::new(false));
     let stopper = {
         let stop = Arc::clone(&stop);
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
+            observed
+                .recv_timeout(Duration::from_secs(2))
+                .expect("bounded retry observed writer contention");
             stop.store(true, Ordering::SeqCst);
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(3);
     let result = coord
         .publish_at_startup_until("node-a", &content, deadline, || stop.load(Ordering::SeqCst));
     assert!(
@@ -1447,11 +1471,12 @@ fn startup_publish_until_stop_predicate_cancels_wait_under_busy_timeout() {
         "stop must cancel the wait after the first contention failure: {result:?}"
     );
     stopper.join().expect("stopper thread");
-    await_write_lock_release(done_rx, handle);
+    release_tx.send(()).expect("release external writer");
+    handle.join().expect("write lock thread");
 
-    // Cancellation never wrote: version and row count unchanged.
-    assert_eq!(persisted_publication_version(&path, PEER_A), 1);
-    assert_eq!(publication_row_count(&path, PEER_A), 1);
+    // Cancellation left the durable version and row count unchanged.
+    coord.close().expect("close coordinator");
+    assert_eq!(offline_publication_state(&path, PEER_A), (1, 1));
 }
 
 #[test]
@@ -1473,15 +1498,13 @@ fn startup_publish_until_trigger_abort_is_not_retried() {
         PublishOutcome::Published { version: 1, .. }
     ));
 
-    {
-        let connection = Connection::open(&path).expect("open db");
-        connection
-            .execute_batch(
-                "CREATE TRIGGER fail_publication BEFORE INSERT ON local_directory_publications \
-                 BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;",
-            )
-            .expect("create failure trigger");
-    }
+    let (injection, _) = open_database(&path).expect("open publication fault injector");
+    injection
+        .execute_batch(
+            "CREATE TRIGGER fail_publication BEFORE INSERT ON local_directory_publications \
+             BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;",
+        )
+        .expect("create failure trigger");
     let deadline = Instant::now() + Duration::from_secs(3);
     let started = Instant::now();
     let error = coord
@@ -1502,14 +1525,19 @@ fn startup_publish_until_trigger_abort_is_not_retried() {
     );
     assert!(!coord.publication_available());
     assert!(coord.publication_failure().is_some());
-    assert_eq!(persisted_publication_version(&path, PEER_A), 1);
+    assert_eq!(
+        coord
+            .local_publication()
+            .expect("read version")
+            .unwrap()
+            .version,
+        1
+    );
 
-    {
-        let connection = Connection::open(&path).expect("open db");
-        connection
-            .execute_batch("DROP TRIGGER fail_publication;")
-            .expect("drop failure trigger");
-    }
+    injection
+        .execute_batch("DROP TRIGGER fail_publication;")
+        .expect("drop failure trigger");
+    drop(injection);
     let (outcome, _) = coord
         .publish_at_startup("node-a", &content)
         .expect("recovery publish");
@@ -1540,7 +1568,7 @@ fn startup_publish_until_version_exhaustion_is_not_retried() {
         PublishOutcome::Published { version: 1, .. }
     ));
     {
-        let connection = Connection::open(&path).expect("open db");
+        let (connection, _) = open_database(&path).expect("open version fixture");
         connection
             .execute(
                 "UPDATE local_directory_publications SET version = ?1 WHERE node_id = ?2",
@@ -1564,5 +1592,6 @@ fn startup_publish_until_version_exhaustion_is_not_retried() {
         "must fail after a single attempt without retrying: {elapsed:?}"
     );
     assert!(!coord.publication_available());
-    assert_eq!(persisted_publication_version(&path, PEER_A), i64::MAX);
+    coord.close().expect("close coordinator");
+    assert_eq!(offline_publication_state(&path, PEER_A), (i64::MAX, 1));
 }

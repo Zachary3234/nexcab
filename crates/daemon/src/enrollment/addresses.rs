@@ -11,7 +11,7 @@
 //! transaction back, leaving the previously committed addresses in place both
 //! in the database and in every reader.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::EnrollmentStore;
 use super::types::EnrollmentError;
@@ -19,7 +19,15 @@ use super::types::EnrollmentError;
 impl EnrollmentStore {
     /// Returns whether `peer` currently has at least one active relation.
     pub fn has_active_relation(&mut self, peer: &str) -> Result<bool, EnrollmentError> {
-        let count: i64 = self.database.read()?.query_row(
+        let connection = self.database.read()?;
+        Self::has_active_relation_at(&connection, peer)
+    }
+
+    pub(crate) fn has_active_relation_at(
+        connection: &Connection,
+        peer: &str,
+    ) -> Result<bool, EnrollmentError> {
+        let count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM relations WHERE peer = ?1 AND state = 'active'",
             params![peer],
             |row| row.get(0),
@@ -35,9 +43,15 @@ impl EnrollmentStore {
         &mut self,
         peer: &str,
     ) -> Result<Option<Vec<String>>, EnrollmentError> {
-        let row: Option<(String,)> = self
-            .database
-            .read()?
+        let connection = self.database.read()?;
+        Self::peer_address_override_at(&connection, peer)
+    }
+
+    pub(crate) fn peer_address_override_at(
+        connection: &Connection,
+        peer: &str,
+    ) -> Result<Option<Vec<String>>, EnrollmentError> {
+        let row: Option<(String,)> = connection
             .query_row(
                 "SELECT addresses FROM peer_dial_addresses WHERE peer = ?1",
                 params![peer],

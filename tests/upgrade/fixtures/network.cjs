@@ -28,12 +28,31 @@ async function main([mode, ...args]) {
       break;
     }
     case "hold": {
-      // Launched via flock --no-fork so this PID owns the kernel lock and listeners.
-      const [pidFile, readyFile, ports = "[]"] = args;
-      for (const port of JSON.parse(ports)) await listen("127.0.0.1", port);
-      fs.writeFileSync(pidFile, String(process.pid));
-      if (readyFile) fs.writeFileSync(readyFile, "ready");
-      setTimeout(() => process.exit(), readyFile ? 120000 : 60000);
+      // This PID owns the flock lease, live WAL connection, and listeners.
+      const [pidFile, dbPath, readyFile, ports = "[]", host = "127.0.0.1"] = args;
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(dbPath);
+      const servers = [];
+      let stop;
+      const stopped = new Promise((resolve) => { stop = resolve; });
+      const timer = setTimeout(stop, readyFile ? 120000 : 60000);
+      process.once("SIGTERM", stop);
+      try {
+        db.exec("PRAGMA synchronous = FULL; PRAGMA query_only = ON");
+        if (db.prepare("PRAGMA journal_mode").get().journal_mode !== "wal") {
+          throw new Error("the managed service fixture requires WAL");
+        }
+        db.prepare("SELECT node_id FROM local_identity").get();
+        for (const port of JSON.parse(ports)) servers.push(await listen(host, port));
+        fs.writeFileSync(pidFile, String(process.pid));
+        if (readyFile) fs.writeFileSync(readyFile, "ready");
+        await stopped;
+      } finally {
+        clearTimeout(timer);
+        process.off("SIGTERM", stop);
+        for (const server of servers) server.close();
+        db.close();
+      }
       break;
     }
     case "upstream": {

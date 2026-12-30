@@ -22,6 +22,7 @@ use super::types::{daemon_grant_ref, daemon_mode, now_secs, protocol_mode, proto
 pub struct DaemonAuthority {
     store: Arc<Mutex<EnrollmentStore>>,
     local_node: String,
+    transitions: Arc<super::RemoteRevocationApplier>,
     shutdown: Option<watch::Receiver<bool>>,
     peer_manager: Arc<Mutex<Option<PeerManager>>>,
 }
@@ -34,6 +35,13 @@ impl DaemonAuthority {
         peer_manager: Arc<Mutex<Option<PeerManager>>>,
     ) -> Result<Self, EnrollmentError> {
         Ok(Self {
+            transitions: Arc::new(super::RemoteRevocationApplier::new(
+                identity.node_id().to_owned(),
+                Arc::clone(&store),
+                None,
+                None,
+                None,
+            )),
             store,
             local_node: identity.node_id().to_owned(),
             shutdown: None,
@@ -163,20 +171,21 @@ impl EnrollmentAuthority for DaemonAuthority {
         now: u64,
     ) -> Result<EnrollmentView, EnrollmentErrorCode> {
         let grants_daemon: Vec<GrantRef> = grants.iter().map(daemon_grant_ref).collect();
-        let result = {
-            let mut store = self.store.lock().expect("enrollment store");
-            store
-                .confirm_operation(
+        let result = self
+            .transitions
+            .transition(applicant_node, false, |store, retired| {
+                store.confirm_operation_tracked(
                     applicant_node,
                     &self.local_node,
                     operation_id,
                     &grants_daemon,
                     applicant_addresses,
                     now,
+                    retired,
                 )
-                .map_err(Self::map_error)
-                .map(|view| Self::convert_view(&view))
-        };
+            })
+            .map_err(Self::map_error)
+            .map(|(view, _)| Self::convert_view(&view));
         if result.is_ok() {
             // A newly committed relation can make an active node dial the
             // applicant immediately; re-evaluate that peer's connection.
@@ -225,7 +234,9 @@ impl DaemonAuthority {
     pub(super) fn into_trait(
         mut self,
         shutdown: watch::Receiver<bool>,
+        transitions: Arc<super::RemoteRevocationApplier>,
     ) -> Arc<dyn EnrollmentAuthority> {
+        self.transitions = transitions;
         self.shutdown = Some(shutdown);
         Arc::new(self)
     }
@@ -331,23 +342,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn receiver_binding_does_not_redo_a_busy_commit() {
+    async fn receiver_commits_once_while_reader_retains_the_previous_snapshot() {
         let fixture = Fixture::new();
-        // A rollback-journal reader permits the writer to begin, but not to commit.
         fixture
             .other
             .execute_batch("BEGIN; SELECT state FROM invites")
             .unwrap();
-        let mut bind =
-            fixture
-                .authority
-                .bind_async(&fixture.claims, &fixture.key, "op", now_secs());
-        assert_eq!(
-            bind.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-            std::task::Poll::Ready(Err(EnrollmentErrorCode::Internal)),
-        );
-        fixture.other.execute_batch("ROLLBACK").unwrap();
+        fixture
+            .authority
+            .bind_async(&fixture.claims, &fixture.key, "op", now_secs())
+            .await
+            .unwrap();
         fixture.check("pending", 0);
+        fixture.other.execute_batch("ROLLBACK").unwrap();
+        fixture.check("consumed", 1);
     }
 
     #[tokio::test]

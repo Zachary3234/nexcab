@@ -44,7 +44,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use nexcab_protocol::message::ServiceRejectCode;
@@ -56,6 +56,11 @@ use crate::directory_sync::DirectorySyncCoordinator;
 use crate::peer::PeerManager;
 use crate::services::ServiceRegistry;
 use crate::session::NegotiatedSession;
+
+use super::listener::{ListenerRegistry, MappingKey};
+
+pub(super) type SourceRevisions = BTreeMap<(String, String), u64>;
+pub(super) type MappingStamps = BTreeMap<MappingKey, (u64, u64)>;
 
 /// Owner-side admission or upstream failure mapped to a wire rejection code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,8 +254,10 @@ pub struct TcpCoordinator {
     revoked_inbound: Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
     entry_rejections: Mutex<VecDeque<EntryRejection>>,
     grace_changes: watch::Sender<u64>,
-    invalidated_sources: Mutex<BTreeMap<String, u64>>,
-    invalidated_entries: Mutex<BTreeMap<super::listener::MappingKey, u64>>,
+    invalidated_sources: Mutex<SourceRevisions>,
+    invalidated_entries: Mutex<BTreeMap<MappingKey, u64>>,
+    mapping_listeners: Mutex<Weak<ListenerRegistry>>,
+    pub(super) active_mappings: Mutex<MappingStamps>,
     dialer: Arc<dyn UpstreamDialer>,
 }
 
@@ -323,6 +330,8 @@ impl TcpCoordinator {
             grace_changes: watch::channel(0).0,
             invalidated_sources: Mutex::new(BTreeMap::new()),
             invalidated_entries: Mutex::new(BTreeMap::new()),
+            mapping_listeners: Mutex::new(Weak::new()),
+            active_mappings: Mutex::new(BTreeMap::new()),
             dialer,
         }
     }
@@ -569,49 +578,106 @@ impl TcpCoordinator {
         deadline.map(Instant::into_std)
     }
 
-    pub(crate) fn invalidated_sources(&self) -> BTreeMap<String, u64> {
+    pub(super) fn attach_mapping_listeners(&self, listeners: &Arc<ListenerRegistry>) {
+        *self
+            .mapping_listeners
+            .lock()
+            .expect("tcp mapping listeners") = Arc::downgrade(listeners);
+    }
+
+    fn mapping_listeners(&self) -> Option<Arc<ListenerRegistry>> {
+        self.mapping_listeners
+            .lock()
+            .expect("tcp mapping listeners")
+            .upgrade()
+    }
+
+    pub(super) fn admit_mapping_listener(&self, key: &MappingKey, stamp: (u64, u64)) {
+        let _admission = self.lock_admission();
+        let Some(listeners) = self.mapping_listeners() else {
+            return;
+        };
+        let mut active = self.active_mappings.lock().expect("tcp active mappings");
+        if self.mapping_revision(key) != stamp {
+            active.remove(key);
+            listeners.begin_remove(key);
+        } else if listeners.active_port(key).is_some() {
+            active.insert(key.clone(), stamp);
+        }
+    }
+
+    fn retire_mapping_listeners(&self, matches: impl Fn(&MappingKey) -> bool) {
+        self.active_mappings
+            .lock()
+            .expect("tcp active mappings")
+            .retain(|key, _| !matches(key));
+        if let Some(listeners) = self.mapping_listeners() {
+            for listener in listeners.active() {
+                if matches(&listener.key) {
+                    listeners.begin_remove(&listener.key);
+                }
+            }
+        }
+    }
+
+    pub(super) fn invalidated_sources(&self) -> SourceRevisions {
         self.invalidated_sources
             .lock()
             .expect("tcp invalidations")
             .clone()
     }
 
-    pub(crate) fn mapping_revision(&self, peer: &str, entry: &str) -> (u64, u64) {
+    pub(super) fn mapping_revision(&self, key: &MappingKey) -> (u64, u64) {
         let source = self
             .invalidated_sources
             .lock()
             .expect("tcp invalidations")
-            .get(peer)
+            .get(&(key.source_node_id.clone(), key.grant_id.clone()))
             .copied()
-            .unwrap_or(0);
+            .unwrap_or_default();
         let entry = self
             .invalidated_entries
             .lock()
             .expect("tcp entry invalidations")
-            .get(&super::listener::MappingKey::new(peer, entry))
+            .get(key)
             .copied()
-            .unwrap_or(0);
+            .unwrap_or_default();
         (source, entry)
     }
 
-    pub(crate) fn invalidated_entries(&self) -> BTreeMap<super::listener::MappingKey, u64> {
+    pub(super) fn invalidated_entries(&self) -> BTreeMap<MappingKey, u64> {
         self.invalidated_entries
             .lock()
             .expect("tcp entry invalidations")
             .clone()
     }
 
-    pub(crate) fn invalidate_remote_entries_locked(&self, peer: &str, entries: &[String]) {
-        let mut revisions = self
-            .invalidated_entries
-            .lock()
-            .expect("tcp entry invalidations");
-        for entry in entries {
-            let revision = revisions
-                .entry(super::listener::MappingKey::new(peer, entry))
-                .or_default();
-            *revision = revision.saturating_add(1);
+    pub(crate) fn invalidate_remote_entries_locked(
+        &self,
+        peer: &str,
+        grant_id: &str,
+        entries: &[String],
+    ) {
+        if entries.is_empty() {
+            return;
         }
+        {
+            let mut revisions = self
+                .invalidated_entries
+                .lock()
+                .expect("tcp entry invalidations");
+            for entry in entries {
+                let revision = revisions
+                    .entry(MappingKey::for_grant(peer, entry, grant_id))
+                    .or_default();
+                *revision = revision.saturating_add(1);
+            }
+        }
+        self.retire_mapping_listeners(|key| {
+            key.source_node_id == peer
+                && key.grant_id == grant_id
+                && entries.contains(&key.entry_id)
+        });
     }
 
     pub(crate) fn publish_outbound_revocation_locked(
@@ -620,20 +686,29 @@ impl TcpCoordinator {
         grant_id: &str,
         t0: Instant,
     ) -> Vec<u64> {
-        let mut revisions = self.invalidated_sources.lock().expect("tcp invalidations");
-        let revision = revisions.entry(peer.to_owned()).or_default();
-        *revision = revision.saturating_add(1);
-        drop(revisions);
+        self.invalidated_sources
+            .lock()
+            .expect("tcp invalidations")
+            .entry((peer.to_owned(), grant_id.to_owned()))
+            .or_insert(1);
+        self.retire_mapping_listeners(|key| key.source_node_id == peer && key.grant_id == grant_id);
         self.directory_sync.notify_projection_change();
         self.capture_entries(t0 + self.limits.revocation_grace, |record| {
             record.peer == peer && record.grant_id == grant_id
         })
     }
 
-    pub(crate) fn publish_remote_entries_locked(&self, peer: &str, entries: &[String]) {
+    pub(crate) fn publish_remote_entries_locked(
+        &self,
+        peer: &str,
+        grant_id: &str,
+        entries: &[String],
+    ) {
         let t0 = Instant::now();
         let ids = self.capture_entries(t0 + self.limits.revocation_grace, |record| {
-            record.peer == peer && !entries.contains(&record.entry_id)
+            record.peer == peer
+                && record.grant_id == grant_id
+                && !entries.contains(&record.entry_id)
         });
         self.schedule_captured(&ids, t0);
     }

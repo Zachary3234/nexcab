@@ -34,6 +34,8 @@ pub(super) enum DriverEvent {
     SessionClosed {
         io_id: u64,
         generation: u64,
+        // A fixed local category, never a peer-controlled error string.
+        cause: &'static str,
     },
     DialFailed {
         io_id: u64,

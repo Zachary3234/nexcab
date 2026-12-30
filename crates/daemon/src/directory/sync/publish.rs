@@ -5,18 +5,20 @@ use std::time::Instant;
 use nexcab_core::RouteSnapshot;
 use nexcab_protocol::message::DirectoryUpdate;
 
-use crate::storage::{TempPolicy, encode_snapshot, verify_write_preconditions};
-use rusqlite::{OptionalExtension, params};
+use crate::storage::{encode_snapshot, verify_write_preconditions};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::content::{content_digest, normalize_update, shared_entries};
 use super::coordinator::DirectorySyncCoordinator;
-use super::store::{decode_publication, ensure_generation};
-use super::types::{CoordinatorState, DirectorySyncError, PublishOutcome, PublishedDirectory};
+use super::store::decode_publication;
+use super::types::{DirectorySyncError, PublishOutcome, PublishedDirectory};
 
 use crate::storage::scheduler::{
-    Refusal,
+    Access, Refusal,
     retry::{self, Failure, Limit},
 };
+
+type PublicationRow = (i64, String, Vec<u8>);
 
 impl DirectorySyncCoordinator {
     /// Republishes the local shared directory from a route snapshot using the
@@ -61,8 +63,7 @@ impl DirectorySyncCoordinator {
 
     /// Startup publication with a bounded retry under SQLite lock contention.
     ///
-    /// Each attempt acquires the coordinator state lock, runs the startup
-    /// publish and releases the lock before waiting for local admission or
+    /// Each attempt releases the writer before waiting for local admission or
     /// a failed BEGIN. Only pre-transaction `SQLITE_BUSY` and `SQLITE_LOCKED`
     /// can use the bounded backoff. Once BEGIN succeeds, the transaction is
     /// never repeated, including when COMMIT encounters contention. The
@@ -111,7 +112,7 @@ impl DirectorySyncCoordinator {
             Err(_) if cancelled.get() => Ok(None),
             Err(error) if matches!(error.refusal(), Some(Refusal::Closed | Refusal::Expired)) => {
                 let mut state = self.state.lock().expect("directory sync state");
-                state.publication_available = false;
+                state.publication_version = None;
                 state.publication_failure = Some(error.to_string());
                 Err(error)
             }
@@ -136,10 +137,14 @@ impl DirectorySyncCoordinator {
 
     /// Returns whether remote directory serving/pushing is currently possible.
     pub fn publication_available(&self) -> bool {
+        self.publication_version().is_some()
+    }
+
+    fn publication_version(&self) -> Option<u64> {
         self.state
             .lock()
             .expect("directory sync state")
-            .publication_available
+            .publication_version
     }
 
     /// Returns the sanitized last publication failure cause, if unavailable.
@@ -176,21 +181,36 @@ impl DirectorySyncCoordinator {
         snapshot: &RouteSnapshot,
         startup: bool,
     ) -> Result<(PublishOutcome, PublishedDirectory, bool), DirectorySyncError> {
-        let mut state = self.state.lock().expect("directory sync state");
-        let result = self.publish_locked(&mut state, node_name, snapshot, startup);
-        match &result {
-            Ok(_) => {
-                if startup {
-                    state.connection.scheduler().published();
+        // Record the committed version before releasing the writer while
+        // keeping publication I/O independent of WAL readers.
+        let mut writer = match self.connection.directory_write(startup) {
+            Ok(writer) => writer,
+            Err(error) => {
+                let error = DirectorySyncError::from(error);
+                if error.refusal() != Some(Refusal::Waiting) {
+                    let mut state = self.state.lock().expect("directory sync state");
+                    state.publication_version = None;
+                    state.publication_failure = Some(error.to_string());
                 }
-                state.publication_available = true;
+                return Err(error);
+            }
+        };
+        let result = self.publish_locked(&mut writer, node_name, snapshot, startup);
+        let mut state = self.state.lock().expect("directory sync state");
+        match &result {
+            Ok((_, publication, _)) => {
+                state.publication_version = Some(publication.version);
                 state.publication_failure = None;
             }
             Err(error) if error.refusal() == Some(Refusal::Waiting) => {}
             Err(error) => {
-                state.publication_available = false;
+                state.publication_version = None;
                 state.publication_failure = Some(error.to_string());
             }
+        }
+        drop(state);
+        if startup && result.is_ok() {
+            self.connection.scheduler().published();
         }
         result
     }
@@ -214,7 +234,7 @@ impl DirectorySyncCoordinator {
 
     fn publish_locked(
         &self,
-        state: &mut CoordinatorState,
+        connection: &mut Access<'_, &mut rusqlite::Connection>,
         node_name: &str,
         snapshot: &RouteSnapshot,
         startup: bool,
@@ -231,13 +251,8 @@ impl DirectorySyncCoordinator {
         let digest = content_digest(&normalized);
         // Startup rebuild and recovery after a failed publish must persist a
         // fresh higher version instead of taking the unchanged shortcut.
-        let force_new = startup || !state.publication_available;
-        let mut connection = if startup {
-            state.connection.startup_publication()?
-        } else {
-            state.connection.write()?
-        };
-        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        let force_new = startup || !self.publication_available();
+        verify_write_preconditions(connection)?;
         connection.check()?;
         let tx = connection.begin_immediate()?;
         let existing: Option<(i64, String)> = tx
@@ -314,19 +329,24 @@ impl DirectorySyncCoordinator {
 
     /// Loads the current local publication snapshot, if any.
     pub fn local_publication(&self) -> Result<Option<PublishedDirectory>, DirectorySyncError> {
-        let state = self.state.lock().expect("directory sync state");
-        let row: Option<(i64, String, Vec<u8>)> = state
-            .connection.read()?
+        let row = {
+            let connection = self.connection.read()?;
+            self.publication_row(&connection)?
+        };
+        row.map(|(version, digest, snapshot)| {
+            decode_publication(&self.local_node_id, version, digest, snapshot)
+        })
+        .transpose()
+    }
+
+    fn publication_row(&self, connection: &Connection) -> rusqlite::Result<Option<PublicationRow>> {
+        connection
             .query_row(
                 "SELECT version, digest, snapshot FROM local_directory_publications WHERE node_id = ?1",
                 params![self.local_node_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .optional()?;
-        row.map(|(version, digest, snapshot)| {
-            decode_publication(&self.local_node_id, version, digest, snapshot)
-        })
-        .transpose()
+            .optional()
     }
 
     /// Serves one `directory.update` response for an authorized
@@ -341,43 +361,65 @@ impl DirectorySyncCoordinator {
         generation: u64,
         grant_id: &str,
     ) -> Result<DirectoryUpdate, DirectorySyncError> {
-        let state = self.state.lock().expect("directory sync state");
-        ensure_generation(&state, peer, generation)?;
-        let connection = state.connection.read()?;
-        let authorized: Option<i64> = connection
+        self.authorized_publication(peer, generation, Some(grant_id))
+    }
+
+    /// Reads the current publication bound to the peer's active inbound grant.
+    pub(crate) fn authorized_publication(
+        &self,
+        peer: &str,
+        generation: u64,
+        expected_grant: Option<&str>,
+    ) -> Result<DirectoryUpdate, DirectorySyncError> {
+        self.ensure_generation(peer, generation)?;
+        let version = self.publication_version();
+        let connection = self.connection.read()?;
+        self.read_authorized_publication(connection, peer, generation, expected_grant, version)
+    }
+
+    fn read_authorized_publication(
+        &self,
+        connection: Access<'_, &Connection>,
+        peer: &str,
+        generation: u64,
+        expected_grant: Option<&str>,
+        version: Option<u64>,
+    ) -> Result<DirectoryUpdate, DirectorySyncError> {
+        let grant_id: Option<String> = connection
             .query_row(
-                "SELECT 1 FROM relations \
-                 WHERE peer = ?1 AND direction = 'inbound' AND state = 'active' AND grant_id = ?2",
-                params![peer, grant_id],
+                "SELECT grant_id FROM relations \
+                 WHERE peer = ?1 AND direction = 'inbound' AND state = 'active' \
+                 AND (?2 IS NULL OR grant_id = ?2)",
+                params![peer, expected_grant],
                 |row| row.get(0),
             )
             .optional()?;
-        if authorized.is_none() {
+        let Some(grant_id) = grant_id else {
             return Err(DirectorySyncError::Unauthorized {
                 peer: peer.to_owned(),
-                grant_id: Some(grant_id.to_owned()),
-            });
-        }
-        if !state.publication_available {
-            return Err(DirectorySyncError::PublicationUnavailable {
-                source: self.local_node_id.clone(),
-            });
-        }
-        let row: Option<(i64, String, Vec<u8>)> = connection
-            .query_row(
-                "SELECT version, digest, snapshot FROM local_directory_publications WHERE node_id = ?1",
-                params![self.local_node_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        drop(connection);
-        let Some((version, digest, snapshot)) = row else {
-            return Err(DirectorySyncError::NoPublication {
-                source: self.local_node_id.clone(),
+                grant_id: expected_grant.map(str::to_owned),
             });
         };
-        let mut publication = decode_publication(&self.local_node_id, version, digest, snapshot)?;
-        publication.snapshot.grant_id = Some(grant_id.to_owned());
+        let row = self.publication_row(&connection)?;
+        drop(connection);
+
+        let unavailable = || DirectorySyncError::PublicationUnavailable {
+            source: self.local_node_id.clone(),
+        };
+        let version = version.ok_or_else(unavailable)?;
+        let (stored_version, digest, snapshot) =
+            row.ok_or_else(|| DirectorySyncError::NoPublication {
+                source: self.local_node_id.clone(),
+            })?;
+        let mut publication =
+            decode_publication(&self.local_node_id, stored_version, digest, snapshot)?;
+        // A WAL snapshot can precede a successful startup or recovery publish.
+        // Match the row to both observations of the serviceable version.
+        self.ensure_generation(peer, generation)?;
+        if publication.version != version || self.publication_version() != Some(version) {
+            return Err(unavailable());
+        }
+        publication.snapshot.grant_id = Some(grant_id);
         Ok(publication.snapshot)
     }
 }
@@ -386,14 +428,7 @@ impl DirectorySyncCoordinator {
 mod startup_contention_tests {
     //! Deterministic startup-publication contention tests.
     //!
-    //! rusqlite opens every connection with a 5000 ms default busy timeout,
-    //! so a coordinator opened without `attach_tcp` absorbs short write locks
-    //! (the first attempt waits the lock out) instead of surfacing them.
-    //! Production startup publication always runs after `attach_tcp` installed
-    //! the zero-wait policy on the coordinator connection, so these tests
-    //! install the same `busy_timeout = 0` to reproduce the production
-    //! contention behaviour deterministically with an independent external
-    //! `BEGIN IMMEDIATE` writer.
+    //! Use a competing WAL writer with the production zero-wait policy.
 
     use std::cell::Cell;
     use std::path::Path;
@@ -412,16 +447,13 @@ mod startup_contention_tests {
     const NODE_ID: &str = "a3f8c2d10123456789abcdef0123456789abcdef0123456789abcdef01234567";
 
     /// Opens a coordinator and installs the production zero-wait busy policy
-    /// (`attach_tcp` sets `busy_timeout = 0` during runtime assembly).
+    /// for a standalone connection.
     fn coordinator_zero_wait(path: &Path) -> DirectorySyncCoordinator {
         if !path.exists() {
             crate::storage::create_database(path, NODE_ID).expect("create database");
         }
         let coord = DirectorySyncCoordinator::open(path, NODE_ID).expect("open coordinator");
         coord
-            .state
-            .lock()
-            .expect("directory sync state")
             .connection
             .use_nonblocking_busy_policy()
             .expect("zero busy timeout");
@@ -474,6 +506,95 @@ mod startup_contention_tests {
                 |row| row.get(0),
             )
             .expect("read row count")
+    }
+
+    #[test]
+    fn pinned_publications_are_rejected_across_startup_and_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sync.sqlite");
+        let snapshot = shared_snapshot();
+        let previous_run = coordinator_zero_wait(&path);
+        previous_run
+            .publish_at_startup("node-a", &snapshot)
+            .unwrap();
+        drop(previous_run);
+
+        let peer = "b".repeat(64);
+        let grant = "c".repeat(64);
+        let owner = coordinator_zero_wait(&path);
+        // Independent read leases keep SQLite snapshots pinned across real
+        // commits without sharing the standalone coordinator's writer slot.
+        let reader = coordinator_zero_wait(&path);
+        let recovery_reader = coordinator_zero_wait(&path);
+        let sql = Connection::open(&path).unwrap();
+        sql.execute(
+            "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
+             VALUES (?1, 'inbound', 'active', 1, ?2, 'op-test')",
+            params![peer, grant],
+        )
+        .unwrap();
+        owner.on_session_ready(&peer, 1);
+
+        assert!(matches!(
+            owner.serve_directory_sync(&peer, 1, "wrong-grant"),
+            Err(DirectorySyncError::Unauthorized { .. })
+        ));
+        let before_startup = owner.publication_version();
+        assert!(before_startup.is_none());
+        let stale = reader.connection.read().unwrap();
+        let (_, startup) = owner.publish_at_startup("node-a", &snapshot).unwrap();
+        assert_eq!(startup.version, 2);
+        assert_eq!(owner.publication_row(&stale).unwrap().unwrap().0, 1);
+        assert!(matches!(
+            owner.read_authorized_publication(stale, &peer, 1, Some(&grant), before_startup),
+            Err(DirectorySyncError::PublicationUnavailable { .. })
+        ));
+        assert_eq!(
+            owner
+                .serve_directory_sync(&peer, 1, &grant)
+                .unwrap()
+                .version,
+            2
+        );
+
+        let before_failure = owner.publication_version();
+        assert_eq!(before_failure, Some(2));
+        let stale = reader.connection.read().unwrap();
+        sql.execute_batch(
+            "CREATE TRIGGER fail_publication BEFORE INSERT ON local_directory_publications \
+             BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            owner.publish_shared("node-b", &snapshot),
+            Err(DirectorySyncError::Sqlite(_))
+        ));
+        let before_recovery = owner.publication_version();
+        assert!(before_recovery.is_none());
+        let during_failure = recovery_reader.connection.read().unwrap();
+        sql.execute_batch("DROP TRIGGER fail_publication").unwrap();
+        let (_, recovery) = owner.publish_shared("node-a", &snapshot).unwrap();
+        assert_eq!(recovery.version, 3);
+        assert_eq!(owner.publication_row(&stale).unwrap().unwrap().0, 2);
+        assert_eq!(
+            owner.publication_row(&during_failure).unwrap().unwrap().0,
+            2
+        );
+        assert!(matches!(
+            owner.read_authorized_publication(stale, &peer, 1, None, before_failure),
+            Err(DirectorySyncError::PublicationUnavailable { .. })
+        ));
+        assert!(matches!(
+            owner.read_authorized_publication(during_failure, &peer, 1, None, before_recovery),
+            Err(DirectorySyncError::PublicationUnavailable { .. })
+        ));
+        let update = owner.authorized_publication(&peer, 1, None).unwrap();
+        assert_eq!(update.version, 3);
+        assert_eq!(update.grant_id.as_deref(), Some(grant.as_str()));
+        assert_eq!(
+            owner.serve_directory_sync(&peer, 1, &grant).unwrap(),
+            update
+        );
     }
 
     /// Spawns an external writer holding a `BEGIN IMMEDIATE` write lock on the
@@ -768,7 +889,7 @@ mod startup_contention_tests {
                         .state
                         .try_lock()
                         .expect("stop predicate must run outside the coordinator state lock");
-                    assert!(!state.publication_available);
+                    assert!(state.publication_version.is_none());
                 }
                 assert_eq!(persisted_version(&path), 1);
                 std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
@@ -807,7 +928,7 @@ mod startup_contention_tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sync.sqlite");
         let coord = coordinator_zero_wait(&path);
-        let queue = Arc::clone(coord.state.lock().unwrap().connection.scheduler());
+        let queue = Arc::clone(coord.connection.scheduler());
         queue.observe_stop(Arc::new(nexcab_gateway::StopCoordinator::new()));
         let (started, ready) = mpsc::channel();
         let (resume, done) = mpsc::channel();
@@ -862,7 +983,7 @@ mod startup_contention_tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sync.sqlite");
         let coord = coordinator_zero_wait(&path);
-        let queue = Arc::clone(coord.state.lock().unwrap().connection.scheduler());
+        let queue = Arc::clone(coord.connection.scheduler());
         let writer = Connection::open(&path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let busy = Arc::new(AtomicBool::new(false));

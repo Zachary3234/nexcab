@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 
 use super::{
     Refusal, Scheduler, current, first_attempt,
-    queue::{Request, Waiting},
+    queue::{Request, Ticket, Waiting},
     until, until_async,
 };
-use crate::storage::{StorageError, TempPolicy, verify_write_preconditions};
-use rusqlite::{Transaction, TransactionBehavior};
+use crate::storage::{StorageError, verify_write_preconditions};
 
 pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(5);
 pub(super) const INTERVAL: Duration = Duration::from_millis(5);
@@ -21,7 +20,7 @@ const BIND_WAIT: Duration = Duration::from_millis(50);
 pub(super) fn fallback(request: Request) -> Instant {
     Instant::now()
         + match request {
-            // The dedicated worker also has to read and refresh its TEMP fence.
+            // The dedicated worker also has to read and refresh derived mappings.
             Request::Mapping => DEFAULT_WAIT,
             _ => INLINE_LIMIT,
         }
@@ -69,11 +68,11 @@ enum Phase {
 
 tokio::task_local! { static PHASE: Cell<Phase>; }
 
-pub(super) fn defer(queue: &Arc<Scheduler>, index: usize) -> bool {
+pub(super) fn defer(queue: &Arc<Scheduler>, index: Ticket) -> bool {
     PHASE
         .try_with(|slot| match slot.take() {
             Phase::Before => {
-                slot.set(Phase::Waiting(Waiting(Arc::clone(queue), index)));
+                slot.set(Phase::Waiting(Waiting::new(Arc::clone(queue), index)));
                 true
             }
             other => {
@@ -270,13 +269,11 @@ pub(crate) async fn asynchronous<T, E: Failure, F: Future<Output = Result<T, E>>
     }
 }
 
-/// A dedicated mapping worker owns this connection and can wait in FIFO
-/// order. SQLite keeps its original policy for the body and COMMIT. Only
-/// an ordinary BUSY on BEGIN with no open transaction can release and retry.
+/// Retry only plain BEGIN BUSY on an idle writer. Never replay the body.
 pub(crate) fn mapping_write<T, E, F>(
     database: &mut super::Database,
     mut refused: impl FnMut(StorageError, Option<rusqlite::Error>) -> F,
-    operation: impl FnOnce(Transaction<'_>) -> Result<T, E>,
+    operation: impl FnOnce(super::Write<'_>) -> Result<T, E>,
 ) -> Result<T, E>
 where
     E: From<F>,
@@ -293,27 +290,11 @@ where
                 let access = database
                     .write()
                     .map_err(|error| refused(error, previous.take()))?;
-                verify_write_preconditions(&access, TempPolicy::TcpFence)
-                    .map_err(|error| refused(error, None))?;
-                let busy_ms: u32 = access
-                    .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-                    .map_err(F::from)?;
-                access.busy_timeout(Duration::ZERO).map_err(F::from)?;
-                // Unique database access and preflight exclude nested transactions.
-                // A shared borrow lets us restore the handler even if BEGIN failed.
-                let begin = access
+                verify_write_preconditions(&access).map_err(|error| refused(error, None))?;
+                access
                     .check()
-                    .map(|()| Transaction::new_unchecked(&access, TransactionBehavior::Immediate));
-                if let Err(error) = access.busy_timeout(Duration::from_millis(busy_ms.into())) {
-                    access.quarantine();
-                    return Err(match begin {
-                        Err(reason) => refused(reason, previous),
-                        Ok(Err(begin)) => F::from(begin),
-                        Ok(Ok(_)) => F::from(error),
-                    }
-                    .into());
-                }
-                match begin.map_err(|error| refused(error, previous.take()))? {
+                    .map_err(|error| refused(error, previous.take()))?;
+                match access.start_transaction() {
                     Ok(transaction) => return operation(transaction),
                     Err(error)
                         if matches!(&error, rusqlite::Error::SqliteFailure(code, _)

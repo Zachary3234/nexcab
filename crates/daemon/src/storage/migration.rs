@@ -126,6 +126,7 @@ CREATE TABLE peer_dial_addresses (
 CREATE TABLE tcp_mappings (
     source_node_id TEXT NOT NULL,
     entry_id TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
     assigned_port INTEGER,
     mode TEXT NOT NULL CHECK (mode IN ('auto', 'manual')),
     state TEXT NOT NULL CHECK (state IN ('active', 'unallocated', 'conflict')),

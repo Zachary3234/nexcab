@@ -119,28 +119,25 @@ fn confirm(ctx: &Context, ledger: &Value) -> Result<()> {
         ));
     }
     parse_config(&ctx.config_path)?;
-    backup::check_companions(&ctx.db_path, "installed database")?;
     let schema = ledger["target"]["schema_to"]
         .as_i64()
         .ok_or_else(|| manual("missing target schema"))?;
-    backup::verify_database(
-        &ctx.db_path,
+    let managed = ledger["service_policy"] == true
+        && service::managed(&ledger["service"])
+        && ledger["service"]["active"] == "active";
+    let (file, snapshot) = backup::verified_baseline(
+        ctx,
         schema,
         string(&ledger["source"], "node_id")?,
         "installed database",
+        managed,
     )?;
-    if ledger["post_verified_db_sha256"] != file_sha(&ctx.db_path)? {
-        return Err(manual(
-            "the live database no longer matches the recorded post-verification baseline",
-        ));
-    }
-    if service::probe_lock(&ctx.lock_path)?
-        && !(ledger["service_policy"] == true
-            && ledger["service"]["active"] == "active"
-            && service::holder_matches(ctx, &service::inspect(ctx)?))
+    if ledger["post_verified_db_sha256"] != file
+        || ledger["post_verified_snapshot_sha256"] != json!(snapshot)
+        || managed != snapshot.is_some()
     {
         return Err(manual(
-            "the home instance lock is held by a process that cannot be attributed to the verified managed service",
+            "the live database no longer matches the recorded post-verification baseline",
         ));
     }
     Ok(())
@@ -231,7 +228,7 @@ fn pre_switch(ctx: &Context, ledger: &mut Value) -> Result<()> {
         step_result(ctx, ledger, "preflight", "ok", "preflight rechecked")?;
     }
     let instance = service::acquire_instance(ctx)?;
-    preflight::recheck(ctx, &p)?;
+    preflight::recheck(ctx, &p, pkg, ledger)?;
     if !step_done(ledger, "stopped") {
         step_result(ctx, ledger, "stopped", "ok", "instance verified stopped")?;
     }

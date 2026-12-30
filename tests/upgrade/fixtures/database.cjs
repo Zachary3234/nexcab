@@ -1,14 +1,64 @@
 "use strict";
 
 const { createHash } = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 
+function assertNoCompanions(file) {
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
+    const companion = file + suffix;
+    if (fs.lstatSync(companion, { throwIfNoEntry: false })) {
+      throw new Error(`unexpected database companion: ${companion}`);
+    }
+  }
+}
+
+function readDatabaseHeader(file) {
+  const header = Buffer.alloc(100);
+  const fd = fs.openSync(file, "r");
+  try {
+    if (fs.readSync(fd, header, 0, header.length, 0) !== header.length
+        || header.toString("ascii", 0, 16) !== "SQLite format 3\0") {
+      throw new Error(`invalid SQLite header: ${file}`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return {
+    write_version: header[18],
+    read_version: header[19],
+    user_version: header.readInt32BE(60),
+  };
+}
+
 function withDatabase(file, options, callback) {
+  assertNoCompanions(file);
+  if (options.readOnly) {
+    // Only stopped fixtures may be copied. Node's SQLite can open WAL
+    // companions beside a read-only database, so keep it off the source path.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "db-observe-"));
+    try {
+      const copy = path.join(dir, "snapshot.sqlite");
+      fs.copyFileSync(file, copy);
+      fs.chmodSync(copy, 0o600);
+      assertNoCompanions(file);
+      return withDatabase(copy, { ...options, readOnly: false }, (db) => {
+        db.exec("PRAGMA query_only = ON");
+        return callback(db);
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
   const db = new DatabaseSync(file, { enableForeignKeyConstraints: false, ...options });
   try {
+    db.exec("PRAGMA synchronous = FULL");
     return callback(db);
   } finally {
     db.close();
+    assertNoCompanions(file);
   }
 }
 
@@ -71,7 +121,7 @@ function encodeProjection(value) {
 
 function seedBusinessState(dbPath, { peer, other, grant, entry, port }) {
   withDatabase(dbPath, {}, (db) => {
-    db.exec("PRAGMA journal_mode = DELETE; BEGIN IMMEDIATE");
+    db.exec("BEGIN IMMEDIATE");
     // Consume every existing invite so a pending invite cannot be resurrected.
     const consumed = db.prepare("UPDATE invites SET state = 'consumed', applicant = ?, operation_id = 'op-consumed'").run(peer);
     if (consumed.changes === 0) {
@@ -97,7 +147,7 @@ function seedBusinessState(dbPath, { peer, other, grant, entry, port }) {
       },
     });
     db.prepare("INSERT OR REPLACE INTO remote_directory_projections (source_node_id, node_name, version, grant_id, snapshot) VALUES (?, 'fixture-peer', 7, ?, ?)").run(peer, grant, snapshot);
-    db.prepare("INSERT OR REPLACE INTO tcp_mappings (source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at) VALUES (?, ?, ?, 'manual', 'active', NULL, 0)").run(peer, entry, port);
+    db.prepare("INSERT OR REPLACE INTO tcp_mappings (source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at) VALUES (?, ?, ?, ?, 'manual', 'active', NULL, 0)").run(peer, entry, grant, port);
     db.exec("COMMIT");
   });
 }
@@ -112,9 +162,9 @@ function businessState(dbPath, { peer, other }) {
       revoked_relation: asValues(relation.get(other, "inbound")),
       active_relation: asValues(relation.get(peer, "outbound")),
       watermark: asValues(db.prepare("SELECT version, digest FROM remote_directory_watermarks WHERE source_node_id = ?").get(peer)),
-      tcp_mappings: db.prepare("SELECT source_node_id, entry_id, assigned_port, mode, state FROM tcp_mappings ORDER BY source_node_id, entry_id").all().map(Object.values),
+      tcp_mappings: db.prepare("SELECT source_node_id, entry_id, grant_id, assigned_port, mode, state FROM tcp_mappings ORDER BY source_node_id, entry_id").all().map(Object.values),
     };
   });
 }
 
-module.exports = { withDatabase, dbSnapshot, readMarker, seedBusinessState, businessState };
+module.exports = { withDatabase, readDatabaseHeader, dbSnapshot, readMarker, seedBusinessState, businessState };

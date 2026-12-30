@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use nexcab_client::{AdminClient, AdminError};
 use nexcab_daemon::identity::Identity;
+use nexcab_daemon::storage::open_offline_reader;
+use nexcab_platform::paths::InstanceLock;
 use nexcab_platform::{AdminEndpoint, IpcStream};
 use nexcab_protocol::admin::{
     AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponseBody,
@@ -48,24 +50,8 @@ fn log(home: &Path) -> String {
     std::fs::read_to_string(home.join("logs/nexcabd.log")).unwrap_or_default()
 }
 
-/// Owner service mutations republish the local directory. The directory
-/// coordinator connection uses a zero SQLite busy timeout, so a concurrent
-/// short read from another daemon connection can make the publication commit
-/// fail with `PublicationFailed` even though the local change committed and a
-/// later successful publish recovers remote directory service. Retry the
-/// idempotent mutation a bounded number of times so the tests do not flake on
-/// that transient condition.
-fn service_change<T>(what: &str, change: impl Fn() -> Result<T, AdminError>) {
-    for attempt in 1..=5 {
-        match change() {
-            Ok(_) => return,
-            Err(AdminError::ServerError {
-                code: AdminErrorCode::PublicationFailed,
-                ..
-            }) if attempt < 5 => thread::sleep(Duration::from_millis(50 * attempt)),
-            Err(error) => panic!("{what}: {error}"),
-        }
-    }
+fn service_change<T>(what: &str, change: impl FnOnce() -> Result<T, AdminError>) {
+    change().unwrap_or_else(|error| panic!("{what}: {error}"));
 }
 
 struct Daemon {
@@ -259,20 +245,47 @@ impl Drop for Upstream {
 }
 
 fn database(home: &Path) -> Connection {
+    // The running child holds the WAL open. Finish each inspection before
+    // stopping it so this reader cannot hold the companion files open.
     let connection = Connection::open_with_flags(
         home.join("data/nexcab.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .expect("read-only mapping database");
     connection.busy_timeout(Duration::from_secs(1)).unwrap();
     connection
 }
 
+/// Opens a deliberate external writer for lock and fault injection.
+fn external_writer(path: &Path, timeout: Duration) -> Connection {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("open external fixture writer");
+    connection
+        .busy_timeout(timeout)
+        .expect("writer busy timeout");
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .expect("writer synchronous FULL");
+    connection
+}
+
+fn stored_mapping(connection: &Connection, owner: &str) -> Option<(Option<u16>, String)> {
+    connection
+        .query_row(
+            "SELECT assigned_port, state FROM tcp_mappings \
+             WHERE source_node_id = ?1 AND entry_id = 'echo'",
+            [owner],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .expect("read mapping")
+}
+
 fn mapping(home: &Path, owner: &str) -> Option<(Option<u16>, String)> {
-    database(home).query_row(
-        "SELECT assigned_port, state FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = 'echo'",
-        [owner], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().expect("read mapping")
+    stored_mapping(&database(home), owner)
 }
 
 fn config(home: &Path, port: u16, mode: &str, pool: u16) {
@@ -293,6 +306,7 @@ struct Nodes {
     consumer: Daemon,
     _upstream: Upstream,
     owner_home: PathBuf,
+    owner_port: u16,
     consumer_home: PathBuf,
     owner_id: String,
     consumer_id: String,
@@ -354,6 +368,7 @@ impl Nodes {
             consumer,
             _upstream: upstream,
             owner_home,
+            owner_port,
             consumer_home,
             owner_id,
             consumer_id,
@@ -655,6 +670,152 @@ fn owner_inbound_unlink_preserves_original_tunnel_grace_then_reclaims() {
 }
 
 #[test]
+fn revoked_manual_mapping_stays_unusable_during_failed_cleanup_and_restarts_as_auto() {
+    let _serial = serial();
+    let mut nodes = Nodes::start();
+    let pool_port = nodes.port();
+    nodes.ready(pool_port);
+    let manual_port = free_port();
+    let view = set_port_view(
+        &mut nodes.consumer.client(),
+        &nodes.owner_id,
+        "echo",
+        manual_port,
+    );
+    assert_eq!(view.mode, MappingMode::Manual);
+    let old_stream = open_confirmed(manual_port);
+
+    let data = nodes.consumer_home.join("data");
+    let path = data.join("nexcab.sqlite");
+    external_writer(&path, Duration::from_secs(2))
+        .execute_batch(
+            "CREATE TRIGGER fail_mapping_cleanup BEFORE DELETE ON tcp_mappings
+             WHEN OLD.entry_id = 'echo'
+             BEGIN SELECT RAISE(ABORT, 'mapping cleanup blocked'); END;",
+        )
+        .expect("block only mapping cleanup");
+
+    let revoked = nodes
+        .consumer
+        .client()
+        .unlink(&nodes.owner_id, Some("outbound"))
+        .expect("revocation commits while mapping deletion fails");
+    assert_eq!(revoked.len(), 1);
+    let old_grant = &revoked[0].grant_id;
+    let owner_id = nodes.owner_id.clone();
+    let mapping_row = |connection: &Connection| {
+        connection
+            .query_row(
+                "SELECT grant_id, assigned_port, mode FROM tcp_mappings
+                 WHERE source_node_id = ?1 AND entry_id = 'echo'",
+                [&owner_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, u16>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .expect("retained mapping row")
+    };
+    let remote_request = format!(
+        "GET /node:{}/tcp/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        nodes.owner_id
+    );
+    let consumer_gateway = gateway_address(&nodes.consumer_home);
+    let response = gateway_exchange(consumer_gateway, &remote_request);
+    assert_eq!(response.status, 404);
+    assert!(response.location.is_none());
+    assert_port_released(manual_port);
+    assert!(TcpStream::connect(("127.0.0.1", manual_port)).is_err());
+    let retained = mapping_row(&database(&nodes.consumer_home));
+    assert_eq!(
+        (&retained.0, retained.1, retained.2.as_str()),
+        (old_grant, manual_port, "manual")
+    );
+    assert_closed(old_stream);
+
+    let invite = nodes
+        .owner
+        .client()
+        .invite("outbound", 60)
+        .expect("reinvite");
+    let identity = Identity::load_or_create(&nodes.owner_home.join("identity")).unwrap();
+    let pin = public_key_fingerprint(identity.keypair().public_key());
+    let linked = nodes
+        .consumer
+        .client()
+        .link(
+            &format!("127.0.0.1:{}", nodes.owner_port),
+            &invite.token,
+            &pin,
+        )
+        .expect("reauthorize the same service");
+    assert_eq!(linked.state, "committed");
+    let new_grant = &linked.grants[0].grant_id;
+    assert_ne!(old_grant, new_grant);
+    wait_until("replacement grant did not sync its projection", || {
+        database(&nodes.consumer_home)
+            .query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM remote_directory_projections
+                     WHERE source_node_id = ?1 AND grant_id = ?2
+                 )",
+                [&nodes.owner_id, new_grant],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("read replacement projection")
+    });
+    assert_eq!(mapping_row(&database(&nodes.consumer_home)), retained);
+    assert!(
+        nodes
+            .consumer
+            .client()
+            .tcp_mapping_list()
+            .unwrap()
+            .is_empty()
+    );
+    let response = gateway_exchange(consumer_gateway, &remote_request);
+    assert_eq!(response.status, 404);
+    assert!(response.location.is_none());
+    assert_port_released(manual_port);
+
+    // Remove the injection after stop while leaving the stale manual row in
+    // place. Cold startup must reconcile it against the replacement grant.
+    nodes.consumer.stop();
+    {
+        let _instance =
+            InstanceLock::acquire(&data.join("nexcab.lock")).expect("stopped consumer lock");
+        external_writer(&path, Duration::from_secs(2))
+            .execute_batch("DROP TRIGGER fail_mapping_cleanup")
+            .expect("repair mapping cleanup");
+        let connection = open_offline_reader(&path).expect("open offline inspector");
+        assert_eq!(mapping_row(&connection), retained);
+    }
+    nodes.restart_consumer();
+    wait_until("replacement mapping was not rebuilt", || {
+        mapping(&nodes.consumer_home, &nodes.owner_id)
+            .is_some_and(|(port, state)| port == Some(pool_port) && state == "active")
+    });
+    nodes.ready(pool_port);
+    let mapping = mapping_row(&database(&nodes.consumer_home));
+    assert_eq!(
+        (&mapping.0, mapping.1, mapping.2.as_str()),
+        (new_grant, pool_port, "auto")
+    );
+    let response = gateway_exchange(gateway_address(&nodes.consumer_home), &remote_request);
+    assert_eq!(response.status, 302);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("http://127.0.0.1:{pool_port}/").as_str())
+    );
+    assert_port_released(manual_port);
+    nodes.consumer.stop();
+    nodes.owner.stop();
+}
+
+#[test]
 fn deleted_owner_entry_does_not_return_after_consumer_restart() {
     let _serial = serial();
     let mut nodes = Nodes::start();
@@ -778,9 +939,12 @@ fn renaming_and_changing_upstream_preserves_existing_tunnel_and_mapping() {
 fn fatal_mapping_worker_failure_stops_the_daemon() {
     let _serial = serial();
     let mut nodes = Nodes::start();
+    nodes.ready(nodes.port());
     // Corrupt only this test's private database to exercise fatal supervision.
-    let connection = Connection::open(nodes.consumer_home.join("data/nexcab.sqlite")).unwrap();
-    connection.busy_timeout(Duration::from_secs(2)).unwrap();
+    let connection = external_writer(
+        &nodes.consumer_home.join("data/nexcab.sqlite"),
+        Duration::from_secs(2),
+    );
     connection
         .execute(
             "ALTER TABLE remote_directory_projections RENAME COLUMN snapshot TO broken_snapshot",
@@ -1348,10 +1512,7 @@ fn unlink_under_write_lock_stop_stays_within_shared_budget() {
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let locker = thread::spawn(move || {
-        let connection = Connection::open(&locker_path).expect("open locker connection");
-        connection
-            .busy_timeout(Duration::from_secs(5))
-            .expect("locker busy timeout");
+        let connection = external_writer(&locker_path, Duration::from_secs(5));
         connection
             .execute_batch("BEGIN IMMEDIATE")
             .expect("acquire BEGIN IMMEDIATE write lock");
@@ -1406,8 +1567,11 @@ fn unlink_under_write_lock_stop_stays_within_shared_budget() {
     // untouched.
     release_tx.send(()).expect("release write lock");
     locker.join().expect("locker thread");
-    let connection = Connection::open(nodes.consumer_home.join("data/nexcab.sqlite"))
-        .expect("open inspector connection");
+    let data = nodes.consumer_home.join("data");
+    let _instance =
+        InstanceLock::acquire(&data.join("nexcab.lock")).expect("stopped consumer lock");
+    let connection =
+        open_offline_reader(&data.join("nexcab.sqlite")).expect("open offline inspector");
     let relation = connection
         .query_row(
             "SELECT state, epoch FROM relations WHERE peer = ?1 AND direction = 'outbound'",
@@ -1420,9 +1584,8 @@ fn unlink_under_write_lock_stop_stays_within_shared_budget() {
         ("active", 1),
         "the stopped retry must not revoke the outbound relation or bump its epoch"
     );
-    drop(connection);
     assert!(
-        mapping(&nodes.consumer_home, &nodes.owner_id).is_some(),
+        stored_mapping(&connection, &nodes.owner_id).is_some(),
         "the stopped retry must not delete the TCP mapping row"
     );
     nodes.owner.stop();

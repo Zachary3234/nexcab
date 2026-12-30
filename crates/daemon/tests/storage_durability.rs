@@ -24,9 +24,8 @@ fn sqlite_journal_and_sync_pragmas_are_verified_on_open() {
     let application_id: i64 = connection
         .query_row("PRAGMA application_id", [], |row| row.get(0))
         .expect("application_id");
-    assert_eq!(journal_mode.to_ascii_lowercase(), "delete");
-    // 2 == FULL: every commit waits for the rollback journal and database
-    // file syncs before returning to the caller.
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    // FULL syncs the WAL at commit, before a reader may observe the new value.
     assert_eq!(synchronous, 2);
     assert_eq!(foreign_keys, 1);
     assert_eq!(application_id, i64::from(APPLICATION_ID));
@@ -40,7 +39,8 @@ fn sqlite_journal_and_sync_pragmas_are_verified_on_open() {
     drop(connection);
     assert!(
         !path.with_file_name("durability.sqlite-journal").exists()
-            && !path.with_file_name("durability.sqlite-wal").exists(),
+            && !path.with_file_name("durability.sqlite-wal").exists()
+            && !path.with_file_name("durability.sqlite-shm").exists(),
         "closed database must not leave companion files"
     );
     let (reopened, _) = open_database(&path).expect("reopen");

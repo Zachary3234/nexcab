@@ -27,21 +27,16 @@ const PROTECTED_FILES = new Set([
   'crates/protocol/src/enrollment.rs',
   'crates/protocol/src/admin.rs',
   'crates/daemon/src/storage.rs',
-  'crates/daemon/src/maintenance/database.rs',
-  'crates/daemon/src/maintenance/backup.rs',
-  'crates/daemon/src/maintenance/preflight.rs',
-  'crates/daemon/src/maintenance/preflight/space.rs',
-  'crates/daemon/src/maintenance/operation.rs',
-  'crates/daemon/src/maintenance/stage/migration.rs',
-  'crates/daemon/src/maintenance/service/verify.rs',
-  'crates/daemon/src/maintenance/recovery.rs',
+  'crates/daemon/src/maintenance.rs',
+  'crates/platform/src/paths.rs',
 ]);
 
 // The format depends on file admission, WAL, transaction scheduling and
 // offline maintenance as well as the schema itself.
 function isProtectedContract(file) {
   return file.startsWith(PROTECTED_SAMPLE_PREFIX) || PROTECTED_FILES.has(file) ||
-    (file.startsWith('crates/daemon/src/storage/') && file.endsWith('.rs'));
+    (file.endsWith('.rs') &&
+      ['crates/daemon/src/storage/', 'crates/daemon/src/maintenance/'].some((prefix) => file.startsWith(prefix)));
 }
 
 const PROTECTED_CHECKER_FILES = new Set([
@@ -69,8 +64,8 @@ const PROTECTED_CHECKER_FILES = new Set([
 function isProtectedTool(file) {
   return PROTECTED_CHECKER_FILES.has(file) ||
     ['.github/workflows/', 'packaging/', 'scripts/build/', 'scripts/lib/'].some((prefix) => file.startsWith(prefix)) ||
-    /^(scripts|tests)\/release\/.*\.js$/.test(file) ||
-    /^tests\/build\/.*\.js$/.test(file);
+    (['scripts/release/', 'tests/release/', 'tests/build/'].some((prefix) => file.startsWith(prefix)) &&
+      ['.js', '.mjs', '.cjs'].some((suffix) => file.endsWith(suffix)));
 }
 const DECLARATION_FIELDS = [
   ['object', '对象与触发契约'],

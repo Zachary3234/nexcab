@@ -11,7 +11,9 @@ use nexcab_transport::{
     NodeKeypair, invite_nonce_hash, public_key_openssh, random_hex, sign_invite_token,
 };
 
-use crate::enrollment::{Direction, EnrollmentError, EnrollmentStore, InviteMode};
+use crate::enrollment::{
+    Direction, EnrollmentError, EnrollmentReader, EnrollmentStore, InviteMode,
+};
 use crate::identity::Identity;
 use crate::invoke::InvocationCoordinator;
 use crate::peer::PeerManager;
@@ -61,11 +63,13 @@ impl WriteRetry {
 /// Daemon-side enrollment manager shared by admin requests and the viewer.
 pub struct NodeManager {
     pub(super) store: Arc<Mutex<EnrollmentStore>>,
+    pub(super) reads: EnrollmentReader,
     pub(super) host_key: NodeKeypair,
     pub(super) node_id: String,
     pub(super) local_key_openssh: String,
     pub(super) peer_manager: Arc<Mutex<Option<PeerManager>>>,
     tcp: Mutex<Option<std::sync::Weak<crate::tcp::forward::TcpCoordinator>>>,
+    pub(super) transitions: Mutex<std::sync::Weak<super::RemoteRevocationApplier>>,
     pub(super) invoke: Arc<Mutex<Option<Arc<InvocationCoordinator>>>>,
     /// Single-flight gate for applicant join attempts. Duplicate concurrent
     /// joins for one invitation must observe the first attempt's persisted
@@ -95,6 +99,7 @@ impl NodeManager {
         let local_key_openssh = public_key_openssh(host_key.public_key())
             .map_err(|error| EnrollmentError::InvalidToken(error.to_string()))?;
         Ok(Self {
+            reads: EnrollmentReader::new(&store),
             store,
             host_key,
             node_id: identity.node_id().to_owned(),
@@ -102,6 +107,7 @@ impl NodeManager {
             peer_manager: Arc::new(Mutex::new(None)),
             invoke: Arc::new(Mutex::new(None)),
             tcp: Mutex::new(None),
+            transitions: Mutex::new(std::sync::Weak::new()),
             link_gate: Mutex::new(()),
             write_stop: Mutex::new(None),
         })
@@ -565,7 +571,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sqlite_wait_commit_busy_does_not_reissue_invite() {
+    fn failed_commit_does_not_reissue_invite() {
         let temp = tempfile::tempdir().unwrap();
         let identity = Identity::load_or_create(&temp.path().join("identity")).unwrap();
         let path = temp.path().join("enrollment.sqlite");
@@ -574,27 +580,12 @@ pub(super) mod tests {
         connection
             .pragma_update(None, "foreign_keys", true)
             .unwrap();
-        connection
-            .pragma_update(None, "cache_spill", false)
-            .unwrap();
-
-        // The reader permits BEGIN IMMEDIATE and blocks COMMIT.
-        let blocker = reader(&temp);
-        blocker
-            .execute_batch("BEGIN; SELECT COUNT(*) FROM invites")
-            .unwrap();
-        let mut blocker = Some(blocker);
+        // A WAL reader cannot block COMMIT. Reject exactly the first commit.
         let observed = Arc::new(AtomicBool::new(false));
         connection
-            .busy_handler(Some({
+            .commit_hook(Some({
                 let observed = Arc::clone(&observed);
-                move |_| {
-                    if let Some(blocker) = blocker.take() {
-                        blocker.execute_batch("ROLLBACK").unwrap();
-                        observed.store(true, Ordering::Relaxed);
-                    }
-                    false
-                }
+                move || !observed.swap(true, Ordering::Relaxed)
             }))
             .unwrap();
         let store = Arc::new(Mutex::new(EnrollmentStore::from_connection(connection)));
@@ -608,7 +599,7 @@ pub(super) mod tests {
         let result = manager.invite("outbound", 600);
         assert!(
             observed.load(Ordering::Relaxed),
-            "COMMIT never hit the reader"
+            "the commit hook was never invoked"
         );
         let failed = matches!(result, Err(NodeError::Internal(_)));
         let rows = invite_count();

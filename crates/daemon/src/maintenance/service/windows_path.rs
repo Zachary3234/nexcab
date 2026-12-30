@@ -28,10 +28,9 @@ use windows_sys::Win32::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandle,
-        GetFinalPathNameByHandleW, GetFullPathNameW, GetVolumeInformationW,
-        INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        OPEN_EXISTING, READ_CONTROL,
+        GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        GetFullPathNameW, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -40,7 +39,6 @@ use super::*;
 
 const ALL_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const MAX_PATH_UNITS: u32 = 32768;
-const DRIVE_FIXED: u32 = 3;
 const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -210,34 +208,7 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn check_volume(path: &Path) -> io::Result<()> {
-    let mut filesystem = [0u16; 32];
-    let root = path
-        .ancestors()
-        .last()
-        .ok_or_else(|| io::Error::other("Windows path has no volume root"))?;
-    let name = wide(root.as_os_str());
-    // SAFETY: root is NUL-terminated and filesystem has the advertised length.
-    let local_ntfs = unsafe {
-        GetDriveTypeW(name.as_ptr()) == DRIVE_FIXED
-            && GetVolumeInformationW(
-                name.as_ptr(),
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                filesystem.as_mut_ptr(),
-                filesystem.len() as u32,
-            ) != 0
-            && filesystem.starts_with(&[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0])
-    };
-    if !local_ntfs {
-        return Err(io::Error::other(format!(
-            "expected a local NTFS volume: {}",
-            path.display()
-        )));
-    }
-    Ok(())
+    nexcab_daemon::storage::volume::require_local(path)
 }
 
 fn inspect_path(path: &Path, inspect_acl: bool) -> io::Result<Option<File>> {
@@ -596,24 +567,7 @@ pub(in crate::maintenance) fn space_windows(path: &Path) -> Result<(u64, u64)> {
     let file = inspect_path(&path, false)?
         .ok_or_else(|| rejected(format!("cannot inspect the volume for {}", path.display())))?;
     let info = file_info(&file, &path)?;
-    let name = wide(path.as_os_str());
-    let mut available = 0;
-    // SAFETY: name is NUL-terminated and available is writable.
-    if unsafe {
-        GetDiskFreeSpaceExW(
-            name.as_ptr(),
-            &mut available,
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(rejected(format!(
-            "cannot determine the available filesystem space for {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        )));
-    }
+    let available = nexcab_daemon::storage::volume::available_bytes(&path)?;
     Ok((u64::from(info.dwVolumeSerialNumber), available))
 }
 

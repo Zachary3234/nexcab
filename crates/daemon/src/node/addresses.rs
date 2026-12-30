@@ -77,42 +77,35 @@ impl NodeManager {
         }
     }
 
-    fn address_view_locked(
-        &self,
-        store: &mut EnrollmentStore,
-        peer: &str,
-    ) -> Result<NodeAddressView, NodeError> {
-        let override_addresses = store.peer_address_override(peer)?;
-        let (source, effective) = match override_addresses.as_deref() {
-            Some(list) => (
-                NodeAddressSource::Override,
-                effective_dial_addresses(&[], Some(list)),
-            ),
-            None => {
-                let hints = store.peer_dial_hints(&self.node_id, peer)?;
-                (
-                    NodeAddressSource::Default,
-                    effective_dial_addresses(&hints.addresses, None),
-                )
-            }
-        };
-        Ok(NodeAddressView {
-            node_id: peer.to_owned(),
-            source,
-            addresses: effective.iter().map(ToString::to_string).collect(),
-        })
-    }
-
     /// Lists the effective dial addresses of one enrolled peer.
     pub fn node_address_list(&self, peer: &str) -> Result<NodeAddressView, NodeError> {
         Self::validate_address_peer(peer)?;
-        let mut store = self.store.lock().expect("enrollment store");
-        if !store.has_active_relation(peer)? {
-            return Err(NodeError::NotFound(
-                "no active relation for peer".to_owned(),
-            ));
-        }
-        self.address_view_locked(&mut store, peer)
+        let view = self.reads.read(|connection| {
+            if !EnrollmentStore::has_active_relation_at(connection, peer)? {
+                return Ok(None);
+            }
+            let (source, effective) =
+                match EnrollmentStore::peer_address_override_at(connection, peer)? {
+                    Some(list) => (
+                        NodeAddressSource::Override,
+                        effective_dial_addresses(&[], Some(&list)),
+                    ),
+                    None => {
+                        let hints =
+                            EnrollmentStore::peer_dial_hints_at(connection, &self.node_id, peer)?;
+                        (
+                            NodeAddressSource::Default,
+                            effective_dial_addresses(&hints.addresses, None),
+                        )
+                    }
+                };
+            Ok(Some(NodeAddressView {
+                node_id: peer.to_owned(),
+                source,
+                addresses: effective.iter().map(ToString::to_string).collect(),
+            }))
+        })?;
+        view.ok_or_else(|| NodeError::NotFound("no active relation for peer".to_owned()))
     }
 
     /// Replaces the local dial address override of one enrolled peer.

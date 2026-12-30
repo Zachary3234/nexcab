@@ -27,13 +27,14 @@ use nexcab_daemon::peer::{
 };
 use nexcab_daemon::services::ServiceRegistry;
 use nexcab_daemon::session::{HandshakeConfig, SessionDispatcher, write_node_message};
+use nexcab_daemon::storage::{create_database, open_database};
 use nexcab_daemon::tcp::forward::{
     EntryDenial, EntryOutcome, MAX_ENTRY_REJECTION_RECORDS, TcpCoordinator, TcpLimits,
 };
 use nexcab_protocol::message::{NodeMessage, ServiceRejectCode, TcpOpen};
 use nexcab_protocol::version::{CapabilityMap, tcp_capability_map};
 use nexcab_transport::{NodeKeypair, ServerConfig, TransportListener};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -122,7 +123,7 @@ fn runtime_config() -> PeerRuntimeConfig {
 }
 
 fn set_relation(path: &Path, peer: &str, direction: &str, grant_id: &str) {
-    let connection = Connection::open(path).expect("open db");
+    let (connection, _) = open_database(path).expect("open relation fixture database");
     connection
         .execute(
             "INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) \
@@ -134,7 +135,7 @@ fn set_relation(path: &Path, peer: &str, direction: &str, grant_id: &str) {
 }
 
 fn revoke_inbound(path: &Path, peer: &str) {
-    let connection = Connection::open(path).expect("open db");
+    let (connection, _) = open_database(path).expect("open relation fixture database");
     connection
         .execute(
             "UPDATE relations SET state = 'revoked', epoch = epoch + 1 \
@@ -424,7 +425,7 @@ struct Nodes {
     owner_key: NodeKeypair,
     entry_key: NodeKeypair,
     owner_db: std::path::PathBuf,
-    entry_db: std::path::PathBuf,
+    entry_directory: Arc<DirectorySyncCoordinator>,
     owner_mgr: PeerManager,
     entry_mgr: PeerManager,
     owner_tcp: Arc<TcpCoordinator>,
@@ -474,12 +475,11 @@ impl Nodes {
             .add_group("g", &tcp_group_toml("webui-tcp", upstream.port()))
             .expect("add tcp group");
         let owner_registry = Arc::new(owner_registry);
-        nexcab_daemon::storage::create_database(&owner_db, &owner_key.node_id())
-            .expect("create owner database");
-        let owner_directory = Arc::new(
-            DirectorySyncCoordinator::open(&owner_db, owner_key.node_id()).expect("owner sync"),
-        );
+        create_database(&owner_db, &owner_id).expect("create owner database");
         set_relation(&owner_db, &entry_id, "inbound", GRANT);
+        let owner_directory = Arc::new(
+            DirectorySyncCoordinator::open(&owner_db, owner_id.clone()).expect("owner sync"),
+        );
         owner_directory
             .publish_shared("node-owner", &owner_registry.current_snapshot())
             .expect("publish owner directory");
@@ -536,11 +536,10 @@ impl Nodes {
         let (entry_registry, _entry_changes) =
             ServiceRegistry::open(&entry_services, 8).expect("entry registry");
         let entry_registry = Arc::new(entry_registry);
-        nexcab_daemon::storage::create_database(&entry_db, &entry_id)
-            .expect("create entry database");
+        create_database(&entry_db, &entry_id).expect("create entry database");
+        set_relation(&entry_db, &owner_id, "outbound", GRANT);
         let entry_directory =
             Arc::new(DirectorySyncCoordinator::open(&entry_db, &entry_id).expect("entry sync"));
-        set_relation(&entry_db, &owner_id, "outbound", GRANT);
         let entry_tcp = Arc::new(TcpCoordinator::with_limits(
             entry_id.clone(),
             Arc::clone(&entry_directory),
@@ -578,7 +577,7 @@ impl Nodes {
             owner_key,
             entry_key,
             owner_db,
-            entry_db,
+            entry_directory,
             owner_mgr,
             entry_mgr,
             owner_tcp,
@@ -690,18 +689,11 @@ async fn wait_ready(nodes: &Nodes) {
             .is_some();
         // The entry only opens a channel after the owner's shared tcp_port
         // entry is in its own directory projection; wait for it here.
-        let projection_listed = Connection::open(&nodes.entry_db)
-            .ok()
-            .and_then(|db| {
-                db.query_row(
-                    "SELECT COUNT(*) FROM remote_directory_projections WHERE source_node_id = ?1",
-                    params![nodes.owner_key.node_id()],
-                    |row| row.get::<_, i64>(0),
-                )
-                .ok()
-            })
-            .unwrap_or(0)
-            > 0;
+        let projection_listed = nodes
+            .entry_directory
+            .projection(&nodes.owner_key.node_id())
+            .expect("read entry directory projection")
+            .is_some();
         if entry_ready && owner_ready && session_known && projection_listed {
             return;
         }

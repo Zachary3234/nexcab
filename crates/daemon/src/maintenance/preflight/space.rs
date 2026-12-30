@@ -1,5 +1,16 @@
 use super::*;
+use nexcab_daemon::storage::volume as filesystem;
 use std::collections::BTreeMap;
+
+const MIN_HEADROOM: u64 = 128 * 1024 * 1024;
+const MIN_PAGE_SIZE: u64 = 512;
+const WAL_HEADER_SIZE: u64 = 32;
+const WAL_FRAME_HEADER_SIZE: u64 = 24;
+
+pub(super) struct Outstanding {
+    pub(super) backup: bool,
+    pub(super) prepare: bool,
+}
 
 #[derive(Debug)]
 struct Volume {
@@ -9,41 +20,44 @@ struct Volume {
     available: u64,
 }
 
-#[cfg(unix)]
-fn available_bytes(blocks: u64, unit: u64) -> Result<u64> {
-    blocks
-        .checked_mul(unit)
-        .filter(|_| unit > 0)
-        .ok_or_else(|| rejected("cannot determine available filesystem space"))
-}
-
-#[cfg(unix)]
-fn space(path: &Path) -> Result<(u64, u64)> {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-    let device = fs::metadata(path)?.dev();
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| rejected("invalid volume path"))?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: path is NUL-terminated, stat is writable and only read on success.
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    // SAFETY: statvfs initialized stat above.
-    let stat = unsafe { stat.assume_init() };
-    // f_bavail counts fundamental blocks, not the preferred I/O block size.
-    let blocks: u64 = stat.f_bavail;
-    let unit: u64 = stat.f_frsize;
-    Ok((device, available_bytes(blocks, unit)?))
-}
-
-fn volume(name: &'static str, mut path: &Path, bytes: u64) -> Result<Volume> {
+fn existing_parent(path: &Path) -> Result<&Path> {
+    // Validate the destination and its ancestors. The existing directory used
+    // to measure space can be a Windows drive root.
+    check_ancestors(path)?;
+    let mut path = parent(path)?;
     while !exists(path) {
         path = parent(path)?;
     }
+    if !plain_dir(path) {
+        return Err(rejected(format!(
+            "cannot determine the storage volume for {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+fn local_parent<'a>(path: &'a Path, label: &str) -> Result<&'a Path> {
+    let path = existing_parent(path)?;
+    filesystem::require_local(path).map_err(|error| {
+        rejected(format!(
+            "{label} requires a supported local volume: {error}"
+        ))
+    })?;
+    Ok(path)
+}
+
+fn volume(name: &'static str, path: &Path, bytes: u64) -> Result<Volume> {
     #[cfg(windows)]
     let (device, available) = service::space_windows(path)?;
     #[cfg(unix)]
-    let (device, available) = space(path)?;
+    let (device, available) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            fs::metadata(path)?.dev(),
+            filesystem::available_bytes(path)?,
+        )
+    };
     Ok(Volume {
         name,
         device,
@@ -52,63 +66,96 @@ fn volume(name: &'static str, mut path: &Path, bytes: u64) -> Result<Volume> {
     })
 }
 
-fn grouped(items: Vec<Volume>, reserve: u64) -> Result<Vec<Volume>> {
+fn overflow() -> Error {
+    rejected("space budget overflow")
+}
+
+fn grouped(items: Vec<Volume>, min_headroom: u64) -> Result<Vec<Volume>> {
     let mut groups = BTreeMap::new();
     for v in items {
         let entry = groups.entry(v.device).or_insert(Volume {
             name: v.name,
             device: v.device,
-            bytes: reserve,
+            bytes: 0,
             available: v.available,
         });
-        entry.bytes = entry
-            .bytes
-            .checked_add(v.bytes)
-            .ok_or_else(|| rejected("space budget overflow"))?;
+        entry.bytes = entry.bytes.checked_add(v.bytes).ok_or_else(overflow)?;
         entry.available = entry.available.min(v.available);
     }
-    Ok(groups.into_values().collect())
+    groups
+        .into_values()
+        .map(|mut volume| {
+            let headroom = min_headroom.max(volume.bytes / 10);
+            volume.bytes = volume.bytes.checked_add(headroom).ok_or_else(overflow)?;
+            Ok(volume)
+        })
+        .collect()
+}
+
+fn wal_bytes(db: u64) -> Result<u64> {
+    // Allow a full image of the database in the WAL, including the framing
+    // overhead at SQLite's smallest page size.
+    db.div_ceil(MIN_PAGE_SIZE)
+        .checked_mul(WAL_FRAME_HEADER_SIZE)
+        .and_then(|frame_headers| db.checked_add(frame_headers))
+        .and_then(|framed| framed.checked_add(WAL_HEADER_SIZE))
+        .ok_or_else(overflow)
 }
 
 pub(super) fn check(
     ctx: &Context,
     pkg: &Package,
+    staged: &stage::Paths,
     backup: &Path,
-    backed_up: bool,
+    db: u64,
+    work: Outstanding,
     checks: &mut Vec<Value>,
 ) -> Result<()> {
-    let stage = directory_size(&pkg.dir)?;
-    let db = fs::metadata(&ctx.db_path)?.len();
-    let config = fs::metadata(&ctx.config_path)?.len();
-    let services = ctx.home.join("services");
-    let bytes = [
-        directory_size(&ctx.program_dir)?,
-        db,
-        config,
-        directory_size(&ctx.home.join("identity"))?,
-        if exists(&services) {
-            directory_size(&services)?
-        } else {
-            0
-        },
-    ]
-    .into_iter()
-    .try_fold(0u64, u64::checked_add)
-    .ok_or_else(|| rejected("backup size overflow"))?;
-    let total = stage
-        .checked_add(db)
-        .and_then(|n| n.checked_add(bytes))
-        .ok_or_else(|| rejected("space budget overflow"))?;
-    let reserve = (64 << 20).max(total / 10);
+    let database_dir = local_parent(&staged.db, "database staging")?;
+    let backup_db = backup.join(backup::BACKUP_DB);
+    let backup_dir = local_parent(&backup_db, "backup destination")?;
+    let wal = wal_bytes(db)?;
+    let copy = if work.prepare || work.backup {
+        db.checked_add(wal).ok_or_else(overflow)?
+    } else {
+        0
+    };
+    let config = if work.prepare || work.backup {
+        fs::metadata(&ctx.config_path)?.len()
+    } else {
+        0
+    };
+    let (program_stage, config_stage, database_stage) = if work.prepare {
+        (directory_size(&pkg.dir)?, config, copy)
+    } else {
+        // Existing staging is already reflected in free space. Keep space
+        // for the WAL of the first run after the switch.
+        (0, 0, wal)
+    };
     let mut items = vec![
-        volume("prefix", parent(&ctx.program_dir)?, stage)?,
-        volume("home", &ctx.data_dir, db)?,
-        volume("config", &ctx.home, config)?,
+        volume("prefix", existing_parent(&staged.program)?, program_stage)?,
+        volume("home", database_dir, database_stage)?,
+        volume("config", existing_parent(&staged.config)?, config_stage)?,
     ];
-    if !backed_up {
-        items.push(volume("backup", parent(backup)?, bytes)?);
+    if work.backup {
+        let services = ctx.home.join("services");
+        let bytes = [
+            directory_size(&ctx.program_dir)?,
+            copy,
+            config,
+            directory_size(&ctx.home.join("identity"))?,
+            if exists(&services) {
+                directory_size(&services)?
+            } else {
+                0
+            },
+        ]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or_else(overflow)?;
+        items.push(volume("backup", backup_dir, bytes)?);
     }
-    for v in grouped(items, reserve)? {
+    for v in grouped(items, MIN_HEADROOM)? {
         let name = format!("space-{}", v.name);
         let detail = format!("{name}: need {}, free {}", v.bytes, v.available);
         checked(checks, &name, v.available >= v.bytes, detail)?;
@@ -119,6 +166,31 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_root_is_a_space_probe_but_not_a_destination() {
+        let directory = std::env::current_dir().unwrap();
+        let root = directory.ancestors().last().unwrap();
+        assert_ne!(root, directory);
+        let name = format!("nexcab.stage-space-test-{}", std::process::id());
+        let sibling_stage = root.join(&name);
+        let backup_file = root.join(&name).join(backup::BACKUP_DB);
+        let nested_stage = directory.join(name);
+        assert!(!exists(&sibling_stage));
+
+        let program_volume = volume("prefix", existing_parent(&sibling_stage).unwrap(), 0).unwrap();
+        let backup_volume =
+            volume("backup", local_parent(&backup_file, "backup").unwrap(), 0).unwrap();
+        let nested_volume = volume("prefix", existing_parent(&nested_stage).unwrap(), 0).unwrap();
+        assert_eq!(existing_parent(&sibling_stage).unwrap(), root);
+        assert_eq!(existing_parent(&backup_file).unwrap(), root);
+        assert_eq!(existing_parent(&nested_stage).unwrap(), directory);
+        assert_eq!(program_volume.device, backup_volume.device);
+        assert_eq!(program_volume.device, nested_volume.device);
+        assert!(service::canonical_windows(root).is_err());
+    }
+
     #[test]
     fn required_space_is_grouped_by_volume_including_headroom_once() {
         let items = |devices: [u64; 3], free: [u64; 3]| {
@@ -146,12 +218,20 @@ mod tests {
         }
         assert!(grouped(items([1, 1, 1], [0; 3]), u64::MAX).is_err());
     }
+
     #[test]
-    #[cfg(unix)]
-    fn available_space_uses_fundamental_units() {
-        assert_eq!(available_bytes(10, 512).unwrap(), 5120);
-        assert!(available_bytes(10, 0).is_err());
-        assert!(available_bytes(u64::MAX, 4096).is_err());
-        assert!(space(Path::new(".")).is_ok());
+    fn both_database_copies_contribute_their_wal_budget() {
+        let db = 4096;
+        let wal = wal_bytes(db).unwrap();
+        assert_eq!(wal, 4320);
+        let volume = |name| Volume {
+            name,
+            device: 1,
+            bytes: db + wal,
+            available: u64::MAX,
+        };
+        let shared = grouped(vec![volume("home"), volume("backup")], MIN_HEADROOM).unwrap();
+        assert_eq!(shared[0].bytes, MIN_HEADROOM + 2 * (db + wal));
+        assert!(wal_bytes(u64::MAX).is_err());
     }
 }

@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use crate::storage::scheduler::{Database, Refusal, refusal, retry};
+use crate::storage::scheduler::{Refusal, refusal, retry};
 use nexcab_protocol::message::{DirectoryUpdate, MessageError};
 
 use crate::storage::StorageError;
@@ -170,7 +170,7 @@ impl DirectorySyncError {
     /// trigger aborts and unrelated SQLite failures — must fail the caller
     /// immediately. Extended result codes are classified by their base code.
     pub fn is_sqlite_contention(&self) -> bool {
-        matches!(self, Self::Sqlite(error) if retry::busy(error))
+        matches!(self, Self::Sqlite(error) | Self::Storage(StorageError::Sqlite(error)) if retry::busy(error))
     }
 }
 
@@ -309,7 +309,7 @@ pub struct SyncStatus {
     pub state: SyncState,
     /// Durable watermark, retained across disconnects and revocations.
     pub watermark: Option<Watermark>,
-    /// Visible projection version, absent when revoked or never synced.
+    /// Visible projection version, absent for empty, revoked or missing snapshots.
     pub projection_version: Option<u64>,
     /// Ready generation currently fenced for this peer, if any.
     pub generation: Option<u64>,
@@ -330,13 +330,22 @@ pub struct PublishedDirectory {
     pub snapshot: DirectoryUpdate,
 }
 
-pub(super) struct PeerFence {
-    pub(super) generation: u64,
+/// Only a committed snapshot can confirm the current Ready generation.
+/// Empty snapshots have no projection, so remember which grant and version
+/// they confirm until a new admission, revocation, rollback or disconnect.
+pub(super) struct ConfirmedSnapshot {
+    pub(super) grant_id: String,
+    pub(super) version: u64,
+    pub(super) empty: bool,
 }
 
 #[derive(Default)]
 pub(super) struct SyncEntry {
-    pub(super) synced: bool,
+    // Only session transitions and the final phase of a projection write
+    // acquire this gate. Readers may observe the last committed state.
+    pub(super) gate: Arc<Mutex<()>>,
+    pub(super) generation: Option<u64>,
+    pub(super) confirmation: Option<ConfirmedSnapshot>,
     pub(super) rollback: Option<RollbackDiagnostic>,
     /// Durable watermark version observed when the current Ready generation
     /// started. Used to distinguish a real owner version rollback (full
@@ -346,11 +355,10 @@ pub(super) struct SyncEntry {
 }
 
 pub(super) struct CoordinatorState {
-    pub(super) connection: Database,
-    pub(super) peers: BTreeMap<String, PeerFence>,
+    // The map lock is only for lookup, never for a peer's SQL or commit.
     pub(super) sync: BTreeMap<String, SyncEntry>,
-    /// False after a failed publish until a later publish attempt succeeds.
-    pub(super) publication_available: bool,
+    /// Only this version may be served in the current process.
+    pub(super) publication_version: Option<u64>,
     /// Last sanitized publication failure cause, cleared on success.
     pub(super) publication_failure: Option<String>,
 }

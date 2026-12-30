@@ -621,6 +621,7 @@ mod deferred_tests {
         crate::storage::create_database(&path, &"a".repeat(64)).expect("create database");
         let store = crate::enrollment::EnrollmentStore::open(&path).unwrap();
         store.use_nonblocking_busy_policy().unwrap();
+        let fault = store.read_fault();
         let connection = rusqlite::Connection::open(&path).unwrap();
         let peer = "a".repeat(64);
         connection.execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES (?1, 'inbound', 'active', 1, 'grant', 'op')", [&peer]).unwrap();
@@ -642,11 +643,11 @@ mod deferred_tests {
             PeerRuntimeConfig::default(),
             None,
         );
-        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        fault.store(true, std::sync::atomic::Ordering::Release);
         manager.start();
         assert!(manager.inner.state.lock().unwrap().workers.is_empty());
         assert!(manager.inner.state.lock().unwrap().discovery.is_some());
-        connection.execute_batch("ROLLBACK").unwrap();
+        fault.store(false, std::sync::atomic::Ordering::Release);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         while !manager
             .inner
@@ -659,7 +660,7 @@ mod deferred_tests {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        fault.store(true, std::sync::atomic::Ordering::Release);
         manager.start();
         let abort = manager
             .inner
@@ -674,6 +675,6 @@ mod deferred_tests {
             .await
             .unwrap();
         assert!(abort.is_finished());
-        connection.execute_batch("ROLLBACK").unwrap();
+        fault.store(false, std::sync::atomic::Ordering::Release);
     }
 }

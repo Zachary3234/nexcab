@@ -131,9 +131,20 @@ impl EnrollmentService {
         let store = manager.store();
         let peers_slot = manager.peer_manager_slot();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let transitions = Arc::new(
+            RemoteRevocationApplier::new(
+                manager.node_id().to_owned(),
+                Arc::clone(&store),
+                invoke.clone(),
+                directory_sync.clone(),
+                health.clone(),
+            )
+            .with_tcp(tcp.as_ref().map(|(tcp, ..)| tcp)),
+        );
+        *manager.transitions.lock().expect("relation transitions") = Arc::downgrade(&transitions);
         let authority = DaemonAuthority::new(Arc::clone(&store), identity, Arc::clone(&peers_slot))
             .map_err(|error| format!("node authority initialization failed: {error}"))?
-            .into_trait(shutdown_rx.clone());
+            .into_trait(shutdown_rx.clone(), Arc::clone(&transitions));
         let host_key = manager.host_key().clone();
         let node_id = manager.node_id().to_owned();
         let thread_node_id = node_id.clone();
@@ -187,8 +198,6 @@ impl EnrollmentService {
                     });
                     Some(sink)
                 });
-                let peer_directory_sync = directory_sync.clone();
-                let peer_health = health.clone();
                 let peer_manager = {
                     let _entered = runtime.enter();
                     PeerManager::new_with_coordinators(
@@ -210,16 +219,7 @@ impl EnrollmentService {
                     peer_manager.attach_invocation(Arc::clone(coordinator));
                     coordinator.attach_peer_manager(&peer_manager);
                 }
-                peer_manager.attach_revocation_handler(Arc::new(
-                    RemoteRevocationApplier::new(
-                        thread_node_id.clone(),
-                        Arc::clone(&store),
-                        invoke_coordinator.clone(),
-                        peer_directory_sync,
-                        peer_health,
-                    )
-                    .with_tcp(tcp.as_ref().map(|(tcp, ..)| tcp)),
-                ));
+                peer_manager.attach_revocation_handler(transitions);
                 *peers_slot.lock().expect("peer manager") = Some(peer_manager.clone());
                 let (session_tx, mut session_rx) = mpsc::channel(16);
                 let server = runtime.block_on(async move {

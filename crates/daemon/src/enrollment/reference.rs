@@ -94,7 +94,10 @@ fn alias_owner(connection: &Connection, alias: &str) -> rusqlite::Result<Option<
 
 // Use the caller's read snapshot or alias write transaction. Aliases can
 // outlive relations, but only active peers participate in name/prefix matching.
-fn resolve(tx: &rusqlite::Transaction<'_>, reference: &str) -> rusqlite::Result<NodeResolution> {
+pub(crate) fn resolve_snapshot(
+    tx: &Connection,
+    reference: &str,
+) -> rusqlite::Result<NodeResolution> {
     if is_node_id(reference) {
         return Ok(NodeResolution::Found(reference.to_owned()));
     }
@@ -113,29 +116,30 @@ fn resolve(tx: &rusqlite::Transaction<'_>, reference: &str) -> rusqlite::Result<
     Ok(candidate.map_or(NodeResolution::NotFound, NodeResolution::Found))
 }
 
-pub(crate) fn resolve_snapshot(
-    connection: &Connection,
-    reference: &str,
-) -> rusqlite::Result<NodeResolution> {
-    resolve(&connection.unchecked_transaction()?, reference)
-}
-
 pub(crate) type AliasResult = Result<(String, Option<String>), ReferenceError>;
 
 impl EnrollmentStore {
-    pub(crate) fn active_nodes(
-        &self,
+    pub(crate) fn active_nodes_at(
+        connection: &Connection,
         peer: Option<&str>,
     ) -> Result<Vec<ActiveNode>, EnrollmentError> {
-        let connection = self.database.read()?;
         let mut stmt = connection.prepare(ACTIVE_NODES)?;
         let rows = stmt.query_map([peer], active_node)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub(crate) fn resolve_node(&self, reference: &str) -> Result<NodeResolution, EnrollmentError> {
-        let connection = self.database.read()?;
-        Ok(resolve_snapshot(&connection, reference)?)
+    pub(crate) fn alias_at(
+        connection: &Connection,
+        reference: &str,
+    ) -> Result<AliasResult, EnrollmentError> {
+        let id = match resolve_snapshot(connection, reference)?.unique() {
+            Ok(id) => id,
+            Err(error) => return Ok(Err(error)),
+        };
+        let alias = connection
+            .query_row(SELECT_NODE_ALIAS_SQL, [&id], |row| row.get(0))
+            .optional()?;
+        Ok(Ok((id, alias)))
     }
 
     pub(crate) fn alias(
@@ -143,26 +147,16 @@ impl EnrollmentStore {
         reference: &str,
         action: &AliasAction<'_>,
     ) -> Result<AliasResult, EnrollmentError> {
-        let mut writer;
-        let reader;
-        let tx = match action {
-            AliasAction::Show => {
-                reader = self.database.read()?;
-                reader.unchecked_transaction()?
-            }
-            _ => {
-                writer = self.checked_writer()?;
-                Self::begin_write(&mut writer)?
-            }
-        };
-        let id = match resolve(&tx, reference)?.unique() {
+        // Resolve again inside the exclusive writer's transaction. A name may
+        // have changed owners since any preceding read snapshot.
+        let mut writer = self.checked_writer()?;
+        let tx = Self::begin_write(&mut writer)?;
+        let id = match resolve_snapshot(&tx, reference)?.unique() {
             Ok(id) => id,
             Err(error) => return Ok(Err(error)),
         };
         let alias = match *action {
-            AliasAction::Show => tx
-                .query_row(SELECT_NODE_ALIAS_SQL, [&id], |row| row.get(0))
-                .optional()?,
+            AliasAction::Show => unreachable!("alias edits require a write action"),
             AliasAction::Set(alias) => {
                 if alias_owner(&tx, alias)?.is_some_and(|owner| owner != id) {
                     return Ok(Err(ReferenceError::AliasConflict));

@@ -376,9 +376,25 @@ test("mid-DDL migration failure leaves the original database untouched", async (
 
 test("post-migration structural and semantic faults block the cutover and keep the original database", async () => {
   await withScene("structure-faults", "0.1.0", async (scene) => {
+    // DROP COLUMN needs catalog rewrites outside the migration policy. Build
+    // the previous shape with permitted DDL so the postcondition runs.
+    const previousMapping = withDatabase(scene.dbPath, { readOnly: true }, (db) => {
+      const definition = db.prepare("SELECT sql FROM sqlite_schema WHERE name = ?");
+      const current = definition.get("tcp_mappings").sql;
+      const previous = current.replace(/grant_id TEXT NOT NULL,\s*/, "");
+      assert.notEqual(previous, current);
+      assert.doesNotMatch(previous, /\bgrant_id\b/i);
+      const index = definition.get("tcp_mappings_port_unique").sql;
+      return `DROP TABLE tcp_mappings; ${previous}; ${index}`;
+    });
     const cases = [
       { label: "missing table", sql: "DROP TABLE invites", expect: /table invites is missing/ },
       { label: "missing index", sql: "DROP INDEX tcp_mappings_port_unique", expect: /TCP mapping port index is missing/ },
+      {
+        label: "missing mapping grant",
+        sql: previousMapping,
+        expect: /TCP mapping.*(contract|grant)/i,
+      },
       { label: "missing alias index", sql: "DROP INDEX local_aliases_alias_unique", expect: /local alias index is missing/ },
       {
         label: "same name wrong alias index",
@@ -430,15 +446,16 @@ test("business state survives upgrade, successor failure keeps it, and the real 
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `business upgrade failed: ${combinedOutput(upgrade)}`);
     assert.equal(readLedger(scene).phase, "completed");
-    let stateAfterUpgrade = businessState(scene.dbPath, scene);
+    const stateAfterUpgrade = businessState(scene.dbPath, scene);
     assert.deepEqual(stateAfterUpgrade.local_aliases, [[scene.peer, "Edge.Lan"]], "private alias and spelling preserved");
     assert.deepEqual(stateAfterUpgrade.invites, scene.before.business.invites, "consumed invite state preserved (not resurrected)");
     assert.ok(stateAfterUpgrade.invites.every((row) => row[1] === "consumed"), "no invite returned to pending");
     assert.deepEqual(stateAfterUpgrade.revoked_relation, scene.before.business.revoked_relation, "revoked relation preserved (not resurrected)");
     assert.equal(stateAfterUpgrade.revoked_relation[0], "revoked");
     assert.deepEqual(stateAfterUpgrade.watermark, scene.before.business.watermark, "directory watermark preserved (no regression)");
-    assert.equal(stateAfterUpgrade.tcp_mappings[0][2], scene.fixedPort, "fixed TCP port preserved");
-    assert.equal(stateAfterUpgrade.tcp_mappings[0][3], "manual", "manual TCP mapping mode preserved");
+    assert.equal(stateAfterUpgrade.tcp_mappings[0][2], scene.grant, "TCP mapping grant preserved");
+    assert.equal(stateAfterUpgrade.tcp_mappings[0][3], scene.fixedPort, "fixed TCP port preserved");
+    assert.equal(stateAfterUpgrade.tcp_mappings[0][4], "manual", "manual TCP mapping mode preserved");
     assert.equal(configDigest(scene.configPath), scene.before.config, "config preserved");
 
     // Post-upgrade real daemon: management, enrollment, HTTP gateway, TCP
@@ -491,7 +508,8 @@ test("business state survives upgrade, successor failure keeps it, and the real 
     assert.ok(consumedRow && consumedRow[1] === "consumed", "switched database did not resurrect the consumed invite");
     assert.equal(stateAfterSuccessor.revoked_relation[0], "revoked", "switched database did not revive revoked relations");
     assert.equal(stateAfterSuccessor.watermark[0], 7, "switched database did not regress the watermark");
-    assert.equal(stateAfterSuccessor.tcp_mappings[0][2], scene.fixedPort, "switched database did not lose the fixed TCP port");
+    assert.equal(stateAfterSuccessor.tcp_mappings[0][2], scene.grant, "switched database preserved the TCP mapping grant");
+    assert.equal(stateAfterSuccessor.tcp_mappings[0][3], scene.fixedPort, "switched database did not lose the fixed TCP port");
     assert.ok(fs.existsSync(successorLedger.backup_dir), "source backup preserved for manual recovery");
     assert.equal(ENGINE.probeInstanceLock(scene.lockPath), "free", "instance stopped after verification failure");
   } finally {
@@ -626,7 +644,6 @@ test("migration cutover progress=3 re-entry validates pre_db and live database e
             const { application_id: current } = db.prepare("PRAGMA application_id").get();
             db.exec(`PRAGMA application_id = ${current ^ 1}`);
           });
-          for (const suffix of ["-wal", "-shm", "-journal"]) fs.rmSync(`${state.preDb}${suffix}`, { force: true });
           expectedPreSha = fileSha256(state.preDb);
           assert.notEqual(expectedPreSha, state.ledger.pre_cutover_db_sha256, "precondition: pre_db no longer matches baseline");
         } else if (variant === "recreated-live-db") {
@@ -766,10 +783,7 @@ test("pre-switch recovery refuses tampered staged inputs and same-format source 
         prepared.scene,
         prepared.extract,
         () => {
-          withDatabase(prepared.scene.dbPath, {}, (db) => {
-            db.exec("PRAGMA journal_mode = DELETE");
-            consumeFixtureInvite(db, "same-format-write");
-          });
+          withDatabase(prepared.scene.dbPath, {}, (db) => consumeFixtureInvite(db, "same-format-write"));
         },
         /baseline|changed after/i,
       );

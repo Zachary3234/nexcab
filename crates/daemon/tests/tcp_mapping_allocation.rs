@@ -1,4 +1,4 @@
-//! Integration tests for the persistent TCP service mappings (schema v5) and
+//! Integration tests for the grant-bound TCP service mappings and
 //! automatic port-pool allocation: migration/contract/rollback, old-binary
 //! rejection, same-named entry isolation, concurrent uniqueness, pool
 //! exhaustion, restart stability, conflict renumbering ban, handle handoff and
@@ -15,8 +15,8 @@ use std::time::Duration;
 use nexcab_daemon::config::TcpPool;
 use nexcab_daemon::storage::{
     MIGRATIONS, Migration, MigrationContract, SCHEMA_VERSION, StorageError, create_database,
-    encode_snapshot, migrate, open_database, open_tcp_mapping_database, schema_version,
-    verify_tcp_fence_schema,
+    encode_snapshot, migrate, open_database, open_offline_reader, schema_version,
+    verify_empty_temp,
 };
 use nexcab_daemon::tcp::mapping::{
     AutoAllocation, ERROR_BIND_FAILED, ERROR_POOL_EXHAUSTED, ERROR_PORT_IN_USE,
@@ -25,6 +25,7 @@ use nexcab_daemon::tcp::mapping::{
     load_mapping, rebind_mapping, remove_mapping, restore_all, restore_auto, retry_unallocated,
     retry_unallocated_keys, set_manual_port, upsert_mapping,
 };
+use nexcab_platform::paths::InstanceLock;
 use nexcab_protocol::message::{
     DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary,
 };
@@ -156,6 +157,7 @@ fn mapping(
     TcpMapping {
         source_node_id: source_node_id.to_owned(),
         entry_id: entry_id.to_owned(),
+        grant_id: String::new(),
         assigned_port,
         mode,
         state,
@@ -165,7 +167,7 @@ fn mapping(
 }
 
 fn open_mapping(path: &Path) -> Connection {
-    let (connection, version) = open_tcp_mapping_database(path).expect("open TCP mapping database");
+    let (connection, version) = open_database(path).expect("open TCP mapping database");
     assert_eq!(version, SCHEMA_VERSION);
     connection
         .busy_timeout(Duration::from_secs(5))
@@ -202,16 +204,20 @@ fn index_exists(connection: &Connection, name: &str) -> bool {
         == 1
 }
 
-fn install_abort_trigger(path: &Path, trigger: &str) {
-    let connection = Connection::open(path).expect("open for trigger");
+fn install_abort_trigger(connection: &Connection, trigger: &str) {
     connection.execute_batch(trigger).expect("install trigger");
 }
 
-fn drop_trigger(path: &Path, name: &str) {
-    let connection = Connection::open(path).expect("open to drop trigger");
+fn drop_trigger(connection: &Connection, name: &str) {
     connection
         .execute_batch(&format!("DROP TRIGGER {name};"))
         .expect("drop trigger");
+}
+
+fn inspect_offline<T>(path: &Path, inspect: impl FnOnce(&Connection) -> T) -> T {
+    let _lock = InstanceLock::acquire(&path.with_extension("lock")).expect("fixture instance lock");
+    let connection = open_offline_reader(path).expect("open offline fixture reader");
+    inspect(&connection)
 }
 
 fn catalog_names(connection: &Connection) -> Vec<(String, String)> {
@@ -226,7 +232,7 @@ fn catalog_names(connection: &Connection) -> Vec<(String, String)> {
 }
 
 #[test]
-fn fresh_database_applies_v5_and_table_has_only_mapping_columns() {
+fn fresh_database_creates_v1_with_only_mapping_columns() {
     let temp = tempfile::tempdir().expect("temp directory");
     let path = temp.path().join("fresh.sqlite");
     let connection = open(&path);
@@ -252,31 +258,35 @@ fn fresh_database_applies_v5_and_table_has_only_mapping_columns() {
 
     // Column set is exactly the mapping schema: no display name, group,
     // health state or upstream address is persisted (M10 table-level).
-    let columns: Vec<String> = {
+    let columns: Vec<(String, bool)> = {
         let mut statement = connection
-            .prepare("SELECT name FROM pragma_table_info('tcp_mappings') ORDER BY cid")
+            .prepare("SELECT name, [notnull] FROM pragma_table_info('tcp_mappings') ORDER BY cid")
             .expect("prepare columns");
         statement
-            .query_map([], |row| row.get(0))
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .expect("query columns")
             .collect::<Result<Vec<_>, _>>()
             .expect("collect columns")
     };
     assert_eq!(
-        columns,
-        vec![
+        columns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
             "source_node_id",
             "entry_id",
+            "grant_id",
             "assigned_port",
             "mode",
             "state",
             "last_error",
-            "updated_at"
+            "updated_at",
         ]
     );
+    assert!(columns[2].1, "grant_id must be NOT NULL");
 
-    // Reopening an already-versioned database validates the v5 contract
-    // without creating or rewriting any object.
+    // Reopening validates the complete v1 contract without rewriting objects.
     let before = catalog_names(&connection);
     drop(connection);
     let reopened = open(&path);
@@ -382,6 +392,7 @@ fn failed_engine_migration_rolls_back_on_real_database() {
         )
         .expect("catalog");
     assert_eq!(first_step, 0);
+    drop(connection);
     assert_eq!(catalog_snapshot(&path).0, 1);
 }
 
@@ -487,19 +498,20 @@ fn v5_contract_rejects_broken_tcp_mappings_without_changes() {
 
 /// Captures `user_version` and the full `sqlite_schema` catalog.
 fn catalog_snapshot(path: &Path) -> (i64, Vec<(String, String, Option<String>)>) {
-    let connection = Connection::open(path).expect("open snapshot");
-    let version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("user_version");
-    let mut statement = connection
-        .prepare("SELECT type, name, sql FROM main.sqlite_schema ORDER BY type, name")
-        .expect("prepare catalog");
-    let catalog = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .expect("query catalog")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("collect catalog");
-    (version, catalog)
+    inspect_offline(path, |connection| {
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        let mut statement = connection
+            .prepare("SELECT type, name, sql FROM main.sqlite_schema ORDER BY type, name")
+            .expect("prepare catalog");
+        let catalog = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query catalog")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect catalog");
+        (version, catalog)
+    })
 }
 
 #[test]
@@ -523,7 +535,7 @@ fn future_version_rejects_old_binary_style_without_changes() {
         connection.close().expect("close");
     }
     {
-        let connection = Connection::open(&path).expect("open raw");
+        let connection = open_mapping(&path);
         connection
             .execute_batch("PRAGMA user_version = 2;")
             .expect("bump version");
@@ -548,6 +560,7 @@ fn future_version_rejects_old_binary_style_without_changes() {
 type RawMappingDump = (
     String,
     String,
+    String,
     Option<i64>,
     String,
     String,
@@ -556,28 +569,30 @@ type RawMappingDump = (
 );
 
 fn dump_mappings(path: &Path) -> Vec<RawMappingDump> {
-    let connection = Connection::open(path).expect("open for dump");
-    let mut statement = connection
-        .prepare(
-            "SELECT source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at \
-             FROM tcp_mappings ORDER BY source_node_id, entry_id",
-        )
-        .expect("prepare dump");
-    statement
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ))
-        })
-        .expect("query dump")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("collect dump")
+    inspect_offline(path, |connection| {
+        let mut statement = connection
+            .prepare(
+                "SELECT source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at \
+                 FROM tcp_mappings ORDER BY source_node_id, entry_id",
+            )
+            .expect("prepare dump");
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })
+            .expect("query dump")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect dump")
+    })
 }
 
 #[test]
@@ -588,8 +603,8 @@ fn table_constraints_enforce_state_port_consistency_and_partial_uniqueness() {
     let insert = |entry: &str, port: Option<i64>, mode: &str, state: &str, error: Option<&str>| {
         connection.execute(
             "INSERT INTO tcp_mappings \
-             (source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+             (source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at) \
+             VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, 1)",
             params![node_id('a'), entry, port, mode, state, error],
         )
     };
@@ -1220,7 +1235,7 @@ fn fresh_allocation_write_failure_releases_handle_and_leaves_no_row() {
     let (mut binder, state) = FakeBinder::new();
     let node_a = node_id('a');
     install_abort_trigger(
-        &path,
+        &connection,
         "CREATE TRIGGER abort_tcp_insert BEFORE INSERT ON tcp_mappings \
          BEGIN SELECT RAISE(ABORT, 'simulated mapping write failure'); END;",
     );
@@ -1251,7 +1266,7 @@ fn fresh_allocation_write_failure_releases_handle_and_leaves_no_row() {
     assert_eq!(schema_version(&connection).expect("version"), 1);
 
     // Once the failure source is removed, the same allocation succeeds.
-    drop_trigger(&path, "abort_tcp_insert");
+    drop_trigger(&connection, "abort_tcp_insert");
     state.clear_attempts();
     let outcome = allocate_auto(
         &mut connection,
@@ -1300,7 +1315,7 @@ fn rebind_write_failure_rolls_back_and_keeps_the_original_row() {
     .expect("seed conflict row");
     let (mut binder, state) = FakeBinder::new();
     install_abort_trigger(
-        &path,
+        &connection,
         "CREATE TRIGGER abort_tcp_update BEFORE UPDATE ON tcp_mappings \
          BEGIN SELECT RAISE(ABORT, 'simulated rebind update failure'); END;",
     );
@@ -1338,7 +1353,7 @@ fn rebind_write_failure_rolls_back_and_keeps_the_original_row() {
         "failed rebind must keep the original row"
     );
 
-    drop_trigger(&path, "abort_tcp_update");
+    drop_trigger(&connection, "abort_tcp_update");
     state.clear_attempts();
     let recovered = rebind_mapping(
         &mut connection,
@@ -1401,7 +1416,7 @@ fn restore_all_batch_keeps_earlier_handle_when_a_later_row_fails() {
     .expect("seed row b");
     let (mut binder, state) = FakeBinder::new();
     install_abort_trigger(
-        &path,
+        &connection,
         "CREATE TRIGGER abort_tcp_b BEFORE UPDATE ON tcp_mappings \
          WHEN OLD.entry_id = 'b' \
          BEGIN SELECT RAISE(ABORT, 'simulated batch write failure'); END;",
@@ -1517,7 +1532,7 @@ fn retry_unallocated_batch_keeps_earlier_handle_and_adds_no_row_for_failures() {
     .expect("seed row b");
     let (mut binder, state) = FakeBinder::new();
     install_abort_trigger(
-        &path,
+        &connection,
         "CREATE TRIGGER abort_tcp_b BEFORE UPDATE ON tcp_mappings \
          WHEN OLD.entry_id = 'b' \
          BEGIN SELECT RAISE(ABORT, 'simulated batch write failure'); END;",
@@ -1590,7 +1605,7 @@ fn retry_unallocated_batch_keeps_earlier_handle_and_adds_no_row_for_failures() {
 
     // Removing the fault lets a second retry allocate the failed row on the
     // next free pool port; the already active row is not touched.
-    drop_trigger(&path, "abort_tcp_b");
+    drop_trigger(&connection, "abort_tcp_b");
     state.clear_attempts();
     let second_retry =
         retry_unallocated(&mut connection, &mut binder, FULL_POOL, 21).expect("retry again");
@@ -1675,7 +1690,7 @@ fn unique_index_resolves_port_races_between_independent_connections() {
     for round in 0..5u16 {
         let temp = tempfile::tempdir().expect("temp directory");
         let path = temp.path().join(format!("race-{round}.sqlite"));
-        open(&path);
+        let fixture_writer = open(&path);
         let pool = TcpPool {
             start: 45_000,
             end: 45_002,
@@ -1761,8 +1776,10 @@ fn unique_index_resolves_port_races_between_independent_connections() {
             }
         }
         assert_eq!(ports.len(), 2);
-        let connection = Connection::open(&path).expect("open final");
-        let rows = load_all_mappings(&connection).expect("load rows");
+        drop(fixture_writer);
+        let rows = inspect_offline(&path, |connection| {
+            load_all_mappings(connection).expect("load rows")
+        });
         assert_eq!(rows.len(), 2);
         let stored: BTreeSet<u16> = rows
             .iter()
@@ -1777,7 +1794,7 @@ fn unique_index_resolves_port_races_between_independent_connections() {
 fn concurrent_allocations_never_share_a_port() {
     let temp = tempfile::tempdir().expect("temp directory");
     let path = temp.path().join("concurrent.sqlite");
-    open(&path);
+    let fixture_writer = open(&path);
     let state = Arc::new(BinderState::default());
     let pool = TcpPool {
         start: 45_000,
@@ -1836,8 +1853,10 @@ fn concurrent_allocations_never_share_a_port() {
         }
     }
     assert_eq!(bound_ports.len(), threads);
-    let connection = Connection::open(&path).expect("open final");
-    let rows = load_all_mappings(&connection).expect("load rows");
+    drop(fixture_writer);
+    let rows = inspect_offline(&path, |connection| {
+        load_all_mappings(connection).expect("load rows")
+    });
     assert_eq!(rows.len(), threads);
     let stored_ports: BTreeSet<u16> = rows
         .iter()
@@ -1861,7 +1880,7 @@ fn concurrent_allocations_never_share_a_port() {
 fn concurrent_allocations_for_the_same_mapping_yield_one_row_and_one_handle() {
     let temp = tempfile::tempdir().expect("temp directory");
     let path = temp.path().join("same-key.sqlite");
-    open(&path);
+    let fixture_writer = open(&path);
     let state = Arc::new(BinderState::default());
     let pool = TcpPool {
         start: 45_000,
@@ -1922,8 +1941,10 @@ fn concurrent_allocations_for_the_same_mapping_yield_one_row_and_one_handle() {
     let port = mapping.assigned_port.expect("port");
     assert_eq!(port_handle.port, port);
 
-    let connection = Connection::open(&path).expect("open final");
-    let rows = load_all_mappings(&connection).expect("load rows");
+    drop(fixture_writer);
+    let rows = inspect_offline(&path, |connection| {
+        load_all_mappings(connection).expect("load rows")
+    });
     assert_eq!(rows.len(), 1, "same key yields one row");
     assert_eq!(rows[0].assigned_port, Some(port));
     assert_eq!(rows[0].state, MappingState::Active);
@@ -2002,10 +2023,7 @@ impl PortBinder for MutatingBinder {
         self.state.attempts.lock().expect("attempts").push(port);
         if !self.fired && port == self.target_port {
             self.fired = true;
-            let connection = Connection::open(&self.db_path).expect("mutation connection");
-            connection
-                .busy_timeout(Duration::from_secs(5))
-                .expect("busy timeout");
+            let connection = open_mapping(&self.db_path);
             match &self.mutation {
                 BinderMutation::DeleteRow => {
                     connection
@@ -3413,6 +3431,7 @@ fn set_manual_port_binds_before_the_row_transaction_and_commits_manual_row() {
         ),
     )
     .expect("seed row");
+    let marker_connection = open_mapping(&path);
     // The row transaction may only run after the binder marked the new port:
     // a commit before the bind aborts the transaction.
     connection
@@ -3428,7 +3447,6 @@ fn set_manual_port_binds_before_the_row_transaction_and_commits_manual_row() {
              END;",
         )
         .expect("install ordering trigger");
-    let marker_connection = Connection::open(&path).expect("marker connection");
     let mut marker_binder = MarkerBinder {
         inner: binder,
         connection: marker_connection,
@@ -3737,8 +3755,8 @@ fn set_manual_port_unique_index_race_maps_to_port_conflict() {
              WHEN NEW.entry_id = 'target' AND NEW.assigned_port = 45001
              BEGIN
                INSERT INTO tcp_mappings
-                 (source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at)
-               VALUES ('racer', 'race', 45001, 'auto', 'active', NULL, 0);
+                 (source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at)
+               VALUES ('racer', 'race', '', 45001, 'auto', 'active', NULL, 0);
              END;",
         )
         .expect("install race trigger");
@@ -4154,9 +4172,9 @@ fn retry_unallocated_keys_touches_only_listed_unallocated_rows() {
 }
 
 #[test]
-fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_bind() {
+fn allocation_retains_the_originating_grant_when_revoked_during_bind() {
     let temp = tempfile::tempdir().expect("temp directory");
-    let path = temp.path().join("fence.sqlite");
+    let path = temp.path().join("allocation.sqlite");
     let mut connection = open(&path);
     let source = node_id('c');
     let grant = node_id('d');
@@ -4164,18 +4182,21 @@ fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_b
         node_id: source.clone(),
         node_name: "node-c".to_owned(),
         version: 1,
-        entries: vec![DirectoryEntry {
-            service: ServiceSummary {
-                entry_id: "tcp".to_owned(),
-                name: "TCP".to_owned(),
-                endpoint_type: EndpointType::TcpPort,
-                endpoint: None,
-                group_id: "g".to_owned(),
-                group_name: "G".to_owned(),
-            },
-            status: ServiceStatus::Unknown,
-            last_updated: 0,
-        }],
+        entries: ["tcp", "tcp2"]
+            .into_iter()
+            .map(|entry_id| DirectoryEntry {
+                service: ServiceSummary {
+                    entry_id: entry_id.to_owned(),
+                    name: "TCP".to_owned(),
+                    endpoint_type: EndpointType::TcpPort,
+                    endpoint: None,
+                    group_id: "g".to_owned(),
+                    group_name: "G".to_owned(),
+                },
+                status: ServiceStatus::Unknown,
+                last_updated: 0,
+            })
+            .collect(),
         grant_id: None,
     };
     let snapshot = encode_snapshot(&update).expect("encode snapshot");
@@ -4191,36 +4212,17 @@ fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_b
             params![source, grant, &snapshot],
         )
         .expect("seed projection");
-    connection
-        .execute(
-            "INSERT INTO temp.tcp_fence_enabled (enabled) VALUES (1)",
-            [],
-        )
-        .expect("enable fence");
-    connection
-        .execute(
-            "INSERT INTO temp.tcp_expected_sources (source, snapshot, grant_id) VALUES (?1, ?2, ?3)",
-            params![source, &snapshot, grant],
-        )
-        .expect("expected source");
-    connection
-        .execute(
-            "INSERT INTO temp.tcp_expected_keys (source, entry) VALUES (?1, 'tcp')",
-            [&source],
-        )
-        .expect("expected key");
-    verify_tcp_fence_schema(&connection).expect("valid fence schema");
-
-    // A legitimate mapping write commits with the real fence objects intact.
+    verify_empty_temp(&connection).expect("no temporary schema");
     let (mut binder, _state) = FakeBinder::new();
     let outcome = allocate_auto(&mut connection, &mut binder, FULL_POOL, &source, "tcp", 10)
-        .expect("valid fence mapping commits");
+        .expect("valid mapping commits");
     let AutoAllocation::Bound { mapping, handle } = outcome else {
         panic!("valid mapping must bind");
     };
     assert_eq!(mapping.assigned_port, Some(45_000));
     drop(handle);
-    verify_tcp_fence_schema(&connection).expect("fence objects are retained");
+    assert_eq!(mapping.grant_id, grant);
+    verify_empty_temp(&connection).unwrap();
     assert_eq!(
         load_mapping(&connection, &source, "tcp")
             .expect("load")
@@ -4228,16 +4230,8 @@ fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_b
         Some(45_000)
     );
 
-    // Candidate selection occurs before the write transaction; a revoked
-    // projection between the two is rejected by the TEMP fence trigger. The
-    // fresh candidate handle is released, no second row is committed, and the
-    // previously committed valid mapping remains.
-    connection
-        .execute(
-            "INSERT INTO temp.tcp_expected_keys (source, entry) VALUES (?1, 'tcp2')",
-            [&source],
-        )
-        .expect("second expected key");
+    // A stale allocation is a reservation only. It cannot follow a new
+    // authorization, and no directory copy or private trigger is required.
     struct StaleBinder {
         state: Arc<BinderState>,
         db_path: std::path::PathBuf,
@@ -4250,7 +4244,7 @@ fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_b
             if self.state.occupied.lock().expect("occupied").insert(port) {
                 if !self.fired {
                     self.fired = true;
-                    let writer = Connection::open(&self.db_path).expect("stale writer");
+                    let writer = open_mapping(&self.db_path);
                     writer
                         .execute(
                             "UPDATE relations SET state = 'revoked' WHERE peer = ?1",
@@ -4273,7 +4267,7 @@ fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_b
         db_path: path.clone(),
         fired: false,
     };
-    let error = allocate_auto(
+    let outcome = allocate_auto(
         &mut connection,
         &mut stale_binder,
         FULL_POOL,
@@ -4281,19 +4275,24 @@ fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_b
         "tcp2",
         11,
     )
-    .expect_err("stale projection must be rejected by fence");
-    assert!(
-        matches!(error, TcpMappingError::Sqlite(_)),
-        "unexpected error: {error:?}"
-    );
+    .expect("a raced allocation is settled by the coordinator");
+    let AutoAllocation::Bound { mapping, handle } = outcome else {
+        panic!("the in-flight handle must be returned to its owner");
+    };
+    assert_eq!(mapping.grant_id, grant);
+    drop(handle);
     assert_eq!(stale_state.attempts(), vec![45_001]);
     assert_eq!(stale_state.release_count(45_001), 1);
-    assert!(
-        load_mapping(&connection, &source, "tcp2")
-            .expect("load")
-            .is_none(),
-        "rejected mapping must not be committed"
-    );
+    let replacement = node_id('e');
+    connection
+        .execute(
+            "UPDATE relations SET state = 'active', grant_id = ?1 WHERE peer = ?2",
+            params![replacement, source],
+        )
+        .unwrap();
+    let stale = load_mapping(&connection, &source, "tcp2").unwrap().unwrap();
+    assert_ne!(stale.grant_id, replacement);
+    assert_eq!(stale.grant_id, grant);
     assert_eq!(
         load_mapping(&connection, &source, "tcp")
             .expect("load")
@@ -4301,5 +4300,5 @@ fn tcp_fence_allows_valid_mapping_and_rejects_stale_projection_after_candidate_b
         Some(45_000),
         "previously committed valid mapping is preserved"
     );
-    verify_tcp_fence_schema(&connection).expect("fence objects still intact");
+    verify_empty_temp(&connection).unwrap();
 }

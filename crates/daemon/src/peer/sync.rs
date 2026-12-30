@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use nexcab_protocol::message::NodeMessage;
+use nexcab_protocol::message::{DirectoryUpdate, NodeMessage};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
@@ -88,35 +88,28 @@ pub(super) async fn send_health_report(
     directory_sync: &DirectorySyncCoordinator,
     health: &HealthCoordinator,
     peer_id: &str,
+    generation: u64,
     sequence: &mut (u64, u64),
 ) {
-    if !directory_sync.publication_available() {
-        return;
-    }
-    let Ok(Some(grant_id)) = directory_sync.active_inbound_grant(peer_id) else {
+    let Ok(DirectoryUpdate {
+        node_id,
+        version,
+        entries,
+        grant_id: Some(grant_id),
+        ..
+    }) = directory_sync.authorized_publication(peer_id, generation, None)
+    else {
         return;
     };
-    let Ok(Some(publication)) = directory_sync.local_publication() else {
-        return;
-    };
-    let version = publication.snapshot.version;
     if sequence.0 != version {
         *sequence = (version, 0);
     }
     sequence.1 = sequence.1.saturating_add(1);
-    let entry_ids: Vec<String> = publication
-        .snapshot
-        .entries
-        .iter()
-        .map(|entry| entry.service.entry_id.clone())
+    let entry_ids: Vec<String> = entries
+        .into_iter()
+        .map(|entry| entry.service.entry_id)
         .collect();
-    let report = health.build_report(
-        directory_sync.local_node_id(),
-        version,
-        &grant_id,
-        sequence.1,
-        &entry_ids,
-    );
+    let report = health.build_report(&node_id, version, &grant_id, sequence.1, &entry_ids);
     if let Ok(mut stream) = dispatched.open_health_report_stream(&report).await {
         let _ = stream.flush().await;
         let _ = stream.shutdown().await;
@@ -132,18 +125,11 @@ pub(super) async fn push_directory_snapshot(
     dispatched: &DispatchedSession,
     coordinator: &DirectorySyncCoordinator,
     peer_id: &str,
+    generation: u64,
 ) {
-    if !coordinator.publication_available() {
-        return;
-    }
-    let Ok(Some(grant_id)) = coordinator.active_inbound_grant(peer_id) else {
+    let Ok(update) = coordinator.authorized_publication(peer_id, generation, None) else {
         return;
     };
-    let Ok(Some(publication)) = coordinator.local_publication() else {
-        return;
-    };
-    let mut update = publication.snapshot;
-    update.grant_id = Some(grant_id);
     let Ok(mut stream) = dispatched.open_directory_update_stream(&update).await else {
         return;
     };

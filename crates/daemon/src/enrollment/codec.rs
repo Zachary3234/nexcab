@@ -406,7 +406,7 @@ pub(super) fn decode_grants(text: &str) -> Result<Vec<GrantResult>, rusqlite::Er
 
 impl EnrollmentStore {
     pub(super) fn load_op(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &rusqlite::Connection,
         operation_id: &str,
     ) -> Result<Option<StoredOp>, EnrollmentError> {
         tx.query_row(

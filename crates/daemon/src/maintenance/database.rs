@@ -1,10 +1,12 @@
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::Read as _;
+use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nexcab_daemon::storage::{TargetState, inspect_target, validate_local_aliases};
+use nexcab_daemon::storage::{
+    StorageError, TargetState, inspect_target, open_offline_reader, validate_full_v1,
+    validate_local_aliases, validate_tcp_mappings,
+};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Error, OpenFlags, Result};
@@ -19,19 +21,10 @@ fn check_target(path: &Path) -> Result<()> {
 }
 
 fn read_only(path: &Path) -> Result<Connection> {
-    check_target(path)?;
-    let mut header = Vec::new();
-    File::open(path)?.take(20).read_to_end(&mut header)?;
-    // SQLite may create companion files even on a read-only WAL connection.
-    if header.starts_with(b"SQLite format 3\0")
-        && header.get(18..20).is_some_and(|mode| mode != [1, 1])
-    {
-        return Err(Error::InvalidQuery);
-    }
-    let mut connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    // Maintenance holds the instance lease. Never open a snapshot that
+    // could silently omit committed frames still resident in a WAL.
+    let mut connection =
+        open_offline_reader(path).map_err(|_| Error::InvalidPath(path.to_owned()))?;
     let start = Instant::now();
     connection.progress_handler(
         10000,
@@ -43,13 +36,31 @@ fn read_only(path: &Path) -> Result<Connection> {
 pub(super) fn backup(source: &Path, destination: &Path) -> Result<()> {
     let source = read_only(source)?;
     check_target(destination)?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| Error::InvalidPath(destination.to_owned()))?;
+    nexcab_daemon::storage::volume::require_local(parent)?;
     if fs::symlink_metadata(destination)?.len() != 0 {
         return Err(Error::InvalidPath(destination.to_owned()));
     }
+    let target = destination;
     let mut destination = Connection::open_with_flags(
-        destination,
+        target,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    // A WAL destination cannot change page size while copying. Choose the
+    // source size before the first page is created in this empty file.
+    let page_size: i64 = source.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    destination.pragma_update(None, "page_size", page_size)?;
+    let mode: String = destination.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::InvalidQuery);
+    }
+    destination.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON")?;
+    let full: i64 = destination.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    if full != 2 {
+        return Err(Error::InvalidQuery);
+    }
     let backup = Backup::new(&source, &mut destination)?;
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
@@ -62,6 +73,18 @@ pub(super) fn backup(source: &Path, destination: &Path) -> Result<()> {
             _ => std::thread::sleep(Duration::from_millis(250)),
         }
     }
+    drop(backup);
+    // This destination is private and unpublished. Close it completely
+    // before checking that all committed pages made it to the standalone file.
+    let (busy, frames, copied): (i64, i64, i64) =
+        destination.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    if busy != 0 || frames != copied || frames < 0 {
+        return Err(Error::InvalidQuery);
+    }
+    destination.close().map_err(|(_, error)| error)?;
+    drop(read_only(target)?);
     Ok(())
 }
 
@@ -79,8 +102,11 @@ fn names(connection: &Connection, sql: &str) -> Result<Vec<String>> {
 }
 
 pub(super) fn verify(path: &Path) -> Result<Value> {
-    let connection = read_only(path)?;
-    let integrity = strings(&connection, "PRAGMA integrity_check")?;
+    verify_snapshot(&read_only(path)?)
+}
+
+fn verify_snapshot(connection: &Connection) -> Result<Value> {
+    let integrity = strings(connection, "PRAGMA integrity_check")?;
     let mut foreign = connection.prepare("PRAGMA foreign_key_check")?;
     let mut foreign = foreign.query([])?;
     let mut violations = 0usize;
@@ -88,11 +114,11 @@ pub(super) fn verify(path: &Path) -> Result<Value> {
         violations += 1;
     }
     let tables = names(
-        &connection,
+        connection,
         "SELECT name FROM main.sqlite_schema WHERE type = 'table'",
     )?;
     let indexes = names(
-        &connection,
+        connection,
         "SELECT name FROM main.sqlite_schema WHERE type = 'index'",
     )?;
     let local_identity = if tables.iter().any(|table| table == "local_identity") {
@@ -112,6 +138,7 @@ pub(super) fn verify(path: &Path) -> Result<Value> {
     } else {
         Value::Null
     };
+    let has_mappings = tables.iter().any(|table| table == "tcp_mappings");
     let has_aliases = tables.iter().any(|table| table == "local_aliases");
     let mut result = json!({
         "integrity": integrity,
@@ -120,16 +147,26 @@ pub(super) fn verify(path: &Path) -> Result<Value> {
         "indexes": indexes,
         "local_identity": local_identity,
     });
+    if has_mappings {
+        result["mapping_grants_valid"] = json!(validate_tcp_mappings(connection).is_ok());
+    }
     if has_aliases {
-        result["local_aliases_valid"] = json!(validate_local_aliases(&connection).is_ok());
+        result["local_aliases_valid"] = json!(validate_local_aliases(connection).is_ok());
+    }
+    let schema: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if schema == 1 {
+        result["full_v1_valid"] = json!(validate_full_v1(connection).is_ok());
     }
     Ok(result)
 }
 
 pub(super) fn digest(path: &Path) -> Result<Value> {
-    let connection = read_only(path)?;
+    digest_snapshot(&read_only(path)?)
+}
+
+fn digest_snapshot(connection: &Connection) -> Result<Value> {
     let names = names(
-        &connection,
+        connection,
         "SELECT name FROM main.sqlite_schema
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )?;
@@ -153,6 +190,62 @@ pub(super) fn digest(path: &Path) -> Result<Value> {
         tables.insert(table, json!({"rows": rows.len(), "sha256": digest}));
     }
     Ok(json!({"sha256": hex(&overall.finalize()), "tables": tables}))
+}
+
+/// Evidence for a managed instance, including changes not checkpointed yet.
+/// Keep the file hash separate from the digest of the committed snapshot.
+pub(super) struct ManagedEvidence {
+    pub(super) checked: Value,
+    pub(super) snapshot: Option<String>,
+    pub(super) database_bytes: u64,
+}
+
+pub(super) fn managed(
+    path: &Path,
+    info: &Value,
+    include_digest: bool,
+    observe: impl FnOnce(&ManagedEvidence) -> super::Result<()>,
+) -> super::Result<ManagedEvidence> {
+    let database_bytes = || {
+        let main = fs::symlink_metadata(path)?.len();
+        let wal = fs::symlink_metadata(super::backup::sidecar_path(path, "-wal"))?.len();
+        main.checked_add(wal).ok_or(Error::InvalidQuery)
+    };
+    nexcab_daemon::storage::inspect_managed_wal(
+        path,
+        |db| {
+            let bytes_before = database_bytes()?;
+            let app: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+            let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if info["application_id"] != app || info["user_version"] != schema {
+                return Err(Error::InvalidQuery);
+            }
+            let checked = verify_snapshot(db)?;
+            let snapshot = if include_digest {
+                let data = digest_snapshot(db)?;
+                let catalog = strings(
+                    db,
+                    "SELECT sql FROM main.sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name",
+                )?;
+                let image = json!([app, schema, catalog, data["sha256"]]);
+                Some(nexcab_transport::sha256_hex(image.to_string().as_bytes()))
+            } else {
+                None
+            };
+            Ok(ManagedEvidence {
+                checked,
+                snapshot,
+                database_bytes: bytes_before.max(database_bytes()?),
+            })
+        },
+        observe,
+    )
+    .map_err(|error| match error {
+        StorageError::ConnectionConfig { reason } => super::blocked(format!(
+            "cannot confirm a stable managed WAL snapshot: {reason}"
+        )),
+        _ => super::blocked("cannot confirm a stable managed WAL snapshot"),
+    })?
 }
 
 fn render_value(value: ValueRef<'_>) -> Result<String> {

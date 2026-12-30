@@ -1,17 +1,8 @@
-//! Dedicated SQLite format recognition, preflight, and schema contracts.
+//! Dedicated SQLite format recognition, path admission, and schema contracts.
 //!
-//! The dedicated database uses the complete first-release format: the
-//! `application_id` header field is `0x4E584342` (`NXCB`) and
-//! `PRAGMA user_version` is `1`. Recognition checks path type, companion files,
-//! header bytes, journal mode, format marker, version, the complete 13-table
-//! structure, identity and alias data invariants, production read/write
-//! statement preparation, connection preconditions, and
-//! `PRAGMA integrity_check` before any write.
-//!
-//! Changes to the database use the transaction migration engine for successor
-//! versions and test-only rollback scenarios. Fresh databases are created in a
-//! staging file with `local_identity` populated inside the creation transaction
-//! and then published with an exclusive hard link.
+//! Offline preflight validates a clean WAL database before ownership checks
+//! and write admission. Newly created databases are staged and closed before
+//! publication with an exclusive hard link.
 
 mod catalog;
 mod connection;
@@ -21,20 +12,20 @@ mod migration;
 pub(crate) mod scheduler;
 mod snapshot;
 mod template;
+pub mod volume;
 
 use std::fmt;
 use std::path::PathBuf;
 
+pub(crate) use connection::open_reader;
 pub use connection::{
     DatabasePreflight, DatabaseRegistration, FileIdentity, TargetState, create_database,
-    inspect_target, open_component_database, open_database, open_tcp_mapping_database,
-    preflight_database, register_database_identity, schema_version, verify_component_database,
+    inspect_managed_wal, inspect_target, open_component_database, open_database,
+    open_offline_reader, preflight_database, register_database_identity, schema_version,
+    verify_component_database,
 };
-pub use contract::validate_local_aliases;
-pub use fence::{
-    TCP_TEMP_OBJECTS, TempPolicy, create_tcp_fence_objects, verify_tcp_fence_schema,
-    verify_temp_policy, verify_write_preconditions,
-};
+pub use contract::{validate_full_v1, validate_local_aliases, validate_tcp_mappings};
+pub use fence::{verify_empty_temp, verify_write_preconditions};
 pub use migration::{
     APPLICATION_ID, MIGRATIONS, Migration, MigrationContract, SCHEMA_VERSION, migrate,
 };
@@ -111,7 +102,7 @@ pub enum StorageError {
         /// Database path that failed the header check.
         path: PathBuf,
     },
-    /// The SQLite header indicates a non-rollback-journal mode such as WAL.
+    /// The SQLite header does not indicate WAL mode.
     UnsupportedJournalMode {
         /// Database path with an unsupported journal mode.
         path: PathBuf,
@@ -120,7 +111,7 @@ pub enum StorageError {
         /// File format read version byte at header offset 19.
         read_version: u8,
     },
-    /// The database lacks the complete v1 format marker.
+    /// The database lacks the NexCab format marker.
     UnknownFormatMarker {
         /// Database path with the missing or wrong marker.
         path: PathBuf,
@@ -161,7 +152,7 @@ pub enum StorageError {
         /// Specific precondition that was not met.
         reason: String,
     },
-    /// The database catalog or table does not match the complete v1 contract.
+    /// The database catalog or table does not match the storage contract.
     IncompatibleSchema {
         /// Table whose structure failed validation.
         table: &'static str,
@@ -221,7 +212,7 @@ impl fmt::Display for StorageError {
                 read_version,
             } => write!(
                 formatter,
-                "database is not in rollback-journal mode (write={write_version}, read={read_version}): {}",
+                "database requires WAL mode (write={write_version}, read={read_version}): {}",
                 path.display()
             ),
             Self::UnknownFormatMarker { path, found } => write!(

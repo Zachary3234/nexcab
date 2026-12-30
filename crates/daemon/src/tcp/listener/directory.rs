@@ -181,7 +181,7 @@ pub trait AllocationSource {
 /// One desired mapping as known to the listener coordinator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownMapping {
-    /// Mapping key (owner node id plus entry id).
+    /// Mapping key including the outbound grant for production listeners.
     pub key: MappingKey,
     /// Port of the installed listener, or `None` when the mapping is desired
     /// but has no listener (`unallocated` or `conflict`).
@@ -331,6 +331,18 @@ impl DirectoryListeners {
         self.pending_cleanup.iter().cloned().collect()
     }
 
+    pub(crate) fn queue_cleanup(&mut self, keys: impl IntoIterator<Item = MappingKey>) {
+        for key in keys {
+            self.known.remove(&key);
+            self.registry.begin_remove(&key);
+            self.pending_cleanup.insert(key);
+        }
+    }
+
+    pub(crate) fn cleanup_pending_for(&self, key: &MappingKey) -> bool {
+        self.pending_cleanup.contains(key)
+    }
+
     /// Restores persisted mappings at daemon startup.
     ///
     /// Installs every handle returned by [`AllocationSource::restore_all`] and
@@ -397,17 +409,27 @@ impl DirectoryListeners {
         desired: &[MappingKey],
         alloc: &mut dyn AllocationSource,
     ) -> SnapshotOutcome {
-        self.apply_snapshot_skipping(desired, alloc, BTreeSet::new())
-            .await
+        self.apply(desired, alloc, true).await
     }
 
-    pub(crate) async fn apply_snapshot_skipping(
+    pub(crate) async fn reconcile(
         &mut self,
         desired: &[MappingKey],
         alloc: &mut dyn AllocationSource,
-        mut attempted: BTreeSet<MappingKey>,
+    ) -> SnapshotOutcome {
+        // Every desired key already gets its own attempt. A bulk retry could
+        // bind a row whose removal was queued or whose listener is unknown.
+        self.apply(desired, alloc, false).await
+    }
+
+    async fn apply(
+        &mut self,
+        desired: &[MappingKey],
+        alloc: &mut dyn AllocationSource,
+        retry_released: bool,
     ) -> SnapshotOutcome {
         let mut outcome = SnapshotOutcome::default();
+        let mut attempted = BTreeSet::new();
         let mut desired_set: BTreeSet<MappingKey> = BTreeSet::new();
         let mut ordered: Vec<MappingKey> = Vec::new();
         for key in desired {
@@ -466,7 +488,7 @@ impl DirectoryListeners {
         //    one bounded pass, so each blocked mapping is attempted at most
         //    once per event.
         let released_this_event = old_cleanup_released || batch_released;
-        if released_this_event {
+        if released_this_event && retry_released {
             let (tally, errors) = self
                 .collect_retry(&desired_set, alloc, &mut attempted)
                 .await;
@@ -564,27 +586,7 @@ impl DirectoryListeners {
         source_node_id: &str,
         alloc: &mut dyn AllocationSource,
     ) -> RevokeOutcome {
-        self.revoke_matching(|key| key.source_node_id == source_node_id, alloc, true)
-            .await
-    }
-
-    // Production combines all invalidations into one subsequent snapshot pass.
-    pub(crate) async fn retire_source(
-        &mut self,
-        source_node_id: &str,
-        alloc: &mut dyn AllocationSource,
-    ) -> RevokeOutcome {
-        self.revoke_matching(|key| key.source_node_id == source_node_id, alloc, false)
-            .await
-    }
-
-    /// Removes one invalidated entry before a later reappearance is allocated.
-    pub(crate) async fn retire_entry(
-        &mut self,
-        key: &MappingKey,
-        alloc: &mut dyn AllocationSource,
-    ) -> RevokeOutcome {
-        self.revoke_matching(|candidate| candidate == key, alloc, false)
+        self.revoke_matching(|key| key.source_node_id == source_node_id, alloc)
             .await
     }
 
@@ -592,7 +594,6 @@ impl DirectoryListeners {
         &mut self,
         matches: impl Fn(&MappingKey) -> bool,
         alloc: &mut dyn AllocationSource,
-        retry: bool,
     ) -> RevokeOutcome {
         let mut outcome = RevokeOutcome::default();
         // Synchronous registration phase: before the first await, move every
@@ -634,7 +635,7 @@ impl DirectoryListeners {
                 .await
         };
         let released_this_event = old_cleanup_released || batch_released;
-        if !released_this_event || !retry {
+        if !released_this_event {
             outcome.pending_cleanup = self.pending_cleanup.iter().cloned().collect();
             return outcome;
         }

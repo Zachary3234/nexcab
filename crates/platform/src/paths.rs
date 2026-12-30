@@ -839,7 +839,12 @@ pub mod windows_acl {
 
     /// Return the volume and full file index without following a final reparse point.
     pub fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
-        let info = handle_info(&open(path, false)?)?;
+        opened_file_identity(&open(path, false)?)
+    }
+
+    /// Return the volume and index of a file whose handle the caller owns.
+    pub fn opened_file_identity(file: &File) -> io::Result<(u64, u64)> {
+        let info = handle_info(file)?;
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
             return Err(invalid());
         }

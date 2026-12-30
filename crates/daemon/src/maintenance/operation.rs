@@ -184,7 +184,7 @@ fn perform(
         })?;
     }
     let instance = service::acquire_instance(ctx)?;
-    preflight::recheck(ctx, p)?;
+    preflight::recheck(ctx, p, pkg, ledger)?;
     step_result(
         ctx,
         ledger,
@@ -240,6 +240,8 @@ pub(super) fn finish(
     // A resumed operation may run under a different console than its creator.
     #[cfg(windows)]
     p.prepare_verification(ledger)?;
+    preflight::recheck_cutover(ctx, p, pkg, ledger)
+        .map_err(|error| manual(format!("pre-cutover storage recheck failed: {error}")))?;
     step_intent(ctx, ledger, "switched")?;
     switch::cutover(ctx, ledger, p, pkg)?;
     drop(instance);

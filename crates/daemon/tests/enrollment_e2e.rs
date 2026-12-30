@@ -145,7 +145,7 @@ fn connect(endpoint: &AdminEndpoint) -> AdminClient {
 }
 
 fn read_live_relations(home: &Path, peer: &str) -> Vec<RelationRecord> {
-    // A running daemon may have a rollback journal for an in-flight transaction.
+    // Open a live WAL snapshot so committed frames are visible.
     let connection = Connection::open_with_flags(
         home.join("data").join("nexcab.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,

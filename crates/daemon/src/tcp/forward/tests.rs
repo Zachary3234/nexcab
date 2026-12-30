@@ -1853,7 +1853,13 @@ async fn production_outbound_capture_is_local_and_old_grant_does_not_cancel_regr
         .unwrap();
     assert!(*old_cancel.borrow());
     assert!(!*new_cancel.borrow());
-    assert_eq!(fixture.coord.invalidated_sources().get(PEER_ID), Some(&1));
+    assert_eq!(
+        fixture
+            .coord
+            .invalidated_sources()
+            .get(&(PEER_ID.into(), GRANT.into())),
+        Some(&1)
+    );
     fixture.coord.entry_tunnels.lock().unwrap().clear();
     runtime.shutdown().await;
 }
@@ -1879,7 +1885,7 @@ async fn production_projection_removal_captures_only_removed_entry() {
         let _lock = fixture.coord.lock_admission();
         fixture
             .coord
-            .publish_remote_entries_locked(PEER_ID, &["retained".into()]);
+            .publish_remote_entries_locked(PEER_ID, GRANT, &["retained".into()]);
     }
     let entries = fixture.coord.entry_tunnels.lock().unwrap();
     assert!(entries.get(&(1u64 << 63)).unwrap().grace.is_some());
@@ -1922,7 +1928,8 @@ async fn production_registry_metadata_and_upstream_change_preserve_existing_tunn
 #[tokio::test]
 async fn production_old_mapping_revision_is_refused_before_session_or_payload() {
     let fixture = OwnerFixture::new(TcpLimits::default());
-    let stamp = fixture.coord.mapping_revision(PEER_ID, "tcp");
+    let key = super::MappingKey::for_grant(PEER_ID, "tcp", GRANT);
+    let stamp = fixture.coord.mapping_revision(&key);
     {
         let _lock = fixture.coord.lock_admission();
         fixture
@@ -1933,35 +1940,29 @@ async fn production_old_mapping_revision_is_refused_before_session_or_payload() 
     let outcome = fixture
         .coord
         .clone()
-        .serve_local_connection_at_revision(PEER_ID.into(), "tcp".into(), stamp, client)
+        .serve_local_connection_at_revision(key.clone(), stamp, client)
         .await;
     assert_eq!(outcome, EntryOutcome::Denied(EntryDenial::MappingInactive));
     assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
-    let stamp = fixture.coord.mapping_revision(PEER_ID, "tcp");
+    let stamp = fixture.coord.mapping_revision(&key);
     {
         let _lock = fixture.coord.lock_admission();
         fixture
             .coord
-            .invalidate_remote_entries_locked(PEER_ID, &["tcp".into()]);
+            .invalidate_remote_entries_locked(PEER_ID, GRANT, &["tcp".into()]);
     }
     let (client, _) = tokio::io::duplex(16);
     let outcome = fixture
         .coord
         .clone()
-        .serve_local_connection_at_revision(PEER_ID.into(), "tcp".into(), stamp, client)
+        .serve_local_connection_at_revision(key.clone(), stamp, client)
         .await;
     assert_eq!(outcome, EntryOutcome::Denied(EntryDenial::MappingInactive));
-    assert_eq!(
-        fixture
-            .coord
-            .invalidated_entries()
-            .get(&crate::tcp::listener::MappingKey::new(PEER_ID, "tcp")),
-        Some(&1)
-    );
+    assert_eq!(fixture.coord.invalidated_entries().get(&key), Some(&1));
 }
 
 #[tokio::test]
-async fn production_directory_remove_readd_keeps_invalidation_and_drops_manual_row() {
+async fn old_listener_and_redirect_stay_closed_when_directory_removal_and_reappearance_merge() {
     let fixture = OwnerFixture::new(TcpLimits::default());
     fixture.add_tcp_group("g", "webui-tcp", 9);
     let directory = &fixture.coord.directory_sync;
@@ -1978,8 +1979,30 @@ async fn production_directory_remove_readd_keeps_invalidation_and_drops_manual_r
     directory
         .apply_snapshot(PEER_ID, 1, GRANT, &update)
         .unwrap();
+    let candidate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = candidate.local_addr().unwrap().port();
+    drop(candidate);
+    let pool = crate::config::TcpPool {
+        start: port,
+        end: port,
+    };
     let connection = Connection::open(&fixture.db).unwrap();
-    connection.execute("INSERT INTO tcp_mappings(source_node_id,entry_id,assigned_port,mode,state,last_error,updated_at) VALUES (?1,'webui-tcp',45678,'manual','active',NULL,0)", params![PEER_ID]).unwrap();
+    connection.execute(
+        "INSERT INTO tcp_mappings(source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at)
+         VALUES (?1, 'webui-tcp', ?2, ?3, 'manual', 'active', NULL, 0)",
+        params![PEER_ID, GRANT, port],
+    ).unwrap();
+    fixture.coord.on_session_ready(PEER_ID, 1, &ready_tcp());
+    let mut runtime =
+        crate::tcp::runtime::TcpRuntime::start(&fixture.db, pool, fixture.coord.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        fixture
+            .coord
+            .redirect_gate(PEER_ID, "webui-tcp", true, GRANT, port),
+        Ok(())
+    );
     let entries = std::mem::take(&mut update.entries);
     update.version = 2;
     directory
@@ -1990,10 +2013,28 @@ async fn production_directory_remove_readd_keeps_invalidation_and_drops_manual_r
     directory
         .apply_snapshot(PEER_ID, 1, GRANT, &update)
         .unwrap();
-    assert_eq!(fixture.coord.mapping_revision(PEER_ID, "webui-tcp"), (0, 1));
-    assert!(
-        crate::tcp::mapping::load_mapping(&connection, PEER_ID, "webui-tcp")
-            .unwrap()
-            .is_none()
+    let key = super::MappingKey::for_grant(PEER_ID, "webui-tcp", GRANT);
+    assert_eq!(fixture.coord.mapping_revision(&key), (0, 1));
+    assert_eq!(
+        fixture
+            .coord
+            .redirect_gate(PEER_ID, "webui-tcp", true, GRANT, port),
+        Err(EntryDenial::MappingInactive),
     );
+    let old = crate::tcp::mapping::load_mapping(&connection, PEER_ID, "webui-tcp")
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.mode, crate::tcp::mapping::MappingMode::Manual);
+    runtime.refresh().await.unwrap();
+    let current = crate::tcp::mapping::load_mapping(&connection, PEER_ID, "webui-tcp")
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.mode, crate::tcp::mapping::MappingMode::Auto);
+    assert_eq!(
+        fixture
+            .coord
+            .redirect_gate(PEER_ID, "webui-tcp", true, GRANT, port),
+        Ok(())
+    );
+    runtime.shutdown().await;
 }

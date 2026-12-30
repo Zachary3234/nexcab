@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::storage::scheduler::{Database, Role};
 use crate::storage::{
-    DELETE_SNAPSHOT_SQL, SELECT_ALL_SNAPSHOTS_SQL, SELECT_SNAPSHOT_SQL, StorageError, TempPolicy,
+    DELETE_SNAPSHOT_SQL, SELECT_ALL_SNAPSHOTS_SQL, SELECT_SNAPSHOT_SQL, StorageError,
     UPSERT_SNAPSHOT_SQL, decode_snapshot, encode_snapshot, open_database,
     verify_write_preconditions,
 };
@@ -140,9 +140,9 @@ impl DirectoryStore {
             version: update.version,
         })?;
         let mut connection = self.connection.write()?;
-        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        verify_write_preconditions(&connection)?;
         connection.check()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.begin_immediate()?;
         transaction.execute(
             UPSERT_SNAPSHOT_SQL,
             params![update.node_id, update.node_name, version, encoded],
@@ -189,10 +189,12 @@ impl DirectoryStore {
 
     /// Removes one source node's stored snapshot; returns whether a row existed.
     pub fn remove_snapshot(&mut self, node_id: &str) -> Result<bool, StoreError> {
-        let connection = self.connection.write()?;
-        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        let mut connection = self.connection.write()?;
+        verify_write_preconditions(&connection)?;
         connection.check()?;
-        let deleted = connection.execute(DELETE_SNAPSHOT_SQL, params![node_id])?;
+        let tx = connection.begin_immediate()?;
+        let deleted = tx.execute(DELETE_SNAPSHOT_SQL, params![node_id])?;
+        tx.commit()?;
         Ok(deleted > 0)
     }
 }

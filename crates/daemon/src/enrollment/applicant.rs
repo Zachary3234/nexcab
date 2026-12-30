@@ -142,6 +142,7 @@ impl EnrollmentStore {
     ) -> Result<OperationView, EnrollmentError> {
         let mut connection = self.checked_writer()?;
         let tx = Self::begin_write(&mut connection)?;
+        let previous = Self::relations_at(&tx, issuer_node)?;
         let Some(mut op) = Self::load_op(&tx, operation_id)? else {
             return Err(EnrollmentError::NotFound);
         };
@@ -285,7 +286,7 @@ impl EnrollmentStore {
             ],
         )?;
         Self::clear_override_if_no_active_relation(&tx, issuer_node)?;
-        tx.commit()?;
+        Self::commit_relations(tx, issuer_node, previous)?;
         Ok(view_for(&op))
     }
 

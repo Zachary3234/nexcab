@@ -241,7 +241,11 @@ fn path_kind(
     }
 }
 
-fn source_database(ctx: &Context, checks: &mut Vec<Value>) -> Result<(Value, String)> {
+fn source_database(
+    ctx: &Context,
+    checks: &mut Vec<Value>,
+    live: bool,
+) -> Result<(Value, String, u64)> {
     for path in [&ctx.db_path, &ctx.config_path, &ctx.identity_key_path] {
         checked(
             checks,
@@ -276,18 +280,27 @@ fn source_database(ctx: &Context, checks: &mut Vec<Value>) -> Result<(Value, Str
     checked(
         checks,
         "database-journal",
-        info["write_version"] == 1 && info["read_version"] == 1,
-        "the database is not in rollback-journal mode",
+        info["write_version"] == 2 && info["read_version"] == 2,
+        "expected an offline WAL database; rollback-journal development databases are unsupported",
     )?;
-    for (suffix, path) in backup::sidecar_paths(&ctx.db_path) {
-        checked(
-            checks,
-            &format!("database-sidecar{suffix}"),
-            !exists(&path),
-            format!("a database companion file {suffix} is present"),
-        )?;
-    }
-    let verify = verify_db(&ctx.db_path)?;
+    let (verify, database_bytes) = if live {
+        let evidence = service::managed_database(ctx, &info, false, |_| Ok(()))?;
+        checks.push(json!({"name":"database-managed-wal","status":"ok","detail":""}));
+        (evidence.checked, evidence.database_bytes)
+    } else {
+        for (suffix, path) in backup::sidecar_paths(&ctx.db_path) {
+            checked(
+                checks,
+                &format!("database-sidecar{suffix}"),
+                !exists(&path),
+                format!("a database companion file {suffix} is present"),
+            )?;
+        }
+        (
+            verify_db(&ctx.db_path)?,
+            fs::symlink_metadata(&ctx.db_path)?.len(),
+        )
+    };
     let has = |name: &str, item: &str| {
         verify[name]
             .as_array()
@@ -327,6 +340,12 @@ fn source_database(ctx: &Context, checks: &mut Vec<Value>) -> Result<(Value, Str
     }
     checked(
         checks,
+        "database-mapping-grants",
+        verify["mapping_grants_valid"] == true,
+        "TCP mapping grant contract is invalid",
+    )?;
+    checked(
+        checks,
         "database-alias-contract",
         verify["local_aliases_valid"] == true,
         "local alias contract is invalid",
@@ -338,7 +357,13 @@ fn source_database(ctx: &Context, checks: &mut Vec<Value>) -> Result<(Value, Str
         is_digest(id) && id == id.to_ascii_lowercase() && verify["local_identity"] == json!([id]),
         "local_identity must hold exactly one 64-hex node id",
     )?;
-    Ok((info, id.to_string()))
+    checked(
+        checks,
+        "database-v1-contract",
+        verify["full_v1_valid"] == true,
+        "complete schema v1 contract is invalid",
+    )?;
+    Ok((info, id.to_string(), database_bytes))
 }
 
 pub(super) fn check_ports(config: &Value, checks: &mut Vec<Value>, defer: bool) -> Result<()> {
@@ -407,6 +432,15 @@ fn backup_location(ctx: &Context, id: &str, prior: Option<&Value>) -> Result<Pat
     Ok(dir)
 }
 
+fn outstanding(prior: Option<&Value>) -> space::Outstanding {
+    space::Outstanding {
+        backup: !prior.is_some_and(|ledger| step_done(ledger, "backed-up")),
+        // After a prepare intent, recovery either reuses the evidenced stage
+        // or preserves it for manual recovery. It never allocates a new one.
+        prepare: !prior.is_some_and(|ledger| ledger["steps"].get("prepared").is_some()),
+    }
+}
+
 pub(super) fn check(
     ctx: &Context,
     pkg: &Package,
@@ -433,7 +467,6 @@ pub(super) fn check(
         !exists(&ctx.data_dir.join(GUARD)),
         "unfinished upgrade guard",
     )?;
-    let (db_info, node_id) = source_database(ctx, &mut checks)?;
     let config = parse_config(&ctx.config_path)?;
     service::check_gateway(&config).map_err(|e| rejected(format!("gateway-config: {e}")))?;
     let service = service::inspect(ctx)?;
@@ -469,11 +502,19 @@ pub(super) fn check(
         !held || service::holder_matches(ctx, &service),
         "a running instance holds the home instance lock; stop it before upgrading",
     )?;
+    let (db_info, node_id, database_bytes) = source_database(ctx, &mut checks, held)?;
     let path_kind = path_kind(ctx, pkg, record, &db_info, &mut checks)?;
     check_ports(&config, &mut checks, held)?;
     let backup_dir = backup_location(ctx, id, prior)?;
-    let backed_up = prior.is_some_and(|s| step_done(s, "backed-up"));
-    space::check(ctx, pkg, &backup_dir, backed_up, &mut checks)?;
+    space::check(
+        ctx,
+        pkg,
+        &stage::paths(ctx, id),
+        &backup_dir,
+        database_bytes,
+        outstanding(prior),
+        &mut checks,
+    )?;
     let old_program = suffixed(&ctx.program_dir, &format!(".old-{id}"));
     checked(
         &mut checks,
@@ -496,7 +537,7 @@ pub(super) fn check(
     })
 }
 
-pub(super) fn recheck(ctx: &Context, p: &Preflight) -> Result<()> {
+pub(super) fn recheck(ctx: &Context, p: &Preflight, pkg: &Package, ledger: &Value) -> Result<()> {
     let current = Context::resolve(&ctx.options, true)?;
     if current.record != ctx.record
         || current.home != ctx.home
@@ -506,7 +547,7 @@ pub(super) fn recheck(ctx: &Context, p: &Preflight) -> Result<()> {
             "the installation record changed while taking the instance lease",
         ));
     }
-    let (db, id) = source_database(ctx, &mut Vec::new())?;
+    let (db, id, database_bytes) = source_database(ctx, &mut Vec::new(), false)?;
     if db["user_version"] != p.db_info["user_version"]
         || id != p.node_id
         || parse_config(&ctx.config_path)? != p.config
@@ -515,7 +556,46 @@ pub(super) fn recheck(ctx: &Context, p: &Preflight) -> Result<()> {
             "source identity, schema or configuration changed while taking the instance lease",
         ));
     }
-    Ok(())
+    space::check(
+        ctx,
+        pkg,
+        &stage::paths(ctx, string(ledger, "opid")?),
+        &p.backup_dir,
+        database_bytes,
+        outstanding(Some(ledger)),
+        &mut Vec::new(),
+    )
+}
+
+pub(super) fn recheck_cutover(
+    ctx: &Context,
+    p: &Preflight,
+    pkg: &Package,
+    ledger: &Value,
+) -> Result<()> {
+    let staged = stage::paths(ctx, string(ledger, "opid")?);
+    backup::check_companions(&ctx.db_path, "the live database")?;
+    backup::check_companions(&staged.db, "staged database")?;
+    let target = if stage::wants_migration(p) {
+        &staged.db
+    } else {
+        &ctx.db_path
+    };
+    if !plain_file(target) {
+        return Err(rejected("the cutover database is missing or unsafe"));
+    }
+    space::check(
+        ctx,
+        pkg,
+        &staged,
+        &p.backup_dir,
+        fs::symlink_metadata(target)?.len(),
+        space::Outstanding {
+            backup: false,
+            prepare: false,
+        },
+        &mut Vec::new(),
+    )
 }
 
 mod space;

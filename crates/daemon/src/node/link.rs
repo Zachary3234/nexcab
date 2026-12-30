@@ -87,8 +87,9 @@ impl NodeManager {
         let config = EnrollmentClientConfig::new_pinned(self.host_key.clone(), pin);
 
         let retry = self.write_retry();
-        let existing = retry_applicant_store(&self.store, &retry, |store| {
-            store.applicant_operation_by_token_digest(&self.node_id, &token_digest)
+        let existing = retry.run(true, |repeated| {
+            self.reads
+                .applicant_operation_by_token_digest(&self.node_id, &token_digest, repeated)
         })?;
         let now = now_secs();
         let mut new_operation = false;
@@ -212,14 +213,8 @@ impl NodeManager {
                     validate_committed_binding(&committed, &record)?;
                     validate_committed_response(&committed)?;
                     let daemon_grants = convert_protocol_grants(&committed.grants);
-                    let view = recorder.persist(|store| {
-                        store.applicant_apply_recovered_status(
-                            &record.operation_id,
-                            &self.node_id,
-                            &record.issuer_node,
-                            &daemon_grants,
-                            now_secs(),
-                        )
+                    let view = recorder.retry.run(true, |repeated| {
+                        self.apply_grants(&record, &daemon_grants, repeated)
                     })?;
                     committed_operation_result(view)
                 }
@@ -275,6 +270,36 @@ impl NodeManager {
             store.applicant_mark_expired_unsettled(&record.operation_id, &self.node_id)?;
         }
         self.recover_operation(&runtime, addr, &config, &record)
+    }
+
+    fn apply_grants(
+        &self,
+        record: &ApplicantOperationRecord,
+        grants: &[GrantResult],
+        repeated: bool,
+    ) -> Result<OperationView, EnrollmentError> {
+        let transitions = self
+            .transitions
+            .lock()
+            .expect("relation transitions")
+            .upgrade();
+        let apply = |store: &mut EnrollmentStore, retired: &mut Vec<_>| {
+            store.applicant_apply_recovered_status_tracked(
+                &record.operation_id,
+                &self.node_id,
+                &record.issuer_node,
+                grants,
+                now_secs(),
+                retired,
+            )
+        };
+        if let Some(handler) = transitions {
+            return handler
+                .transition(&record.issuer_node, repeated, apply)
+                .map(|(view, _)| view);
+        }
+        let mut store = retry::lock(&self.store, repeated)?;
+        apply(&mut store, &mut Vec::new())
     }
 
     fn recover_operation(
@@ -402,14 +427,7 @@ impl NodeManager {
                                 validate_committed_binding(&committed, record)?;
                                 validate_committed_response(&committed)?;
                                 let daemon_grants = convert_protocol_grants(&committed.grants);
-                                let mut store = self.store.lock().expect("enrollment store");
-                                let view = store.applicant_apply_recovered_status(
-                                    &record.operation_id,
-                                    &self.node_id,
-                                    &record.issuer_node,
-                                    &daemon_grants,
-                                    now_secs(),
-                                )?;
+                                let view = self.apply_grants(record, &daemon_grants, false)?;
                                 committed_operation_result(view)
                             }
                             Ok(_) => Err(NodeError::Network(
@@ -445,26 +463,12 @@ impl NodeManager {
                             )));
                         }
                         let daemon_grants = convert_protocol_grants(&status.grants);
-                        let mut store = self.store.lock().expect("enrollment store");
-                        let view = store.applicant_apply_recovered_status(
-                            &record.operation_id,
-                            &self.node_id,
-                            &record.issuer_node,
-                            &daemon_grants,
-                            now_secs(),
-                        )?;
+                        let view = self.apply_grants(record, &daemon_grants, false)?;
                         committed_operation_result(view)
                     }
                     ProtocolState::Revoked | ProtocolState::Expired | ProtocolState::Superseded => {
                         let daemon_grants = convert_protocol_grants(&status.grants);
-                        let mut store = self.store.lock().expect("enrollment store");
-                        let view = store.applicant_apply_recovered_status(
-                            &record.operation_id,
-                            &self.node_id,
-                            &record.issuer_node,
-                            &daemon_grants,
-                            now_secs(),
-                        )?;
+                        let view = self.apply_grants(record, &daemon_grants, false)?;
                         committed_operation_result(view)
                     }
                 }
@@ -793,11 +797,9 @@ mod tests {
             super::NodeManager::new(Arc::new(Mutex::new(store)), &identity)
                 .expect("create node manager"),
         );
-        let writer = Connection::open(&path).expect("open competing connection");
-        writer
-            .execute_batch("BEGIN EXCLUSIVE")
-            .expect("block applicant reads");
-        let writer = Mutex::new(writer);
+        manager.store.lock().unwrap().fail_reads_busy(true);
+        let retry_seen = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&retry_seen);
         let applicant = Arc::downgrade(&manager);
         manager.attach_unlink_stop_check(Arc::new(move || {
             let applicant = applicant.upgrade().expect("live applicant");
@@ -812,10 +814,8 @@ mod tests {
                 ),
                 "single-flight gate released while waiting"
             );
-            let writer = writer.lock().expect("competing connection");
-            if !writer.is_autocommit() {
-                writer.execute_batch("ROLLBACK").expect("release writer");
-            }
+            applicant.store.try_lock().unwrap().fail_reads_busy(false);
+            observed.store(true, Ordering::Relaxed);
             false
         }));
 
@@ -826,6 +826,7 @@ mod tests {
             matches!(result, Err(super::NodeError::Expired)),
             "{result:?}"
         );
+        assert!(retry_seen.load(Ordering::Relaxed));
         let count: i64 = Connection::open(&path)
             .expect("verification connection")
             .query_row("SELECT COUNT(*) FROM enrollment_operations", [], |row| {

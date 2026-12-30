@@ -6,10 +6,11 @@ use std::time::Instant;
 use nexcab_protocol::message::RelationRevoke;
 
 use crate::directory_sync::DirectorySyncCoordinator;
-use crate::enrollment::{Direction, EnrollmentError, EnrollmentStore};
+use crate::enrollment::{Direction, EnrollmentError, EnrollmentStore, RelationRecord};
 use crate::health::HealthCoordinator;
 use crate::invoke::InvocationCoordinator;
 use crate::peer::RemoteRevocationHandler;
+use crate::storage::scheduler::retry;
 
 use super::types::now_secs;
 
@@ -72,47 +73,55 @@ impl RemoteRevocationHandler for RemoteRevocationApplier {
                 )
             })
             .collect();
+        self.transition(sender, false, |store, removed| {
+            *removed = store.revoke_grants_from_remote(
+                &self.local_node_id,
+                sender,
+                &grants,
+                now_secs(),
+            )?;
+            Ok(())
+        })
+        .map(|(_, deadline)| deadline)
+    }
+}
+
+impl RemoteRevocationApplier {
+    /// Use the same lock order and retirement boundary for replacement
+    /// during enrollment as for an explicit remote revocation.
+    pub(super) fn transition<T>(
+        &self,
+        sender: &str,
+        repeated: bool,
+        apply: impl FnOnce(&mut EnrollmentStore, &mut Vec<RelationRecord>) -> Result<T, EnrollmentError>,
+    ) -> Result<(T, Option<Instant>), EnrollmentError> {
         let tcp = self.tcp.as_ref().and_then(std::sync::Weak::upgrade);
         let tcp_guard = tcp.as_ref().map(|tcp| tcp.lock_admission());
         let coordinator = self.invoke.as_ref().and_then(std::sync::Weak::upgrade);
         let outbound_grace_period = coordinator
             .as_ref()
             .map(|coordinator| coordinator.grace_period());
-        let (stored, outcome) = match coordinator {
-            Some(coordinator) => coordinator.commit_revocation(sender, || {
-                let mut store = self.store.lock().expect("enrollment store");
-                let result = store.revoke_grants_from_remote(
-                    &self.local_node_id,
-                    sender,
-                    &grants,
-                    now_secs(),
-                );
-                let pairs = match &result {
-                    Ok(removed) => removed
-                        .iter()
-                        .filter(|record| record.direction == Direction::Inbound)
-                        .map(|record| (record.grant_id.clone(), record.epoch))
-                        .collect(),
-                    Err(_) => Vec::new(),
-                };
-                (result, pairs)
-            }),
-            None => {
-                let mut store = self.store.lock().expect("enrollment store");
-                (
-                    store.revoke_grants_from_remote(
-                        &self.local_node_id,
-                        sender,
-                        &grants,
-                        now_secs(),
-                    ),
-                    None,
-                )
-            }
+        let commit = || {
+            let mut removed = Vec::new();
+            let result = match retry::lock(&self.store, repeated) {
+                Ok(mut store) => apply(&mut store, &mut removed),
+                Err(error) => Err(error.into()),
+            };
+            let pairs = removed
+                .iter()
+                .filter(|record| record.direction == Direction::Inbound)
+                .map(|record| (record.grant_id.clone(), record.epoch))
+                .collect();
+            ((result, removed), pairs)
         };
-        let removed = stored?;
+        let ((stored, removed), outcome) = match coordinator {
+            Some(coordinator) => coordinator.commit_revocation(sender, commit),
+            None => (commit().0, None),
+        };
+        // The callback only fills removed after a successful COMMIT. Even a
+        // terminal operation result can carry a committed edge transition.
         if removed.is_empty() {
-            return Ok(None);
+            return stored.map(|result| (result, None));
         }
         // Outbound HTTP calls hold their lease at the remote owner.
         let committed_at = std::time::Instant::now();
@@ -147,7 +156,6 @@ impl RemoteRevocationHandler for RemoteRevocationApplier {
                 .collect();
             tcp.schedule_captured(&ids, t0)
         });
-        drop(tcp_guard);
         let deadline = outcome
             .filter(|outcome| outcome.captured_leases > 0)
             .map(|outcome| outcome.t0 + outcome.grace)
@@ -155,17 +163,20 @@ impl RemoteRevocationHandler for RemoteRevocationApplier {
             .chain(tcp_deadline)
             .chain(outbound_deadline)
             .max();
-        if removed
+        for record in removed
             .iter()
-            .any(|record| record.direction == Direction::Outbound)
+            .filter(|record| record.direction == Direction::Outbound)
         {
             if let Some(coordinator) = &self.directory_sync {
-                coordinator.observe_outbound_revocation(sender);
+                coordinator.observe_outbound_revocation(sender, &record.grant_id);
             }
             if let Some(health) = &self.health {
-                health.revoke_outbound(sender);
+                health.retire_grant(sender, &record.grant_id);
             }
         }
-        Ok(deadline)
+        // Publish the cache invalidation before a new snapshot can enter
+        // with a replacement grant for the same Ready generation.
+        drop(tcp_guard);
+        stored.map(|result| (result, deadline))
     }
 }

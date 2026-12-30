@@ -138,13 +138,13 @@ pub(super) fn completed_after_marker(
 }
 
 impl TcpCoordinator {
-    /// Checks the entry-side `entry_ready` layer and returns the current
-    /// generation, negotiated session and outbound grant id.
+    /// Checks the current session, outbound grant and its visible service.
     fn entry_ready(
         &self,
         peer: &str,
         entry_id: &str,
         mapping_active: bool,
+        expected_grant: Option<&str>,
     ) -> Result<(u64, String), EntryDenial> {
         if !mapping_active {
             return Err(EntryDenial::MappingInactive);
@@ -162,60 +162,62 @@ impl TcpCoordinator {
         ) {
             return Err(EntryDenial::ProtocolNotReady);
         }
-        let grant_id = self
+        let (grant, projection, synced_generation) = self
             .directory_sync
-            .active_outbound_grant(peer)
+            .outbound_projection(peer)
             .map_err(|_| EntryDenial::SessionNotReady)?;
-        let Some(grant_id) = grant_id else {
+        let grant = grant.ok_or(EntryDenial::Unauthorized)?;
+        if expected_grant.is_some_and(|expected| expected != grant) {
             return Err(EntryDenial::Unauthorized);
-        };
-        // The entry must hold the owner's synchronized directory projection
-        // and the entry must still be a shared `tcp_port` entry there.
-        let projection = self
-            .directory_sync
-            .projection(peer)
-            .map_err(|_| EntryDenial::SessionNotReady)?;
-        let Some(update) = projection else {
-            return Err(EntryDenial::NotFound);
-        };
-        if !self
-            .directory_sync
-            .is_routable(peer)
-            .map_err(|_| EntryDenial::SessionNotReady)?
-        {
+        }
+        let update = projection.ok_or(EntryDenial::NotFound)?;
+        if synced_generation != Some(session.generation) {
             return Err(EntryDenial::SessionNotReady);
         }
-        let listed = update.entries.iter().any(|entry| {
+        if !update.entries.iter().any(|entry| {
             entry.service.entry_id == entry_id
                 && entry.service.endpoint_type == WireEndpointType::TcpPort
-        });
-        if !listed {
+        }) {
             return Err(EntryDenial::NotFound);
         }
-        Ok((session.generation, grant_id))
+        Ok((session.generation, grant))
     }
 
-    /// Crate-internal entry gate for the `/tcp/` redirect path: reuses the
-    /// entry-side `entry_ready` layer (protocol capability, Ready session
-    /// generation, outbound grant, synchronized owner projection and shared
-    /// `tcp_port` entry) as a point-in-time check. It never opens a channel,
-    /// never takes a budget permit and never changes the mapping.
+    /// Checks the current authorization and the actual bound listener before
+    /// returning a redirect to the port in the selected row.
     pub(crate) fn redirect_gate(
         &self,
         peer: &str,
         entry_id: &str,
         mapping_active: bool,
+        grant_id: &str,
+        port: u16,
     ) -> Result<(), EntryDenial> {
         let _admission = self.lock_admission();
-        self.entry_ready(peer, entry_id, mapping_active).map(|_| ())
+        self.entry_ready(peer, entry_id, mapping_active, Some(grant_id))?;
+        let key = super::MappingKey::for_grant(peer, entry_id, grant_id);
+        let active = self
+            .active_mappings
+            .lock()
+            .expect("tcp active mappings")
+            .get(&key)
+            .copied();
+        if active != Some(self.mapping_revision(&key))
+            || self
+                .mapping_listeners()
+                .and_then(|listeners| listeners.active_port(&key))
+                != Some(port)
+        {
+            return Err(EntryDenial::MappingInactive);
+        }
+        Ok(())
     }
 
     /// Handles one local TCP client connection on the entry node.
     ///
-    /// `mapping_active` is supplied by the caller from the local mapping
-    /// record; the entry is not wired to the listener or gateway in this
-    /// stage. The local client connection is owned here and closed when the
-    /// tunnel ends or is refused.
+    /// Callers using an explicit stream supply the local mapping state.
+    /// Production listeners also supply their installed grant and revision.
+    /// The local client connection closes when the tunnel ends or is refused.
     pub async fn serve_local_connection<S>(
         self: Arc<Self>,
         peer: String,
@@ -226,29 +228,32 @@ impl TcpCoordinator {
     where
         S: ForwardStream,
     {
-        self.serve_local_connection_checked(peer, entry_id, mapping_active, None, client)
-            .await
+        self.serve_local_connection_checked(
+            super::MappingKey::new(peer, entry_id),
+            mapping_active,
+            None,
+            client,
+        )
+        .await
     }
 
     /// Serves a production mapping only while its installation revision remains current.
     pub(crate) async fn serve_local_connection_at_revision<S>(
         self: Arc<Self>,
-        peer: String,
-        entry_id: String,
+        key: super::MappingKey,
         expected: (u64, u64),
         client: S,
     ) -> EntryOutcome
     where
         S: ForwardStream,
     {
-        self.serve_local_connection_checked(peer, entry_id, true, Some(expected), client)
+        self.serve_local_connection_checked(key, true, Some(expected), client)
             .await
     }
 
     async fn serve_local_connection_checked<S>(
         self: Arc<Self>,
-        peer: String,
-        entry_id: String,
+        key: super::MappingKey,
         mapping_active: bool,
         expected: Option<(u64, u64)>,
         mut client: S,
@@ -256,22 +261,25 @@ impl TcpCoordinator {
     where
         S: ForwardStream,
     {
+        let peer = &key.source_node_id;
+        let entry_id = &key.entry_id;
         // Keep generation verification and tunnel registration atomic with
         // session-close publication. No I/O or await runs under this lock.
         let (generation, grant_id, mut cancel_rx, guard, deadline) = {
             let _admission = self.lock_admission();
-            if expected.is_some_and(|expected| self.mapping_revision(&peer, &entry_id) != expected)
-            {
+            if expected.is_some_and(|stamp| self.mapping_revision(&key) != stamp) {
                 drop(client);
                 return EntryOutcome::Denied(EntryDenial::MappingInactive);
             }
-            let (generation, grant_id) = match self.entry_ready(&peer, &entry_id, mapping_active) {
-                Ok(values) => values,
-                Err(denial) => {
-                    drop(client);
-                    return EntryOutcome::Denied(denial);
-                }
-            };
+            let expected_grant = expected.map(|_| key.grant_id.as_str());
+            let (generation, grant_id) =
+                match self.entry_ready(peer, entry_id, mapping_active, expected_grant) {
+                    Ok(values) => values,
+                    Err(denial) => {
+                        drop(client);
+                        return EntryOutcome::Denied(denial);
+                    }
+                };
             // Entry-side budget covers every mapped connection, including stalled
             // establishment; denial happens before any channel is opened.
             let budget_key = format!("{peer}/{}", entry_id);
@@ -321,7 +329,7 @@ impl TcpCoordinator {
             // channel-open completes late, the dropped future drops the
             // resulting stream so the late channel closes without any
             // `tcp.open` frame.
-            let open_future = peers.open_stream(&peer, generation);
+            let open_future = peers.open_stream(peer, generation);
             tokio::pin!(open_future);
             let open_or_cancel = tokio::select! {
                 biased;
@@ -382,7 +390,7 @@ impl TcpCoordinator {
             NodeMessage::TcpReject(reject) => {
                 // Any rejection code closes the local connection immediately
                 // without forwarding any byte in either direction.
-                self.record_entry_rejection(&peer, &entry_id, reject.code);
+                self.record_entry_rejection(peer, entry_id, reject.code);
                 drop(stream);
                 drop(client);
                 drop(guard);

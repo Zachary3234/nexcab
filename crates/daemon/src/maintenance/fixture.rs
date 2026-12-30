@@ -94,7 +94,18 @@ fn drive() {
                 .collect::<Vec<_>>(),
         )
     } else {
-        let (report, code) = match service::fixture::call(&request) {
+        let result = if request["op"] == "database-create" {
+            (|| {
+                let path = Path::new(string(&request, "path")?);
+                let node_id = string(&request, "node_id")?;
+                nexcab_daemon::storage::create_database(path, node_id)
+                    .map_err(|error| blocked(error.to_string()))?;
+                Ok(Value::Null)
+            })()
+        } else {
+            service::fixture::call(&request)
+        };
+        let (report, code) = match result {
             Ok(result) => (json!({"result":result}), 0),
             Err(e) => (json!({"message":e.message,"exit_class":e.code}), e.code),
         };

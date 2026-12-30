@@ -140,6 +140,51 @@ test("preflight rejects an unknown or corrupt database", async () => {
   });
 });
 
+test("preflight preserves legacy DELETE databases and WAL databases with incompatible v1 tables", async () => {
+  await withScene("reject-db-format", "0.1.0", async (scene) => {
+    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+    const original = fs.readFileSync(scene.dbPath);
+    const manifest = path.join(scene.installDir, "manifest.json");
+    const installed = fileSha256(manifest);
+    for (const { label, sql, version, problem } of [
+      {
+        label: "legacy DELETE",
+        sql: "PRAGMA journal_mode = DELETE",
+        version: 1,
+        problem: /WAL|journal mode/i,
+      },
+      {
+        label: "missing mapping grant",
+        sql: "ALTER TABLE tcp_mappings DROP COLUMN grant_id",
+        version: 2,
+        problem: /TCP mapping.*(contract|grant)/i,
+      },
+      {
+        label: "extra peer column",
+        sql: "ALTER TABLE peers ADD COLUMN extra TEXT",
+        version: 2,
+        problem: /complete schema v1 contract is invalid/,
+      },
+    ]) {
+      fs.writeFileSync(scene.dbPath, original);
+      withDatabase(scene.dbPath, {}, (db) => db.exec(sql));
+      const header = ENGINE.dbInfo(scene.dbPath);
+      assert.deepEqual([header.write_version, header.read_version], [version, version], label);
+      assert.equal(header.user_version, 1, label + ": source still claims schema v1");
+      const before = fileSha256(scene.dbPath);
+      const result = runUpgrade(extract, archive, scene, ["--dry-run"]);
+      assert.equal(result.status, ENGINE.EXIT_REJECTED, label + ": " + combinedOutput(result));
+      assert.match(combinedOutput(result), problem);
+      assert.equal(fileSha256(scene.dbPath), before, label + ": source database preserved");
+      assert.equal(fileSha256(manifest), installed, label + ": installation preserved");
+      for (const suffix of ["-journal", "-wal", "-shm"]) {
+        assert.ok(!fs.existsSync(scene.dbPath + suffix), label + ": preflight left no companion");
+      }
+    }
+  });
+});
+
 
 test("preflight rejects malformed local alias data or indexes before touching the source", async () => {
   await withScene("reject-alias-state", "0.1.0", async (scene) => {

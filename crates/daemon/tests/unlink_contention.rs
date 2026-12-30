@@ -172,8 +172,7 @@ impl Harness {
     }
 
     /// Seeds one active outbound and one active inbound edge plus the
-    /// outbound projection and TCP mapping rows cleared by an outbound
-    /// revocation.
+    /// outbound projection and the separate derived mapping reservation.
     fn seed_active_relations(&self) {
         let connection = rusqlite::Connection::open(&self.db).expect("open seeder");
         connection
@@ -201,9 +200,9 @@ impl Harness {
         connection
             .execute(
                 "INSERT INTO tcp_mappings \
-                 (source_node_id, entry_id, assigned_port, mode, state, last_error, updated_at) \
-                 VALUES (?1, 'entry-1', 39250, 'auto', 'active', NULL, 0)",
-                [PEER],
+                 (source_node_id, entry_id, grant_id, assigned_port, mode, state, last_error, updated_at) \
+                 VALUES (?1, 'entry-1', ?2, 39250, 'auto', 'active', NULL, 0)",
+                [PEER, GRANT_OUTBOUND],
             )
             .expect("seed mapping");
     }
@@ -339,8 +338,8 @@ fn unlink_active_outbound_under_short_lock_commits_once_and_clears_projection_an
     );
     assert_eq!(
         harness.mapping_rows(),
-        0,
-        "outbound revocation clears TCP mappings"
+        1,
+        "the mapping owner is absent in this harness; revocation must still remove visibility"
     );
 }
 
@@ -409,7 +408,11 @@ fn unlink_under_persistent_lock_times_out_without_mutation_and_succeeds_after_re
     let revoked = harness.unlink(None).expect("unlink after release");
     assert_eq!(revoked.len(), 2);
     assert_eq!(harness.projection_rows(), 0);
-    assert_eq!(harness.mapping_rows(), 0);
+    assert_eq!(
+        harness.mapping_rows(),
+        1,
+        "only the mapping owner trims derived rows"
+    );
 }
 
 /// A mid-transaction non-contention failure (trigger `RAISE(ABORT)`) returns
@@ -526,7 +529,11 @@ fn unlink_contention_wait_releases_store_mutex_for_readers() {
     });
     locker.join().expect("locker thread");
     assert_eq!(harness.projection_rows(), 0);
-    assert_eq!(harness.mapping_rows(), 0);
+    assert_eq!(
+        harness.mapping_rows(),
+        1,
+        "only the mapping owner trims derived rows"
+    );
 }
 
 /// A stop request observed during the bounded contention wait returns the

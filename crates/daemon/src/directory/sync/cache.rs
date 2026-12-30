@@ -2,15 +2,18 @@
 
 use nexcab_protocol::message::{DirectoryUpdate, NodeMessage};
 
-use crate::storage::{TempPolicy, decode_snapshot, encode_snapshot, verify_write_preconditions};
+use crate::storage::{decode_snapshot, encode_snapshot, verify_write_preconditions};
 use rusqlite::{OptionalExtension, params};
 
 use super::content::{content_digest, normalize_update};
 use super::coordinator::DirectorySyncCoordinator;
 use super::store::{ensure_generation, store_projection, store_watermark};
 use super::types::{
-    ApplyOutcome, DirectorySyncError, RollbackDiagnostic, SyncState, SyncStatus, Watermark,
+    ApplyOutcome, ConfirmedSnapshot, DirectorySyncError, RollbackDiagnostic, SyncState, SyncStatus,
+    Watermark,
 };
+
+type OutboundProjection = (Option<String>, Option<DirectoryUpdate>, Option<u64>);
 
 /// Delivery route of one received directory snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +27,7 @@ enum Delivery {
 impl DirectorySyncCoordinator {
     /// Applies one full snapshot received from `peer` for `grant_id`.
     ///
-    /// Under the coordinator lock the Ready generation, authenticated source
+    /// Under a per-source fence the Ready generation, authenticated source
     /// node id, active outbound grant, watermark and projection are checked and
     /// updated; the grant check and watermark comparison run in the same
     /// SQLite transaction as the projection write. Old-generation or
@@ -122,8 +125,8 @@ impl DirectorySyncCoordinator {
                 version: update.version,
             });
         }
-        let mut state = self.state.lock().expect("directory sync state");
-        ensure_generation(&state, peer, generation)?;
+        // Do not queue for the writer under the generation fence.
+        let gate = self.generation_gate(peer, generation)?;
         let mut normalized = normalize_update(update);
         normalized.grant_id = None;
         let valid_tcp_entries: Vec<_> = normalized
@@ -146,8 +149,8 @@ impl DirectorySyncCoordinator {
         let digest = content_digest(&normalized);
         let encoded = encode_snapshot(&normalized)?;
 
-        let mut connection = state.connection.write()?;
-        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        let mut connection = self.connection.directory_write(false)?;
+        verify_write_preconditions(&connection)?;
         connection.check()?;
         let tx = connection.begin_immediate()?;
         let authorized: Option<i64> = tx
@@ -164,12 +167,6 @@ impl DirectorySyncCoordinator {
                 grant_id: Some(grant_id.to_owned()),
             });
         }
-        for entry in &removed_tcp_entries {
-            tx.execute(
-                "DELETE FROM tcp_mappings WHERE source_node_id = ?1 AND entry_id = ?2",
-                params![peer, entry],
-            )?;
-        }
         let watermark: Option<(i64, String)> = tx
             .query_row(
                 "SELECT version, digest FROM remote_directory_watermarks WHERE source_node_id = ?1",
@@ -185,11 +182,11 @@ impl DirectorySyncCoordinator {
             )
             .optional()?;
         let version = update.version;
+        let previous_version = watermark.as_ref().map_or(0, |(version, _)| *version);
         let outcome = match watermark {
             None => {
                 store_watermark(&tx, peer, version, &digest)?;
                 store_projection(&tx, peer, version, grant_id, &normalized, &encoded)?;
-                tx.commit()?;
                 ApplyOutcome::Applied {
                     source: peer.to_owned(),
                     version,
@@ -203,7 +200,6 @@ impl DirectorySyncCoordinator {
                 })?;
                 if version < stored_version {
                     drop(tx);
-                    drop(connection);
                     if delivery == Delivery::Push {
                         // Same-generation out-of-order push: ignore without
                         // touching the watermark, routing state or diagnostics.
@@ -221,10 +217,14 @@ impl DirectorySyncCoordinator {
                     // merely overtaken by a higher-version push arriving first
                     // in the same generation; ignore it as stale without a
                     // rollback alarm.
-                    let entry = state.sync.entry(peer.to_owned()).or_default();
-                    let ready_watermark = entry.ready_watermark.unwrap_or(stored_version);
+                    // Keep the writer until this observation has been classified,
+                    // so a later successful update cannot be marked as regressed.
+                    let _guard = gate.lock().expect("directory source");
+                    let mut state = self.state.lock().expect("directory sync state");
+                    let entry = Self::fenced_entry(&mut state, peer, generation, &gate)?;
+                    let ready_watermark = *entry.ready_watermark.get_or_insert(stored_version);
                     if version < ready_watermark {
-                        entry.synced = false;
+                        entry.confirmation = None;
                         entry.rollback = Some(RollbackDiagnostic {
                             local_watermark_version: stored_version,
                             received_version: version,
@@ -256,7 +256,6 @@ impl DirectorySyncCoordinator {
                     if rebuild {
                         store_watermark(&tx, peer, version, &digest)?;
                         store_projection(&tx, peer, version, grant_id, &normalized, &encoded)?;
-                        tx.commit()?;
                         ApplyOutcome::Rebuilt {
                             source: peer.to_owned(),
                             version,
@@ -266,7 +265,6 @@ impl DirectorySyncCoordinator {
                         // visible projection; a repeated empty response still
                         // confirms the source as synced.
                         store_projection(&tx, peer, version, grant_id, &normalized, &encoded)?;
-                        tx.commit()?;
                         ApplyOutcome::Synced {
                             source: peer.to_owned(),
                             version,
@@ -275,7 +273,6 @@ impl DirectorySyncCoordinator {
                 } else {
                     store_watermark(&tx, peer, version, &digest)?;
                     store_projection(&tx, peer, version, grant_id, &normalized, &encoded)?;
-                    tx.commit()?;
                     ApplyOutcome::Applied {
                         source: peer.to_owned(),
                         version,
@@ -283,24 +280,62 @@ impl DirectorySyncCoordinator {
                 }
             }
         };
-        drop(connection);
-        let state_sync = state.sync.entry(peer.to_owned()).or_default();
-        state_sync.synced = true;
-        state_sync.rollback = None;
-        if let Some(tcp) = &tcp {
-            tcp.invalidate_remote_entries_locked(peer, &removed_tcp_entries);
-            tcp.publish_remote_entries_locked(peer, &valid_tcp_entries);
+        // A retired generation must never commit. Keep the fence only
+        // across final revalidation, COMMIT, and publication of the new state.
+        let guard = gate.lock().expect("directory source");
+        {
+            let mut state = self.state.lock().expect("directory sync state");
+            Self::fenced_entry(&mut state, peer, generation, &gate)?;
         }
+        tx.commit()?;
+        let mut state = self.state.lock().expect("directory sync state");
+        let state_sync = Self::fenced_entry(&mut state, peer, generation, &gate)?;
+        state_sync
+            .ready_watermark
+            .get_or_insert(previous_version as u64);
+        state_sync.confirmation = Some(ConfirmedSnapshot {
+            grant_id: grant_id.to_owned(),
+            version,
+            empty: normalized.entries.is_empty(),
+        });
+        state_sync.rollback = None;
         drop(state);
+        drop(guard);
+        drop(connection);
+        if let Some(tcp) = &tcp {
+            tcp.invalidate_remote_entries_locked(peer, grant_id, &removed_tcp_entries);
+            tcp.publish_remote_entries_locked(peer, grant_id, &valid_tcp_entries);
+        }
         self.projection_changes
             .send_modify(|version| *version = version.wrapping_add(1));
         Ok(outcome)
     }
 
+    /// Coalesce an empty health report only after its grant has been checked.
+    /// A watermark alone never confirms a new session or a replacement grant.
+    pub(crate) fn confirmed_empty_snapshot(
+        &self,
+        peer: &str,
+        generation: u64,
+        grant_id: &str,
+        version: u64,
+    ) -> bool {
+        let state = self.state.lock().expect("directory sync state");
+        let Some(entry) = state.sync.get(peer) else {
+            return false;
+        };
+        ensure_generation(entry, peer, generation).is_ok()
+            && entry.rollback.is_none()
+            && matches!(
+                entry.confirmation.as_ref(),
+                Some(ConfirmedSnapshot { grant_id: active, version: current, empty: true })
+                    if active == grant_id && *current == version
+            )
+    }
+
     /// Returns the durable watermark for one source node.
     pub fn watermark(&self, source: &str) -> Result<Option<Watermark>, DirectorySyncError> {
-        let state = self.state.lock().expect("directory sync state");
-        let row: Option<(i64, String)> = state
+        let row: Option<(i64, String)> = self
             .connection
             .read()?
             .query_row(
@@ -321,10 +356,58 @@ impl DirectorySyncCoordinator {
 
     /// Loads the visible projection for one source node.
     pub fn projection(&self, source: &str) -> Result<Option<DirectoryUpdate>, DirectorySyncError> {
+        let connection = self.connection.read()?;
+        Self::read_projection(&connection, source, None)
+    }
+
+    /// Resolve the active grant, matching projection and routable generation
+    /// under the same coordinator fence and committed database snapshot.
+    pub(crate) fn outbound_projection(
+        &self,
+        peer: &str,
+    ) -> Result<OutboundProjection, DirectorySyncError> {
+        let connection = self.connection.read()?;
+        let active: Option<(String, Option<i64>)> = connection
+            .query_row(
+                "SELECT grant_id, version FROM relations \
+                 LEFT JOIN remote_directory_watermarks ON source_node_id = peer \
+                 WHERE peer = ?1 AND direction = 'outbound' AND state = 'active'",
+                [peer],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((grant, watermark)) = active else {
+            return Ok((None, None, None));
+        };
+        let projection = Self::read_projection(&connection, peer, Some(&grant))?;
+        drop(connection);
         let state = self.state.lock().expect("directory sync state");
-        let row: Option<(String, i64, String, Vec<u8>)> = state
-            .connection
-            .read()?
+        let generation = state.sync.get(peer).and_then(|entry| {
+            entry.generation.filter(|_| {
+                entry.rollback.is_none()
+                    && entry.confirmation.as_ref().is_some_and(|confirmation| {
+                        confirmation.grant_id == grant
+                            && watermark == Some(confirmation.version as i64)
+                            && if confirmation.empty {
+                                projection.is_none()
+                            } else {
+                                projection.as_ref().is_some_and(|projection| {
+                                    projection.version == confirmation.version
+                                })
+                            }
+                    })
+            })
+        });
+        let grant = Some(grant);
+        Ok((grant, projection, generation))
+    }
+
+    fn read_projection(
+        connection: &rusqlite::Connection,
+        source: &str,
+        expected: Option<&str>,
+    ) -> Result<Option<DirectoryUpdate>, DirectorySyncError> {
+        let row: Option<(String, i64, String, Vec<u8>)> = connection
             .query_row(
                 "SELECT node_name, version, grant_id, snapshot FROM remote_directory_projections \
                  WHERE source_node_id = ?1",
@@ -332,7 +415,10 @@ impl DirectorySyncCoordinator {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((node_name, version, _grant_id, snapshot)) = row else {
+        let Some((node_name, version, grant_id, snapshot)) = row else {
+            return Ok(None);
+        };
+        if expected.is_some_and(|id| id != grant_id) {
             return Ok(None);
         };
         let message = decode_snapshot(&snapshot)?;
@@ -354,8 +440,7 @@ impl DirectorySyncCoordinator {
 
     /// Returns the observable sync status for one source node.
     pub fn sync_status(&self, source: &str) -> Result<SyncStatus, DirectorySyncError> {
-        let state = self.state.lock().expect("directory sync state");
-        let connection = state.connection.read()?;
+        let connection = self.connection.read()?;
         let watermark = {
             let row: Option<(i64, String)> = connection
                 .query_row(
@@ -375,14 +460,20 @@ impl DirectorySyncCoordinator {
             )
             .transpose()?
         };
-        let projection_version: Option<i64> = connection
+        let projection: Option<(i64, String)> = connection
             .query_row(
-                "SELECT version FROM remote_directory_projections WHERE source_node_id = ?1",
-                params![source],
-                |row| row.get(0),
+                "SELECT version, grant_id FROM remote_directory_projections WHERE source_node_id = ?1",
+                [source],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        let active: Option<String> = connection.query_row(
+            "SELECT grant_id FROM relations WHERE peer = ?1 AND direction = 'outbound' AND state = 'active'",
+            [source],
+            |row| row.get(0),
+        ).optional()?;
         drop(connection);
+        let projection_version = projection.as_ref().map(|(version, _)| *version);
         let projection_version = projection_version
             .map(|version| {
                 u64::try_from(version).map_err(|_| DirectorySyncError::InvalidVersion {
@@ -390,9 +481,26 @@ impl DirectorySyncCoordinator {
                 })
             })
             .transpose()?;
-        let generation = state.peers.get(source).map(|fence| fence.generation);
+        let state = self.state.lock().expect("directory sync state");
         let entry = state.sync.get(source);
-        let synced = entry.is_some_and(|entry| entry.synced);
+        let generation = entry.and_then(|entry| entry.generation);
+        let synced = generation.is_some()
+            && entry
+                .and_then(|entry| entry.confirmation.as_ref())
+                .is_some_and(|confirmation| {
+                    active.as_deref() == Some(confirmation.grant_id.as_str())
+                        && watermark
+                            .as_ref()
+                            .is_some_and(|seen| seen.version == confirmation.version)
+                        && if confirmation.empty {
+                            projection.is_none()
+                        } else {
+                            projection_version == Some(confirmation.version)
+                                && projection
+                                    .as_ref()
+                                    .is_some_and(|(_, id)| *id == confirmation.grant_id)
+                        }
+                });
         let rollback = entry.and_then(|entry| entry.rollback.clone());
         let state_label = if rollback.is_some() {
             SyncState::RollbackBlocked
@@ -444,9 +552,6 @@ mod sql_wait_tests {
         crate::storage::create_database(&path, PEER).expect("create database");
         let coordinator = Arc::new(DirectorySyncCoordinator::open(&path, "local").unwrap());
         coordinator
-            .state
-            .lock()
-            .unwrap()
             .connection
             .use_nonblocking_busy_policy()
             .unwrap();
@@ -462,6 +567,46 @@ mod sql_wait_tests {
         };
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
         (temp, coordinator, blocker, update)
+    }
+
+    #[test]
+    fn outbound_snapshot_never_combines_a_replacement_grant_with_old_entries() {
+        let (_temp, coord, blocker, mut update) = setup();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        update.entries.push(DirectoryEntry {
+            service: ServiceSummary {
+                entry_id: "service".into(),
+                name: "Service".into(),
+                endpoint_type: EndpointType::TcpPort,
+                endpoint: None,
+                group_id: "group".into(),
+                group_name: "Group".into(),
+            },
+            status: ServiceStatus::Unknown,
+            last_updated: 0,
+        });
+        coord.apply_snapshot(PEER, 1, GRANT, &update).unwrap();
+        let (grant, projection, generation) = coord.outbound_projection(PEER).unwrap();
+        assert_eq!(grant.as_deref(), Some(GRANT));
+        assert_eq!(projection.unwrap().version, 1);
+        assert_eq!(generation, Some(1));
+        coord.on_session_closed(PEER, 1);
+        let (_, projection, generation) = coord.outbound_projection(PEER).unwrap();
+        assert!(projection.is_some());
+        assert!(generation.is_none());
+        coord.on_session_ready(PEER, 2);
+        coord.apply_snapshot(PEER, 2, GRANT, &update).unwrap();
+        let new_grant = "c".repeat(64);
+        blocker
+            .execute(
+                "UPDATE relations SET grant_id = ?1 WHERE peer = ?2",
+                params![new_grant, PEER],
+            )
+            .unwrap();
+        let (grant, projection, generation) = coord.outbound_projection(PEER).unwrap();
+        assert_eq!(grant, Some(new_grant));
+        assert!(projection.is_none());
+        assert!(generation.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -589,7 +734,7 @@ mod sql_wait_tests {
             move || {
                 // Hold only the coordinator mutex, with no SQLite transaction.
                 let state = coord.state.lock().unwrap();
-                assert!(state.connection.read().unwrap().is_autocommit());
+                assert!(!coord.connection.read().unwrap().is_autocommit());
                 held.send(()).unwrap();
                 let deadline = wait_for_expiry
                     .recv_timeout(Duration::from_secs(5))
@@ -673,7 +818,25 @@ mod sql_wait_tests {
         assert_eq!(attempts, 1);
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn sql_busy_initial_grant_lookup_recovers() {
+    async fn retryable_read_busy_ends_the_snapshot_before_yielding() {
+        let (_temp, coord, _blocker, _update) = setup();
+        coord.fail_reads_busy(true);
+        let mut attempts = 0;
+        let grant =
+            super::super::retry_sqlite_until(Instant::now() + Duration::from_secs(1), || {
+                attempts += 1;
+                let result = coord.active_outbound_grant(PEER);
+                coord.fail_reads_busy(false);
+                result
+            })
+            .await
+            .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(grant.as_deref(), Some(GRANT));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wal_initial_grant_lookup_sees_committed_authority() {
         let (_temp, coord, blocker, _update) = setup();
         blocker.execute_batch("ROLLBACK; BEGIN EXCLUSIVE").unwrap();
         let task = {
@@ -685,10 +848,13 @@ mod sql_wait_tests {
                 .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!task.is_finished());
+        let grant = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.as_deref(), Some(GRANT));
         blocker.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(task.await.unwrap().unwrap().as_deref(), Some(GRANT));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -713,10 +879,7 @@ mod sql_wait_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sqlite_wait_commit_busy_does_not_reapply_snapshot() {
-        use std::future::Future;
-        use std::task::{Context, Poll, Waker};
-
+    async fn wal_commit_updates_projection_once_while_an_older_snapshot_is_pinned() {
         let (_temp, coord, blocker, mut update) = setup();
         update.entries.push(DirectoryEntry {
             service: ServiceSummary {
@@ -745,34 +908,22 @@ mod sql_wait_tests {
             )
         };
 
-        // A rollback-journal reader lets the write start but prevents COMMIT.
-        let mut attempt = std::pin::pin!(apply());
-        let result = match attempt
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Ready(result) => result,
-            Poll::Pending => {
-                blocker.execute_batch("ROLLBACK").unwrap();
-                panic!(
-                    "COMMIT BUSY triggered backoff and replay: {:?}",
-                    attempt.await
-                );
-            }
-        };
-        assert!(
-            matches!(&result, Err(DirectorySyncError::Sqlite(error)) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
-            "expected COMMIT BUSY, got {result:?}"
-        );
-        blocker.execute_batch("ROLLBACK").unwrap();
-        assert!(coord.watermark(PEER).unwrap().is_none());
-        assert!(coord.projection(PEER).unwrap().is_none());
-        assert!(!changes.has_changed().unwrap());
-
         assert!(matches!(
             apply().await.unwrap(),
             ApplyOutcome::Applied { version: 1, .. }
         ));
+        let count = || {
+            blocker
+                .query_row(
+                    "SELECT COUNT(*) FROM remote_directory_watermarks",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        blocker.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(count(), 1);
         assert_eq!(coord.watermark(PEER).unwrap().unwrap().version, 1);
         assert_eq!(coord.projection(PEER).unwrap().unwrap().version, 1);
         assert_eq!(*changes.borrow(), revision + 1);

@@ -24,12 +24,13 @@ const REPO_ROOT = path.resolve(__dirname, "../../..");
 
 const PACKAGE_JS = require.resolve("../../../scripts/build/package.js");
 const NETWORK_FIXTURE = path.join(__dirname, "network.cjs");
-const JOURNAL_WRITER = path.join(__dirname, "journal.cjs");
+const WAL_WRITER = path.join(__dirname, "wal.cjs");
 const DB = require("./database.cjs");
 
 const native = require("./native.cjs");
 const { ENGINE } = native;
 const { PROTECTED_TABLES } = ENGINE;
+const FIXTURE_NODE_ID = "f1".repeat(32);
 
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "nx-"));
 // Only observe and clean runtimes owned by this test process.
@@ -348,17 +349,20 @@ async function setupScene(label, aVersion, { defaultHome = false } = {}) {
     }
     const assigned = runInstalledCli(installDir, runtimeDir, ["node", "alias", "ab".repeat(32), "Edge.Lan"]);
     if (assigned.status !== 0) throw new Error("creating a local alias failed: " + assigned.stderr);
-    const dbPath = path.join(home, "data", "nexcab.sqlite");
-    const configPath = path.join(home, "config.toml");
-    const before = {
-      nodeId: dbSnapshot(dbPath).node_id,
-      tables: dbSnapshot(dbPath).tables,
-      config: configDigest(configPath),
-    };
-    return { work, homeRoot, prefix, home, runtimeDir, installDir, aArchive, aExtract, lockPath, dbPath, configPath, before, gatewayPort };
   } finally {
     await stopDaemon(daemon, lockPath);
   }
+  const dbPath = path.join(home, "data", "nexcab.sqlite");
+  const configPath = path.join(home, "config.toml");
+  const header = DB.readDatabaseHeader(dbPath);
+  assert.deepEqual([header.write_version, header.read_version], [2, 2], "stopped fixture uses WAL");
+  const snapshot = dbSnapshot(dbPath);
+  const before = {
+    nodeId: snapshot.node_id,
+    tables: snapshot.tables,
+    config: configDigest(configPath),
+  };
+  return { work, homeRoot, prefix, home, runtimeDir, installDir, aArchive, aExtract, lockPath, dbPath, configPath, before, gatewayPort };
 }
 
 
@@ -537,26 +541,53 @@ async function withScene(label, aVersion, body, options) {
 }
 
 
+function quoteShellArg(arg) {
+  return "'" + arg.replaceAll("'", "'\\''") + "'";
+}
+
+
 // A PATH stub systemctl for the fault-matrix unit tests. Every invocation is
 // appended to a log file (one line of joined argv per call); the stop/start
 // exit codes and the is-active answer are baked into the script so the
-// stubbed scene is fully deterministic. show-environment fails (the engine
-// falls back to the conventional runtime dir), is-system-running succeeds and
-// is-enabled reports disabled. Built from shell builtins only, so it also
-// works under a minimal PATH.
+// stubbed scene is deterministic. A managed holder instead follows start
+// and stop and reports its real PID. show-environment fails (the engine falls
+// back to the conventional runtime dir), is-system-running succeeds and
+// is-enabled reports disabled.
 function makeSystemctlStub(dir, behavior) {
   fs.mkdirSync(dir, { recursive: true });
   const binDir = path.join(dir, "stub-bin");
   fs.mkdirSync(binDir, { recursive: true });
   const logPath = path.join(dir, "systemctl-calls.log");
-  const script = [
-    "#!/bin/sh",
-    `echo "$*" >> ${JSON.stringify(logPath)}`,
-    'case "$*" in',
+  const { holder } = behavior;
+  const control = holder ? [
+    `  *"show -p MainPID --value nexcab.service") cat ${quoteShellArg(holder.pidFile)}; exit 0 ;;`,
+    '  *"stop nexcab.service")',
+    `    pid=$(cat ${quoteShellArg(holder.pidFile)} 2>/dev/null)`,
+    '    kill "$pid" 2>/dev/null || :',
+    `    rm -f ${quoteShellArg(holder.readyFile)}; exit 0 ;;`,
+    '  *"start nexcab.service")',
+    `    : > ${quoteShellArg(holder.startFile)}`,
+    "    i=0",
+    '    while [ "$i" -lt 200 ]; do',
+    `      [ -f ${quoteShellArg(holder.readyFile)} ] && exit 0`,
+    "      sleep 0.05",
+    "      i=$((i + 1))",
+    "    done",
+    "    exit 1 ;;",
+    '  *"is-active nexcab.service")',
+    `    pid=$(cat ${quoteShellArg(holder.pidFile)} 2>/dev/null)`,
+    `    if [ -f ${quoteShellArg(holder.readyFile)} ] && kill -0 "$pid" 2>/dev/null; then echo active; else echo inactive; fi; exit 0 ;;`,
+  ] : [
     `  *"show -p MainPID --value nexcab.service") echo "${behavior.mainPid === undefined ? 0 : behavior.mainPid}"; exit 0 ;;`,
     `  *"stop nexcab.service") exit ${behavior.stop === undefined ? 0 : behavior.stop} ;;`,
     `  *"start nexcab.service") exit ${behavior.start === undefined ? 0 : behavior.start} ;;`,
     `  *"is-active nexcab.service") echo "${behavior.active === undefined ? "inactive" : behavior.active}"; exit 0 ;;`,
+  ];
+  const script = [
+    "#!/bin/sh",
+    `echo "$*" >> ${quoteShellArg(logPath)}`,
+    'case "$*" in',
+    ...control,
     '  *"show-environment") exit 1 ;;',
     '  *"is-system-running") exit 0 ;;',
     '  *"is-enabled nexcab.service") echo disabled; exit 1 ;;',
@@ -629,21 +660,7 @@ function makeVerifyFixture(label) {
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const opid = `test-${label}`;
   const dbPath = path.join(dataDir, "nexcab.sqlite");
-  fs.writeFileSync(dbPath, "", { mode: 0o600, flag: "wx" });
-  DB.withDatabase(dbPath, {}, (db) => {
-    db.exec("PRAGMA journal_mode = DELETE; PRAGMA user_version = 1; PRAGMA application_id = " + ENGINE.APPLICATION_ID);
-    db.exec(
-      "CREATE TABLE local_identity (node_id TEXT PRIMARY KEY);" +
-      "CREATE TABLE local_aliases (node_id TEXT PRIMARY KEY NOT NULL, alias TEXT NOT NULL);" +
-      "CREATE UNIQUE INDEX local_aliases_alias_unique ON local_aliases(alias COLLATE NOCASE);" +
-      "CREATE TABLE tcp_mappings (port INTEGER NOT NULL, node_id TEXT REFERENCES local_identity(node_id));" +
-      "CREATE UNIQUE INDEX tcp_mappings_port_unique ON tcp_mappings (port);",
-    );
-    db.prepare("INSERT INTO local_identity VALUES (?)").run("fixture-node-id");
-    for (const table of PROTECTED_TABLES.filter((name) => name !== "tcp_mappings" && name !== "local_aliases")) {
-      db.exec('CREATE TABLE "' + table + '" (id INTEGER PRIMARY KEY)');
-    }
-  });
+  native.callNative({ op: "database-create", path: dbPath, node_id: FIXTURE_NODE_ID });
   const oldDbPath = path.join(dataDir, `.nexcab-upgrade-${opid}.pre.sqlite`);
   fs.writeFileSync(oldDbPath, Buffer.from("fixture-OLD-database"), { mode: 0o600 });
   const backupDir = path.join(dir, "backup");
@@ -743,7 +760,7 @@ const STUB_CLI_READY = `#!/bin/sh
 case "$1" in
   status)
     echo "software_version: 0.2.0"
-    echo "node_id: fixture-node-id"
+    echo "node_id: ${FIXTURE_NODE_ID}"
     echo "schema_version: 1"
     ;;
   service)
@@ -785,7 +802,7 @@ function makeTransientPreflight() {
     upgradeDeclaration: null,
     service: { managed_by_systemd: false, active: "inactive" },
     targetVersion: "0.2.0",
-    nodeId: "fixture-node-id",
+    nodeId: FIXTURE_NODE_ID,
     config: { daemon: { gateway: "127.0.0.1:0" } },
   };
 }
@@ -898,7 +915,7 @@ async function closedPort() {
 
 
 function makeSystemdVerifyFixture(label, {
-  statusFields, serviceListStatus = 0, serviceListCommand, gateway = "127.0.0.1:0", config, mainPid = process.pid,
+  statusFields, serviceListStatus = 0, serviceListCommand, gateway = "127.0.0.1:0", config, mainPid = process.pid, managedListener,
 }) {
   const f = makeVerifyFixture(label);
   writeVerificationConfig(f.ctx.configPath, config || { daemon: { gateway } });
@@ -910,20 +927,46 @@ function makeSystemdVerifyFixture(label, {
   }
   lines.push("    ;;", "  service)");
   if (serviceListCommand) {
-    const quote = (arg) => "'" + arg.replaceAll("'", "'\\''") + "'";
-    lines.push("    " + serviceListCommand(f).map(quote).join(" ") + " || exit 1");
+    lines.push("    " + serviceListCommand(f).map(quoteShellArg).join(" ") + " || exit 1");
   }
   lines.push("    exit " + serviceListStatus + " ;;", "  *) ;;", "esac", "exit 0", "");
   fs.writeFileSync(path.join(binDir, "nexcab"), lines.join("\n"), { mode: 0o755 });
-  const stub = makeSystemctlStub(path.join(f.dir, "sysd"), { stop: 0, start: 0, active: "inactive", mainPid });
+  const holder = managedListener && {
+    pidFile: path.join(f.dir, "holder.pid"),
+    startFile: path.join(f.dir, "holder.start"),
+    readyFile: path.join(f.dir, "holder.ready"),
+  };
+  const stub = makeSystemctlStub(path.join(f.dir, "sysd"), { holder, mainPid });
   const preflight = {
     upgradeDeclaration: null,
     service: { managed_by_systemd: true, active: "active" },
     targetVersion: "0.1.0",
-    nodeId: "fixture-node-id",
+    nodeId: FIXTURE_NODE_ID,
     config: config || { daemon: { gateway } },
   };
-  return { ...f, stub, preflight };
+  if (!holder) return { ...f, stub, preflight };
+
+  // Keep the test process as the holder's parent so it can reap the child.
+  // Open the WAL connection only after the pre-start database check passed.
+  const waitForStart = [
+    "umask 077",
+    'printf "%s\\n" "$$" > "$1"',
+    "i=0",
+    'while [ ! -f "$2" ] && [ "$i" -lt 600 ]; do',
+    "  sleep 0.05",
+    "  i=$((i + 1))",
+    "done",
+    '[ -f "$2" ] || exit 1',
+    "shift 2",
+    'exec "$@"',
+  ].join("\n");
+  const { host, port } = managedListener;
+  const child = spawn("sh", [
+    "-c", waitForStart, "managed-verify", holder.pidFile, holder.startFile,
+    "flock", "-xnF", f.ctx.lockPath, process.execPath, NETWORK_FIXTURE, "hold",
+    holder.pidFile, f.dbPath, holder.readyFile, JSON.stringify([port]), host,
+  ], { stdio: ["ignore", "ignore", "inherit"], detached: true });
+  return { ...f, stub, preflight, holder: child };
 }
 
 
@@ -1213,6 +1256,7 @@ process.on("exit", () => {
 });
 
 module.exports = {
+  FIXTURE_NODE_ID,
   REPO_ROOT,
   ...native,
   saveLedger,
@@ -1246,7 +1290,7 @@ module.exports = {
   waitChildExit,
   readFileIfExists,
   programLayout,
-  JOURNAL_WRITER,
+  WAL_WRITER,
   readMarker: DB.readMarker,
   parseShellCommand,
   withScene,

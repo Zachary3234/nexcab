@@ -3,22 +3,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::storage::scheduler::{Database, Role, Scheduler};
 use rusqlite::{OptionalExtension, params};
 
-use crate::storage::{
-    FileIdentity, TempPolicy, open_component_database, open_database, verify_write_preconditions,
-};
+use crate::storage::{open_database, verify_write_preconditions};
 
 use super::types::{
-    CoordinatorState, DirectorySyncError, DirectorySyncLogSink, PeerFence, PublicationListener,
+    CoordinatorState, DirectorySyncError, DirectorySyncLogSink, PublicationListener, SyncEntry,
 };
 
 /// Owner publishing and consumer cache coordinator for remote directories.
 pub struct DirectorySyncCoordinator {
     pub(super) local_node_id: String,
+    pub(super) connection: Database,
     pub(super) state: Mutex<CoordinatorState>,
     projection_cleanup_failures: Mutex<std::collections::BTreeSet<String>>,
     pub(super) tcp: Mutex<Option<std::sync::Weak<crate::tcp::forward::TcpCoordinator>>>,
@@ -46,31 +45,22 @@ impl DirectorySyncCoordinator {
         ))
     }
 
-    /// Opens the database as an attached component connection that verifies
-    /// the main preflight file object identity and full contract.
-    pub(crate) fn open_attached(
-        path: &Path,
+    pub(crate) fn attached(
         local_node_id: impl Into<String>,
-        expected: &FileIdentity,
         scheduler: &std::sync::Arc<Scheduler>,
-    ) -> Result<Self, DirectorySyncError> {
-        let (connection, _) = open_component_database(path, Some(expected))?;
-        Ok(Self::from_database(
-            Database::new(connection, scheduler, Role::Sync),
-            local_node_id,
-        ))
+    ) -> Self {
+        Self::from_database(Database::attached(scheduler, Role::Sync), local_node_id)
     }
 
     fn from_database(connection: Database, local_node_id: impl Into<String>) -> Self {
         Self {
             local_node_id: local_node_id.into(),
+            connection,
             state: Mutex::new(CoordinatorState {
-                connection,
-                peers: BTreeMap::new(),
                 sync: BTreeMap::new(),
                 // Remote directory serving stays unavailable until the first
                 // publication of this coordinator process succeeds.
-                publication_available: false,
+                publication_version: None,
                 publication_failure: None,
             }),
             listeners: Mutex::new(Vec::new()),
@@ -121,11 +111,6 @@ impl DirectorySyncCoordinator {
         &self,
         tcp: &std::sync::Arc<crate::tcp::forward::TcpCoordinator>,
     ) -> Result<(), DirectorySyncError> {
-        self.state
-            .lock()
-            .expect("directory sync state")
-            .connection
-            .use_nonblocking_busy_policy()?;
         *self.tcp.lock().expect("directory tcp") = Some(std::sync::Arc::downgrade(tcp));
         Ok(())
     }
@@ -135,19 +120,20 @@ impl DirectorySyncCoordinator {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    /// Releases the SQLite file handle held by this coordinator.
-    ///
-    /// The connection is replaced by an empty in-memory database so later
-    /// calls fail closed instead of touching the released file. This is needed
-    /// on Windows where an open handle blocks database removal.
+    /// Retires the role handle and closes any standalone database.
     pub fn close(&self) -> Result<(), DirectorySyncError> {
+        self.connection.release()?;
         let mut state = self.state.lock().expect("directory sync state");
-        state.peers.clear();
+        state.publication_version = None;
         state.sync.clear();
-        state
-            .connection
-            .release()
-            .map_err(DirectorySyncError::Sqlite)
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_reads_busy(&self, active: bool) {
+        self.connection
+            .read_busy
+            .store(active, std::sync::atomic::Ordering::Release);
     }
 
     /// Returns the local node id.
@@ -178,8 +164,7 @@ impl DirectorySyncCoordinator {
         &self,
         peer: &str,
     ) -> Result<Option<(String, u64)>, DirectorySyncError> {
-        let state = self.state.lock().expect("directory sync state");
-        let row: Option<(String, i64)> = state
+        let row: Option<(String, i64)> = self
             .connection
             .read()?
             .query_row(
@@ -203,8 +188,7 @@ impl DirectorySyncCoordinator {
         if nexcab_core::validate_node_reference(reference).is_err() {
             return Ok(super::NodeResolution::NotFound);
         }
-        let state = self.state.lock().expect("directory sync state");
-        let connection = state.connection.read()?;
+        let connection = self.connection.read()?;
         Ok(crate::enrollment::reference::resolve_snapshot(
             &connection,
             reference,
@@ -216,8 +200,7 @@ impl DirectorySyncCoordinator {
         peer: &str,
         direction: &str,
     ) -> Result<Option<String>, DirectorySyncError> {
-        let state = self.state.lock().expect("directory sync state");
-        let grant: Option<String> = state
+        let grant: Option<String> = self
             .connection
             .read()?
             .query_row(
@@ -230,46 +213,85 @@ impl DirectorySyncCoordinator {
         Ok(grant)
     }
 
-    /// Records that a peer session became Ready at `generation`.
-    ///
-    /// A new generation replaces any previous fence; cached data for that
-    /// source is offline until a current-generation full snapshot confirms it.
-    pub fn on_session_ready(&self, peer: &str, generation: u64) {
-        let mut state = self.state.lock().expect("directory sync state");
-        state
-            .peers
-            .insert(peer.to_owned(), PeerFence { generation });
-        let watermark: Option<i64> = state.connection.read().ok().and_then(|connection| {
-            connection
-                .query_row(
-                    "SELECT version FROM remote_directory_watermarks WHERE source_node_id = ?1",
-                    params![peer],
-                    |row| row.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-        });
-        let ready_watermark = watermark
-            .and_then(|version| u64::try_from(version).ok())
-            .unwrap_or(0);
-        let entry = state.sync.entry(peer.to_owned()).or_default();
-        entry.synced = false;
-        entry.ready_watermark = Some(ready_watermark);
+    pub(super) fn generation_gate(
+        &self,
+        peer: &str,
+        generation: u64,
+    ) -> Result<Arc<Mutex<()>>, DirectorySyncError> {
+        let state = self.state.lock().expect("directory sync state");
+        let entry = state
+            .sync
+            .get(peer)
+            .ok_or_else(|| DirectorySyncError::NotReady {
+                peer: peer.to_owned(),
+            })?;
+        super::store::ensure_generation(entry, peer, generation)?;
+        Ok(Arc::clone(&entry.gate))
     }
 
-    /// Records that the accepted generation closed; older generations are
-    /// ignored. The watermark and projection are kept for offline display only.
-    pub fn on_session_closed(&self, peer: &str, generation: u64) {
+    pub(super) fn ensure_generation(
+        &self,
+        peer: &str,
+        generation: u64,
+    ) -> Result<(), DirectorySyncError> {
+        self.generation_gate(peer, generation).map(|_| ())
+    }
+
+    // Never acquire the gate under the shared map lock. A close can
+    // invalidate a captured gate even if a generation number is reused.
+    pub(super) fn fenced_entry<'a>(
+        state: &'a mut CoordinatorState,
+        peer: &str,
+        generation: u64,
+        gate: &Arc<Mutex<()>>,
+    ) -> Result<&'a mut SyncEntry, DirectorySyncError> {
+        let entry = state
+            .sync
+            .get_mut(peer)
+            .filter(|entry| Arc::ptr_eq(&entry.gate, gate))
+            .ok_or_else(|| DirectorySyncError::NotReady {
+                peer: peer.to_owned(),
+            })?;
+        super::store::ensure_generation(entry, peer, generation)?;
+        Ok(entry)
+    }
+
+    /// Starting a generation never opens a reader. Only apply_update can
+    /// advance the watermark, so its first transaction observes the exact
+    /// pre-session value even when a push overtakes the initial response.
+    pub fn on_session_ready(&self, peer: &str, generation: u64) {
+        let gate = self
+            .state
+            .lock()
+            .expect("directory sync state")
+            .sync
+            .entry(peer.to_owned())
+            .or_default()
+            .gate
+            .clone();
+        let _guard = gate.lock().expect("directory source");
         let mut state = self.state.lock().expect("directory sync state");
-        let matches = state
-            .peers
-            .get(peer)
-            .is_some_and(|fence| fence.generation == generation);
-        if matches {
-            state.peers.remove(peer);
-            let entry = state.sync.entry(peer.to_owned()).or_default();
-            entry.synced = false;
+        if let Some(entry) = state
+            .sync
+            .get_mut(peer)
+            .filter(|entry| Arc::ptr_eq(&entry.gate, &gate))
+        {
+            entry.generation = Some(generation);
+            entry.confirmation = None;
+            entry.ready_watermark = None;
+        }
+    }
+
+    /// Older disconnects must not retire the replacement session.
+    pub fn on_session_closed(&self, peer: &str, generation: u64) {
+        let Ok(gate) = self.generation_gate(peer, generation) else {
+            return;
+        };
+        let _guard = gate.lock().expect("directory source");
+        let mut state = self.state.lock().expect("directory sync state");
+        if let Ok(entry) = Self::fenced_entry(&mut state, peer, generation, &gate) {
+            entry.generation = None;
+            entry.confirmation = None;
             entry.ready_watermark = None;
         }
     }
@@ -297,14 +319,18 @@ impl DirectorySyncCoordinator {
 
     /// Publishes a revocation whose projection deletion already committed in
     /// the enrollment transaction. No second database write is required.
-    pub(crate) fn observe_outbound_revocation(&self, peer: &str) {
-        self.state
-            .lock()
-            .expect("directory sync state")
-            .sync
-            .entry(peer.to_owned())
-            .or_default()
-            .synced = false;
+    pub(crate) fn observe_outbound_revocation(&self, peer: &str, grant_id: &str) {
+        {
+            let mut state = self.state.lock().expect("directory sync state");
+            if let Some(entry) = state.sync.get_mut(peer)
+                && entry
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.grant_id == grant_id)
+            {
+                entry.confirmation = None;
+            }
+        }
         self.projection_cleanup_failures
             .lock()
             .expect("projection cleanup failures")
@@ -313,20 +339,24 @@ impl DirectorySyncCoordinator {
     }
 
     fn revoke_outbound_inner(&self, peer: &str) -> Result<bool, DirectorySyncError> {
-        let mut state = self.state.lock().expect("directory sync state");
-        state.sync.entry(peer.to_owned()).or_default().synced = false;
-        let mut connection = state.connection.write()?;
-        verify_write_preconditions(&connection, TempPolicy::Empty)?;
+        let invalidate = || {
+            let mut state = self.state.lock().expect("directory sync state");
+            if let Some(entry) = state.sync.get_mut(peer) {
+                entry.confirmation = None;
+            }
+        };
+        invalidate();
+        let mut connection = self.connection.directory_write(false)?;
+        verify_write_preconditions(&connection)?;
         connection.check()?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = connection.begin_immediate()?;
         let deleted = tx.execute(
             "DELETE FROM remote_directory_projections WHERE source_node_id = ?1",
             params![peer],
         )?;
         tx.commit()?;
+        invalidate();
         drop(connection);
-        state.sync.entry(peer.to_owned()).or_default().synced = false;
-        drop(state);
         self.projection_changes
             .send_modify(|version| *version = version.wrapping_add(1));
         Ok(deleted > 0)

@@ -6,6 +6,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
+const { withDatabase } = require("../fixtures/database.cjs");
 
 const {
   ENGINE,
@@ -291,7 +292,7 @@ test("restore rejects tampered backup evidence and leaves the current installati
     const ownerPath = path.join(backupDir, ".backup-owner.json");
     const originalOwner = fs.readFileSync(ownerPath, "utf8");
     const dbBefore = fileSha256(scene.dbPath);
-    const restore = (label) => {
+    const restore = (label, problem) => {
       const newPrefix = path.join(scene.homeRoot, `restore-prefix-${label}`);
       const newHome = path.join(scene.homeRoot, `restore-home-${label}`);
       const result = runUpgradeTool(
@@ -300,6 +301,7 @@ test("restore rejects tampered backup evidence and leaves the current installati
         scene,
       );
       assert.equal(result.status, ENGINE.EXIT_REJECTED, `${label}: expected exit 2, got ${result.status}: ${combinedOutput(result)}`);
+      if (problem) assert.match(combinedOutput(result), problem);
       assert.ok(!fs.existsSync(newPrefix) && !fs.existsSync(newHome), `${label}: no restore target created`);
       assert.equal(fileSha256(scene.dbPath), dbBefore, `${label}: current database untouched`);
       fs.writeFileSync(metadataPath, originalMetadata, { mode: 0o600 });
@@ -313,6 +315,19 @@ test("restore rejects tampered backup evidence and leaves the current installati
     owner.opid = "another-operation";
     fs.writeFileSync(ownerPath, `${JSON.stringify(owner, null, 2)}\n`, { mode: 0o600 });
     restore("owner-mismatch");
+    const schemaMetadata = JSON.parse(originalMetadata);
+    const schemaEntry = schemaMetadata.files.find((entry) => entry.path === "home/data/nexcab.sqlite");
+    assert.ok(schemaEntry);
+    const databasePath = path.join(backupDir, schemaEntry.path);
+    const originalDatabase = fs.readFileSync(databasePath);
+    withDatabase(databasePath, {}, (db) => db.exec("ALTER TABLE peers ADD COLUMN extra TEXT"));
+    const changedDatabase = fileSha256(databasePath);
+    schemaEntry.size = fs.statSync(databasePath).size;
+    schemaEntry.sha256 = changedDatabase;
+    fs.writeFileSync(metadataPath, JSON.stringify(schemaMetadata, null, 2) + "\n", { mode: 0o600 });
+    restore("v1-schema", /complete schema v1 contract is invalid/);
+    assert.equal(fileSha256(databasePath), changedDatabase, "the rejected backup database is preserved");
+    fs.writeFileSync(databasePath, originalDatabase);
     fs.appendFileSync(path.join(backupDir, "home", "config.toml"), "\n# tampered\n");
     restore("file-digest");
   });

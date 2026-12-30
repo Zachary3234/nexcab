@@ -821,12 +821,22 @@ impl Worker {
                     self.core.on_heartbeat(generation, seq, now);
                 }
             }
-            DriverEvent::SessionClosed { io_id, generation } => {
+            DriverEvent::SessionClosed {
+                io_id,
+                generation,
+                cause,
+            } => {
                 if self.dial_io == Some(io_id) {
                     self.dial_io = None;
                 }
                 if self.current_io == Some(io_id) && self.core.on_session_closed(generation, now) {
                     self.current_io = None;
+                    if let Some(sink) = &self.log_sink {
+                        sink(&format!(
+                            "peer {} session_end={cause} generation={generation}",
+                            self.peer_id
+                        ));
+                    }
                 }
                 self.retire(io_id);
             }
@@ -1226,6 +1236,7 @@ mod revocation_lifecycle_tests {
         crate::storage::create_database(&path, &"a".repeat(64)).expect("create database");
         let store = EnrollmentStore::open(&path).unwrap();
         store.use_nonblocking_busy_policy().unwrap();
+        let fault = store.read_fault();
         let blocker = rusqlite::Connection::open(&path).unwrap();
         blocker.execute("INSERT INTO relations (peer, direction, state, epoch, grant_id, operation_id) VALUES ('peer', 'inbound', 'active', 1, 'grant', 'op')", []).unwrap();
         let mut worker = worker();
@@ -1237,7 +1248,7 @@ mod revocation_lifecycle_tests {
         let now = Instant::now();
         worker.core.on_ready(1, true, vec![], now);
         worker.last_env = worker.read_environment(now);
-        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        fault.store(true, std::sync::atomic::Ordering::Release);
         assert!(worker.read_environment(now).is_none());
         assert_eq!(worker.core.current_generation(), Some(1));
         assert!(worker.last_env.is_none());
@@ -1249,7 +1260,7 @@ mod revocation_lifecycle_tests {
                 .is_none()
         );
         assert_eq!(worker.environment_retry_deadline, original_deadline);
-        blocker.execute_batch("ROLLBACK").unwrap();
+        fault.store(false, std::sync::atomic::Ordering::Release);
         let (env, _) = worker
             .read_environment(now + Duration::from_millis(10))
             .unwrap();

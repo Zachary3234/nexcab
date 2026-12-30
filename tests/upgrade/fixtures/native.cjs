@@ -5,7 +5,7 @@
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { withDatabase } = require("./database.cjs");
+const { withDatabase, readDatabaseHeader } = require("./database.cjs");
 
 const root = path.resolve(__dirname, "../../..");
 let driver;
@@ -72,10 +72,6 @@ function probeInstanceLock(file) {
   }
 }
 
-function dbInfo(file) {
-  return withDatabase(file, { readOnly: true }, (db) => db.prepare("PRAGMA user_version").get());
-}
-
 function verifyDb(file) {
   return withDatabase(file, { readOnly: true }, (db) => ({
     tables: db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map((row) => row.name),
@@ -85,7 +81,7 @@ function verifyDb(file) {
 const ENGINE = Object.freeze({
   EXIT_OK: 0, EXIT_INTERNAL: 1, EXIT_REJECTED: 2, EXIT_BLOCKED: 3, EXIT_MANUAL: 4,
   TOOL: "nexcab update", UPGRADE_LOCK: ".upgrade-lock", READY_TIMEOUT_MS: 30000,
-  APPLICATION_ID: 0x4e584342, probeInstanceLock, dbInfo, verifyDb,
+  APPLICATION_ID: 0x4e584342, probeInstanceLock, dbInfo: readDatabaseHeader, verifyDb,
   PROTECTED_TABLES: [
     "local_aliases", "directory_snapshots", "peers", "relations", "invites", "enrollment_operations",
     "grant_tombstones", "local_directory_publications", "remote_directory_watermarks",

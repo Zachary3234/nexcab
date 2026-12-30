@@ -1048,11 +1048,11 @@ async fn owner_reverifies_registered_entry_and_grant_on_every_call() {
         "revoked grant must not reach upstream"
     );
 
-    // Restore the relation but present a different (stale/other) grant id from
-    // the entry side; the owner compares against its current active grant.
-    set_relation_state(&harness.db_a, &harness.id_b, "inbound", "active");
+    // Change only the owner grant. The caller and its projection still
+    // agree, so this request actually reaches the owner for revalidation.
     let other_grant = "a".repeat(64);
-    set_relation(&harness.db_b, &harness.id_a, "outbound", &other_grant);
+    set_relation(&harness.db_a, &harness.id_b, "inbound", &other_grant);
+    assert!(harness.coord_b.is_routable(&harness.id_a).unwrap());
     let (status, body) = simple_get(harness.gateway_addr, &target).await;
     assert_eq!(status, 403, "body: {body}");
     assert_eq!(
@@ -1061,7 +1061,7 @@ async fn owner_reverifies_registered_entry_and_grant_on_every_call() {
         "mismatched grant must not reach upstream"
     );
 
-    set_relation(&harness.db_b, &harness.id_a, "outbound", GRANT);
+    set_relation(&harness.db_a, &harness.id_b, "inbound", GRANT);
     let (status, _) = simple_get(harness.gateway_addr, &target).await;
     assert_eq!(status, 200);
     assert_eq!(harness.upstream.request_count(), 4);
@@ -2162,6 +2162,33 @@ async fn default_grace_is_five_seconds_and_old_timer_does_not_touch_new_grant_ep
             )
             .expect("relink outbound");
     }
+    // The old projection cannot authorize a new grant. Confirm the same
+    // directory version for that grant before opening its first stream.
+    assert!(!harness.coord_b.is_routable(&harness.id_a).unwrap());
+    let count = harness.upstream.request_count();
+    let probe = format!("/node:{}/api/v1/echo", harness.id_a);
+    let (status, _) = simple_get(harness.gateway_addr, &probe).await;
+    assert_eq!(status, 503);
+    assert_eq!(harness.upstream.request_count(), count);
+    let owner = harness
+        .node_a
+        .manager
+        .current_generation(&harness.id_b)
+        .unwrap();
+    let caller = harness
+        .node_b
+        .manager
+        .current_generation(&harness.id_a)
+        .unwrap();
+    let confirmed = harness
+        .coord_a
+        .serve_directory_sync(&harness.id_b, owner, &new_grant)
+        .unwrap();
+    harness
+        .coord_b
+        .apply_snapshot(&harness.id_a, caller, &new_grant, &confirmed)
+        .unwrap();
+    assert!(harness.coord_b.is_routable(&harness.id_a).unwrap());
     let target_two = silent_target.clone();
     let new_stream = tokio::spawn(async move { simple_get(silent_addr, &target_two).await });
     wait_until(|| harness.invoke_a.in_flight() == 2, "new lease held").await;
