@@ -226,9 +226,9 @@ function prepareRuntime(runtimeDir) {
 }
 
 
-function startDaemon(installDir, home, runtimeDir) {
-  const child = spawn(path.join(installDir, "bin", "nexcabd"), ["--home", home], {
-    env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir },
+function startDaemon(installDir, home, runtimeDir, env = {}) {
+  const child = spawn(path.join(installDir, "bin", "nexcabd"), home === undefined ? [] : ["--home", home], {
+    env: { ...process.env, ...env, XDG_RUNTIME_DIR: runtimeDir },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout.resume();
@@ -284,7 +284,8 @@ async function stopDaemon(child, lockPath) {
 
 
 function install(extractDir, prefix, home, env) {
-  return run("bash", [path.join(extractDir, "install.sh"), "--prefix", prefix, "--home", home, "--no-service"], {
+  const homeArgs = home === undefined ? [] : ["--home", home];
+  return run("bash", [path.join(extractDir, "install.sh"), "--prefix", prefix, ...homeArgs, "--no-service"], {
     env: { ...process.env, ...env },
   });
 }
@@ -314,12 +315,12 @@ function configDigest(configPath) {
 // The full installed-scene fixture: install A, run the daemon, create real
 // business state (an invite), stop cleanly, and snapshot everything the tests
 // assert against. Returns the scene.
-async function setupScene(label, aVersion) {
+async function setupScene(label, aVersion, { defaultHome = false } = {}) {
   const work = makeTempDir(label);
   const homeRoot = path.join(work, "home-root");
   fs.mkdirSync(homeRoot, { recursive: true });
   const prefix = path.join(homeRoot, "prefix");
-  const home = path.join(homeRoot, "data");
+  const home = path.join(homeRoot, defaultHome ? ".nexcab" : "data");
   const runtimeDir = fs.mkdtempSync(path.join(TMP_ROOT, "r-"));
   prepareRuntime(runtimeDir);
   const gatewayPort = await freeGatewayPort();
@@ -327,14 +328,15 @@ async function setupScene(label, aVersion) {
 
   const aArchive = buildLinuxPackage(path.join(work, "dist-a"), aVersion);
   const aExtract = extractArchive(aArchive, path.join(work, "extract-a"));
-  const installed = install(aExtract, prefix, home, { HOME: homeRoot });
+  const env = { HOME: homeRoot, NEXCAB_HOME: undefined, XDG_CONFIG_HOME: path.join(homeRoot, ".config") };
+  const installed = install(aExtract, prefix, defaultHome ? undefined : home, env);
   if (installed.status !== 0) {
     throw new Error(`install of A failed: ${installed.stderr}`);
   }
   const installDir = path.join(prefix, "lib", "nexcab");
   const lockPath = path.join(home, "data", "nexcab.lock");
 
-  const daemon = startDaemon(installDir, home, runtimeDir);
+  const daemon = startDaemon(installDir, defaultHome ? undefined : home, runtimeDir, env);
   try {
     const status = await waitForStatus(installDir, runtimeDir);
     if (status.status !== 0) {
@@ -523,8 +525,8 @@ function programLayout(scene, prefix = scene.prefix) {
 // debug binaries) under the temp root, which is often a small tmpfs. Every
 // scene is removed in a finally block so peak usage stays at roughly one scene
 // regardless of how many tests run.
-async function withScene(label, aVersion, body) {
-  const scene = await setupScene(label, aVersion);
+async function withScene(label, aVersion, body, options) {
+  const scene = await setupScene(label, aVersion, options);
   try {
     await body(scene);
   } finally {

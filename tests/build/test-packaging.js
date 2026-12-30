@@ -178,12 +178,12 @@ async function rearchiveFixture(srcDir, outArchive, extraEntries = []) {
   return outArchive;
 }
 
-function startDaemon(t, installDir, home, runtimeDir) {
+function startDaemon(t, installDir, home, runtimeDir, env = process.env) {
   const child = spawn(
     path.join(installDir, "bin", "nexcabd"),
-    ["--home", home],
+    home === undefined ? [] : ["--home", home],
     {
-      env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir },
+      env: { ...env, XDG_RUNTIME_DIR: runtimeDir },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
@@ -197,17 +197,17 @@ function installedCli(installDir) {
   return path.join(installDir, "bin", "nexcab");
 }
 
-function runInstalledCli(installDir, runtimeDir, args) {
+function runInstalledCli(installDir, runtimeDir, args, env = process.env) {
   return run(installedCli(installDir), args, {
-    env: { ...process.env, XDG_RUNTIME_DIR: runtimeDir },
+    env: { ...env, XDG_RUNTIME_DIR: runtimeDir },
   });
 }
 
-async function waitForStatus(installDir, runtimeDir, timeoutMs = 15000) {
+async function waitForStatus(installDir, runtimeDir, env = process.env, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
-    last = runInstalledCli(installDir, runtimeDir, ["status"]);
+    last = runInstalledCli(installDir, runtimeDir, ["status"], env);
     if (last.status === 0) return last;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
@@ -368,6 +368,7 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
     if (script === "install.sh") {
       assert.match(help[0], /--enable-now/);
       assert.match(help[0], /--expected-sha256/);
+      assert.match(help[0], /--home.*NEXCAB_HOME.*\$HOME\/\.nexcab/);
       assert.doesNotMatch(help[0], /--start\b/);
     }
     assert.ok(!fs.existsSync(env.HOME));
@@ -381,6 +382,8 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
   }
   const dependencies = fs.readFileSync(path.join(extract, "DEPENDENCIES.md"), "utf8");
   const readme = fs.readFileSync(path.join(extract, "README.md"), "utf8");
+  assert.match(readme, /`--home`.*`NEXCAB_HOME`.*`\$HOME\/\.nexcab`/);
+  assert.match(readme, /^"\$HOME\/\.local\/lib\/nexcab\/bin\/nexcabd"$/m);
   assert.match(readme, /独立受信渠道.*SHA-256[\s\S]*sha256sum -c -[\s\S]*tar -xzf[\s\S]*\.\/install\.sh --archive .*--expected-sha256 .*--no-service/);
   assert.match(readme, /仅使用其解包树校验与安装，不读取或比较执行目录/);
   assert.doesNotMatch(readme, /逐文件比对当前脚本目录|无写入|\.ps1\b/);
@@ -521,6 +524,175 @@ test("tampered archives are rejected by the verifier", async () => {
   result = verifyArchive(linkArchive);
   if (result.status === 0) throw new Error("symlink archive was accepted");
   assert.match(result.stderr, /archive contains a symlink/);
+});
+
+test("Linux foreground and installed service share the same default node and CLI home", async (t) => {
+  const work = makeTempDir("default-home");
+  const root = path.join(work, "user home");
+  const home = path.join(root, ".nexcab");
+  const runtime = fs.mkdtempSync(path.join(TMP_ROOT, "r-"));
+  const stub = makeSystemctlStub(work, "stub", path.join(work, "systemctl.log"));
+  const env = {
+    ...process.env, HOME: root, NEXCAB_HOME: undefined, XDG_CONFIG_HOME: path.join(root, ".config"),
+    XDG_RUNTIME_DIR: runtime, PATH: `${stub}:${process.env.PATH}`,
+  };
+  prepareRuntime(runtime);
+  prepareHome(home);
+  const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  const direct = startDaemon(t, extract, undefined, runtime, env);
+  const status = await waitForStatus(extract, runtime, env);
+  assert.equal(status.status, 0, status.stderr);
+  const nodeId = /node_id: ([0-9a-f]{64})/.exec(status.stdout)?.[1];
+  assert.ok(nodeId);
+  const alias = runInstalledCli(extract, runtime, ["node", "alias", nodeId, "local-node"], env);
+  assert.equal(alias.status, 0, alias.stderr);
+  const group = path.join(work, "web.toml");
+  fs.writeFileSync(group, `visibility = "local"
+[[entries]]
+id = "home-api"
+endpoint_type = "http_path"
+endpoint = "/web/"
+upstream = "http://127.0.0.1:8080/"
+`);
+  const added = runInstalledCli(extract, runtime, ["service", "add", group], env);
+  assert.equal(added.status, 0, added.stderr);
+  const blocked = install({ extractDir: extract, args: [], env });
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /running instance holds the home lock/);
+  assert.equal(await stopDaemon(direct), 0);
+
+  const files = ["identity/node_key", "config.toml", "aliases.toml", "services/web.toml"];
+  const digests = () => files.map((file) => sha256(fs.readFileSync(path.join(home, file))));
+  const before = digests();
+  const db = path.join(home, "data", "nexcab.sqlite");
+  const inode = fs.statSync(db).ino;
+  const installed = install({ extractDir: extract, args: [], env });
+  assert.equal(installed.status, 0, installed.stderr);
+  const program = path.join(root, ".local", "lib", "nexcab");
+  const unitPath = path.join(env.XDG_CONFIG_HOME, "systemd", "user", "nexcab.service");
+  const unit = fs.readFileSync(unitPath, "utf8").split("\n");
+  assert.ok(unit.includes(`ExecStart="${program}/bin/nexcabd" --home "${home}"`));
+  assert.ok(unit.includes(`Environment=NEXCAB_HOME="${home}"`));
+  const managed = startDaemon(t, program, home, runtime, { ...env, NEXCAB_HOME: home });
+  const again = await waitForStatus(program, runtime, env);
+  assert.equal(again.status, 0, again.stderr);
+  assert.ok(again.stdout.includes(`node_id: ${nodeId}`));
+  const lookup = runInstalledCli(program, runtime, ["node", "alias", nodeId], env);
+  assert.equal(lookup.status, 0, lookup.stderr);
+  assert.match(lookup.stdout, /local-node/);
+  const service = runInstalledCli(program, runtime, ["service", "list", "web"], env);
+  assert.equal(service.status, 0, service.stderr);
+  assert.match(service.stdout, /home-api/);
+  assert.equal(await stopDaemon(managed), 0);
+  const removed = run("bash", [path.join(extract, "uninstall.sh")], { env });
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.equal(fs.existsSync(program), false);
+  assert.equal(fs.existsSync(unitPath), false);
+  assert.deepEqual(digests(), before);
+  assert.equal(fs.statSync(db).ino, inode);
+});
+
+test("Linux prefix is independent of home and maintenance follows the install record", () => {
+  const work = makeTempDir("home-precedence");
+  const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  const stub = makeSystemctlStub(work, "stub", path.join(work, "systemctl.log"));
+  const overlap = path.join(work, ".nexcab");
+  const refused = install({
+    extractDir: extract, args: ["--prefix", overlap, "--no-service"],
+    env: { HOME: work, NEXCAB_HOME: undefined },
+  });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /home overlaps/);
+  assert.equal(fs.existsSync(overlap), false);
+  for (const [label, variable, explicit, expected] of [
+    ["unset", undefined, undefined, ".nexcab"],
+    ["empty", "", undefined, ".nexcab"],
+    ["environment", "env home", undefined, "env home"],
+    ["option", "env home", "custom home", "custom home"],
+  ]) {
+    const root = path.join(work, label);
+    fs.mkdirSync(root);
+    const home = path.join(root, expected);
+    const prefix = path.join(root, "programs");
+    const args = ["--prefix", prefix];
+    const env = {
+      ...process.env, HOME: root, NEXCAB_HOME: variable && path.join(root, variable),
+      XDG_CONFIG_HOME: path.join(root, "config"), XDG_RUNTIME_DIR: path.join(root, "run"),
+      PATH: `${stub}:${process.env.PATH}`,
+    };
+    const installed = install({
+      extractDir: extract, env,
+      args: explicit ? [...args, "--home", path.join(root, explicit)] : args,
+    });
+    assert.equal(installed.status, 0, installed.stderr);
+    assert.ok(installed.stdout.includes(`--home '${home}'`));
+    assert.equal(fs.existsSync(home), false);
+    assert.deepEqual(fs.readdirSync(prefix), ["lib"]);
+    const program = path.join(prefix, "lib", "nexcab");
+    const record = fs.readFileSync(path.join(program, ".nexcab-install.env"), "utf8").split("\n");
+    assert.ok(record.includes(`NEXCAB_PREFIX='${prefix}'`));
+    assert.ok(record.includes(`NEXCAB_HOME='${home}'`));
+    const unit = fs.readFileSync(path.join(env.XDG_CONFIG_HOME, "systemd", "user", "nexcab.service"), "utf8").split("\n");
+    assert.ok(unit.includes(`ExecStart="${program}/bin/nexcabd" --home "${home}"`));
+    assert.ok(unit.includes(`Environment=NEXCAB_HOME="${home}"`));
+
+    const other = path.join(root, "other");
+    const changed = { env: { ...env, NEXCAB_HOME: other } };
+    const service = run("bash", [path.join(program, "service", "nexcab-service.sh"), "start"], changed);
+    assert.equal(service.status, 0, service.stderr);
+    const diagnosis = run("bash", [path.join(program, "service", "diagnose.sh")], changed);
+    assert.equal(diagnosis.status, 0, diagnosis.stderr);
+    assert.ok(diagnosis.stdout.split("\n").includes(`home: ${home}`));
+    const remove = [path.join(extract, "uninstall.sh"), ...args];
+    const mismatch = run("bash", [...remove, "--home", other], changed);
+    assert.notEqual(mismatch.status, 0);
+    assert.match(mismatch.stderr, /installation roots do not match/);
+    const removed = run("bash", remove, changed);
+    assert.equal(removed.status, 0, removed.stderr);
+    assert.equal(fs.existsSync(program), false);
+    assert.equal(fs.existsSync(other), false);
+  }
+});
+
+test("Linux rejects unusable home and unit paths before creating installation files", () => {
+  const work = makeTempDir("invalid-home");
+  const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  const root = path.join(work, "user");
+  const prefix = path.join(root, ".local");
+  const home = path.join(root, ".nexcab");
+  const config = path.join(root, ".config");
+  const file = path.join(root, "file");
+  const data = path.join(root, "bad-data");
+  fs.mkdirSync(data, { recursive: true });
+  fs.writeFileSync(file, "keep");
+  fs.writeFileSync(path.join(data, "data"), "keep");
+  const env = { HOME: root, NEXCAB_HOME: undefined, XDG_CONFIG_HOME: config };
+  const reject = (overrides, message) => {
+    const result = install({ extractDir: extract, args: [], env: { ...env, ...overrides } });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, message);
+    assert.equal(fs.existsSync(prefix), false);
+    assert.equal(fs.existsSync(home), false);
+    assert.equal(fs.existsSync(config), false);
+  };
+  for (const invalid of [file, path.join(file, "child"), data]) {
+    reject({ NEXCAB_HOME: invalid }, /non-directory/);
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), "keep");
+  assert.equal(fs.readFileSync(path.join(data, "data"), "utf8"), "keep");
+  reject({ XDG_CONFIG_HOME: home }, /unit overlaps home/);
+  const link = path.join(root, "config-link");
+  fs.symlinkSync(home, link);
+  reject({ XDG_CONFIG_HOME: link }, /unit overlaps home/);
+  for (const suffix of ["%u", 'a"b', "a\\b", "${USER}", "$$"]) {
+    reject({ NEXCAB_HOME: path.join(root, suffix) }, /systemd unit/);
+  }
+  const custom = path.join(root, "100% local");
+  const result = install({ extractDir: extract, args: ["--no-service"], env: { ...env, NEXCAB_HOME: custom } });
+  assert.equal(result.status, 0, result.stderr);
+  const record = path.join(prefix, "lib", "nexcab", ".nexcab-install.env");
+  assert.ok(fs.readFileSync(record, "utf8").split("\n").includes(`NEXCAB_HOME='${custom}'`));
+  assert.equal(fs.existsSync(custom), false);
 });
 
 test("install, daemon lifecycle, reinstall, version conflict and uninstall", async (t) => {

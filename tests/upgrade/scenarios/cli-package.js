@@ -170,6 +170,64 @@ test("CLI missing or empty option values exit 2 through the packaged upgrade ent
   }
 });
 
+test("Linux update and restore use the installed default home even after the shell environment changes", async () => {
+  const { withScene, runUpgradeTool, fileSha256, readLedger, dbSnapshot,
+    startDaemon, waitForStatus, stopDaemon } = require("../fixtures/scene.cjs");
+  await withScene("default-home", "0.1.0", async (scene) => {
+    const other = path.join(scene.homeRoot, "other");
+    const env = {
+      HOME: scene.homeRoot, NEXCAB_HOME: other, XDG_CONFIG_HOME: path.join(scene.homeRoot, ".config"),
+      XDG_RUNTIME_DIR: scene.runtimeDir,
+    };
+    const sourceRecord = path.join(scene.installDir, ".nexcab-install.env");
+    const recorded = () => fs.readFileSync(sourceRecord, "utf8").split("\n").includes(`NEXCAB_HOME='${scene.home}'`);
+    assert.ok(recorded());
+    // The first run used no --home. Restart with the installed service arguments.
+    const managed = startDaemon(scene.installDir, scene.home, scene.runtimeDir, { ...env, NEXCAB_HOME: scene.home });
+    try {
+      const status = await waitForStatus(scene.installDir, scene.runtimeDir);
+      assert.equal(status.status, 0, status.stderr);
+    } finally {
+      await stopDaemon(managed, scene.lockPath);
+    }
+    assert.ok(scene.before.tables.invites.rows > 0);
+    assert.deepEqual(dbSnapshot(scene.dbPath).tables.invites, scene.before.tables.invites);
+    const update = (...args) => runUpgradeTool(scene.aExtract, ["--prefix", scene.prefix, "--json", ...args], scene, env);
+    const success = (...args) => {
+      const result = update(...args);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      return JSON.parse(result.stdout);
+    };
+    const request = ["--archive", scene.aArchive, "--expected-sha256", fileSha256(scene.aArchive), "--no-service"];
+    const mismatch = update(...request, "--dry-run", "--home", other);
+    assert.equal(mismatch.status, 2);
+    assert.match(JSON.parse(mismatch.stdout).message, /--home does not match/);
+    assert.equal(readLedger(scene), null);
+    assert.equal(success(...request, "--dry-run").path_kind, "replacement");
+    assert.equal(success(...request).path_kind, "replacement");
+    const ledger = readLedger(scene);
+    assert.equal(ledger.home, path.join(scene.homeRoot, ".nexcab"));
+    assert.equal(success("--status").facts.home, scene.home);
+    assert.equal(success("--recover").opid, ledger.opid);
+    const metadata = JSON.parse(fs.readFileSync(path.join(ledger.backup_dir, "metadata.json"), "utf8"));
+    assert.equal(metadata.home, scene.home);
+    assert.ok(recorded());
+
+    const beforeRestore = fileSha256(scene.dbPath);
+    const restored = path.join(scene.homeRoot, "restored");
+    const prefix = path.join(scene.homeRoot, "new-prefix");
+    success("--restore", ledger.backup_dir, "--restore-prefix", prefix, "--restore-home", restored);
+    const record = path.join(prefix, "lib", "nexcab", ".nexcab-install.env");
+    assert.ok(fs.readFileSync(record, "utf8").split("\n").includes(`NEXCAB_HOME='${restored}'`));
+    const snapshot = dbSnapshot(path.join(restored, "data", "nexcab.sqlite"));
+    assert.equal(snapshot.node_id, scene.before.nodeId);
+    assert.deepEqual(snapshot.tables.invites, scene.before.tables.invites);
+    assert.equal(fileSha256(path.join(restored, "config.toml")), scene.before.config);
+    assert.equal(fileSha256(scene.dbPath), beforeRestore);
+    assert.equal(fs.existsSync(other), false);
+  }, { defaultHome: true });
+});
+
 test("nexcab update uses the extracted target package for offline upgrade and recovery", async () => {
   const { withScene, run, fileSha256, readLedger, dbSnapshot } = require("../fixtures/scene.cjs");
   await withScene("update-cli", "0.1.0", async (scene) => {

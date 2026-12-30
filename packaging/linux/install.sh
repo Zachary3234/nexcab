@@ -89,7 +89,8 @@ while [ $# -gt 0 ]; do
             printf 'Usage: %s [--prefix <dir>] [--home <dir>] [--no-service|--enable-now]\n' "$PROGRAM"
             printf '         [--archive <path> --expected-sha256 <64 hex chars>]\n'
             printf 'Installs the bundled NexCab programs into <prefix>/lib/nexcab (default prefix: $HOME/.local).\n'
-            printf 'Home defaults to <prefix>/share/nexcab and is only created by the daemon on first start.\n'
+            printf 'Home: --home, then NEXCAB_HOME, then $HOME/.nexcab. --prefix only selects the program location.\n'
+            printf 'The daemon creates a missing home on first start.\n'
             printf '%s\n' '--no-service skips unit registration. --enable-now enables and starts the user service.'
             printf '%s\n' '--archive and --expected-sha256 verify a trusted external archive digest before installing.'
             exit 0
@@ -249,11 +250,8 @@ case "$prefix/" in
 esac
 [ ! -L "$prefix/lib" ] || die "prefix/lib is a symlink; refusing to install"
 
-if [ -z "$home_override" ]; then
-    home=$prefix/share/nexcab
-else
-    home=$home_override
-fi
+# Match the daemon before reading any existing installation record.
+home=${home_override:-${NEXCAB_HOME:-$home_dir/.nexcab}}
 case "$home/" in
     "$home_dir"/*) ;;
     *) die "home must live inside the user home directory: $home" ;;
@@ -263,6 +261,25 @@ esac
 program_dir=$prefix/lib/nexcab
 bin_dir=$program_dir/bin
 service_dir=$program_dir/service
+
+# Reject overlapping roots before the lock creates prefix/lib inside home.
+# Recheck the home and its upgrade guard with the lock held below.
+nexcab_check_home "$home"
+# realpath -m also accepts non-directories in the middle of a missing path.
+ancestor=$home/data
+while [ "$ancestor" != "$home_dir" ] && [ ! -e "$ancestor" ]; do
+    ancestor=${ancestor%/*}
+done
+[ -d "$ancestor" ] || die "home path contains a non-directory: $ancestor"
+if [ "$no_service" -ne 1 ]; then
+    unit_target=$(realpath -m -- "$unit_gate") || die "unsafe unit path: $unit_gate"
+    [[ "$unit_target/" != "$home/"* && "$home/" != "$unit_target/"* ]] || die "service unit overlaps home: $unit_gate"
+    # Service control and upgrades compare ExecStart with the literal record.
+    # Reject paths that systemd would interpret as syntax or expansions.
+    case "$program_dir$home" in
+        *'"'*|*'\'*|*'%'*|*'${'*|*'$$'*) die "cannot represent this program or home path literally in a systemd unit; choose another path or use --no-service" ;;
+    esac
+fi
 
 # Shared cross-process lock with the upgrade/restore tool and the uninstaller:
 # the same <prefix>/lib/nexcab-upgrade-state/.upgrade-lock file held with an
@@ -467,7 +484,8 @@ NexCab $package_version installed.
   diagnose:  $service_dir/diagnose.sh
   home:      $home (created by the daemon on first start; not touched by this installer)
 $([ -n "$service_enabled_note" ] && printf '  %s\n' "$service_enabled_note")
-  foreground: "$bin_dir/nexcabd" --home "$home"
+  foreground: '$bin_dir/nexcabd' --home '$home'
 
-Use "$bin_dir/nexcab" with NEXCAB_HOME or the daemon's --home to talk to this instance.
+Run '$bin_dir/nexcab' status as the same user with the same XDG_RUNTIME_DIR.
+For local CLI aliases in a custom home, set NEXCAB_HOME to '$home'.
 SUMMARY

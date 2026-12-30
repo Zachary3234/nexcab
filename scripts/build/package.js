@@ -391,10 +391,12 @@ printf '%s  %s\\n' "$expected" "$archive" | sha256sum -c - &&
     ./install.sh --archive "../$archive" --expected-sha256 "$expected" --no-service
 \`\`\`
 
-默认 prefix 为 \`$HOME/.local\`，程序位于 \`<prefix>/lib/nexcab\`，NexCab home
-为 \`<prefix>/share/nexcab\`。可用 \`--prefix\`、\`--home\` 选择位置。安装与卸载
-需要 \`flock\`。需要 systemd 用户服务时省略 \`--no-service\`；可加 \`--enable-now\`
-启用并启动本工具管理的单元。`}
+程序位于 \`<prefix>/lib/nexcab\`，默认前缀为 \`$HOME/.local\`。\`--prefix\` 只改变程序安装位置。
+安装器和前台启动的 \`nexcabd\` 依次采用 \`--home\`、非空的 \`NEXCAB_HOME\`、\`$HOME/.nexcab\`。
+安装记录和 systemd 用户服务固定使用安装时选定的 home。安装与卸载需要 \`flock\`。
+需要用户服务时省略 \`--no-service\`，可加 \`--enable-now\` 启用并启动本工具管理的单元。
+服务单元须位于 home 之外。生成单元时，程序和 home 路径请避开双引号、反斜杠、
+\`%\`、\`\${\` 和 \`$$\`。`}
 
 上例的安装入口将归档复制到全新受控临时目录，对该副本核对摘要和成员后解包，
 仅使用其解包树校验与安装，不读取或比较执行目录的包内容。摘要不匹配会在写入
@@ -417,16 +419,18 @@ ${windows ? `
 \`status\`。停止前台进程后，可在可信解包目录运行 \`& .\\uninstall.ps1\`；
 已注册服务时须用管理员会话。` : `
 \`\`\`sh
-"$HOME/.local/lib/nexcab/bin/nexcabd" --home "$HOME/.local/share/nexcab"
+"$HOME/.local/lib/nexcab/bin/nexcabd"
 "$HOME/.local/lib/nexcab/bin/nexcab" status
 "$HOME/.local/lib/nexcab/service/diagnose.sh"
 \`\`\`
 
+使用自定义 home 时，在前台和 CLI 终端都将 \`NEXCAB_HOME\` 设为安装时的目录，
+让守护进程和本地别名使用同一目录。诊断脚本按安装记录显示 home。
 使用 systemd 用户服务时，可调用安装目录 \`service/nexcab-service.sh\` 的
 \`start\`、\`stop\`、\`status\`。停止前台进程后，可在可信解包目录运行
 \`./uninstall.sh\`；仅程序安装用 \`./uninstall.sh --no-service\`。`}
 守护进程日志在 \`<home>/logs/nexcabd.log\`，轮转副本位于同一目录。
-卸载保留 home。使用自定义程序或数据目录时，卸载需传相同路径。
+卸载保留 home。${windows ? "使用自定义程序或数据目录时，卸载需传相同路径。" : "自定义前缀须用 \`--prefix\` 传入原值。卸载按安装记录定位 home，若传 \`--home\` 须与记录一致。"}
 
 ## 显式升级与隔离恢复
 

@@ -25,7 +25,7 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 
 **请在可信网络中试用。** 网关默认只监听本机，使用明文 HTTP。局域网访问和令牌认证需分别开启。节点默认在所有网络接口监听 TCP `5022`。
 
-先确认当前用户没有运行其他 NexCab 实例，试用目录 `nexcab-trial` 尚不存在。在解压目录运行对应命令。
+以下示例使用独立的试用目录。先确认当前用户没有运行其他 NexCab 实例，试用目录 `nexcab-trial` 尚不存在。在解压目录运行对应命令。
 
 **Linux**（使用普通用户终端，确保 `XDG_RUNTIME_DIR` 非空并符合[路径长度限制](docs/deployment/2026-12-24-首次部署与安装指南.md#首次启动与前台服务切换)）
 
@@ -33,13 +33,15 @@ NexCab 让你在自己的电脑上访问可信局域网里其他设备共享的�
 ./bin/nexcabd --home "$HOME/nexcab-trial"
 ```
 
+在 Linux 上，直接运行 `nexcabd` 和安装服务默认共用 `~/.nexcab` 下的身份、配置和数据。可用 `NEXCAB_HOME` 指定其他目录，服务会沿用安装时选定的目录。
+
 **Windows**（在本机 PowerShell 控制台运行）
 
 ```powershell
 .\bin\nexcabd.exe --home "$env:LOCALAPPDATA\nexcab-trial"
 ```
 
-在浏览器打开 `http://127.0.0.1:5080/api/directory`。看到空的 `services` 列表就表示首次启动成功。
+在浏览器打开 `http://127.0.0.1:5080/api/directory`。全新目录首次启动时，`services` 列表应为空。
 
 保持守护进程运行。要添加第一个服务，在另一个终端按[配置示例](crates/daemon/README.md#服务文件示例)准备一份 `web.toml`。用解压目录 `bin` 下的 `nexcab` 执行 `nexcab service add web.toml`，再刷新目录。**同名文件会整组替换已有服务组**。试用结束后，回到第一个终端按 Ctrl+C 停止。
 
