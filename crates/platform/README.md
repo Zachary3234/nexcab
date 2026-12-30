@@ -127,6 +127,6 @@ let _ = (layout.config_path(), layout.database_path(), endpoint);
 - [快速开始](../../README.md)
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
 - [本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)
-- [Windows 管理管道权限决策](../../.agents/notes/decisions/2026-12-14-Windows管理管道权限.md)
+- [本机管理端点与权限隔离](../../.agents/notes/decisions/2026-12-14-本机管理端点与权限隔离.md)
 - [运行目录与声明式服务配置决策](../../.agents/notes/decisions/2026-12-14-运行目录与声明式服务配置.md)
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)

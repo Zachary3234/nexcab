@@ -118,6 +118,5 @@ assert!(snapshot.match_http("/api").is_none());
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
 - [本机管理协议（服务注册与路由快照语义）](../../docs/api/2026-12-14-本机管理协议.md)
 - [本机 HTTP 网关协议（路径映射契约）](../../docs/api/2026-12-14-本机HTTP网关协议.md)
-- [HTTP 路径注册与路由决策](../../.agents/notes/decisions/2026-12-14-HTTP路径注册与路由.md)
-- [HTTP 网关路径与映射契约](../../.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md)
+- [HTTP 路径注册与网关映射](../../.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md)
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)

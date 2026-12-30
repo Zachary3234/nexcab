@@ -206,8 +206,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 
 - [快速开始](../../README.md)
 - [本机 HTTP 网关协议](../../docs/api/2026-12-14-本机HTTP网关协议.md)
-- [HTTP 网关路径与映射契约](../../.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md)
-- [HTTP 路径注册与路由](../../.agents/notes/decisions/2026-12-14-HTTP路径注册与路由.md)
+- [HTTP 路径注册与网关映射](../../.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md)
 - [CAB-008 停止与线程退出协调方案](../../docs/architecture/2026-12-14-停止与线程退出协调方案.md)
 - [CAB-008 监听契约](../../docs/architecture/2026-12-14-本机HTTP监听契约.md)
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)

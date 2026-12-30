@@ -1,23 +1,21 @@
 # nexcab-transport
 
-阶段编号来自[2026-12-14-NexCab开发计划.md](../../docs/development/2026-12-14-NexCab开发计划.md)。
-
 ## 职责与边界
 
-`nexcab-transport` 是 **节点间 SSH 传输原型**：主动端通过一条 TCP 连接与被动端建立 SSH 会话，双方以 Ed25519 节点密钥做 `publickey` 认证；认证完成后任一端都可以在会话内按需开通新的 SSH `session` 通道作为双向业务流，对端通过 `accept_stream` 取得对应流。
+`nexcab-transport` 是 **节点间 SSH 传输层**：主动端通过一条 TCP 连接与被动端建立 SSH 会话，双方以 Ed25519 节点密钥做 `publickey` 认证；认证完成后任一端都可以在会话内按需开通新的 SSH `session` 通道作为双向业务流，对端通过 `accept_stream` 取得对应流。
 
-边界之外：
+传输层与其他模块按以下方式分工。
 
-- 业务流内的 `service.invoke` 元数据、`hello` 握手、协议版本/能力协商与错误帧属于 CAB-004 `nexcab-protocol` 和 CAB-010 的 `nexcab-daemon::session` dispatcher；本 crate 只提供认证上下文（`AuthenticatedPeer`）与会话/流类型；
-- CAB-009 在本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 绑定签名 token 与申请者公钥持有证明，过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流。CAB-010 在同一监听上接入 Ready 角色：`EnrollmentServerConfig::with_ready_sessions(sender)` 配置后，通过 `ready_key_authorized` 的节点以 `READY_USER`（用户名 `nexcab`）公钥认证成功并打开控制/业务通道时，服务器以 `TransportSession`（含认证身份 `AuthenticatedPeer`）交给 daemon 会话 dispatcher；未配置 sink 时 Ready 认证被拒绝，入网/恢复隔离不变。远端撤销通知（`relation.revoke` 控制流消息）与在途宽限期由 CAB-015 在 daemon 层实现。
-- 对端状态机、地址重解析、退避与重连属于 CAB-011；本 crate 不保存会话状态或自动重连；
-- 网关 HTTP 转发、TCP 监听转发与目录同步分别属于 `nexcab-gateway`、CAB-016、CAB-012。
+- 业务流内的 `service.invoke` 元数据、`hello` 握手、协议版本/能力协商与错误帧属于 `nexcab-protocol` 和 `nexcab-daemon::session` dispatcher；本 crate 只提供认证上下文（`AuthenticatedPeer`）与会话/流类型；
+- 本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 绑定签名 token 与申请者公钥持有证明，过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流。守护进程在同一监听上接入 Ready 角色：`EnrollmentServerConfig::with_ready_sessions(sender)` 配置后，通过 `ready_key_authorized` 的节点以 `READY_USER`（用户名 `nexcab`）公钥认证成功并打开控制/业务通道时，服务器以 `TransportSession`（含认证身份 `AuthenticatedPeer`）交给 daemon 会话 dispatcher；未配置 sink 时 Ready 认证被拒绝，入网/恢复隔离不变。远端撤销通知（`relation.revoke` 控制流消息）与在途宽限期由 daemon 层实现。
+- 对端状态机、地址重解析、退避与重连属于守护进程的 `peer` 模块；传输层管理活动会话内的通道状态，不负责自动重连；
+- 网关 HTTP 转发、TCP 监听转发与目录同步分别属于 `nexcab-gateway`、守护进程的 TCP 模块和目录模块。
 
 ## 适用场景与调用方式
 
 - 集成测试和节点会话层通过 `ServerConfig` + `TransportListener` 接受连接、通过 `ClientConfig` + `dial` 建立会话；
 - 每条已认证的 `TransportSession` 可并发承载多个 `TransportStream`，任何一端都可主动 `open_stream()`，不需要控制通道协调对端开流；
-- 流对象实现 Tokio `AsyncRead + AsyncWrite`，可承载未来业务帧或测试回显。
+- 流对象实现 Tokio `AsyncRead + AsyncWrite`，可承载业务帧或测试回显。
 
 ```rust
 use nexcab_transport::{ClientConfig, NodeKeypair, ServerConfig, TransportListener, dial};
@@ -109,7 +107,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 ## 已实现功能
 
 - 单条 TCP 连接上的 SSH 会话建立、Ed25519 `publickey` 双向认证与固定 host key 校验（支持完整公钥或 OpenSSH `SHA256:` 指纹 pin，认证身份始终由实际校验的 host key 导出）。
-- 仅授权公钥列表可认证；用户名为固定的 `nexcab`。
+- 常规服务端检查授权公钥列表，用户名固定为 `nexcab`。
 - 会话内任一端按需开通 `session` 通道作为业务流；`TransportStream` 读写与关闭隔离。
 - `AuthenticatedPeer` 认证身份与 `TransportSession::peer()`；`try_accept_stream()`/`close_streams_opened_before_ready_control_bytes()` 供 dispatcher 按 SSH 包序关闭对端 `session.ready` 之前打开的违规流（不误关 Ready 后立即打开的流）；`disconnect()` 供 dispatcher 关闭协议错误会话。
 - `ChannelCloseWatcher`（`TransportStream::closed_watcher()`）区分对端单向半关闭（`CHANNEL_EOF`，watcher 不触发、反向仍可传输）与完全关闭（`CHANNEL_CLOSE` 或 SSH 会话结束，watcher 立即完成）；供节点协议 1.0 TCP 转发在完全关闭时打断空闲读/阻塞写且不靠空闲超时。
@@ -120,15 +118,15 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 连接级 `StreamOrder`：handler 的 `channel_open_session` 与 `data` 回调按 SSH 包序记录事件序号及控制流累计字节；会话首选本地或对端打开的通道视为控制流；分发器读取对端 `session.ready` 帧后以对应控制数据事件为界。
 - Ready 角色监听移交：`EnrollmentServerConfig::with_ready_sessions` 将认证成功的 Ready 会话（含认证身份与通道队列）交给 daemon；入网/恢复路径不产生 Ready 会话。
 - 单会话多维并发流、超过初始窗口的大负载传输。
-- **已知限制（R7 背压探针，待方案裁定）**：同会话/同 TCP 连接内，通道控制消息（EOF/CLOSE/完成标记）与数据按 SSH 包序排队，接收端未消费数据超过通道缓冲时控制包会被队头阻塞；`ChannelCloseOnDrop`/本地 `CHANNEL_CLOSE` 会立刻从 russh 通道表移除该通道，对端随后到达的 `CHANNEL_WINDOW_ADJUST` 会触发 russh `WrongChannel` 并使整个 SSH 会话退出（重连后资源才归零）。4/8 MB 未读入口中止探针已复现该会话下线（`ClientHandler disconnected reason=Error(Ssh(WrongChannel))`）；详见 `r7-backpressure-session-drop.log` 与 R7 检查点报告。
+- **背压与会话关闭风险**：同会话/同 TCP 连接内，通道控制消息（EOF/CLOSE/完成标记）与数据按 SSH 包序排队，接收端未消费数据超过通道缓冲时控制包会被队头阻塞；`ChannelCloseOnDrop`/本地 `CHANNEL_CLOSE` 会立刻从 russh 通道表移除该通道，对端随后到达的 `CHANNEL_WINDOW_ADJUST` 会触发 russh `WrongChannel` 并使整个 SSH 会话退出（重连后资源才归零）。4/8 MB 未读入口中止探针已复现该会话下线（`ClientHandler disconnected reason=Error(Ssh(WrongChannel))`）。
 - 主动拨号自 TCP 连接起、被动端自 TCP 接入后起的握手/认证共享截止时间超时处理；超时/取消/释放时有界关闭底层连接并用同步关闭句柄使对端观察到 EOF。
 - 有界待接收流队列（64）与满队列行为：被动端拒绝超额通道，主动端立即关闭超额通道，不阻塞事件循环，排空后恢复。
 - `NodeKeypair` 生成、OpenSSH PEM 导出/导入、只接受 Ed25519、`node_id`/指纹派生、`Debug` 不泄露私钥。
 
-## 部分实现 / 原型 / 未实现项
+## 职责限制
 
-- 本 crate 是 **SSH 传输层**，不是完整节点协议栈：不包含 `hello`/`session.ready` 握手、协议版本/能力协商与心跳分发（CAB-010 的 `nexcab-daemon::session`）、业务流内 `service.invoke` 准入（CAB-014）或对端状态机/重连（CAB-011 的 `nexcab-daemon::peer`）；这些由 `nexcab-protocol` 与 `nexcab-daemon` 组合。
-- 节点关系持久化/管理面在 `nexcab-daemon` 与 `nexcab-protocol`；本 crate 负责受限 SSH 认证与入网控制通道、token/proof 原语及恢复失败统一拒绝/按公钥限流（`DEFAULT_RECOVERY_MAX_FAILURES=5`、`DEFAULT_RECOVERY_FAILURE_WINDOW=60s`，可经 `EnrollmentServerConfig::with_recovery_rate_limit` 测试配置）。远端撤销通知/宽限期（CAB-015）在 daemon 层实现，本 crate 仅提供控制通道传输；Ready 角色已由 CAB-010 移交 daemon 会话 dispatcher，业务准入与应答由 `nexcab-daemon::invoke` 通过 dispatcher 的业务流事件实现（CAB-014）。
+- 本 crate 是 **SSH 传输层**，不是完整节点协议栈：不包含 `hello`/`session.ready` 握手、协议版本/能力协商与心跳分发（`nexcab-daemon::session`）、业务流内 `service.invoke` 准入或对端状态机/重连（`nexcab-daemon::peer`）；这些由 `nexcab-protocol` 与 `nexcab-daemon` 组合。
+- 节点关系持久化/管理面在 `nexcab-daemon` 与 `nexcab-protocol`；本 crate 负责受限 SSH 认证与入网控制通道、token/proof 原语及恢复失败统一拒绝/按公钥限流（`DEFAULT_RECOVERY_MAX_FAILURES=5`、`DEFAULT_RECOVERY_FAILURE_WINDOW=60s`，可经 `EnrollmentServerConfig::with_recovery_rate_limit` 测试配置）。远端撤销通知/宽限期在 daemon 层实现，本 crate 仅提供控制通道传输；Ready 角色由传输层移交 daemon 会话 dispatcher，业务准入与应答由 `nexcab-daemon::invoke` 通过 dispatcher 的业务流事件实现。
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。
 
@@ -140,20 +138,19 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 
 ## 已知限制
 
-- 用户名固定为 `nexcab`，不支持配置化 SSH 用户名或其他认证方法。
+- 常规会话固定使用 `nexcab` 用户名和公钥认证。受限入网与恢复使用独立流程。
 - 仅支持 Ed25519 节点密钥；其他算法导入返回 `UnsupportedKeyAlgorithm`。
-- 被动端对超额通道拒绝（`CHANNEL_OPEN_FAILURE`），主动端对超额通道先确认后立即关闭（依赖 russh 在回调前确认通道的行为）；上限为常量 `INCOMING_STREAM_QUEUE = 64`，不可运行时配置。
+- 被动端对超额通道拒绝（`CHANNEL_OPEN_FAILURE`），主动端对超额通道先确认后立即关闭（客户端回调先确认再尝试投递）；上限为常量 `INCOMING_STREAM_QUEUE = 64`，不可运行时配置。
 - 待接收队列满时不会阻塞等待；依赖流队列排空后恢复，不保证无限并发开流。
 - `dial` 从发起 TCP 连接起对连接/握手/认证共享默认 10 秒截止时间（`ClientConfig::with_handshake_timeout` 可配）；`accept()` 等待来客 TCP 接入本身没有默认 10 秒超时，TCP 接入后才以 `ServerConfig::with_handshake_timeout` 的默认 10 秒预算执行 SSH 握手与认证；会话建立后单流读写没有内建超时或空闲超时。
 - 私钥 PEM 由 `write_openssh` 直接写出，不提供口令加密格式；身份文件权限保护由 `nexcab-daemon` 负责。
-- 本 crate 不提供连接重连、地址重解析或会话恢复；会话关闭后需调用方重新 `dial`（daemon 的 CAB-011 `peer` 模块负责重连与退避）。
+- 本 crate 不提供连接重连、地址重解析或会话恢复；会话关闭后需调用方重新 `dial`（daemon 的 `peer` 模块负责重连与退避）。
 - SSH 配置使用 russh 默认值（含默认加密/算法选择），未针对 FIPS/特定平台合规性验证。
 
 ## 相关文档
 
 - [快速开始](../../README.md)
-- [传输库选型与通道时序决策](../../.agents/notes/decisions/2026-12-14-传输库选型与通道时序.md)
-- [核心语言与节点传输决策](../../.agents/notes/decisions/2026-12-14-核心语言与节点传输.md)
+- [核心语言与 SSH 传输选型](../../.agents/notes/decisions/2026-12-14-核心语言与SSH传输选型.md)
 - [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
 - [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
 
