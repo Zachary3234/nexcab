@@ -5,7 +5,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const { isDeepStrictEqual: equal } = require("node:util");
-const { parseStrictJson, parseToml } = require("../../scripts/metadata.js");
+const { parseStrictJson, parseToml } = require("../lib/metadata.js");
 
 const { ROOT, digest, objectId, parseCli, pinned, rehearse, requireCheck, sameKeys } = require("./rehearse.js");
 
@@ -94,7 +94,7 @@ function versionCheck(mode, folder, manifest, binaries) {
   requireCheck(!within(fs.realpathSync(path.dirname(manifest)), directory) && !within(folder, directory),
     "use independent native build outputs");
   const args = [
-    path.join(ROOT, "scripts/check-versions.js"), "--mode", mode, "--json", "--check-ci",
+    path.join(ROOT, "scripts/checks/versions.js"), "--mode", mode, "--json", "--check-ci",
     "--frozen", path.join(folder, "frozen.json"), "--declaration", path.join(folder, "declaration.json"),
   ];
   for (const name of ["nexcab", "nexcabd"]) {
@@ -196,7 +196,7 @@ async function main() {
     });
     ({ values, positionals: [phase] } = parsed);
     if (values.help) {
-      console.log("Usage: node tests/release/first.js release-preflight|release-verify --manifest PATH --state PATH");
+      console.log("Usage: node scripts/release/first.js release-preflight|release-verify --manifest PATH --state PATH");
       console.log("       --state-sha256 DIGEST --inputs-sha256 DIGEST --dev-bin-dir DIR [--release-bin-dir DIR]");
       return;
     }

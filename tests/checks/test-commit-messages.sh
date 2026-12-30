@@ -2,9 +2,9 @@
 # Regression tests for commit-msg hook and commit-message range scanner.
 set -eu
 
-repo_dir="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+repo_dir="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 hook="$repo_dir/.githooks/commit-msg"
-scanner="$repo_dir/scripts/check-commit-messages.sh"
+scanner="$repo_dir/scripts/checks/commit-messages.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Shared fixtures and helpers for the split upgrade test domains.
-// Run the full suite through scripts/test-upgrade.js (aggregate entry).
+// Run the full suite through tests/upgrade/test-upgrade.js (aggregate entry).
 
 "use strict";
 
@@ -20,14 +20,14 @@ const os = require("node:os");
 const path = require("node:path");
 
 
-const REPO_ROOT = path.resolve(__dirname, "..");
+const REPO_ROOT = path.resolve(__dirname, "../../..");
 
-const PACKAGE_JS = path.join(REPO_ROOT, "scripts", "package.js");
-const NETWORK_FIXTURE = path.join(REPO_ROOT, "tests", "upgrade-fixture", "network.cjs");
-const JOURNAL_WRITER = path.join(REPO_ROOT, "tests", "upgrade-fixture", "journal.cjs");
-const DB = require("../tests/upgrade-fixture/database.cjs");
+const PACKAGE_JS = require.resolve("../../../scripts/build/package.js");
+const NETWORK_FIXTURE = path.join(__dirname, "network.cjs");
+const JOURNAL_WRITER = path.join(__dirname, "journal.cjs");
+const DB = require("./database.cjs");
 
-const native = require("../tests/upgrade-fixture/native.cjs");
+const native = require("./native.cjs");
 const { ENGINE } = native;
 const { PROTECTED_TABLES } = ENGINE;
 
@@ -852,7 +852,7 @@ function repackWithManifestMutation(work, sourceArchive, mutate) {
     const file = path.join(dir, name);
     return { name, mode: fs.statSync(file).mode & 0o777, data: fs.readFileSync(file) };
   });
-  fs.writeFileSync(output, require("./archive.js").writeTarGz(entries));
+  fs.writeFileSync(output, require("../../../scripts/lib/archive.js").writeTarGz(entries));
   return output;
 }
 

@@ -7,8 +7,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { isDeepStrictEqual: equal, parseArgs } = require("node:util");
-const { readTarGz, readZip } = require("../../scripts/archive.js");
-const { parseToml } = require("../../scripts/metadata.js");
+const { readTarGz, readZip } = require("../lib/archive.js");
+const { parseToml } = require("../lib/metadata.js");
 
 const ROOT = fs.realpathSync(path.join(__dirname, "../.."));
 const PLATFORMS = { linux: "tar.gz", windows: "zip" };
@@ -81,7 +81,7 @@ function expectedDependencies(platform) {
     .filter((entry) => !Object.hasOwn(entry, "source") && entry.name.startsWith("nexcab-"))
     .map((entry) => entry.name)
     .sort();
-  const { dependenciesText } = require("../../scripts/package.js");
+  const { dependenciesText } = require("../build/package.js");
   return Buffer.from(dependenciesText({ members }, digest(lock), platform));
 }
 
@@ -136,7 +136,7 @@ async function contents(archive, platform) {
 async function inspect(archive, platform, release, sha256, lock, nativeVersions) {
   const env = { PATH: process.env.PATH, TMPDIR: path.dirname(archive), NODE_PATH: process.env.NODE_PATH };
   const result = spawnSync(process.execPath, [
-    path.join(ROOT, "scripts/package.js"), "--verify", archive, "--platform", platform, "--arch", "x86_64",
+    path.join(ROOT, "scripts/build/package.js"), "--verify", archive, "--platform", platform, "--arch", "x86_64",
   ], { cwd: ROOT, env, timeout: 120_000 });
   requireCheck(result.status === 0, "package.js verification failed");
   const files = await contents(archive, platform);
@@ -253,7 +253,7 @@ async function main() {
       options: { manifest: true, trust: true, "trust-sha256": true, tag: true },
     }));
     if (values.help) {
-      console.log("Usage: node tests/release/rehearse.js --manifest PATH --trust PATH --trust-sha256 DIGEST --tag TAG");
+      console.log("Usage: node scripts/release/rehearse.js --manifest PATH --trust PATH --trust-sha256 DIGEST --tag TAG");
       return;
     }
   } catch (error) {

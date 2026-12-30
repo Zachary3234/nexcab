@@ -28,7 +28,7 @@ async function main() {
   try {
     const parsed = parseCli(process.argv.slice(2), { positionals: 2 });
     if (parsed.values.help) {
-      console.log("Usage: node tests/release/preflight.js ARCHIVE SHA256");
+      console.log("Usage: node scripts/release/preflight.js ARCHIVE SHA256");
       return;
     }
     ({ positionals: args } = parsed);

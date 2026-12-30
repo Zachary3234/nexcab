@@ -3,11 +3,11 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { writeTarGz, writeZip } = require("../../scripts/archive.js");
+const { writeTarGz, writeZip } = require("../../scripts/lib/archive.js");
 
 const {
   ROOT, PLATFORMS, digest, expectedDependencies, packageInventory, rehearse, readRootLock,
-} = require("./rehearse.js");
+} = require("../../scripts/release/rehearse.js");
 
 function encoded(value) {
   return Buffer.from(JSON.stringify(value));

@@ -7,16 +7,17 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 
-const ROOT = path.resolve(__dirname, "..");
-const SCRIPT = path.join("scripts", "check-docs.js");
+const ROOT = path.resolve(__dirname, "../..");
+const SCRIPT = path.join("scripts", "checks", "docs.js");
 const ENV = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
 );
 
 function createRepo() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexcab-docs-"));
-  fs.mkdirSync(path.join(root, "scripts"));
-  fs.copyFileSync(path.join(ROOT, SCRIPT), path.join(root, SCRIPT));
+  const checker = path.join(root, SCRIPT);
+  fs.mkdirSync(path.dirname(checker), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, SCRIPT), checker);
   const modules = path.join(ROOT, "node_modules");
   const link = path.join(root, "node_modules");
   if (process.platform === "win32") {

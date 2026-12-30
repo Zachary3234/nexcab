@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fault-matrix tests for the offline, explicit, recoverable upgrade tool.
-// Run with:  node --test scripts/test-upgrade.js
+// Run with:  node --test tests/upgrade/test-upgrade.js
 //
 // The suite builds a real installed scene (A) from the same prebuilt debug
 // binaries, then drives the target package's bin/nexcab update through
@@ -42,13 +42,13 @@
 
 // Aggregate entry for the upgrade fault-matrix suite. Each domain file
 // registers its tests with node:test; the shared scene/package fixtures live
-// in ./upgrade-test-fixture.js. Run with:
-//   node --test scripts/test-upgrade.js
+// in ./fixtures/scene.cjs. Run with:
+//   node --test tests/upgrade/test-upgrade.js
 
-require("./upgrade-test-fixture.js");
-require("./upgrade-tests/preflight-backup.js");
-require("./upgrade-tests/migrate-switch.js");
-require("./upgrade-tests/recover-rollback.js");
-require("./upgrade-tests/restore-new-root.js");
-require("./upgrade-tests/lock-service-gateway.js");
-require("./upgrade-tests/cli-package.js");
+require("./fixtures/scene.cjs");
+require("./scenarios/preflight-backup.js");
+require("./scenarios/migrate-switch.js");
+require("./scenarios/recover-rollback.js");
+require("./scenarios/restore-new-root.js");
+require("./scenarios/lock-service-gateway.js");
+require("./scenarios/cli-package.js");

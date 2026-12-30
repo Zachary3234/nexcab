@@ -3,7 +3,7 @@
 set -eu
 
 range="${1-HEAD}"
-hook="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/.githooks/commit-msg"
+hook="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)/.githooks/commit-msg"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 

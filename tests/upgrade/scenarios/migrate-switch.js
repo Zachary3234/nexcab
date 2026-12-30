@@ -1,6 +1,6 @@
 "use strict";
 
-// migrate-switch domain tests for the NexCab upgrade tool. Run through scripts/test-upgrade.js.
+// migrate-switch domain tests for the NexCab upgrade tool. Run through tests/upgrade/test-upgrade.js.
 
 const { spawn } = require("node:child_process");
 const assert = require("node:assert");
@@ -9,7 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { parse: parseToml } = require("smol-toml");
-const { withDatabase } = require("../../tests/upgrade-fixture/database.cjs");
+const { withDatabase } = require("../fixtures/database.cjs");
 
 const {
   ENGINE,
@@ -48,7 +48,7 @@ const {
   NETWORK_FIXTURE,
   parseShellCommand,
   setupBusinessScene,
-} = require("../upgrade-test-fixture.js");
+} = require("../fixtures/scene.cjs");
 
 
 function configTransform(set = {}) {

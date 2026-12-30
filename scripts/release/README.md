@@ -1,10 +1,10 @@
 # 首发包离线核对
 
-在 Linux 上使用 Node.js 20+，从源码根目录执行 `npm ci --ignore-scripts --no-audit --no-fund` 安装锁定的工具依赖。离线使用时请提前准备覆盖 `package-lock.json` 的 npm 缓存。工具只读输入，为包副本创建临时目录，调用 [S3 包检查](../../scripts/package.js)，退出时清理。不会执行包内程序、安装服务、创建 Git 引用或联系发布端点。夹具测试无需网络或 Rust 构建环境。
+在 Linux 上使用 Node.js 20+，从源码根目录执行 `npm ci --ignore-scripts --no-audit --no-fund` 安装锁定的工具依赖。离线使用时请提前准备覆盖 `package-lock.json` 的 npm 缓存。工具只读输入，为包副本创建临时目录，调用 [S3 包检查](../build/package.js)，退出时清理。不会执行包内程序、安装服务、创建 Git 引用或联系发布端点。夹具测试无需网络或 Rust 构建环境。
 
 ```sh
 node --test tests/release/test_rehearse.js
-node tests/release/rehearse.js --manifest "$MANIFEST" \
+node scripts/release/rehearse.js --manifest "$MANIFEST" \
   --trust "$RECEIPT" --trust-sha256 "$PIN" --tag v0.1.0
 ```
 
@@ -12,14 +12,14 @@ node tests/release/rehearse.js --manifest "$MANIFEST" \
 
 ## 只读输入
 
-从验收使用的冻结源码运行。发布清单与两包放在同一目录。使用 [S2 版本检查](../../scripts/check-versions.js) 的清单字段，摘要按文件原始字节计算 SHA-256，小写十六进制。
+从验收使用的冻结源码运行。发布清单与两包放在同一目录。使用 [S2 版本检查](../checks/versions.js) 的清单字段，摘要按文件原始字节计算 SHA-256，小写十六进制。
 
 - `version` 取工作区产品号，`tag` 为拟用正式标签。受控快照用 `channel=dev`、`source_commit=null`，`source_tree` 为实际导出的 Git 树。须从 Git 工作区外的独立导出构建，包内来源为 unknown，程序显示 `+dev.unknown`。正式包用 `channel=release`，提交及树均为 40 位且与包内干净来源一致。不得把快照改名为正式包。
 - `approvals` 填入互异的 `review`、`qa`、`owner` 审批记录标识。`packages` 为两条记录，每条含 `platform`（linux 或 windows）、`arch`（x86_64）、`version`、`path`（打包脚本生成的原文件名）、`size`（字节数）及 `sha256`。
-- 独立验收人从受信渠道交付验收记录及其外部摘要 `PIN`。记录含 `manifest_sha256`、`source_tree`、`baseline_commit`、已用标签列表 `used_tags` 和同树的完整 `version_check` 对象。后者取自有 Git 历史的候选工作树运行 `node scripts/check-versions.js --mode pr --baseline … --frozen … --declaration … --json` 的成功输出。缺少受信基准或审批时停止。工具检查报告字段，报告与候选的绑定及审批人权限须由独立验收人核实。
+- 独立验收人从受信渠道交付验收记录及其外部摘要 `PIN`。记录含 `manifest_sha256`、`source_tree`、`baseline_commit`、已用标签列表 `used_tags` 和同树的完整 `version_check` 对象。后者取自有 Git 历史的候选工作树运行 `node scripts/checks/versions.js --mode pr --baseline … --frozen … --declaration … --json` 的成功输出。缺少受信基准或审批时停止。工具检查报告字段，报告与候选的绑定及审批人权限须由独立验收人核实。
 - 记录的 `accepted.linux`、`accepted.windows` 各含验收包 `sha256`、独立干净复构包 `rebuild_sha256`、原生 `native_versions`（键为 nexcab、nexcabd，值为各自 `--version` 完整去尾换行输出）。复构须从同一树、同一锁及工具链按原步骤向新目录构建，保留两份包。摘要有差异即阻断，逐文件核实清单、程序与归档元数据，禁止覆盖原验收包或补填相同值。
 
-[测试夹具](fixtures.js) 展示字段结构，使用合成数据验证两种归档及异常路径，不能证明实机通过。敏感扫描只覆盖常见私钥头、个人路径与测试哨兵，须另做人工内容审查。核对包清单声明 MIT 许可证，且包内 LICENSE 与仓库许可全文一致。正式发布还需确认最终提交、运行正式标签检查、核验远端保护策略和签发授权。
+[测试夹具](../../tests/release/fixtures.js) 展示字段结构，使用合成数据验证两种归档及异常路径，不能证明实机通过。敏感扫描只覆盖常见私钥头、个人路径与测试哨兵，须另做人工内容审查。核对包清单声明 MIT 许可证，且包内 LICENSE 与仓库许可全文一致。正式发布还需确认最终提交、运行正式标签检查、核验远端保护策略和签发授权。
 
 若发现坏包，先停止分发，保全原包、验收记录和摘要，按平台与版本通知受影响用户。首发无正式前版，原型数据目录须隔离。无已证实的恢复路径时停服保留数据，等待修复。修复后使用新版本和新标签重新构建、双平台验收并复核审批，不覆盖旧制品。
 
@@ -30,7 +30,7 @@ node tests/release/rehearse.js --manifest "$MANIFEST" \
 更换工具链、依赖、特性、目标或补丁时，在 Linux 上用固定 Rust 工具链及其 `rust-docs` 组件复核声明。预先准备三个 x86_64 目标的 Cargo 缓存，并按[工程说明](../../docs/README.md)离线准备 russh。
 
 ```sh
-node tests/release/notices.js
+node scripts/release/notices.js
 ```
 
 [核对工具](notices.js)按 `cargo tree --locked --offline --edges normal` 读取 CLI 与守护进程在 Linux GNU、Linux musl 和 Windows MSVC 下的依赖并集。它按锁中摘要核对归档，补丁使用固定的上游 SHA-256。需要更新时，用 `--print rust` 输出到独立临时文件。复核差异和归属后再替换源文件，重新执行上面的检查并重打受影响的包。
@@ -43,7 +43,7 @@ node tests/release/notices.js
 
 ## 正式首发核对
 
-[首发操作指南](../../docs/development/2026-12-28-首发操作指南.md)说明执行顺序与责任。[first.js](first.js) 只核对首次 `v0.1.0` 建标前和建标后的材料。它复用 [rehearse.js](rehearse.js) 检查两个正式包，用[版本检查器](../../scripts/check-versions.js)重新验证受信输入。运行环境为 Linux、Node.js 20+、Git 完整历史和已准备好离线依赖的项目 Rust 工具链。检查脚本自身须经独立核准。它不会写真实台账、创建引用、上传或公开制品。
+[首发操作指南](../../docs/development/2026-12-28-首发操作指南.md)说明执行顺序与责任。[first.js](first.js) 只核对首次 `v0.1.0` 建标前和建标后的材料。它复用 [rehearse.js](rehearse.js) 检查两个正式包，用[版本检查器](../checks/versions.js)重新验证受信输入。运行环境为 Linux、Node.js 20+、Git 完整历史和已准备好离线依赖的项目 Rust 工具链。检查脚本自身须经独立核准。它不会写真实台账、创建引用、上传或公开制品。
 
 ### 输入文件
 
@@ -78,7 +78,7 @@ node tests/release/notices.js
 制作独立回执时，将以下命令的完整 JSON 作为 `version_check`，并核实退出码为 0。`TRUST` 指向受信目录，`MANIFEST` 指向暂存目录的清单。其余操作使用同一批只读文件。
 
 ```sh
-node scripts/check-versions.js --mode pr --check-ci --json \
+node scripts/checks/versions.js --mode pr --check-ci --json \
   --frozen "$TRUST/frozen.json" --declaration "$TRUST/declaration.json" \
   --bin-nexcab "$DEV_BIN/nexcab" --bin-nexcabd "$DEV_BIN/nexcabd"
 ```
@@ -86,7 +86,7 @@ node scripts/check-versions.js --mode pr --check-ci --json \
 建标前从外部保管方取得原始 `inputs.json` 的独立摘要 `INPUTS_PIN` 和本次 `state.json` 的独立摘要 `STATE_PIN`。首次检查只受理 `none` 与 `reset-available`，已完成预检的同组续办只受理 `preflight-verified` 与 `reset-reserved`。续办必须取原始预检记录中的 `INPUTS_PIN`。
 
 ```sh
-node tests/release/first.js release-preflight \
+node scripts/release/first.js release-preflight \
   --manifest "$MANIFEST" --state "$TRUST/state.json" \
   --state-sha256 "$STATE_PIN" --inputs-sha256 "$INPUTS_PIN" \
   --dev-bin-dir "$DEV_BIN"
@@ -95,7 +95,7 @@ node tests/release/first.js release-preflight \
 仅在外部负责人完成首次预检登记、单独获准建标、核实本地和远端标签指向并记下 `tag-created` 后，才执行下一条。使用**新的状态导出和对应的独立摘要**，仍从原预检记录取得同一个 `INPUTS_PIN`，不从新状态文件自行推导。脚本要求 `reset-reserved` 并额外运行 `--mode tag`。本地缺少引用、远端与本地不一致、标签已建但台账尚未补记时，停止并按指南核实现场。
 
 ```sh
-node tests/release/first.js release-verify \
+node scripts/release/first.js release-verify \
   --manifest "$MANIFEST" --state "$TRUST/state.json" \
   --state-sha256 "$STATE_PIN" --inputs-sha256 "$INPUTS_PIN" \
   --dev-bin-dir "$DEV_BIN" --release-bin-dir "$RELEASE_BIN"
@@ -103,7 +103,7 @@ node tests/release/first.js release-verify \
 
 仅将退出 0 且 `checks_passed=true` 解释为本地检查通过。`release_authorized` 始终为假。脚本不连接远端，不判断外部权限、台账的真实性和时效性，也不负责已验证后的续传、发布、激活、撤回或恢复。后续状态沿用[发布规则](../../docs/development/2026-12-24-版本与发布规则.md)。
 
-在项目根目录运行 `node --test tests/release/test_*.js` 可复验[合成材料](test_first.js)。测试中 Git 现场和版本结果为模拟输入，两种格式的归档由真实检查器核对，不能据此申请真实发布。
+在项目根目录运行 `node --test tests/release/test_*.js` 可复验[合成材料](../../tests/release/test_first.js)。测试中 Git 现场和版本结果为模拟输入，两种格式的归档由真实检查器核对，不能据此申请真实发布。
 
 ## Linux 快照单包预检
 
@@ -117,9 +117,9 @@ node tests/release/first.js release-verify \
   export NEXCAB_RELEASE_CHANNEL=dev
   export CARGO_NET_OFFLINE=true
   export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:?}=/cargo"$'\x1f'"--remap-path-prefix=$PWD=/src"
-  node scripts/package.js --platform linux --arch x86_64 --out "${OUT:?}"
+  node scripts/build/package.js --platform linux --arch x86_64 --out "${OUT:?}"
 )
-node tests/release/preflight.js "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$SHA256"
+node scripts/release/preflight.js "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$SHA256"
 ```
 
 `--remap-path-prefix` 用于避免 Rust 程序包含源码或依赖缓存中的个人路径。仍有敏感路径时检查其他构建输入并重新构建。打包器在 Linux tar 与 Windows zip 内写入统一的文件权限。两种包的 `manifest.json` 和 `SHA256SUMS` 均须为 0644。
@@ -140,7 +140,7 @@ node tests/release/preflight.js "$OUT/nexcab-0.1.0-linux-x86_64.tar.gz" "$SHA256
 
 - `source.tar`：从冻结树导出且成员位于归档根的源码归档，以及独立记录的归档
   SHA-256 和源树指纹。构建根须在 Git 工作区外，`a` 和 `b` 须为全新目录。
-- `russh-0.66.2.crate`：原始 russh 归档，由[准备脚本](../../scripts/prepare-russh.js)
+- `russh-0.66.2.crate`：原始 russh 归档，由[准备脚本](../build/prepare-russh.js)
   离线校验并应用项目补丁。
 - `rt`：独立的 Rust 1.100.0 MSVC 工具链目录，包含 `bin/rustc.exe`、`bin/cargo.exe`。
 - `cargo`：已按 `Cargo.lock` 准备的离线 Cargo 缓存。
@@ -178,7 +178,7 @@ if ($shortRoot -ne $buildRoot) { $env:CL += " /pathmap:$shortRoot=C:\build" }
 
 $checkPaths = @'
 const fs = require("node:fs");
-const { readZip } = require("./scripts/archive.js");
+const { readZip } = require("./scripts/lib/archive.js");
 const [archive, ...roots] = process.argv.slice(2);
 const needles = roots.flatMap((root) => {
   const value = root.toLowerCase();
@@ -232,13 +232,13 @@ foreach ($lane in 'a', 'b') {
     try {
         & npm ci --offline --ignore-scripts --no-audit --no-fund --cache "$buildRoot\npm-cache"
         if ($LASTEXITCODE) { throw 'Locked Node.js dependencies unavailable' }
-        & node scripts/prepare-russh.js --offline
+        & node scripts/build/prepare-russh.js --offline
         if ($LASTEXITCODE) { throw 'russh preparation failed' }
-        & node scripts/package.js --platform windows --arch x86_64 --out $out
+        & node scripts/build/package.js --platform windows --arch x86_64 --out $out
         if ($LASTEXITCODE) { throw 'Windows packaging failed' }
         $archive = Get-ChildItem -LiteralPath $out -Filter 'nexcab-*-windows-x86_64.zip' -File
         if (@($archive).Count -ne 1) { throw 'Expected one Windows package' }
-        & node scripts/package.js --verify $archive.FullName --platform windows --arch x86_64
+        & node scripts/build/package.js --verify $archive.FullName --platform windows --arch x86_64
         if ($LASTEXITCODE) { throw 'Windows package verification failed' }
         foreach ($name in 'nexcab', 'nexcabd') {
             $binary = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-msvc\release\$name.exe"

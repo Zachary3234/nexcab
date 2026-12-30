@@ -13,14 +13,15 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 ## 目录与验证
 
 - `crates/`：Rust workspace 的功能 crate。
-- `tests/`：可复用测试与隔离验证 package；独立 package 的运行方式见其 README。
-- `scripts/`：构建准备、检查、打包与升级工具。`.githooks/` 存放本地校验钩子。
+- `scripts/` 按职责分为 `build/`、`checks/`、`release/` 和共享模块 `lib/`。入口见[开发工具与测试](docs/README.md#开发工具与测试)。`.githooks/` 存放本地校验钩子。
+- `tests/` 存放各类回归、测试夹具和独立验证项目。升级场景与夹具集中在 `tests/upgrade/`。
+- `packaging/` 只放随包交付的 Linux、Windows 安装维护文件与第三方声明。
 - 项目语言工具链限 Rust 和 Node.js，测试、发布与内嵌脚本也遵守此约束。沿用 Bash、PowerShell 及系统原生构建工具作为平台入口。npm 开发依赖锁定精确版本，安装用 `npm ci --ignore-scripts --no-audit --no-fund`，不得让离线升级依赖开发环境。
 - `.agents/skills/`：按需加载的项目技能。
 
 Rust 最低版本以 `Cargo.toml` 的 `rust-version` 为准，Node.js 要求以 `package.json` 为准。使用已有工具链，宿主依赖与临时目录遵守上级规范。
 
-在首次 Cargo 构建或测试前先完成 `node scripts/prepare-russh.js`。已缓存原始归档时可加 `--offline`。
+在首次 Cargo 构建或测试前先完成 `node scripts/build/prepare-russh.js`。已缓存原始归档时可加 `--offline`。
 
 Rust 变更按影响范围先做定向验证，交付前执行与 [.github/workflows/ci.yml](.github/workflows/ci.yml) 一致的工作区检查：
 
@@ -32,11 +33,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
 ```
 
-文档变更运行 `node scripts/check-docs.js`；该工具读取 **Git 暂存区**，未暂存的修改不在检查范围内。依赖准备与钩子启用见 [docs/README.md](docs/README.md#维护文档)。修改检查脚本时另运行对应回归：
+文档变更运行 `node scripts/checks/docs.js`；该工具读取 **Git 暂存区**，未暂存的修改不在检查范围内。依赖准备与钩子启用见 [docs/README.md](docs/README.md#维护文档)。修改检查脚本时另运行对应回归：
 
 ```sh
-node --test scripts/test-docs.js
-./scripts/test-commit-messages.sh
+node --test tests/checks/test-docs.js
+./tests/checks/test-commit-messages.sh
 ```
 
 纯文档变更无需运行 Rust 全套检查。交付说明写明修改、实际检查范围、命令、结果及未验证项；平台验证要求遵守上级规范，不把单平台结果当作跨平台通过。
@@ -65,4 +66,4 @@ node --test scripts/test-docs.js
 - 整个 subject 为 ASCII 英文且不超过 72 字符；summary 用具体的英文祈使句，无句尾句号。
 - 普通提交不带 body。实际 merge 使用 `Merge ...`，大型聚合提交使用 `(merge)` scope；两者须有 body，以 `- ` 列出改动，英文且每行不超过 72 字符，与 subject 间空一行。破坏性变更的 `BREAKING CHANGE:` footer 须符合现有校验器要求。
 - subject 与 body 不含外部追踪编号、`#123` 等外部 issue 引用、mention 链接或外部 URL；内部任务编号仅允许 `CAB-<数字>`。已提交正文中以 `#` 开头的行是真实内容，修订时不得丢弃。
-- 校验实现见 [.githooks/commit-msg](.githooks/commit-msg)，Git 范围检查见 [scripts/check-commit-messages.sh](scripts/check-commit-messages.sh)；本地与 CI 使用同一规则。
+- 校验实现见 [.githooks/commit-msg](.githooks/commit-msg)，Git 范围检查见 [scripts/checks/commit-messages.sh](scripts/checks/commit-messages.sh)；本地与 CI 使用同一规则。

@@ -32,6 +32,9 @@ const PROTECTED_FILES = new Set([
   'crates/daemon/src/storage/template.rs',
 ]);
 const PROTECTED_CHECKER_FILES = new Set([
+  'scripts/checks/versions.js',
+  'tests/checks/test-versions.js',
+  // Baselines predating the move must also protect deletion of the original files.
   'scripts/check-versions.js',
   'scripts/test-versions.js',
   '.github/workflows/ci.yml',
@@ -47,7 +50,7 @@ const DECLARATION_FIELDS = [
 ];
 
 function usage() {
-  return `Usage: node scripts/check-versions.js [options]
+  return `Usage: node scripts/checks/versions.js [options]
 
 Options:
   --mode <dev|pr|candidate|tag>   Check input class (default: dev)
@@ -69,7 +72,7 @@ Options:
 function parseArgs(argv) {
   const options = {
     mode: 'dev',
-    root: path.resolve(__dirname, '..'),
+    root: path.resolve(__dirname, '../..'),
     baseline: null,
     frozen: null,
     declaration: null,
@@ -383,9 +386,9 @@ function checkCiAssertions(add, root, expectedDisplay) {
     'ci-version-assertion',
     'workflow expected lines',
     mismatches.length === 0 ? (hardcoded ? `${hardcoded} assertion(s) match` : 'no hard-coded expected lines') : mismatches.join('; '),
-    `expected="nexcab ${expectedDisplay}" and expected="nexcabd ${expectedDisplay}" or delegate to scripts/check-versions.js`,
+    `expected="nexcab ${expectedDisplay}" and expected="nexcabd ${expectedDisplay}" or delegate to scripts/checks/versions.js`,
     mismatches.length === 0,
-    mismatches.length === 0 ? '' : 'replace hard-coded version expectations with scripts/check-versions.js or the derived channel version',
+    mismatches.length === 0 ? '' : 'replace hard-coded version expectations with scripts/checks/versions.js or the derived channel version',
   );
 }
 

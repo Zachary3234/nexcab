@@ -8,16 +8,16 @@
     "node": ">=20"
   },
   "scripts": {
-    "check-docs": "node scripts/check-docs.js",
-    "check-versions": "node scripts/check-versions.js",
-    "package": "node scripts/package.js",
-    "test-docs": "node --test scripts/test-docs.js",
-    "test-versions": "node --test scripts/test-versions.js",
-    "test-prepare": "node --test scripts/test-prepare-russh.js",
-    "test-archives": "node --test scripts/test-archive.js scripts/test-upgrade-windows.js",
+    "check-docs": "node scripts/checks/docs.js",
+    "check-versions": "node scripts/checks/versions.js",
+    "package": "node scripts/build/package.js",
+    "test-docs": "node --test tests/checks/test-docs.js",
+    "test-versions": "node --test tests/checks/test-versions.js",
+    "test-prepare": "node --test tests/build/test-prepare-russh.js",
+    "test-archives": "node --test tests/build/test-archive.js tests/upgrade/test-upgrade-windows.js",
     "test-release": "node --test tests/release/test_first.js tests/release/test_rehearse.js",
-    "test-packaging": "node --test scripts/test-packaging.js",
-    "test-upgrade": "node --test scripts/test-upgrade.js"
+    "test-packaging": "node --test tests/build/test-packaging.js",
+    "test-upgrade": "node --test tests/upgrade/test-upgrade.js"
   },
   "devDependencies": {
     "buffer-crc32": "1.0.0",

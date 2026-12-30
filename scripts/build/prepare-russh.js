@@ -19,7 +19,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { isDeepStrictEqual, parseArgs } = require('node:util');
 
-const ROOT = path.resolve(__dirname, '..');
+const ROOT = path.resolve(__dirname, '../..');
 const VERSION = 'russh-0.66.2';
 const VERSION_CRATE = VERSION + '.crate';
 const PATCH_NAME = VERSION + '.patch';
@@ -234,7 +234,7 @@ async function prepare(root, options) {
 }
 
 async function main() {
-  const usage = 'Usage: node scripts/prepare-russh.js [--offline]';
+  const usage = 'Usage: node scripts/build/prepare-russh.js [--offline]';
   let values;
   try {
     ({ values } = parseArgs({

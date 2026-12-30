@@ -1,6 +1,6 @@
 "use strict";
 
-// lock-service-gateway domain tests for the NexCab upgrade tool. Run through scripts/test-upgrade.js.
+// lock-service-gateway domain tests for the NexCab upgrade tool. Run through tests/upgrade/test-upgrade.js.
 
 const { spawn, spawnSync } = require("node:child_process");
 const assert = require("node:assert");
@@ -47,7 +47,7 @@ const {
   makeSystemdVerifyFixture,
   stubVerificationDaemon,
   NETWORK_FIXTURE,
-} = require("../upgrade-test-fixture.js");
+} = require("../fixtures/scene.cjs");
 
 function stopUserService(ctx, timeout_ms) {
   return callNative({ op: "service-stop", ctx, timeout_ms });

@@ -20,9 +20,23 @@
 
 依赖和工具链见[选型说明](development/2026-12-19-依赖与工具链选型.md)。版本与发布规则见[版本与发布规则](development/2026-12-24-版本与发布规则.md)；首次部署目标契约见[首次部署版本契约](architecture/2026-12-24-首次部署版本契约.md)。
 
+## 开发工具与测试
+
+在仓库根目录运行下列命令。常用入口由 [package.json](../package.json) 统一定义。
+
+| 用途 | 工具或随包文件 | 对应测试 |
+| --- | --- | --- |
+| 准备依赖与打包 | [scripts/build](../scripts/build/) | [tests/build](../tests/build/) · `npm run test-prepare`、`npm run test-packaging` |
+| 文档、提交说明与版本检查 | [scripts/checks](../scripts/checks/) | [tests/checks](../tests/checks/) · `npm run test-docs`、`./tests/checks/test-commit-messages.sh`、`npm run test-versions` |
+| 发布前核对与离线演练 | [scripts/release](../scripts/release/README.md) | [tests/release](../tests/release/) · `npm run test-release` |
+| 归档与元数据解析 | [scripts/lib](../scripts/lib/) | [归档回归](../tests/build/test-archive.js) · `npm run test-archives`，在 Windows 上还会验证原生解包 |
+| 安装维护与升级恢复 | [Linux](../packaging/linux/) 和 [Windows](../packaging/windows/) 随包文件，原生升级由 `nexcab update` 启动 | [tests/upgrade](../tests/upgrade/README.md) · Linux 上运行 `npm run test-upgrade` |
+
+独立验证项目各自维护入口，见 [Windows 验证](../tests/windows-validation/README.md)、[稳定性测试](../tests/stability/README.md)和 [Hyper 适配验证](../tests/hyper-adapter/README.md)。
+
 ## 准备构建与测试
 
-首次构建前运行 `node scripts/prepare-russh.js` 校验并准备 russh。已有归档时可使用 `--offline`。仅构建两个 Rust 程序时，准备脚本使用 Node.js 内置模块、Git 和系统 tar。
+首次构建前运行 `node scripts/build/prepare-russh.js` 校验并准备 russh。已有归档时可使用 `--offline`。仅构建两个 Rust 程序时，准备脚本使用 Node.js 内置模块、Git 和系统 tar。
 
 运行文档检查、打包和发布核验前，在仓库根目录安装锁定的 npm 开发依赖。完整升级测试使用 Node.js 22.14 及以上版本的内置 SQLite，CI 使用 Node.js 24。各工具用途见[依赖与工具链选型](development/2026-12-19-依赖与工具链选型.md)。
 
@@ -30,7 +44,7 @@
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
-node scripts/prepare-russh.js
+node scripts/build/prepare-russh.js
 cargo build --workspace --locked
 npm run test-archives
 ```
@@ -39,16 +53,16 @@ Linux 可继续运行 `npm run test-upgrade`。使用离线依赖时，先准备
 
 ## 维护文档
 
-提交前启用[提交前检查](../.githooks/pre-commit)与[提交消息检查](../.githooks/commit-msg)，并运行[引用检查器](../scripts/check-docs.js)（需 Node.js 20 或更高版本，依赖见 [package.json](../package.json)）：
+提交前启用[提交前检查](../.githooks/pre-commit)与[提交消息检查](../.githooks/commit-msg)，并运行[引用检查器](../scripts/checks/docs.js)（需 Node.js 20 或更高版本，依赖见 [package.json](../package.json)）：
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
 git config --local core.hooksPath .githooks
-node scripts/check-docs.js
+node scripts/checks/docs.js
 ```
 
 引用检查器读取 Git 暂存区，未跟踪的文件不能作为依据；命令示例、运行时路径和设计论断仍需人工核实。
 
-版本一致性检查运行 `node scripts/check-versions.js --mode dev|pr|candidate|tag`（默认 `dev`；CI 以 `--mode dev --check-ci` 接入），模式、参数与基线要求见[版本与发布规则](development/2026-12-24-版本与发布规则.md)；修改版本检查脚本时运行 `node --test scripts/test-versions.js`。
+版本一致性检查运行 `node scripts/checks/versions.js --mode dev|pr|candidate|tag`（默认 `dev`；CI 以 `--mode dev --check-ci` 接入），模式、参数与基线要求见[版本与发布规则](development/2026-12-24-版本与发布规则.md)；修改版本检查脚本时运行 `node --test tests/checks/test-versions.js`。
 
 准备 russh 必须在 Cargo 构建或测试开始前完成，不可与 Cargo 并行执行。

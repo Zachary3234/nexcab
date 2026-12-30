@@ -5,8 +5,8 @@ const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { readTarGz } = require("../../scripts/archive.js");
-const { parseToml } = require("../../scripts/metadata.js");
+const { readTarGz } = require("../lib/archive.js");
+const { parseToml } = require("../lib/metadata.js");
 
 const { ROOT, digest, parseCli, requireCheck } = require("./rehearse.js");
 
@@ -164,7 +164,7 @@ async function main() {
   try {
     const parsed = parseCli(process.argv.slice(2), { options: { print: false } });
     if (parsed.values.help) {
-      console.log("Usage: node tests/release/notices.js [--print rust]");
+      console.log("Usage: node scripts/release/notices.js [--print rust]");
       return;
     }
     component = parsed.values.print;

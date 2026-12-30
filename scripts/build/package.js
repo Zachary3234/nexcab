@@ -2,9 +2,9 @@
 // Offline package builder and verifier for NexCab distribution archives.
 //
 // Builds one archive per platform from a whitelist of packaged files:
-//   node scripts/package.js --platform linux|windows [--arch x86_64]
+//   node scripts/build/package.js --platform linux|windows [--arch x86_64]
 //        [--out <dir>] [--bin-dir <dir>] [--skip-build] [--version <x.y.z>] [--upgrade <descriptor.json>]
-//   node scripts/package.js --verify <archive> [--platform linux|windows]
+//   node scripts/build/package.js --verify <archive> [--platform linux|windows]
 //        [--arch x86_64]
 //
 "use strict";
@@ -14,10 +14,10 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { readTarGz, readZip, validateZipEntries, writeTarGz, writeZip } = require("./archive");
-const { parseStrictJson } = require("./metadata");
+const { readTarGz, readZip, validateZipEntries, writeTarGz, writeZip } = require("../lib/archive.js");
+const { parseStrictJson } = require("../lib/metadata.js");
 
-const REPO_ROOT = path.resolve(__dirname, "..");
+const REPO_ROOT = path.resolve(__dirname, "../..");
 const VALID_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/;
 const WINDOWS_TARGET = "x86_64-pc-windows-msvc";
 
@@ -109,9 +109,9 @@ function parseArgs(argv) {
       case "--help":
       case "-h":
         console.log(
-          "Usage: node scripts/package.js --platform linux|windows [--arch <arch>] " +
+          "Usage: node scripts/build/package.js --platform linux|windows [--arch <arch>] " +
             "[--out <dir>] [--bin-dir <dir>] [--skip-build] [--version <x.y.z>] [--upgrade <descriptor.json>]\n" +
-            "       node scripts/package.js --verify <archive> [--platform <platform>] [--arch <arch>]",
+            "       node scripts/build/package.js --verify <archive> [--platform <platform>] [--arch <arch>]",
         );
         process.exit(0);
         break;

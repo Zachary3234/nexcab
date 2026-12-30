@@ -6,8 +6,8 @@ const { gzipSync, gunzipSync } = require("node:zlib");
 const crc32 = require("buffer-crc32");
 const { zipSync } = require("fflate");
 const { Header } = require("tar");
-const { readTarGz, readZip, validateZipEntries, writeTarGz, writeZip } = require("./archive.js");
-const { parseStrictJson } = require("./metadata.js");
+const { readTarGz, readZip, validateZipEntries, writeTarGz, writeZip } = require("../../scripts/lib/archive.js");
+const { parseStrictJson } = require("../../scripts/lib/metadata.js");
 
 const entries = [
   { name: "bin/", mode: 0o755, type: "directory" },

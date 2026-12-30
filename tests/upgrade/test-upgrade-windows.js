@@ -7,9 +7,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { writeZip } = require("./archive.js");
+const { writeZip } = require("../../scripts/lib/archive.js");
 
-const project = path.resolve(__dirname, "..");
+const project = path.resolve(__dirname, "../..");
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const windowsOnly = { skip: process.platform !== "win32" && "requires native Windows binaries" };
 
@@ -23,7 +23,7 @@ function fixture(t, version) {
   const destination = path.join(root, "解包 [test] $");
   const dist = path.join(root, "dist");
   const packed = spawnSync(process.execPath, [
-    "scripts/package.js", "--platform", "windows", "--arch", "x86_64",
+    "scripts/build/package.js", "--platform", "windows", "--arch", "x86_64",
     "--skip-build", "--bin-dir", bin, "--out", dist,
     ...(version ? ["--version", version] : []),
   ], { cwd: project, encoding: "utf8" });

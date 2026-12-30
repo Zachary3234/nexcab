@@ -6,8 +6,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
 
-const { TAG, VERSIONS, check, versionCheck } = require("./first.js");
-const { ROOT, PLATFORMS, digest, rehearse } = require("./rehearse.js");
+const { TAG, VERSIONS, check, versionCheck } = require("../../scripts/release/first.js");
+const { ROOT, PLATFORMS, digest, rehearse } = require("../../scripts/release/rehearse.js");
 const { ArchiveFixture, encoded } = require("./fixtures.js");
 
 const COMMIT = "c".repeat(40);

@@ -83,7 +83,7 @@ pub(super) fn point(name: &str) {
 }
 
 #[test]
-#[ignore = "invoked by tests/upgrade-fixture/native.cjs with an isolated scene"]
+#[ignore = "invoked by tests/upgrade/fixtures/native.cjs with an isolated scene"]
 fn drive() {
     let request: Value = serde_json::from_str(&env::var("NEXCAB_TEST_REQUEST").unwrap()).unwrap();
     let code = if let Some(args) = request["args"].as_array() {

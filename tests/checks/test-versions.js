@@ -10,7 +10,7 @@ const { once } = require('node:events');
 const { text } = require('node:stream/consumers');
 const test = require('node:test');
 
-const SCRIPT = path.join(__dirname, 'check-versions.js');
+const SCRIPT = require.resolve('../../scripts/checks/versions.js');
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -265,7 +265,7 @@ test('pr mode requires trusted baseline, declaration and blocks undeclared sampl
 
 test('pr mode blocks missing declaration field and checker self-modification', (t) => {
   const fixture = initRepo(t);
-  const checker = path.join(fixture.root, 'scripts', 'check-versions.js');
+  const checker = path.join(fixture.root, 'scripts', 'checks', 'versions.js');
   fs.mkdirSync(path.dirname(checker), { recursive: true });
   fs.writeFileSync(checker, '// baseline checker fixture\n');
   git(fixture.root, ['add', '.']);
@@ -396,6 +396,55 @@ test('pr mode binds exact added and deleted paths in a real Git working tree', (
   assert.ok(badRef.json.checks.some((check) => check.object === 'trusted-frozen-baseline' && !check.ok));
 });
 
+test('moving the version checker and its tests requires approval for both sides of each move', (t) => {
+  const { root, dir, binDir } = initRepo(t);
+  const moves = [
+    ['scripts/check-versions.js', 'scripts/checks/versions.js'],
+    ['scripts/test-versions.js', 'tests/checks/test-versions.js'],
+  ];
+  const approvals = [];
+  for (const [from, to] of moves) {
+    const bytes = `// fixture for ${from}\n`;
+    fs.mkdirSync(path.dirname(path.join(root, from)), { recursive: true });
+    fs.writeFileSync(path.join(root, from), bytes);
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+    approvals.push(
+      { file: from, old_sha256: hash, new_sha256: 'absent', approver: 'release-owner' },
+      { file: to, old_sha256: 'absent', new_sha256: hash, approver: 'release-owner' },
+    );
+  }
+  git(root, ['add', '.']);
+  git(root, ['commit', '-m', 'record original checker paths']);
+  for (const [from, to] of moves) {
+    fs.mkdirSync(path.dirname(path.join(root, to)), { recursive: true });
+    fs.renameSync(path.join(root, from), path.join(root, to));
+  }
+  // The removed files are tracked, while their replacements are still untracked.
+  const frozen = path.join(dir, 'moved-tools.json');
+  const spec = {
+    baseline_commit: git(root, ['rev-parse', 'HEAD']),
+    baseline_tree: git(root, ['rev-parse', 'HEAD^{tree}']),
+    allowed_files: moves.flat(),
+    samples: {},
+  };
+  const display = devDisplay(root, '0.1.0');
+  const args = ['--mode', 'pr', '--root', root, '--frozen', frozen,
+    '--declaration', writeDeclaration(dir),
+    '--bin-nexcab', writeBin(binDir, 'nexcab', display),
+    '--bin-nexcabd', writeBin(binDir, 'nexcabd', display)];
+  for (const missing of approvals) {
+    const entries = approvals.filter((entry) => entry !== missing);
+    fs.writeFileSync(frozen, JSON.stringify({ ...spec, approved_reset: entries }));
+    const result = runChecker(args);
+    assert.equal(result.status, 1, result.stdout);
+    const failures = result.json.checks.filter((check) => !check.ok).map((check) => check.object);
+    assert.deepEqual(failures, [`protected-drift:${missing.file}`], result.stdout);
+  }
+  fs.writeFileSync(frozen, JSON.stringify({ ...spec, approved_reset: approvals }));
+  const accepted = runChecker(args);
+  assert.equal(accepted.status, 0, accepted.stdout);
+});
+
 test('pr mode rejects frozen baseline inside candidate root', (t) => {
   const fixture = initRepo(t);
   const inside = path.join(fixture.root, 'frozen.json');
@@ -522,7 +571,7 @@ test('ci hard-coded version assertion mismatch is blocked', (t) => {
   ]);
   assert.equal(result.status, 1);
   assert.ok(result.json.checks.some((check) => !check.ok && check.object === 'ci-version-assertion'));
-  fs.writeFileSync(ci, 'run: node scripts/check-versions.js --mode dev --check-ci\n');
+  fs.writeFileSync(ci, 'run: node scripts/checks/versions.js --mode dev --check-ci\n');
   const fixed = runChecker([
     '--mode', 'dev',
     '--root', fixture.root,
@@ -537,7 +586,7 @@ test('frozen-only mode binds baseline commit/tree and blocks unapproved tracked 
   const fixture = initRepo(t);
   const sampleRel = 'docs/protocols/samples/checker-sample.frame.hex';
   const sample = path.join(fixture.root, sampleRel);
-  const checker = path.join(fixture.root, 'scripts', 'check-versions.js');
+  const checker = path.join(fixture.root, 'scripts', 'checks', 'versions.js');
   const ci = path.join(fixture.root, '.github', 'workflows', 'ci.yml');
   fs.mkdirSync(path.dirname(sample), { recursive: true });
   fs.mkdirSync(path.dirname(checker), { recursive: true });
@@ -555,7 +604,7 @@ test('frozen-only mode binds baseline commit/tree and blocks unapproved tracked 
     JSON.stringify({
       baseline_commit: baseline,
       baseline_tree: baselineTree,
-      allowed_files: [sampleRel, 'scripts/check-versions.js', '.github/workflows/ci.yml'],
+      allowed_files: [sampleRel, 'scripts/checks/versions.js', '.github/workflows/ci.yml'],
       samples: { [sampleRel]: oldSampleHash },
       approved_reset: [],
       ...overrides,
@@ -593,7 +642,7 @@ test('frozen-only mode binds baseline commit/tree and blocks unapproved tracked 
   assert.equal(unprotected.status, 1, unprotected.stdout);
   const objects = checkObjects(unprotected);
   assert.ok(objects.includes(`protected-drift:${sampleRel}`), objects.join(','));
-  assert.ok(objects.includes('protected-drift:scripts/check-versions.js'), objects.join(','));
+  assert.ok(objects.includes('protected-drift:scripts/checks/versions.js'), objects.join(','));
   assert.ok(objects.includes('protected-drift:.github/workflows/ci.yml'), objects.join(','));
   assert.ok(objects.includes(`sample-hash:${sampleRel}`), objects.join(','));
 
@@ -629,7 +678,7 @@ test('frozen-only mode binds baseline commit/tree and blocks unapproved tracked 
   const sampleApproved = runChecker(args);
   assert.equal(sampleApproved.status, 1, sampleApproved.stdout);
   assert.ok(sampleApproved.json.checks.find((check) => check.object === `sample-hash:${sampleRel}`).ok === true);
-  assert.ok(sampleApproved.json.checks.some((check) => !check.ok && check.object === 'protected-drift:scripts/check-versions.js'));
+  assert.ok(sampleApproved.json.checks.some((check) => !check.ok && check.object === 'protected-drift:scripts/checks/versions.js'));
   assert.ok(sampleApproved.json.checks.some((check) => !check.ok && check.object === 'protected-drift:.github/workflows/ci.yml'));
 
   // Wrong declared new digest for the allowed sample is blocked.
@@ -782,7 +831,7 @@ test('git command failures fail closed instead of looking clean, absent or drift
 test('renaming protected files, checker or CI still exposes old paths and blocks bypass', (t) => {
   const fixture = initRepo(t);
   const protocolRel = 'crates/protocol/src/version.rs';
-  const checkerRel = 'scripts/check-versions.js';
+  const checkerRel = 'scripts/checks/versions.js';
   const ciRel = '.github/workflows/ci.yml';
   const protocolFile = path.join(fixture.root, protocolRel);
   const checkerFile = path.join(fixture.root, checkerRel);
@@ -900,7 +949,7 @@ test('help and argument errors stop before workspace checks', (t) => {
   const help = run(process.execPath, [...args, '--help', '--unknown']);
   assert.equal(help.status, 0);
   assert.equal(help.stderr, '');
-  assert.match(help.stdout, /^Usage: node scripts\/check-versions\.js/);
+  assert.match(help.stdout, /^Usage: node scripts\/checks\/versions\.js/);
   const short = run(process.execPath, [...args, '-h', '--unknown']);
   assert.equal(short.status, 0);
   assert.equal(short.stdout, help.stdout);

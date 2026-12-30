@@ -1,6 +1,6 @@
 "use strict";
 
-// restore-new-root domain tests for the NexCab upgrade tool. Run through scripts/test-upgrade.js.
+// restore-new-root domain tests for the NexCab upgrade tool. Run through tests/upgrade/test-upgrade.js.
 
 const assert = require("node:assert");
 const fs = require("node:fs");
@@ -31,7 +31,7 @@ const {
   stubVerificationDaemon,
   STUB_RESTORE_DAEMON_CLEAN,
   STUB_RESTORE_DAEMON_STUCK,
-} = require("../upgrade-test-fixture.js");
+} = require("../fixtures/scene.cjs");
 
 function preservedState(f) {
   const entries = fs.readdirSync(f.base);

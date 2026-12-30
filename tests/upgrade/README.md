@@ -1,0 +1,22 @@
+# 升级与恢复测试
+
+在仓库根目录按[工程文档](../../docs/README.md#准备构建与测试)准备依赖和构建环境。SQLite 测试夹具使用 Node.js 22.14 或更新版本的内置 SQLite。
+
+- 在 Linux 上运行 `npm run test-upgrade`。[测试入口](test-upgrade.js)加载 [scenarios](scenarios/) 下的六组场景，它们使用[共享环境](fixtures/scene.cjs)创建隔离目录和测试数据。
+- 在 Windows 上运行 `npm run test-archives`，其中的[原生解包测试](test-upgrade-windows.js)会使用当前构建的 Windows 程序。其他平台跳过这些 Windows 专项用例。
+
+## 被测入口与夹具
+
+- 常规端到端用例使用真实安装包、`nexcab update` 和配套的原生守护进程，覆盖预检、一致性备份、暂存、同卷切换、验证与隔离恢复。命令行用例验证 `--recover` 续做及 `--restore` 恢复到独立目录。
+- 确定性中断用例通过 [native.cjs](fixtures/native.cjs) 启动 Linux 上用 Cargo 生成的 `nexcabd` 单测二进制。该二进制执行相同的 Rust 维护流程，在指定步骤保存前后暂停或结束。发布包只包含普通构建的两个程序。
+- [database.cjs](fixtures/database.cjs) 和 [journal.cjs](fixtures/journal.cjs) 构造并读取 SQLite 业务状态，模拟保留待提交写事务的进程。验证备份和暂存时也通过文件、账本和退出码观察结果。
+- [network.cjs](fixtures/network.cjs) 提供测试回环地址上的 HTTP 与套接字进程。Linux 的 `flock --no-fork` 可让测试进程同时持有真实实例锁和网关监听，供归属核对。
+- [status-pipe.rs](fixtures/status-pipe.rs) 在 Linux 上即时构建，验证超过单页管道容量的状态报告。
+
+## 模拟后继版本的边界
+
+测试通过 [打包脚本](../../scripts/build/package.js) 的 `--upgrade` 选项生成带 `upgrade` 声明的包。声明使用 `migration.driver = "builtin"` 和连续的 SQL 计划，配置改动以 TOML 键和值声明。测试运行维护引擎，在 SQLite 暂存副本上执行整段迁移事务，再验证结构、身份和业务数据。
+
+模拟后继包使用同一套只支持正式 v1 存储格式的守护进程。测试验证事务回滚、切换拒绝、验证失败转人工以及证据保留。真实后继版本启动、新版数据库业务读写和系统服务实机验证须用对应候选单独验收。具体操作边界见[升级、迁移与恢复指南](../../docs/deployment/2026-12-24-升级迁移与恢复指南.md)。
+
+夹具和模拟后继包仅供隔离测试。测试检查点、观察器和故障注入不进入普通构建或发行包。夹具只使用测试数据和临时目录。

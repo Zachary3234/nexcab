@@ -1,12 +1,12 @@
 "use strict";
 
-// cli-package domain tests for the NexCab upgrade tool. Run through scripts/test-upgrade.js.
+// cli-package domain tests for the NexCab upgrade tool. Run through tests/upgrade/test-upgrade.js.
 
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
-const { extractArchive, buildLinuxPackage, makeTempDir, run } = require("../upgrade-test-fixture.js");
+const { extractArchive, buildLinuxPackage, makeTempDir, run } = require("../fixtures/scene.cjs");
 
 function packageCli(work) {
   const archive = buildLinuxPackage(path.join(work, "dist"), "0.1.0");
@@ -75,7 +75,7 @@ test("Upgrade status writes complete JSON to a Linux pipe", { skip: process.plat
   fs.mkdirSync(config);
 
   const probe = path.join(work, "status-pipe");
-  const source = path.join(__dirname, "../../tests/upgrade-fixture/status-pipe.rs");
+  const source = path.join(__dirname, "../fixtures/status-pipe.rs");
   const built = spawnSync("rustc", ["--edition=2024", source, "-o", probe], { cwd: work, timeout: 20000, encoding: "utf8" });
   assert.ifError(built.error);
   assert.equal(built.status, 0, built.stderr);
@@ -134,7 +134,7 @@ test("CLI missing or empty option values exit 2 through the packaged upgrade ent
     buildLinuxPackage,
     extractArchive,
     combinedOutput,
-  } = require("../upgrade-test-fixture.js");
+  } = require("../fixtures/scene.cjs");
   const work = makeTempDir("cli-missing-values");
   const archive = buildLinuxPackage(path.join(work, "dist"), "0.1.0");
   const extract = extractArchive(archive, path.join(work, "extract"));
@@ -171,7 +171,7 @@ test("CLI missing or empty option values exit 2 through the packaged upgrade ent
 });
 
 test("nexcab update uses the extracted target package for offline upgrade and recovery", async () => {
-  const { withScene, run, fileSha256, readLedger, dbSnapshot } = require("../upgrade-test-fixture.js");
+  const { withScene, run, fileSha256, readLedger, dbSnapshot } = require("../fixtures/scene.cjs");
   await withScene("update-cli", "0.1.0", async (scene) => {
     const cli = path.join(scene.aExtract, "bin", "nexcab");
     const options = { cwd: scene.work, env: { ...process.env, HOME: scene.homeRoot } };

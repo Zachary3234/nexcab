@@ -1,6 +1,6 @@
 "use strict";
 
-// recover-rollback domain tests for the NexCab upgrade tool. Run through scripts/test-upgrade.js.
+// recover-rollback domain tests for the NexCab upgrade tool. Run through tests/upgrade/test-upgrade.js.
 
 const { spawn } = require("node:child_process");
 const assert = require("node:assert");
@@ -41,7 +41,7 @@ const {
   stopTestDaemonPid,
   prepareActiveServiceScene,
   spawnServiceUpgradeChild,
-} = require("../upgrade-test-fixture.js");
+} = require("../fixtures/scene.cjs");
 
 async function expectInterruption(child, point, timeoutMs = 60000) {
   let stderr = "";

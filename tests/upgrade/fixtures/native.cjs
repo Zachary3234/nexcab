@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { withDatabase } = require("./database.cjs");
 
-const root = path.resolve(__dirname, "../..");
+const root = path.resolve(__dirname, "../../..");
 let driver;
 
 function testExecutable() {

@@ -1,6 +1,6 @@
 "use strict";
 
-// preflight-backup domain tests for the NexCab upgrade tool. Run through scripts/test-upgrade.js.
+// preflight-backup domain tests for the NexCab upgrade tool. Run through tests/upgrade/test-upgrade.js.
 
 const assert = require("node:assert");
 const fs = require("node:fs");
@@ -24,7 +24,7 @@ const {
   waitChildExit,
   killProcessGroup,
   repackWithManifestMutation,
-} = require("../upgrade-test-fixture.js");
+} = require("../fixtures/scene.cjs");
 
 function captureTree(root) {
   const result = {};

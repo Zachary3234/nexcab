@@ -5,10 +5,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
-const { readZip } = require("../../scripts/archive.js");
+const { readZip } = require("../../scripts/lib/archive.js");
 
-const { preflight } = require("./preflight.js");
-const { PLATFORMS, digest, expectedDependencies } = require("./rehearse.js");
+const { preflight } = require("../../scripts/release/preflight.js");
+const { PLATFORMS, digest, expectedDependencies } = require("../../scripts/release/rehearse.js");
 const { ArchiveFixture, writeArchive } = require("./fixtures.js");
 
 const platforms = Object.keys(PLATFORMS);

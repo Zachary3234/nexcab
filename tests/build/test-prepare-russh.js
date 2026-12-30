@@ -1,5 +1,5 @@
 'use strict';
-// Run with: node --test scripts/test-prepare-russh.js
+// Run with: node --test tests/build/test-prepare-russh.js
 //
 // Encode the archive directly so its member names and links are independent
 // of the host filesystem and the permissions of the user running the tests.
@@ -10,8 +10,8 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { execFileSync, spawnSync } = require('child_process');
-const { writeTarGz } = require('./archive.js');
-const { prepare, validateMemberName, VERSION } = require('./prepare-russh.js');
+const { writeTarGz } = require('../../scripts/lib/archive.js');
+const { prepare, validateMemberName, VERSION } = require('../../scripts/build/prepare-russh.js');
 
 function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -50,9 +50,9 @@ function cargoToml() {
 }
 
 test('help and unknown arguments exit before preparation or download', () => {
-  const script = path.join(root, 'scripts', 'prepare-russh.js');
-  fs.mkdirSync(path.dirname(script));
-  fs.copyFileSync(require.resolve('./prepare-russh.js'), script);
+  const script = path.join(root, 'scripts', 'build', 'prepare-russh.js');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.copyFileSync(require.resolve('../../scripts/build/prepare-russh.js'), script);
   const noDownload = path.join(root, 'no-download.cjs');
   fs.writeFileSync(noDownload, 'globalThis.fetch = () => process.exit(99);');
   for (const args of [['-h'], ['--help'], ['--offiline'], ['--offline', 'unexpected']]) {

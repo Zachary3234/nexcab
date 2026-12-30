@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Regression tests for the offline packaging and installer pipeline.
 //
-// Run with: node --test scripts/test-packaging.js
+// Run with: node --test tests/build/test-packaging.js
 // The tests package the repository with prebuilt debug binaries
 // (--bin-dir --skip-build) into temporary directories, install into a
 // temporary HOME, and exercise the real daemon lifecycle. Windows packaging
@@ -19,12 +19,12 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { test } = require("node:test");
-const { parseToml } = require("./metadata");
-const { readTarGz, readZip, writeTarGz, writeZip } = require("./archive");
-const { windowsBuildEnvironment, checkWindowsRuntime } = require("./package");
+const { parseToml } = require("../../scripts/lib/metadata.js");
+const { readTarGz, readZip, writeTarGz, writeZip } = require("../../scripts/lib/archive.js");
+const { windowsBuildEnvironment, checkWindowsRuntime } = require("../../scripts/build/package.js");
 
-const REPO_ROOT = path.resolve(__dirname, "..");
-const PACKAGE_JS = path.join(REPO_ROOT, "scripts", "package.js");
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const PACKAGE_JS = require.resolve("../../scripts/build/package.js");
 const WORKSPACE_VERSION = parseToml(
   fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml")),
 ).workspace.package.version;
@@ -327,7 +327,7 @@ function checkToolchainNotices(dependencies) {
 }
 
 test("package requires regular UTF-8 notice files with intact fences", (t) => {
-  const { dependenciesText } = require("./package");
+  const { dependenciesText } = require("../../scripts/build/package.js");
   const generate = () => dependenciesText({ members: [] }, "0".repeat(64), "linux");
   const lstat = fs.lstatSync;
   const read = fs.readFileSync;
@@ -2321,8 +2321,8 @@ test("successor package descriptors only declare native upgrades", async () => {
     config: { transform: { set: { "daemon.gateway": "127.0.0.1:5080" } }, expect: { root_keys: ["daemon"] } },
   };
   for (const [descriptor, error] of [
-    [{ upgrade, files: [{ src: "scripts/package.js", dest: "bin/helper.exe", mode: "0755" }] }, /cannot add package files/],
-    [{ upgrade, files: [{ src: "scripts/package.js", dest: "upgrade/transform.js", mode: "0644" }] }, /cannot add package files/],
+    [{ upgrade, files: [{ src: "scripts/build/package.js", dest: "bin/helper.exe", mode: "0755" }] }, /cannot add package files/],
+    [{ upgrade, files: [{ src: "scripts/build/package.js", dest: "upgrade/transform.js", mode: "0644" }] }, /cannot add package files/],
     [{ upgrade: { ...upgrade, migration: { ...upgrade.migration, driver: "migration/migrate.cjs" } } }, /driver 'builtin'/],
     [{ upgrade: { ...upgrade, config: { transform: "migration/transform.cjs" } } }, /declarative transform/],
     [{ upgrade: { ...upgrade, config: { transform: { set: { "gateway_auth.tokens": [] } } } } }, /daemon configuration keys/],
