@@ -25,7 +25,7 @@
 # and quotes round-trip losslessly through the uninstaller and diagnostics.
 #
 # The first nonempty value of -HomeDir or NEXCAB_HOME selects the home.
-# The default is %LOCALAPPDATA%\nexcab\home. The daemon creates it if missing.
+# The default is %USERPROFILE%\.nexcab. The daemon creates it if missing.
 #
 # Windows behaviour is verified only on a real Windows host; this script is
 # packaging source reviewed by text and syntax checks on other platforms.
@@ -188,8 +188,7 @@ if (-not $HomeDir) {
     $HomeDir = if ($env:NEXCAB_HOME) {
         $env:NEXCAB_HOME
     } else {
-        $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\Local' }
-        Join-Path $base 'nexcab\home'
+        Join-Path $env:USERPROFILE '.nexcab'
     }
 }
 foreach ($path in @($Prefix, $HomeDir)) {

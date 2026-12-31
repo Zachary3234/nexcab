@@ -2428,14 +2428,18 @@ test("windows package builds, verifies and ships the expected entries", async ()
   const windowsPaths = [
     "$base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\\Local' }",
     "$program = Join-Path $base 'Programs\\nexcab'",
-    "$dataHome = if ($env:NEXCAB_HOME) { $env:NEXCAB_HOME } else { Join-Path $base 'nexcab\\home' }",
+    "$dataHome = if ($env:NEXCAB_HOME) { $env:NEXCAB_HOME } else { Join-Path $env:USERPROFILE '.nexcab' }",
     '& "$program\\bin\\nexcabd.exe" --home $dataHome',
     '& "$program\\bin\\nexcab.exe" status',
     '& "$program\\service\\diagnose.ps1"',
   ];
   assert.ok(readme.includes(windowsPaths.join("\n")), "Windows README should follow the installer path rules");
   assert.ok(readme.includes("先重新执行设置 `$base` 和 `$program` 的两行"));
+  assert.match(readme, /启动既有安装时以安装记录中的路径为准，即使此前从未显式指定过 home/);
   assert.match(readme, /卸载保留 home/);
+  assert.match(readme, /卸载会删除安装记录；省略非空 `-HomeDir` 且未设置 `NEXCAB_HOME` 时，重装默认使用 `%USERPROFILE%\\\.nexcab`/);
+  assert.match(readme, /旧默认路径 `%LOCALAPPDATA%\\nexcab\\home` 不会自动迁移/);
+  assert.match(readme, /-HomeDir '<实际 home 路径>'`（或设置 `NEXCAB_HOME` 指向它）/);
   assert.match(readme, /程序目录与 home 须位于本机固定 NTFS 卷，安装和卸载均适用/);
   checkReadmeInstallGuidance(readme);
   assert.match(dependencies, /Windows 安装使用 PowerShell[\s\S]*本机固定 NTFS 卷[\s\S]*\.NET Framework v4 的 csc\.exe/);
@@ -2555,10 +2559,18 @@ test("windows package builds, verifies and ships the expected entries", async ()
     "Test-ExactPath",
     "Read-NexcabInstallRecord",
     "common.ps1",
+    "pass -HomeDir '$HomeDir'",
+    "or set NEXCAB_HOME to that path",
+    "When neither a non-empty -HomeDir nor a non-empty NEXCAB_HOME is provided",
+    "home (%LOCALAPPDATA%\\nexcab\\home)",
+    "no home directory exists at $HomeDir; nothing to preserve",
   ]) {
-    if (!uninstallPs1.includes(fragment)) {
+    if (!uninstallPs1.replace(/\s+/g, " ").includes(fragment)) {
       throw new Error(`uninstall.ps1 is missing expected fragment: ${fragment}`);
     }
+  }
+  if (uninstallPs1.includes("reused automatically on the next start")) {
+    throw new Error("uninstall.ps1 must not claim the preserved home is reused without -HomeDir");
   }
   // Ownership must be an exact comparison, never a substring check.
   if (/IndexOf\(\$Prefix/.test(uninstallPs1)) {

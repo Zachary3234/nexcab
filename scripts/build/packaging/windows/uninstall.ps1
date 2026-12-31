@@ -2,7 +2,7 @@
 #
 # Stops and removes the NexCabDaemon service (when it exists and provably
 # points at this program directory) and deletes only the program directory.
-# The home directory (%LOCALAPPDATA%\nexcab\home by default) is always
+# The home directory (%USERPROFILE%\.nexcab by default) is always
 # preserved. When the service is registered but this session cannot remove it
 # (no elevation, or the service does not point at this directory), the
 # uninstaller fails before touching any program file and preserves the scene.
@@ -203,12 +203,16 @@ Preserved (never removed by this uninstaller):
     data\       SQLite database and instance lock
     logs\       daemon logs
     cache\      rebuildable cache
-Reinstalling the same version restores the programs; the recorded identity is
-reused automatically on the next start.
+The install record was removed with the program directory. To reuse this
+preserved home when reinstalling, pass -HomeDir '$HomeDir'
+(or set NEXCAB_HOME to that path). When neither a non-empty -HomeDir nor a
+non-empty NEXCAB_HOME is provided, reinstalling uses the default home
+(%USERPROFILE%\.nexcab) and never migrates the previous default home
+(%LOCALAPPDATA%\nexcab\home).
 "@
 }
 else {
-    Write-Host 'no home directory was found to preserve'
+    Write-Host "no home directory exists at $HomeDir; nothing to preserve"
 }
 exit 0
 } finally {

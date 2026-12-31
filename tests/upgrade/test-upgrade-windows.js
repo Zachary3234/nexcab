@@ -17,8 +17,9 @@ const windowsOnly = { skip: process.platform !== "win32" && "requires native Win
 test("Windows installer uses NEXCAB_HOME before the default and validates the selected home", () => {
   const readSource = (name) => fs.readFileSync(path.join(project, "scripts/build/packaging/windows", name), "utf8");
   const install = readSource("install.ps1");
-  const selection = /if \(-not \$HomeDir\) \{\s*\$HomeDir = if \(\$env:NEXCAB_HOME\) \{\s*\$env:NEXCAB_HOME\s*\} else \{[\s\S]*?Join-Path \$base 'nexcab\\home'/;
+  const selection = /if \(-not \$HomeDir\) \{\s*\$HomeDir = if \(\$env:NEXCAB_HOME\) \{\s*\$env:NEXCAB_HOME\s*\} else \{\s*Join-Path \$env:USERPROFILE '\.nexcab'\s*\}\s*\}/;
   assert.ok(selection.test(install), "the environment fallback must run only when -HomeDir is empty");
+  assert.ok(!install.includes("Join-Path $base 'nexcab\\home'"), "the installer default home must match the daemon default");
   const steps = [
     "$HomeDir = if ($env:NEXCAB_HOME)",
     "foreach ($path in @($Prefix, $HomeDir))",
@@ -37,6 +38,20 @@ test("Windows installer uses NEXCAB_HOME before the default and validates the se
   assert.match(service, /\$homeDir = \(Read-NexcabInstallRecord \$prefix\)\.HomeDir[\s\S]*?Test-ExactPath \$Segments\[2\] \$homeDir/);
   assert.ok(readSource("NexCabService.cs").includes(String.raw`"\"" + daemonPath + "\" --home \"" + homePath + "\""`),
     "the service wrapper must pass its registered home explicitly to the daemon");
+  const uninstall = readSource("uninstall.ps1");
+  assert.ok(uninstall.includes("pass -HomeDir '$HomeDir'"),
+    "the preserved-home message must show the recorded -HomeDir value");
+  assert.ok(uninstall.includes("or set NEXCAB_HOME to that path"),
+    "the preserved-home message must mention NEXCAB_HOME");
+  assert.ok(uninstall.replace(/\s+/g, " ").includes(
+    "When neither a non-empty -HomeDir nor a non-empty NEXCAB_HOME is provided"),
+  "the fallback wording must require both a non-empty -HomeDir and NEXCAB_HOME to be absent");
+  assert.ok(uninstall.replace(/\s+/g, " ").includes("home (%LOCALAPPDATA%\\nexcab\\home)"),
+    "the preserved-home message must say the previous default home is not migrated");
+  assert.ok(uninstall.includes("no home directory exists at $HomeDir; nothing to preserve"),
+    "a missing home must report the recorded path and that nothing was preserved");
+  assert.ok(!uninstall.includes("reused automatically on the next start"),
+    "uninstall must not claim the preserved home is reused without -HomeDir");
 });
 
 function createFixtureRoot(t, parent = os.tmpdir()) {
@@ -88,8 +103,13 @@ function fixture(t, version) {
   const original = fs.readFileSync(path.join(dist, fs.readdirSync(dist).find((name) => name.endsWith(".zip"))));
   fs.writeFileSync(archive, original);
   const env = Object.fromEntries(Object.entries(packageEnv)
-    .filter(([key]) => !["PATH", "LOCALAPPDATA", "NEXCAB_HOME", "PSMODULEPATH"].includes(key.toUpperCase())));
-  env.LOCALAPPDATA = root;
+    .filter(([key]) => !["PATH", "LOCALAPPDATA", "USERPROFILE", "NEXCAB_HOME", "PSMODULEPATH"].includes(key.toUpperCase())));
+  const localAppData = path.join(root, "localappdata");
+  const userProfile = path.join(root, "userprofile");
+  fs.mkdirSync(localAppData, { recursive: true });
+  fs.mkdirSync(userProfile, { recursive: true });
+  env.LOCALAPPDATA = localAppData;
+  env.USERPROFILE = userProfile;
   env.PATH = path.join(process.env.SystemRoot, "System32");
   env.PSModulePath = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "Modules");
   const run = (program, args, extraEnv = {}) => {
@@ -98,7 +118,7 @@ function fixture(t, version) {
     return result;
   };
   const extract = (digest) => run(worker, ["--extract-package", archive, digest, destination]);
-  return { root, archive, destination, original, extract, run };
+  return { root, localAppData, userProfile, archive, destination, original, extract, run };
 }
 
 test("Windows native extraction verifies an external digest and all entries before writing", windowsOnly, async (t) => {
@@ -169,7 +189,7 @@ test("Windows nexcab update uses the verified sibling and preserves literal argu
 });
 
 test("Windows installation selects the requested home and maintenance honors its record", windowsOnly, (t) => {
-  const { root, archive, destination, original, extract, run } = fixture(t);
+  const { root, userProfile, archive, destination, original, extract, run } = fixture(t);
   const digest = sha256(original);
   const unpacked = extract(digest);
   assert.equal(unpacked.status, 0, unpacked.stderr);
@@ -179,7 +199,7 @@ test("Windows installation selects the requested home and maintenance honors its
     "-Prefix", prefix, "-NoService", ...(home ? ["-HomeDir", home] : []),
   ], env);
   const expect = (result, status) => assert.equal(result.status, status, result.stdout + result.stderr);
-  const defaultHome = path.join(root, "nexcab", "home");
+  const defaultHome = path.join(userProfile, ".nexcab");
   const envHome = path.join(root, "env home [fixture] $");
   const explicitHome = path.join(root, "explicit home");
   const otherHome = path.join(root, "other home");
@@ -269,6 +289,67 @@ test("Windows installation selects the requested home and maintenance honors its
     assert.equal(fs.readFileSync(sentinel, "utf8"), "user data");
     assert.equal(fs.existsSync(otherHome), false);
   }
+});
+
+test("Windows uninstaller preserves a legacy LOCALAPPDATA home and explains how to reuse it", windowsOnly, (t) => {
+  const { root, localAppData, destination, original, extract, run } = fixture(t);
+  const unpacked = extract(sha256(original));
+  assert.equal(unpacked.status, 0, unpacked.stderr);
+  const shell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const invoke = (script, args) => run(shell, ["-NoProfile", "-NonInteractive", "-File", script, ...args]);
+  const expect = (result, status) => assert.equal(result.status, status, result.stdout + result.stderr);
+  const prefix = path.join(root, "legacy-program");
+  const legacyHome = path.join(localAppData, "nexcab", "home");
+  fs.mkdirSync(legacyHome, { recursive: true });
+  const sentinel = path.join(legacyHome, "retained.txt");
+  fs.writeFileSync(sentinel, "user data");
+  expect(invoke(path.join(destination, "install.ps1"), [
+    "-Prefix", prefix, "-HomeDir", legacyHome, "-NoService",
+  ]), 0);
+  const record = fs.readFileSync(path.join(prefix, ".nexcab-install.env"), "utf8");
+  const encodedHome = /^NEXCAB_HOME_B64=(.+)$/m.exec(record)?.[1];
+  assert.ok(encodedHome);
+  assert.equal(Buffer.from(encodedHome, "base64").toString("utf8"), legacyHome);
+
+  const removed = invoke(path.join(destination, "uninstall.ps1"), ["-Prefix", prefix]);
+  expect(removed, 0);
+  const lines = removed.stdout.split(/\r?\n/);
+  assert.ok(lines.includes(`  home: ${legacyHome}`), removed.stdout);
+  assert.ok(removed.stdout.includes(`-HomeDir '${legacyHome}'`), removed.stdout);
+  assert.match(removed.stdout, /NEXCAB_HOME/);
+  assert.match(removed.stdout.replace(/\s+/g, " "),
+    /never migrates the previous default home \(%LOCALAPPDATA%\\nexcab\\home\)/i);
+  assert.equal(fs.existsSync(prefix), false);
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "user data");
+
+  expect(invoke(path.join(destination, "install.ps1"), [
+    "-Prefix", prefix, "-HomeDir", legacyHome, "-NoService",
+  ]), 0);
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "user data");
+  const restoredRecord = fs.readFileSync(path.join(prefix, ".nexcab-install.env"), "utf8");
+  const restoredHome = /^NEXCAB_HOME_B64=(.+)$/m.exec(restoredRecord)?.[1];
+  assert.ok(restoredHome);
+  assert.equal(Buffer.from(restoredHome, "base64").toString("utf8"), legacyHome);
+});
+
+test("Windows uninstaller reports a missing default home without creating it", windowsOnly, (t) => {
+  const { root, userProfile, destination, original, extract, run } = fixture(t);
+  const unpacked = extract(sha256(original));
+  assert.equal(unpacked.status, 0, unpacked.stderr);
+  const shell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const invoke = (script, args) => run(shell, ["-NoProfile", "-NonInteractive", "-File", script, ...args]);
+  const expect = (result, status) => assert.equal(result.status, status, result.stdout + result.stderr);
+  const prefix = path.join(root, "default-program");
+  const defaultHome = path.join(userProfile, ".nexcab");
+  expect(invoke(path.join(destination, "install.ps1"), ["-Prefix", prefix, "-NoService"]), 0);
+  assert.equal(fs.existsSync(defaultHome), false);
+
+  const removed = invoke(path.join(destination, "uninstall.ps1"), ["-Prefix", prefix]);
+  expect(removed, 0);
+  const lines = removed.stdout.split(/\r?\n/);
+  assert.ok(lines.includes(`no home directory exists at ${defaultHome}; nothing to preserve`), removed.stdout);
+  assert.equal(fs.existsSync(defaultHome), false);
+  assert.equal(fs.existsSync(prefix), false);
 });
 
 test("Windows installation and removal protect the recorded home from overlapping layouts", windowsOnly, (t) => {

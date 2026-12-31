@@ -386,8 +386,8 @@ Set-Location -LiteralPath '${name}' -ErrorAction Stop
 命令时，用 \`-Credential (Get-Credential)\` 替换 \`-NoService\`。凭据必须是当前安装
 用户，且该用户须拥有“作为服务登录”权限；内置系统账户与专用跨账户服务账户均拒绝。
 程序默认位于 \`%LOCALAPPDATA%\\Programs\\nexcab\`，用 \`-Prefix\` 更改安装位置。
-安装器依次采用 \`-HomeDir\`、非空的 \`NEXCAB_HOME\`、\`%LOCALAPPDATA%\\nexcab\\home\`。
-若 \`LOCALAPPDATA\` 为空或未设置，安装器使用 \`%USERPROFILE%\\AppData\\Local\` 计算默认目录。
+安装器依次采用 \`-HomeDir\`、非空的 \`NEXCAB_HOME\`、\`%USERPROFILE%\\.nexcab\`，与前台守护进程默认 home 一致。
+若 \`LOCALAPPDATA\` 为空或未设置，安装器使用 \`%USERPROFILE%\\AppData\\Local\` 计算默认程序目录。
 安装记录和服务固定使用选定的目录。重装时须与原记录一致。` : `
 用普通用户执行，prefix 与 NexCab home 必须位于该用户的主目录下：
 
@@ -417,12 +417,12 @@ printf '%s  %s\\n' "$expected" "$archive" | sha256sum -c - &&
 ## 启动、诊断与卸载
 
 以下使用默认路径。用前台方式启动后，在同一用户的另一终端查询状态；停止前台
-进程按 Ctrl+C。${windows ? `Windows 前台进程须附加到控制台。直接启动时，未指定 \`--home\` 且未设置非空 \`NEXCAB_HOME\` 时采用 \`%USERPROFILE%\\.nexcab\`。下面按安装时的环境选择程序位置和 home。环境已变更或安装时显式指定过目录时，请使用安装记录中的路径。在另一终端查询状态或运行诊断前，先重新执行设置 \`$base\` 和 \`$program\` 的两行。` : `Linux 两个终端须使用相同且非空的 \`XDG_RUNTIME_DIR\`，其下 \`nexcab/admin.sock\` 的完整路径最多 107 字节。`}
+进程按 Ctrl+C。${windows ? `Windows 前台进程须附加到控制台。安装器与直接启动时未指定 \`--home\` 且未设置非空 \`NEXCAB_HOME\` 的守护进程都默认采用 \`%USERPROFILE%\\.nexcab\`。下面按安装时的环境选择程序位置和 home；以下示例用于全新默认安装，启动既有安装时以安装记录中的路径为准，即使此前从未显式指定过 home。环境已变更或安装时显式指定过目录时，请使用安装记录中的路径。在另一终端查询状态或运行诊断前，先重新执行设置 \`$base\` 和 \`$program\` 的两行。` : `Linux 两个终端须使用相同且非空的 \`XDG_RUNTIME_DIR\`，其下 \`nexcab/admin.sock\` 的完整路径最多 107 字节。`}
 ${windows ? `
 \`\`\`powershell
 $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\\Local' }
 $program = Join-Path $base 'Programs\\nexcab'
-$dataHome = if ($env:NEXCAB_HOME) { $env:NEXCAB_HOME } else { Join-Path $base 'nexcab\\home' }
+$dataHome = if ($env:NEXCAB_HOME) { $env:NEXCAB_HOME } else { Join-Path $env:USERPROFILE '.nexcab' }
 & "$program\\bin\\nexcabd.exe" --home $dataHome
 & "$program\\bin\\nexcab.exe" status
 & "$program\\service\\diagnose.ps1"
@@ -443,7 +443,7 @@ CLI 通过本机管理接口访问守护进程的别名。诊断脚本按安装�
 \`start\`、\`stop\`、\`status\`。停止前台进程后，可在可信解包目录运行
 \`./uninstall.sh\`；仅程序安装用 \`./uninstall.sh --no-service\`。`}
 守护进程日志在 \`<home>/logs/nexcabd.log\`，轮转副本位于同一目录。
-卸载保留 home。${windows ? "使用自定义程序目录时，卸载需用 -Prefix 传入原值。省略 -HomeDir 时按安装记录定位 home。" : "自定义前缀须用 \`--prefix\` 传入原值。卸载按安装记录定位 home，若传 \`--home\` 须与记录一致。"}
+卸载保留 home。${windows ? "使用自定义程序目录时，卸载需用 -Prefix 传入原值。省略 -HomeDir 时按安装记录定位 home。卸载会删除安装记录；省略非空 \`-HomeDir\` 且未设置 \`NEXCAB_HOME\` 时，重装默认使用 \`%USERPROFILE%\\.nexcab\`，旧默认路径 \`%LOCALAPPDATA%\\nexcab\\home\` 不会自动迁移。要复用已保留的 home，须传 \`-HomeDir '<实际 home 路径>'\`（或设置 \`NEXCAB_HOME\` 指向它）。" : "自定义前缀须用 \`--prefix\` 传入原值。卸载按安装记录定位 home，若传 \`--home\` 须与记录一致。"}
 
 ## 显式升级与隔离恢复
 
