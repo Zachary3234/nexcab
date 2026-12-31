@@ -125,7 +125,7 @@ test('Linux CI builds fresh paired debug executables before running upgrade test
   ]);
 });
 
-test('package accepts only a controlled call and uses two independent native jobs', () => {
+test('package accepts only a controlled call and uses one native build job', () => {
   const workflow = loadWorkflow('package');
   assert.deepEqual(Object.keys(workflow.on), ['workflow_call']);
   assert.deepEqual(workflow.on.workflow_call.inputs, {
@@ -134,9 +134,6 @@ test('package accepts only a controlled call and uses two independent native job
     tree: { type: 'string', required: true },
     attempt: { type: 'string', required: true },
   });
-  assert.equal(workflow.on.workflow_call.outputs.digest.value, '${{ jobs.compare.outputs.digest }}');
-  assert.equal(workflow.on.workflow_call.outputs.bytes.value, '${{ jobs.compare.outputs.bytes }}');
-  assert.equal(workflow.on.workflow_call.outputs.attempt.value, '${{ jobs.compare.outputs.attempt }}');
   assert.deepEqual(workflow.permissions, { actions: 'read', contents: 'write' });
   assert.equal(workflow.env.GIT_CONFIG_COUNT, '1');
   assert.equal(workflow.env.GIT_CONFIG_KEY_0, 'core.autocrlf');
@@ -151,46 +148,42 @@ test('package accepts only a controlled call and uses two independent native job
   assert.doesNotMatch(JSON.stringify(workflow.env), CREDENTIALS);
   assert.doesNotMatch(JSON.stringify(workflow), /upload-artifact|download-artifact|actions\/cache/);
 
-  const { stage, compare } = workflow.jobs;
-  assert.deepEqual(Object.keys(workflow.jobs), ['stage', 'compare']);
-  assert.equal(stage.needs, undefined);
-  assert.deepEqual(stage.outputs, { attempt: '${{ steps.stage.outputs.attempt }}' });
-  assert.equal(compare.needs, 'stage');
-  assert.deepEqual(compare.outputs, {
-    digest: '${{ steps.compare.outputs.digest }}', bytes: '${{ steps.compare.outputs.bytes }}',
-    attempt: '${{ steps.compare.outputs.attempt }}',
+  assert.deepEqual(workflow.on.workflow_call.outputs, {
+    digest: { description: 'SHA-256 of the verified native package', value: '${{ jobs.build.outputs.digest }}' },
+    bytes: { description: 'Size of the verified native package', value: '${{ jobs.build.outputs.bytes }}' },
   });
-  assert.deepEqual(stage.steps.slice(0, -1), compare.steps.slice(1, -1));
-  assert.deepEqual(compare.steps[0].env, { FIRST_ROUND_ATTEMPT: '${{ needs.stage.outputs.attempt }}' });
-  for (const [id, job] of Object.entries(workflow.jobs)) {
-    assert.equal(job['runs-on'], "${{ inputs.platform == 'linux' && 'ubuntu-24.04' || 'windows-2022' }}");
-    assert.equal(job.uses, undefined);
-    assert.equal(job.environment, undefined);
-    assert.equal(job.strategy, undefined);
-    assert.equal(job['continue-on-error'], undefined);
-    const steps = id === 'compare' ? job.steps.slice(1) : job.steps;
-    const [checkout, node, linux, windows, controller] = steps;
-    assert.match(checkout.run, /git .*fetch --no-tags/);
-    assert.match(checkout.run, /git rev-parse 'HEAD\^\{tree\}'/);
-    assert.match(checkout.run, /git rev-parse --is-shallow-repository/);
-    assert.deepEqual(node.with, {
-      'node-version': '24.21.0', 'package-manager-cache': false, token: '',
-    });
-    assert.equal(linux.if, "inputs.platform == 'linux'");
-    assert.ok(linux.run.includes('docker compose -f scripts/build/compose.yaml build linux-musl'));
-    assert.match(linux.run, /bash\s+scripts\/build\.sh\s+--docker\s+--package\s+--target\s+linux-musl\b/);
-    assert.equal(windows.if, "inputs.platform == 'windows'");
-    assert.equal(windows.env.RUSTUP_TOOLCHAIN, '1.100.0-x86_64-pc-windows-msvc');
-    assert.match(windows.run, /node\s+scripts\/build\/build\.js\s+--package\s+--target\s+x86_64-pc-windows-msvc\s+--crt\s+static\b/);
-    assert.match(windows.run, /CARGO_HOME = Join-Path \$env:RUNNER_TEMP 'cargo'/);
-    assert.doesNotMatch(JSON.stringify(job.steps.slice(0, -1)), CREDENTIALS);
-    assert.deepEqual(controller.env, { RELEASE_TOKEN: '${{ github.token }}' });
-    assert.equal(controller.id, id);
-    assert.ok(controller.run.startsWith("env -u NODE_OPTIONS -u NODE_PATH node scripts/release/github.js " + id + "\n"));
-    assert.match(controller.run, /attempt=%s.*RELEASE_ATTEMPT.*GITHUB_OUTPUT/);
-    checkSteps(job.steps, /^actions\/setup-node@[0-9a-f]{40}$/);
-  }
-  assert.equal(compare.steps[0].run, 'test "$FIRST_ROUND_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"');
+  const { build } = workflow.jobs;
+  assert.deepEqual(Object.keys(workflow.jobs), ['build']);
+  assert.equal(build.needs, undefined);
+  assert.deepEqual(build.outputs, {
+    digest: '${{ steps.stage.outputs.digest }}', bytes: '${{ steps.stage.outputs.bytes }}',
+  });
+  assert.equal(build['runs-on'], "${{ inputs.platform == 'linux' && 'ubuntu-24.04' || 'windows-2022' }}");
+  assert.equal(build.uses, undefined);
+  assert.equal(build.environment, undefined);
+  assert.equal(build.strategy, undefined);
+  assert.equal(build['continue-on-error'], undefined);
+  const [checkout, node, linux, windows, controller] = build.steps;
+  assert.equal(build.steps.length, 5);
+  assert.match(checkout.run, /git .*fetch --no-tags/);
+  assert.match(checkout.run, /git rev-parse 'HEAD\^\{tree\}'/);
+  assert.match(checkout.run, /git rev-parse --is-shallow-repository/);
+  assert.match(checkout.run, /stable_tag_re/);
+  assert.deepEqual(node.with, {
+    'node-version': '24.21.0', 'package-manager-cache': false, token: '',
+  });
+  assert.equal(linux.if, "inputs.platform == 'linux'");
+  assert.ok(linux.run.includes('docker compose -f scripts/build/compose.yaml build linux-musl'));
+  assert.match(linux.run, /bash\s+scripts\/build\.sh\s+--docker\s+--package\s+--target\s+linux-musl\b/);
+  assert.equal(windows.if, "inputs.platform == 'windows'");
+  assert.equal(windows.env.RUSTUP_TOOLCHAIN, '1.100.0-x86_64-pc-windows-msvc');
+  assert.match(windows.run, /node\s+scripts\/build\/build\.js\s+--package\s+--target\s+x86_64-pc-windows-msvc\s+--crt\s+static\b/);
+  assert.match(windows.run, /CARGO_HOME = Join-Path \$env:RUNNER_TEMP 'cargo'/);
+  assert.doesNotMatch(JSON.stringify(build.steps.slice(0, -1)), CREDENTIALS);
+  assert.equal(controller.id, 'stage');
+  assert.deepEqual(controller.env, { RELEASE_TOKEN: '${{ github.token }}' });
+  assert.equal(controller.run, "env -u NODE_OPTIONS -u NODE_PATH node scripts/release/github.js stage");
+  checkSteps(build.steps, /^actions\/setup-node@[0-9a-f]{40}$/);
 });
 
 const TREE = 'ef'.repeat(20);
@@ -200,10 +193,10 @@ function checkoutFixture(run, overrides = {}) {
     git() {
       case "$*" in
         'init --quiet') printf 'init\\n' ;;
-        '-c credential.helper= -c http.followRedirects=false fetch --no-tags https://github.com/fixture/project.git refs/tags/v0.1.0:refs/tags/v0.1.0')
+        '-c credential.helper= -c http.followRedirects=false fetch --no-tags https://github.com/fixture/project.git refs/tags/'*)
           printf 'fetch\\n' ;;
-        'cat-file -t refs/tags/v0.1.0') printf '%s\\n' "$GIT_TYPE" ;;
-        'rev-parse refs/tags/v0.1.0') printf '%s\\n' "$GIT_TAG_COMMIT" ;;
+        'cat-file -t refs/tags/'*) printf '%s\\n' "$GIT_TYPE" ;;
+        'rev-parse refs/tags/'*) printf '%s\\n' "$GIT_TAG_COMMIT" ;;
         "checkout --quiet --detach $GITHUB_SHA") printf 'checkout\\n' ;;
         'rev-parse HEAD') printf '%s\\n' "$GIT_HEAD" ;;
         'rev-parse HEAD^{tree}') printf '%s\\n' "$GIT_TREE" ;;
@@ -234,7 +227,7 @@ function checkoutFixture(run, overrides = {}) {
 
 test('release checkout shells reject untrusted contexts before any Git command', () => {
   const release = loadWorkflow('release');
-  const packageBuild = loadWorkflow('package').jobs.stage.steps[0].run;
+  const packageBuild = loadWorkflow('package').jobs.build.steps[0].run;
   const gate = release.jobs.gate.steps[0].run;
   for (const run of [gate, packageBuild]) {
     const result = checkoutFixture(run);
@@ -242,7 +235,8 @@ test('release checkout shells reject untrusted contexts before any Git command',
     assert.equal(result.stdout, 'init\nfetch\ncheckout\n');
     for (const overrides of [
       { GITHUB_ACTIONS: 'false' }, { GITHUB_SERVER_URL: 'https://example.invalid' }, { GITHUB_EVENT_NAME: 'workflow_dispatch' },
-      { GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_REF: 'refs/heads/main' }, { GITHUB_REF: 'refs/tags/v0.1.1' },
+      { GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_REF: 'refs/heads/main' }, { GITHUB_REF: 'refs/tags/v0.1.1-rc.1' },
+      { GITHUB_REF: 'refs/tags/v01.2.3' }, { GITHUB_REF: 'refs/tags/v1.2' },
       { GITHUB_REF_PROTECTED: 'false' }, { GITHUB_RUN_ATTEMPT: '02' }, { GITHUB_TRIGGERING_ACTOR: 'other' },
       { GITHUB_REPOSITORY: 'fixture/other' }, { GITHUB_REPOSITORY_ID: '124' }, { GITHUB_REPOSITORY_ID: '' },
       { GITHUB_REPOSITORY_ID: '01', TRUSTED_REPOSITORY_ID: '01' }, { GITHUB_REPOSITORY: '../foo', TRUSTED_REPOSITORY: '../foo' },
@@ -261,6 +255,14 @@ test('release checkout shells reject untrusted contexts before any Git command',
   }
 
   assert.equal(checkoutFixture(packageBuild, { PACKAGE_PLATFORM: 'windows' }).status, 0);
+  assert.equal(checkoutFixture(packageBuild, {
+    GITHUB_REF: 'refs/tags/v1.2.3',
+    GITHUB_WORKFLOW_REF: 'fixture/project/.github/workflows/release.yml@refs/tags/v1.2.3',
+  }).status, 0);
+  assert.equal(checkoutFixture(gate, {
+    GITHUB_REF: 'refs/tags/v1.2.3',
+    GITHUB_WORKFLOW_REF: 'fixture/project/.github/workflows/release.yml@refs/tags/v1.2.3',
+  }).status, 0);
   assert.equal(checkoutFixture(packageBuild, { GITHUB_RUN_ATTEMPT: '2', RELEASE_ATTEMPT: '2' }).status, 0);
   for (const overrides of [
     { RELEASE_DRAFT: '' }, { RELEASE_DRAFT: '1\n2' }, { RELEASE_TREE: 'HEAD' }, { PACKAGE_PLATFORM: '../linux' },

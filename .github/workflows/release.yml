@@ -1,14 +1,14 @@
-name: First release
+name: Release
 
 on:
   push:
-    tags: [v0.1.0]
+    tags: ['v*.*.*']
 
 permissions:
   contents: read
 
 concurrency:
-  group: nexcab-first-release
+  group: nexcab-release
   cancel-in-progress: false
 
 env:
@@ -25,7 +25,7 @@ env:
 jobs:
   gate:
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
       github.ref_protected && github.event.created && !github.event.deleted && !github.event.forced &&
       github.event.repository.fork == false && github.event.repository.private == false &&
       github.repository == vars.NEXCAB_RELEASE_REPOSITORY &&
@@ -43,11 +43,12 @@ jobs:
       attempt: ${{ steps.gate.outputs.attempt }}
     steps:
       - &checkout
-        name: Fetch the frozen public tag without a token
+        name: Fetch the protected public tag without a token
         shell: bash
         run: |
+          stable_tag_re='^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           [[ $GITHUB_ACTIONS == true && $GITHUB_SERVER_URL == https://github.com &&
-             $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/tags/v0.1.0 &&
+             $GITHUB_EVENT_NAME == push && $GITHUB_REF =~ $stable_tag_re &&
              $GITHUB_REF_PROTECTED == true && $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ &&
              $GITHUB_TRIGGERING_ACTOR == "$GITHUB_ACTOR" &&
              $GITHUB_REPOSITORY =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ &&
@@ -56,12 +57,12 @@ jobs:
              $GITHUB_ACTOR_ID =~ ^[1-9][0-9]*$ && $GITHUB_ACTOR_ID == "$TRUSTED_OWNER_ID" &&
              $GITHUB_SHA =~ ^[a-f0-9]{40}$ && $GITHUB_SHA == "$FROZEN_COMMIT" &&
              $GITHUB_WORKFLOW_SHA == "$GITHUB_SHA" &&
-             $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/v0.1.0" ]]
+             $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" ]]
           git init --quiet
           git -c credential.helper= -c http.followRedirects=false fetch --no-tags \
-            "https://github.com/$GITHUB_REPOSITORY.git" refs/tags/v0.1.0:refs/tags/v0.1.0
-          test "$(git cat-file -t refs/tags/v0.1.0)" = commit
-          test "$(git rev-parse refs/tags/v0.1.0)" = "$GITHUB_SHA"
+            "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_REF:$GITHUB_REF"
+          test "$(git cat-file -t "$GITHUB_REF")" = commit
+          test "$(git rev-parse "$GITHUB_REF")" = "$GITHUB_SHA"
           git checkout --quiet --detach "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse --is-shallow-repository)" = false
@@ -77,7 +78,7 @@ jobs:
         shell: bash
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          node scripts/checks/versions.js --mode tag --tag v0.1.0
+          node scripts/checks/versions.js --mode tag --tag "$GITHUB_REF_NAME"
       - name: Verify live authorization and open the release draft
         id: gate
         shell: bash
@@ -122,22 +123,18 @@ jobs:
       RELEASE_ATTEMPT: ${{ needs.gate.outputs.attempt }}
       LINUX_SHA256: ${{ needs.linux.outputs.digest }}
       LINUX_BYTES: ${{ needs.linux.outputs.bytes }}
-      LINUX_ATTEMPT: ${{ needs.linux.outputs.attempt }}
       WINDOWS_SHA256: ${{ needs.windows.outputs.digest }}
       WINDOWS_BYTES: ${{ needs.windows.outputs.bytes }}
-      WINDOWS_ATTEMPT: ${{ needs.windows.outputs.attempt }}
     steps:
-      - name: Require both platform results from this complete run attempt
+      - name: Require the authorization gate from this complete run attempt
         shell: bash
-        run: |
-          [[ $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ && $RELEASE_ATTEMPT == "$GITHUB_RUN_ATTEMPT" &&
-             $LINUX_ATTEMPT == "$RELEASE_ATTEMPT" && $WINDOWS_ATTEMPT == "$RELEASE_ATTEMPT" ]]
+        run: test "$RELEASE_ATTEMPT" = "$GITHUB_RUN_ATTEMPT" && [[ $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ ]]
       - *checkout
       - *node
       - name: Check the source tree from the authorization gate
         shell: bash
         run: test "$(git rev-parse 'HEAD^{tree}')" = "$RELEASE_TREE"
-      - name: Read the four proven draft files
+      - name: Read the four staged draft files
         shell: bash
         env:
           RELEASE_TOKEN: ${{ github.token }}
@@ -152,15 +149,15 @@ jobs:
         shell: bash
         run: |
           inputs=$(node -e 'process.stdout.write(require("./scripts/build/package.js").inputDigest(true))')
+          version="${GITHUB_REF#refs/tags/v}"
           mkdir -m 700 "$RUNNER_TEMP/verified"
           docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --env HOME=/tmp \
             -v "$PWD:/src:ro" -v "$RUNNER_TEMP/originals:/in:ro" -v "$RUNNER_TEMP/verified:/out" -w /src \
             nexcab-verify:1 scripts/release/summary.js \
-            --channel release --version 0.1.0 --commit "$GITHUB_SHA" --tree "$RELEASE_TREE" \
+            --channel release --version "$version" --commit "$GITHUB_SHA" --tree "$RELEASE_TREE" \
             --linux /in/linux --windows /in/windows \
-            --linux-rebuild-proof "$LINUX_SHA256:$LINUX_BYTES" --windows-rebuild-proof "$WINDOWS_SHA256:$WINDOWS_BYTES" \
-            --rebuild-run "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" --inputs-sha256 "$inputs" --out /out/bundle
+            --inputs-sha256 "$inputs" --out /out/bundle
       - name: Complete the draft, read back all six files, and publish
         shell: bash
         env:

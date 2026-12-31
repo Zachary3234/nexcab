@@ -13,6 +13,8 @@ const COMMIT = "a".repeat(40);
 const TREE = "b".repeat(40);
 const INPUTS = "c".repeat(64);
 const VERSION = cargoVersion();
+const OTHER_VERSION = `${Number(VERSION.split(".")[0]) + 1}.0.0`;
+const FUTURE_VERSION = `${Number(VERSION.split(".")[0]) + 1}.4.6`;
 const SCRIPT = "scripts/release/summary.js";
 const INSPECTION = path.join(__dirname, "fixtures", "summary-inspection.cjs");
 const TARGETS = { linux: "x86_64-unknown-linux-musl", windows: "x86_64-pc-windows-msvc" };
@@ -31,9 +33,9 @@ class SummaryFixture {
     if (channel === "candidate") this.makeCandidateSource();
   }
 
-  makeCandidateSource() {
-    this.repo = path.join(this.root, "candidate-source");
-    this.version = `${VERSION}-rc.1`;
+  useSourceVersion(version, name = "future-source") {
+    this.repo = path.join(this.root, name);
+    this.version = version;
     fs.mkdirSync(this.repo);
     // The copied checker and its child process need the same locked install as the source tree.
     fs.symlinkSync(path.join(ROOT, "node_modules"), path.join(this.repo, "node_modules"), "junction");
@@ -47,6 +49,10 @@ class SummaryFixture {
     fs.writeFileSync(path.join(this.repo, "Cargo.lock"), lock.replace(
       /(^name = "nexcab-[^"]+"\nversion = ")[^"]+(")/gm, (_match, before, after) => `${before}${this.version}${after}`,
     ));
+  }
+
+  makeCandidateSource() {
+    this.useSourceVersion(`${VERSION}-rc.1`, "candidate-source");
   }
 
   input(name) {
@@ -109,12 +115,11 @@ class SummaryFixture {
     this.writeSidecar(archive);
   }
 
-  run({ out = "output", rebuild = false, extra = [], inspect = true, env = process.env } = {}) {
+  run({ out = "output", extra = [], inspect = true, env = process.env } = {}) {
     return spawnSync(process.execPath, [
       ...(inspect ? ["--require", INSPECTION] : []),
       path.join(this.repo, SCRIPT), "--channel", this.channel, "--version", this.version, "--tree", TREE,
       "--commit", COMMIT, "--windows", this.input("windows"), "--linux", this.input("linux"),
-      ...(rebuild ? ["--linux-rebuild", this.input("linux-b"), "--windows-rebuild", this.input("windows-b")] : []),
       "--out", this.input(out), ...extra,
     ], { cwd: this.root, encoding: "utf8", timeout: 15_000, env });
   }
@@ -161,7 +166,7 @@ test("developer summary preserves original bytes and records native and cross-bu
   const lines = [];
   for (const record of summary.packages) {
     assert.equal(record.target, TARGETS[record.platform]);
-    assert.equal(record.rebuild, null);
+    assert.equal(Object.hasOwn(record, "rebuild"), false);
     lines.push(`${record.sha256}  ${record.path}\n`);
     for (const file of [record, record.sidecar]) {
       names.push(file.path);
@@ -218,49 +223,43 @@ test("development summaries bind xwin notices to the inspected import tables", a
   }
 });
 
-test("release requires two distinct byte-identical builds of both platforms", async (t) => {
+test("release summary records one native build per platform and verifies optional source inputs", async (t) => {
   const fixture = new SummaryFixture(t, "release");
-  fixture.reject(/both rebuild directories/, undefined, 2);
-  for (const platform of Object.keys(PLATFORMS)) {
-    await fixture.package(platform);
-    await fixture.package(platform, { directory: `${platform}-b` });
-  }
-  const result = fixture.run({ rebuild: true });
+  await fixture.package("linux");
+  await fixture.package("windows");
+  const result = fixture.run({ extra: ["--inputs-sha256", INPUTS] });
   assert.equal(result.status, 0, result.stderr);
-  for (const record of fixture.summary().packages) {
-    assert.deepEqual(record.rebuild, { bytes: record.bytes, sha256: record.sha256, identical: true });
+  const summary = fixture.summary();
+  for (const record of summary.packages) {
+    assert.equal(Object.hasOwn(record, "rebuild"), false);
   }
-  await fixture.package("windows", { directory: "windows-b", alter(manifest, files) {
-    files["README.md"] = Buffer.from("different valid rebuild");
-  } });
-  fixture.reject(/windows rebuild bytes differ/, { rebuild: true, out: "mismatch" });
-  const original = fixture.archive("windows");
-  const rebuild = fixture.archive("windows", "windows-b");
-  fs.unlinkSync(rebuild);
-  fs.linkSync(original, rebuild);
-  fixture.writeSidecar(rebuild);
-  fixture.reject(/reused input file/, { rebuild: true, out: "aliased" });
+  fixture.reject(/missing or invalid frozen input digest/, {
+    out: "bad-inputs", extra: ["--inputs-sha256", "bad"],
+  }, 2);
+  fixture.reject(/linux frozen checkout input digest mismatch/, {
+    out: "wrong-inputs", extra: ["--inputs-sha256", "d".repeat(64)],
+  });
+  const dev = new SummaryFixture(t);
+  await dev.package("linux");
+  await dev.package("windows");
+  dev.reject(/frozen input digest requires a release/, {
+    out: "dev-inputs", extra: ["--inputs-sha256", INPUTS],
+  }, 2);
 });
 
-test("workflow summary binds both native comparisons and preserves the four original files", async (t) => {
+test("release summary preserves the four original files and source bytes", async (t) => {
   const fixture = new SummaryFixture(t, "release");
   await fixture.package("linux");
   await fixture.package("windows");
   const originals = Object.fromEntries(["linux", "windows"].map((platform) =>
     [platform, fs.readFileSync(fixture.archive(platform))]));
-  const proof = (linux = originals.linux, windows = originals.windows, run = "12345:1") => [
-    "--linux-rebuild-proof", digest(linux) + ":" + linux.length,
-    "--windows-rebuild-proof", digest(windows) + ":" + windows.length,
-    "--rebuild-run", run, "--inputs-sha256", INPUTS,
-  ];
-  const result = fixture.run({ extra: proof() });
+  const result = fixture.run({ extra: ["--inputs-sha256", INPUTS] });
   assert.equal(result.status, 0, result.stderr);
   const summary = fixture.summary();
   for (const record of summary.packages) {
     const archive = originals[record.platform];
-    assert.deepEqual(record.rebuild, {
-      bytes: archive.length, sha256: digest(archive), identical: true, workflow_run_id: "12345", workflow_run_attempt: "1",
-    });
+    assert.equal(record.sha256, digest(archive));
+    assert.equal(record.bytes, archive.length);
     assert.deepEqual(fs.readFileSync(path.join(fixture.input("output"), record.path)), archive);
     assert.deepEqual(
       fs.readFileSync(path.join(fixture.input("output"), record.sidecar.path)),
@@ -268,25 +267,6 @@ test("workflow summary binds both native comparisons and preserves the four orig
     );
   }
   assert.equal(fs.readdirSync(fixture.input("output")).length, 6);
-
-  fixture.reject(/both workflow rebuild proofs and their run/, { out: "missing-proof", extra: proof().slice(2) }, 2);
-  fixture.reject(/both workflow rebuild proofs and their run/, { out: "missing-run", extra: proof().slice(0, 4) }, 2);
-  fixture.reject(/missing or invalid frozen input digest/, { out: "missing-inputs", extra: proof().slice(0, 6) }, 2);
-  fixture.reject(/linux frozen checkout input digest mismatch/, {
-    out: "wrong-inputs", extra: [...proof().slice(0, 7), "d".repeat(64)],
-  });
-  fixture.reject(/invalid rebuild workflow run/, { out: "invalid-run", extra: proof(undefined, undefined, "12345:01") }, 2);
-  fixture.reject(/require a release with no local rebuild directories/, { out: "mixed", rebuild: true, extra: proof() }, 2);
-  fixture.reject(/linux workflow rebuild proof does not match original bytes/, {
-    out: "mismatch", extra: proof(Buffer.alloc(originals.linux.length)),
-  });
-  const wrongSize = proof();
-  wrongSize[3] = digest(originals.windows) + ":" + (originals.windows.length + 1);
-  fixture.reject(/windows workflow rebuild proof does not match original bytes/, { out: "wrong-size", extra: wrongSize });
-  wrongSize[3] = digest(originals.windows) + ":9007199254740992";
-  fixture.reject(/windows invalid workflow rebuild proof/, { out: "unsafe-size", extra: wrongSize }, 2);
-  const dev = new SummaryFixture(t);
-  dev.reject(/workflow rebuild proofs require a release/, { extra: proof() }, 2);
 });
 
 test("rejects inconsistent source and build evidence", async (t) => {
@@ -294,7 +274,7 @@ test("rejects inconsistent source and build evidence", async (t) => {
   await fixture.package("linux");
   const cases = [
     [(manifest) => { manifest.channel = "release"; }, /channel or version mismatch/],
-    [(manifest) => { manifest.version = "9.0.0"; }, /channel or version mismatch/],
+    [(manifest) => { manifest.version = OTHER_VERSION; }, /channel or version mismatch/],
     [(manifest) => { manifest.source.git.tree = "d".repeat(40); }, /Git mismatch/],
     [(manifest) => { manifest.source.git.head = TREE; }, /Git mismatch/],
     [(manifest) => { manifest.source.lock_sha256 = INPUTS; }, /Cargo.lock mismatch/],
@@ -319,12 +299,23 @@ test("rejects inconsistent source and build evidence", async (t) => {
   }
 });
 
+test("release summary supports a later workspace version", async (t) => {
+  const fixture = new SummaryFixture(t, "release");
+  fixture.useSourceVersion(FUTURE_VERSION);
+  await fixture.package("linux");
+  await fixture.package("windows");
+  const result = fixture.run({ extra: ["--inputs-sha256", INPUTS] });
+  assert.equal(result.status, 0, result.stderr);
+  const summary = fixture.summary();
+  assert.equal(summary.version, FUTURE_VERSION);
+  assert.deepEqual(summary.packages.map(({ path }) => path), [
+    `nexcab-${FUTURE_VERSION}-linux-x86_64.tar.gz`, `nexcab-${FUTURE_VERSION}-windows-x86_64.zip`,
+  ]);
+});
+
 test("inspects both binaries and rejects dynamic dependencies and invalid executables", async (t) => {
   const fixture = new SummaryFixture(t, "release");
-  for (const platform of Object.keys(PLATFORMS)) {
-    await fixture.package(platform);
-    await fixture.package(platform, { directory: `${platform}-b` });
-  }
+  for (const platform of Object.keys(PLATFORMS)) await fixture.package(platform);
   const cases = [
     ["linux", "nexcab", "wrong-arch", /expected an x86_64 ELF executable/],
     ["linux", "nexcabd", "dynamic", /expected a static Linux PIE/],
@@ -336,10 +327,10 @@ test("inspects both binaries and rejects dynamic dependencies and invalid execut
     await fixture.package(platform, { alter(_manifest, files) {
       files[`bin/${name}`] = binaryFixture(platform, kind);
     } });
-    fixture.reject(reason, { rebuild: true });
+    fixture.reject(reason);
     await fixture.package(platform);
   }
-  fixture.reject(/readelf inspection failed/, { rebuild: true, inspect: false, env: { ...process.env, PATH: "" } });
+  fixture.reject(/readelf inspection failed/, { inspect: false, env: { ...process.env, PATH: "" } });
 });
 
 test("rejects extra, absent, malformed and damaged input files", async (t) => {

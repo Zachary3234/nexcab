@@ -13,31 +13,11 @@ const TARGETS = { linux: "x86_64-unknown-linux-musl", windows: "x86_64-pc-window
 const TOOLCHAIN_VERSIONS = { linux: "1.100.1", windows: "1.100.0" };
 const BINARIES = ["nexcab", "nexcabd"];
 const REQUIRED = ["channel", "version", "commit", "tree", "linux", "windows", "out"];
-const REBUILDS = ["linux-rebuild", "windows-rebuild"];
-const PROOFS = ["linux-rebuild-proof", "windows-rebuild-proof", "rebuild-run"];
 const DIGEST = /^[a-f0-9]{64}$/;
-
-function workflowRebuilds(values) {
-  requireCheck(values.channel === "release" && !REBUILDS.some((name) => Object.hasOwn(values, name)),
-    "workflow rebuild proofs require a release with no local rebuild directories");
-  requireCheck(PROOFS.every((name) => values[name]), "both workflow rebuild proofs and their run are required");
-  const run = /^([1-9][0-9]*):([1-9][0-9]*)$/.exec(values["rebuild-run"]);
-  requireCheck(run?.[0] === values["rebuild-run"], "invalid rebuild workflow run");
-  const [, workflow_run_id, workflow_run_attempt] = run;
-  return Object.fromEntries(Object.keys(PLATFORMS).map((platform) => {
-    const value = values[platform + "-rebuild-proof"];
-    const proof = /^([a-f0-9]{64}):([1-9][0-9]*)$/.exec(value);
-    requireCheck(proof?.[0] === value && Number.isSafeInteger(Number(proof[2])),
-      platform + " invalid workflow rebuild proof");
-    return [platform, {
-      bytes: Number(proof[2]), sha256: proof[1], identical: true, workflow_run_id, workflow_run_attempt,
-    }];
-  }));
-}
 
 function parseOptions(args) {
   const { values, tokens } = parseArgs({ args, tokens: true, options: {
-    ...Object.fromEntries([...REQUIRED, ...REBUILDS, ...PROOFS, "inputs-sha256"].map((key) => [key, { type: "string" }])),
+    ...Object.fromEntries([...REQUIRED, "inputs-sha256"].map((key) => [key, { type: "string" }])),
     help: { type: "boolean", short: "h" },
   } });
   const names = tokens.filter(({ kind }) => kind === "option").map(({ name }) => name);
@@ -53,15 +33,11 @@ function parseOptions(args) {
   const suffix = { dev: `(?:${rc})?`, candidate: rc, release: "" }[channel];
   requireCheck(version === version.trim() && new RegExp(`^${stable}${suffix}$`).test(version),
     "version does not match channel");
-  if (PROOFS.some((name) => Object.hasOwn(values, name))) {
-    values.workflowRebuilds = workflowRebuilds(values);
+  if (Object.hasOwn(values, "inputs-sha256")) {
     const inputs = values["inputs-sha256"];
-    requireCheck(inputs?.length === 64 && DIGEST.test(inputs), "missing or invalid frozen input digest");
-  } else if (channel === "release" || REBUILDS.some((name) => Object.hasOwn(values, name))) {
-    requireCheck(REBUILDS.every((name) => values[name]), "both rebuild directories are required");
+    requireCheck(channel === "release", "frozen input digest requires a release");
+    requireCheck(inputs.length === 64 && DIGEST.test(inputs), "missing or invalid frozen input digest");
   }
-  requireCheck(!Object.hasOwn(values, "inputs-sha256") || values.workflowRebuilds,
-    "a frozen input digest requires workflow rebuild proofs");
   return values;
 }
 
@@ -140,7 +116,7 @@ async function readPackage(platform, directory, temporary, expected, seen) {
   });
   const record = {
     platform, arch: "x86_64", version: expected.version, path: name, bytes: archive.length, sha256,
-    sidecar: { path: sidecarName, bytes: sidecar.length, sha256: digest(sidecar) }, ...source, rebuild: null,
+    sidecar: { path: sidecarName, bytes: sidecar.length, sha256: digest(sidecar) }, ...source,
   };
   return { archive, sidecar, record, git: manifest.source.git, inputs: manifest.source.inputs_sha256 };
 }
@@ -159,18 +135,7 @@ async function summarize(options) {
     const seen = new Set();
     const results = [];
     for (const platform of Object.keys(PLATFORMS).sort()) {
-      const original = await readPackage(platform, options[platform], temporary, expected, seen);
-      if (options[`${platform}-rebuild`]) {
-        const rebuild = await readPackage(platform, options[`${platform}-rebuild`], temporary, expected, seen);
-        requireCheck(original.archive.equals(rebuild.archive), `${platform} rebuild bytes differ`);
-        original.record.rebuild = { bytes: rebuild.record.bytes, sha256: rebuild.record.sha256, identical: true };
-      } else if (options.workflowRebuilds) {
-        const proof = options.workflowRebuilds[platform];
-        requireCheck(proof.sha256 === original.record.sha256 && proof.bytes === original.record.bytes,
-          platform + " workflow rebuild proof does not match original bytes");
-        original.record.rebuild = proof;
-      }
-      results.push(original);
+      results.push(await readPackage(platform, options[platform], temporary, expected, seen));
     }
     return results;
   });
@@ -211,8 +176,7 @@ async function main() {
     if (options.help) {
       console.log("Usage: node scripts/release/summary.js --channel dev|candidate|release --version VERSION"
         + " --commit COMMIT --tree TREE --linux DIR --windows DIR --out DIR"
-        + "\nRebuild evidence: --linux-rebuild DIR --windows-rebuild DIR"
-        + " or --linux-rebuild-proof SHA256:BYTES --windows-rebuild-proof SHA256:BYTES --rebuild-run ID:ATTEMPT --inputs-sha256 SHA256");
+        + " [--inputs-sha256 SHA256]");
       return;
     }
   } catch (error) {

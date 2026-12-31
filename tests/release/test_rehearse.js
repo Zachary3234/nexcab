@@ -43,12 +43,13 @@ test("reject artifact substitution", async (t) => {
 
 test("require isolated snapshot provenance and matching version output", async (t) => {
   const fixture = await new ArchiveFixture(t).build();
+  const otherVersion = `${Number(fixture.version.split(".")[0]) + 1}.${fixture.version.split(".").slice(1).join(".")}`;
   await fixture.package("linux", {
     editProvenance(source) { source.git.head = "a".repeat(40); },
   });
   await assert.rejects(() => fixture.check(), /snapshot must come from an isolated archive/);
   await fixture.package("linux", {
-    editProvenance(source) { source.binaries.nexcabd = "nexcabd 0.1.1+dev.unknown"; },
+    editProvenance(source) { source.binaries.nexcabd = `nexcabd ${otherVersion}+dev.unknown`; },
   });
   await assert.rejects(() => fixture.check(), /manifest versions/);
 });

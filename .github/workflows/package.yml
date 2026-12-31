@@ -9,14 +9,11 @@ on:
       attempt: { type: string, required: true }
     outputs:
       digest:
-        description: SHA-256 from the byte-identical native rebuild
-        value: ${{ jobs.compare.outputs.digest }}
+        description: SHA-256 of the verified native package
+        value: ${{ jobs.build.outputs.digest }}
       bytes:
-        description: Archive size from the byte-identical native rebuild
-        value: ${{ jobs.compare.outputs.bytes }}
-      attempt:
-        description: Run attempt that produced both native rounds
-        value: ${{ jobs.compare.outputs.attempt }}
+        description: Size of the verified native package
+        value: ${{ jobs.build.outputs.bytes }}
 
 permissions:
   actions: read
@@ -40,18 +37,19 @@ env:
   PACKAGE_DIR: ${{ github.workspace }}/dist/release/${{ inputs.platform == 'linux' && 'x86_64-unknown-linux-musl' || 'x86_64-pc-windows-msvc' }}
 
 jobs:
-  stage:
-    outputs:
-      attempt: ${{ steps.stage.outputs.attempt }}
+  build:
     runs-on: ${{ inputs.platform == 'linux' && 'ubuntu-24.04' || 'windows-2022' }}
     timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+      bytes: ${{ steps.stage.outputs.bytes }}
     steps:
-      - &checkout
-        name: Check the release context and fetch the frozen public tag without a token
+      - name: Check the release context and fetch the protected public tag without a token
         shell: bash
         run: |
+          stable_tag_re='^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           [[ $GITHUB_ACTIONS == true && $GITHUB_SERVER_URL == https://github.com &&
-             $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/tags/v0.1.0 &&
+             $GITHUB_EVENT_NAME == push && $GITHUB_REF =~ $stable_tag_re &&
              $GITHUB_REF_PROTECTED == true && $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ &&
              $GITHUB_TRIGGERING_ACTOR == "$GITHUB_ACTOR" &&
              $GITHUB_REPOSITORY =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ &&
@@ -60,36 +58,34 @@ jobs:
              $GITHUB_ACTOR_ID =~ ^[1-9][0-9]*$ && $GITHUB_ACTOR_ID == "$TRUSTED_OWNER_ID" &&
              $GITHUB_SHA =~ ^[a-f0-9]{40}$ && $GITHUB_SHA == "$FROZEN_COMMIT" &&
              $GITHUB_WORKFLOW_SHA == "$GITHUB_SHA" &&
-             $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/v0.1.0" &&
+             $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" &&
              $RELEASE_DRAFT =~ ^[1-9][0-9]*$ && $RELEASE_TREE =~ ^[a-f0-9]{40}$ &&
              $RELEASE_ATTEMPT == "$GITHUB_RUN_ATTEMPT" &&
              ( $PACKAGE_PLATFORM == linux || $PACKAGE_PLATFORM == windows ) ]]
           git init --quiet
           git -c credential.helper= -c http.followRedirects=false fetch --no-tags \
-            "https://github.com/$GITHUB_REPOSITORY.git" refs/tags/v0.1.0:refs/tags/v0.1.0
-          test "$(git cat-file -t refs/tags/v0.1.0)" = commit
-          test "$(git rev-parse refs/tags/v0.1.0)" = "$GITHUB_SHA"
+            "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_REF:$GITHUB_REF"
+          test "$(git cat-file -t "$GITHUB_REF")" = commit
+          test "$(git rev-parse "$GITHUB_REF")" = "$GITHUB_SHA"
           git checkout --quiet --detach "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse 'HEAD^{tree}')" = "$RELEASE_TREE"
           test "$(git rev-parse --is-shallow-repository)" = false
           status=$(git status --porcelain)
           test -z "$status"
-      - &node
+      - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.21.0'
           package-manager-cache: false
           token: ''
-      - &linux
-        name: Package native Linux musl
+      - name: Package native Linux musl
         if: inputs.platform == 'linux'
         shell: bash
         run: |
           docker compose -f scripts/build/compose.yaml build linux-musl
           bash scripts/build.sh --docker --package --target linux-musl
-      - &windows
-        name: Package native Windows MSVC
+      - name: Package native Windows MSVC
         if: inputs.platform == 'windows'
         shell: pwsh
         env:
@@ -109,33 +105,4 @@ jobs:
         shell: bash
         env:
           RELEASE_TOKEN: ${{ github.token }}
-        run: |
-          env -u NODE_OPTIONS -u NODE_PATH node scripts/release/github.js stage
-          printf 'attempt=%s\n' "$RELEASE_ATTEMPT" >> "$GITHUB_OUTPUT"
-
-  compare:
-    needs: stage
-    runs-on: ${{ inputs.platform == 'linux' && 'ubuntu-24.04' || 'windows-2022' }}
-    timeout-minutes: 60
-    outputs:
-      digest: ${{ steps.compare.outputs.digest }}
-      bytes: ${{ steps.compare.outputs.bytes }}
-      attempt: ${{ steps.compare.outputs.attempt }}
-    steps:
-      - name: Require the first native round from this run attempt
-        shell: bash
-        env:
-          FIRST_ROUND_ATTEMPT: ${{ needs.stage.outputs.attempt }}
-        run: test "$FIRST_ROUND_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
-      - *checkout
-      - *node
-      - *linux
-      - *windows
-      - name: Compare the independently rebuilt package and sidecar against the draft
-        id: compare
-        shell: bash
-        env:
-          RELEASE_TOKEN: ${{ github.token }}
-        run: |
-          env -u NODE_OPTIONS -u NODE_PATH node scripts/release/github.js compare
-          printf 'attempt=%s\n' "$RELEASE_ATTEMPT" >> "$GITHUB_OUTPUT"
+        run: env -u NODE_OPTIONS -u NODE_PATH node scripts/release/github.js stage

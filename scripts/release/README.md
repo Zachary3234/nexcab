@@ -1,17 +1,37 @@
-# 首发包核对与受控分发
+# 正式版本核对与受控分发
 
-首发只受理 `v0.1.0`。先在本地验收源码和打包配方。源码公开须另行授权。公开仓库及保护配置就绪、受保护的 `main` 已通过 CI 后，由发布负责人推送全新的轻量标签。这个操作授权同一标签运行自动出包、验包和公开 Release。
+正式发布使用受保护的轻量稳定版本标签 `vX.Y.Z`，标签必须与工作区产品号一致。先在本地验收源码和打包配方。源码公开须另行授权。公开仓库及保护配置就绪、受保护的 `main` 已通过 CI 后，由发布负责人推送全新的轻量标签。这个操作授权同一标签运行自动出包、验包和公开 Release。
 
-## 正式首发核对
+## 正式发布核对
 
-1. 选择干净、完整、保留提交原始字节的检出。从仓库根运行下列检查。`FROZEN` 是源码树外的全新文件路径。负责人原样留存自动生成的冻结清单及本地验收结果。首发以选定的 `0.1.0` 源码为基线。
+1. 选择干净、完整、保留提交原始字节的检出。从仓库根运行下列检查。`FROZEN` 是源码树外的全新文件路径。负责人原样留存自动生成的冻结清单及本地验收结果。首次发行以选定的 `0.1.0` 源码为基线；后续版本按版本策略选定基线并核对变更声明。
 2. 用 [Docker 本地打包](../build/README.md#打包与校验)内部验收。Linux 静态 musl 开发包与 Windows 交叉开发包分别检查归档、声明和两个程序的链接目标。Windows 的运行、安装及恢复证据按[平台验收](../../tests/README.md#平台与模拟边界)核对。可选 RC 用独立的程序和数据目录，留作内部验收。首发面向全新程序和数据目录，正式包由标签运行原生生成。适用场景见[安装指南](../../docs/guides/2026-12-24-首次部署与安装指南.md)和[恢复指南](../../docs/guides/2026-12-24-升级迁移与恢复指南.md)。
-3. 核查拟公开的源码、可达历史、许可和敏感内容。获权后另行公开源码。确认所有正式渠道中首发资格可用，`v0.1.0` 及版本均未用，并按[仓库配置](#受控工作流输入)核对保护。冻结变量指向本次 `main` 的完整提交，确认该提交最新一次 `main` 推送触发的 CI 成功。查询失败或证据不足时暂停。
+3. 核查拟公开的源码、可达历史、许可和敏感内容。获权后另行公开源码。确认所用版本和标签尚未占用，并按[仓库配置](#受控工作流输入)核对保护。冻结变量指向本次 `main` 的完整提交，确认该提交最新一次 `main` 推送触发的 CI 成功。查询失败或证据不足时暂停。
+
+先设置本次标签，后续预检、推送和汇总均复用这个值；当前首发示例为 `v0.1.0`，后续版本替换为与工作区版本一致的标签：
+
+```sh
+TAG="v0.1.0"
+```
+
+首次发行（干净 `0.1.0` 可用自身作基线）：
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
+FROZEN="/path/outside/source/frozen.json"
 node scripts/checks/versions.js --mode freeze > "$FROZEN"
-node scripts/checks/versions.js --mode release --tag v0.1.0 --frozen "$FROZEN"
+node scripts/checks/versions.js --mode release --tag "$TAG" --frozen "$FROZEN"
+```
+
+后续版本（`BASELINE` 为经核定的祖先提交；触及受保护契约或样本时提供 `DECLARATION`，否则去掉 `--declaration`）：
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+FROZEN="/path/outside/source/frozen.json"
+BASELINE="<approved-ancestor-commit>"
+DECLARATION="/path/outside/source/declaration.md"
+node scripts/checks/versions.js --mode freeze --baseline "$BASELINE" > "$FROZEN"
+node scripts/checks/versions.js --mode release --tag "$TAG" --frozen "$FROZEN" --declaration "$DECLARATION"
 ```
 
 本地开发包示例中，`REVIEW_OUT` 指向新建的内部输出目录。每条命令生成一个开发目标的原始包和旁车。Windows GNU 与正式 MSVC 包使用不同的工具链。已有合法 SDK 和 CRT 输入时，可按[许可说明](../build/README.md#windows-私有-sdk-与-crt)用 `--target windows-msvc` 走 xwin 交叉构建，Windows 原生运行仍须单独核对。
@@ -38,14 +58,14 @@ NEXCAB_DIST_DIR="$REVIEW_OUT" bash scripts/build.sh --docker --package --target 
 在原始、公开且非 Fork 的 GitHub 仓库启用 Actions，默认分支使用 `main`。用有管理权限的身份核实仓库和规则。GitHub 草稿可供有推送权的身份读取。配置时逐项确认有推送权的人员与自动化身份均属于受信发布范围。
 
 - `main` 的生效规则禁止删除和非快进更新。冻结后保持 `main` 位于同一提交直到发布完成。
-- 正式标签须由生效规则覆盖。用独立的创建规则只允许获准主体创建，改指和删除规则均无绕过者。标签范围可用 `refs/tags/v0.1.0`，排除列表为空。通过可读取绕过者的管理权限复核规则，并固定其 ID 和 `updated_at`。
+- 正式标签须由生效规则覆盖。用独立的创建规则只允许获准主体创建，改指和删除规则均无绕过者。标签范围可用 `refs/tags/v*`，排除列表为空。通过可读取绕过者的管理权限复核规则，并固定其 ID 和 `updated_at`。
 - 核实下表中的变量，仅允许受信维护者修改。检查控制脚本、工作流及固定的 Action 版本来自本次冻结提交。仓库管理员先核实创建规则的获准主体及改指、删除规则没有绕过者。普通 Actions 令牌可能读不到 `bypass_actors`，控制器比对实际规则 ID、更新时间、范围及类型，并在能读取时核实改指、删除规则无绕过者。绕过者名单留在仓库管理界面。接口定义见 GitHub REST API 的 Repository rules 页面，运行检查见[发布控制器](github.js)。
 
 | 仓库变量 | 值 |
 | --- | --- |
 | `NEXCAB_RELEASE_REPOSITORY` | 仓库全名，格式为 `owner/name`。 |
 | `NEXCAB_RELEASE_REPOSITORY_ID` | 该仓库的十进制数字 ID。 |
-| `NEXCAB_RELEASE_OWNER_ID` | 唯一获准推送首发标签的实际账号数字 ID。 |
+| `NEXCAB_RELEASE_OWNER_ID` | 唯一获准推送正式标签的实际账号数字 ID。 |
 | `NEXCAB_RELEASE_WORKFLOW_COMMIT` | 经本地验收且已通过最新主线推送 CI 的完整小写 `main` 提交 SHA。每次冻结核对实际 `main` 后设置。 |
 | `NEXCAB_RELEASE_TAG_RULES` | 生效标签规则的 JSON 数组。每项含字符串 `id`、原样 `updated_at` 和 `types`。`types` 合计覆盖 `creation`、`update`、`deletion`，其中 `creation` 独占一个规则。 |
 
@@ -80,26 +100,26 @@ gh variable set NEXCAB_RELEASE_TAG_RULES --repo "$REPOSITORY" < "$RULES_FILE"
   test "$(git rev-parse HEAD)" = "$FROZEN_COMMIT"
   test "$(git remote get-url --push --all origin | wc -l)" -eq 1
   test "$(git ls-remote --exit-code --refs origin refs/heads/main | cut -f 1)" = "$FROZEN_COMMIT"
-  remote_tag=$(git ls-remote --refs origin refs/tags/v0.1.0)
+  remote_tag=$(git ls-remote --refs origin "refs/tags/$TAG")
   test -z "$remote_tag"
-  git -c tag.gpgSign=false tag v0.1.0 "$FROZEN_COMMIT"
-  test "$(git cat-file -t refs/tags/v0.1.0)" = commit
-  git push --no-follow-tags origin refs/tags/v0.1.0:refs/tags/v0.1.0
+  git -c tag.gpgSign=false tag "$TAG" "$FROZEN_COMMIT"
+  test "$(git cat-file -t "refs/tags/$TAG")" = commit
+  node scripts/checks/versions.js --mode tag --tag "$TAG"
+  git push --no-follow-tags origin "refs/tags/$TAG:refs/tags/$TAG"
 )
 ```
 
-[Release 工作流](../../.github/workflows/release.yml)只响应新建 `v0.1.0` 的推送。它核对推送者、标签、仓库、规则和最新主线 CI，在同次运行中锁定草稿，调用[原生打包](../../.github/workflows/package.yml)。保留该运行 ID、尝试号、提交、树和 Release ID。发布后的匿名回读失败按[中断处理](#中断处理)核对实际状态。
+[Release 工作流](../../.github/workflows/release.yml)响应新建稳定版本标签 `v*.*.*` 的推送，标签须与工作区版本一致。它核对推送者、标签、仓库、规则和最新主线 CI，在同次运行中锁定草稿，调用[原生打包](../../.github/workflows/package.yml)。各平台构建作业传出验回的原包摘要和大小，发布端在写入汇总件前核对草稿原件与构建验回一致。保留该运行 ID、尝试号、提交、树和 Release ID。发布后的匿名回读失败按[中断处理](#中断处理)核对实际状态。
 
 ## 汇总双平台原包
 
-标签工作流从冻结提交分别在 Linux 静态 musl 和 Windows MSVC 静态 CRT 环境做两轮独立构建，实读两程序的版本。草稿先接收每平台的原始归档及旁车，第二轮重新构建后逐字节比对草稿原件。离线容器再校验实际二进制、包成员、来源和锁文件，生成 `SHA256SUMS` 与 `summary.json`。动作随后回读六份原件并公开同一个 Release，再匿名下载比对六件。Linux 与 Windows 各保留一份原包。本地复核两平台原生正式包时，可使用同一个[汇总脚本](summary.js)。在具备 ELF 和 PE 检查工具的 Linux 环境，从相同源码运行。四个输入目录各自只放一份包和旁车，`BUNDLE` 须是输入目录之外、尚未创建的目录。
+标签工作流从冻结提交分别在 Linux 静态 musl 和 Windows MSVC 静态 CRT 环境原生构建一次，实读两程序的版本。草稿先接收每平台的原始归档及旁车。离线容器再校验实际二进制、包成员、来源和锁文件，生成 `SHA256SUMS` 与 `summary.json`。动作随后回读六份原件并公开同一个 Release，再匿名下载比对六件。Linux 与 Windows 各保留一份原包。本地复核两平台原生正式包时，可使用同一个[汇总脚本](summary.js)。在具备 ELF 和 PE 检查工具的 Linux 环境，从相同源码运行。两个输入目录各自只放一份包和旁车，`BUNDLE` 须是输入目录之外、尚未创建的目录；可用 `--inputs-sha256` 比对源码输入摘要。
 
 ```sh
-node scripts/release/summary.js --channel release --version 0.1.0 \
+node scripts/release/summary.js --channel release --version "${TAG#v}" \
   --commit "$FROZEN_COMMIT" --tree "$(git rev-parse 'HEAD^{tree}')" \
-  --linux "$LINUX_FIRST" --windows "$WINDOWS_FIRST" \
-  --linux-rebuild "$LINUX_SECOND" --windows-rebuild "$WINDOWS_SECOND" \
-  --out "$BUNDLE"
+  --linux "$LINUX" --windows "$WINDOWS" \
+  --inputs-sha256 "$INPUTS" --out "$BUNDLE"
 ```
 
 ## 中断处理
@@ -112,7 +132,7 @@ gh api --paginate "repos/$REPOSITORY/releases/$DRAFT_ID/assets?per_page=100" \
   --jq '.[] | {id,name,state,size,digest}'
 ```
 
-- 仅当同一运行尚未上传两份汇总件中的任何一份（`SHA256SUMS` 和 `summary.json` 均缺席）、草稿身份及已上传文件均无异常且保护与冻结状态一致时，原负责人可在该运行选择 **Re-run all jobs**。现有原包及旁车必须与重构文件完全一致。跳过单独重跑失败作业的选项。
+- 仅当同一运行尚未上传两份汇总件中的任何一份（`SHA256SUMS` 和 `summary.json` 均缺席）、草稿身份及已上传文件均无异常且保护与冻结状态一致时，原负责人可在该运行选择 **Re-run all jobs**。若重新构建的原包及旁车与草稿已有文件不一致，阶段步骤会拒绝覆盖，应保留现场并人工核对。跳过单独重跑失败作业的选项。
 - 汇总件已存在、草稿出现未知或不完整资产、字节失配，或发布结果不确定时，停在只读检查。公开后先匿名核对六件是否完整且与验收记录一致。保留草稿、原件、日志和标签，不删除、覆盖、改指或重新推送标签。无法恢复时按[分发和撤回](#分发和撤回)处置。
 
 ## 分发和撤回
@@ -123,7 +143,7 @@ gh api --paginate "repos/$REPOSITORY/releases/$DRAFT_ID/assets?per_page=100" \
 
 ### 正式后继
 
-正式前版须已公开、匿名可验证且未撤回。后继使用实际前版和最终新包验证互通或明确拒绝、迁移和失败恢复。当前工作流只受理 `v0.1.0`，后继发行和特殊恢复须具备对应入口及实际适用的验收证据。见[版本策略](../../docs/protocols/2026-12-24-版本策略.md#混版与升级顺序)。
+正式前版须已公开、匿名可验证且未撤回。后继使用实际前版和最终新包验证互通或明确拒绝、迁移和失败恢复。工作流受理与工作区版本一致的稳定版本标签 `vX.Y.Z`；当前打包命令尚未声明旧版升级来源，不能直接把普通正式包作为原地升级包，后继发行和特殊恢复须另行具备升级声明、对应入口及实际适用的验收证据。见[版本策略](../../docs/protocols/2026-12-24-版本策略.md#混版与升级顺序)。
 
 ## 第三方声明
 

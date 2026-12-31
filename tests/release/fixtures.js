@@ -6,7 +6,7 @@ const path = require("node:path");
 const { writeTarGz, writeZip } = require("../../scripts/lib/archive.js");
 
 const {
-  ROOT, PLATFORMS, digest, expectedDependencies, inspect, packageInventory, pinned, readRootLock,
+  ROOT, PLATFORMS, cargoVersion, digest, expectedDependencies, inspect, packageInventory, pinned, readRootLock,
   snapshot, withTemporaryDirectory,
 } = require("../../scripts/release/rehearse.js");
 
@@ -24,7 +24,8 @@ class ArchiveFixture {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "nexcab-release-fixture-"));
     t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
     this.root = temporary;
-    this.release = { version: "0.1.0", channel: "dev", source_commit: null, packages: [] };
+    this.version = cargoVersion();
+    this.release = { version: this.version, channel: "dev", source_commit: null, packages: [] };
   }
 
   async build() {
@@ -38,7 +39,7 @@ class ArchiveFixture {
     notices, omitToolchain = false, editProvenance = () => {}, encodeManifest = encoded,
   } = {}) {
     const formal = this.release.channel === "release";
-    const display = formal ? "0.1.0" : "0.1.0+dev.unknown";
+    const display = formal ? this.version : `${this.version}+dev.unknown`;
     const versions = { nexcab: `nexcab ${display}`, nexcabd: `nexcabd ${display}` };
     const source = {
       lock_sha256: digest(readRootLock()),
@@ -89,12 +90,12 @@ class ArchiveFixture {
       path: name, mode: modes[name], size: data.length, sha256: digest(data),
     }));
     files["manifest.json"] = encodeManifest({
-      product: "nexcab", platform, arch: "x86_64", version: "0.1.0",
+      product: "nexcab", platform, arch: "x86_64", version: this.version,
       channel: this.release.channel, source, license, files: records, ...(upgrade && { upgrade }),
     });
     files.SHA256SUMS = Buffer.from(Object.entries(files).map(([name, data]) => `${digest(data)}  ${name}\n`)
       .sort().join(""));
-    const name = `nexcab-0.1.0-${platform}-x86_64.${PLATFORMS[platform]}`;
+    const name = `nexcab-${this.version}-${platform}-x86_64.${PLATFORMS[platform]}`;
     const archive = path.join(this.root, name);
     if (executable) modes[executable] = "0755";
     const entries = Object.entries(files).map(([name, data]) => ({
@@ -104,7 +105,7 @@ class ArchiveFixture {
     const data = fs.readFileSync(archive);
     const sha256 = digest(data);
     this.release.packages = this.release.packages.filter((pkg) => pkg.platform !== platform);
-    this.release.packages.push({ path: name, sha256, platform, arch: "x86_64", version: "0.1.0", size: data.length });
+    this.release.packages.push({ path: name, sha256, platform, arch: "x86_64", version: this.version, size: data.length });
   }
 
   async check() {
