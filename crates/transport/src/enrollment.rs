@@ -275,7 +275,7 @@ pub struct EnrollmentServer {
 }
 
 /// Binds one non-blocking TCP socket, enforcing IPv6-only on IPv6 addresses.
-fn bind_one_tcp(address: SocketAddr) -> io::Result<TcpListener> {
+fn bind_node_socket(address: SocketAddr) -> io::Result<Socket> {
     let domain = match address {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -290,6 +290,11 @@ fn bind_one_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
+    Ok(socket)
+}
+
+fn bind_one_tcp(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = bind_node_socket(address)?;
     socket.listen(1024)?;
     let listener: std::net::TcpListener = socket.into();
     TcpListener::from_std(listener)
@@ -370,6 +375,17 @@ impl EnrollmentServer {
         Self::bind_addresses_with(addresses, allow_family_fallback, config, bind_one_tcp).await
     }
 
+    /// Tries the node bind plan with the same socket options and family
+    /// fallback as startup. No socket starts listening or survives this call.
+    /// Callers must separately rule out overlapping addresses in the plan:
+    /// some systems allow overlapping binds until the first listen call.
+    pub fn probe_addresses(
+        addresses: &[SocketAddr],
+        allow_family_fallback: bool,
+    ) -> Result<(), TransportError> {
+        Self::bind_all(addresses, allow_family_fallback, bind_node_socket).map(drop)
+    }
+
     /// Binds from `addresses` using `bind_one` for each socket.
     ///
     /// Factored so tests can inject native per-family bind failures without a
@@ -383,6 +399,18 @@ impl EnrollmentServer {
     where
         F: Fn(SocketAddr) -> io::Result<TcpListener>,
     {
+        let listeners = Self::bind_all(addresses, allow_family_fallback, bind_one)?;
+        Ok(Self {
+            listeners,
+            config: Arc::new(config),
+        })
+    }
+
+    fn bind_all<T>(
+        addresses: &[SocketAddr],
+        allow_family_fallback: bool,
+        bind_one: impl Fn(SocketAddr) -> io::Result<T>,
+    ) -> Result<Vec<T>, TransportError> {
         if addresses.is_empty() {
             return Err(TransportError::InvalidInput(
                 "enrollment listener bind list must not be empty".to_owned(),
@@ -420,10 +448,7 @@ impl EnrollmentServer {
                 .unwrap_or_else(|| io::Error::other("no enrollment listener address was bound"));
             return Err(TransportError::Io(error));
         }
-        Ok(Self {
-            listeners,
-            config: Arc::new(config),
-        })
+        Ok(listeners)
     }
 
     /// Returns the first bound local address in bind order.

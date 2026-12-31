@@ -1,10 +1,10 @@
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use nexcab_daemon::config::{
-    DEFAULT_DAEMON_PORT, DEFAULT_GATEWAY_ADDRESS, parse_gateway_address, parse_listener_port,
-    parse_tcp_pool_bounds,
+    DEFAULT_DAEMON_PORT, DEFAULT_GATEWAY_ADDRESS, NodeListener, parse_daemon_listen,
+    parse_gateway_address, parse_listener_port, parse_tcp_pool_bounds,
 };
 use serde_json::{Map, Number, Value, json};
 use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
@@ -12,18 +12,26 @@ use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 use super::{Result, rejected};
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Config {
     pub(super) snapshot: Value,
-    pub(super) node_port: u16,
+    pub(super) listeners: Listeners,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Listeners {
+    pub(super) node: NodeListener,
     pub(super) gateway: SocketAddr,
 }
 
 #[cfg(test)]
-impl Default for Config {
+impl Default for Listeners {
     fn default() -> Self {
         Self {
-            snapshot: Value::Null,
-            node_port: DEFAULT_DAEMON_PORT,
+            node: NodeListener {
+                port: DEFAULT_DAEMON_PORT,
+                listen: Vec::new(),
+            },
             gateway: DEFAULT_GATEWAY_ADDRESS,
         }
     }
@@ -49,6 +57,10 @@ pub(super) fn parse_text(text: &str) -> Result<Config> {
         Some(item) => listener_port(item.as_integer())?,
         None => DEFAULT_DAEMON_PORT,
     };
+    let listen = match daemon.get("listen") {
+        Some(item) => listener_addresses(item.as_value())?,
+        None => Vec::new(),
+    };
     let gateway = match daemon.get("gateway") {
         Some(item) => gateway_address(item.as_str())?,
         None => DEFAULT_GATEWAY_ADDRESS,
@@ -61,9 +73,19 @@ pub(super) fn parse_text(text: &str) -> Result<Config> {
     keys.sort_unstable();
     Ok(Config {
         snapshot: json!({"parsed": true, "root_keys": keys, "daemon": daemon}),
-        node_port,
-        gateway,
+        listeners: Listeners {
+            node: NodeListener {
+                port: node_port,
+                listen,
+            },
+            gateway,
+        },
     })
+}
+
+pub(super) fn listener_addresses(raw: Option<&TomlValue>) -> Result<Vec<IpAddr>> {
+    raw.and_then(|value| parse_daemon_listen(value).ok())
+        .ok_or_else(|| rejected("daemon.listen must be an array of distinct numeric IP addresses"))
 }
 
 pub(super) fn listener_port(raw: Option<i64>) -> Result<u16> {

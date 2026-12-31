@@ -387,7 +387,7 @@ pub(super) fn listener_matches(address: SocketAddr, pid: u32) -> bool {
             if u16::from_str_radix(hex_port, 16) == Ok(address.port())
                 && (bound == Some(address.ip().to_canonical())
                     || (address.ip().is_unspecified()
-                        && bound == Some(verify::probe_ip(address.ip()))))
+                        && bound == Some(verify::probe_address(address).ip())))
             {
                 sockets.insert(format!("socket:[{inode}]"));
             }

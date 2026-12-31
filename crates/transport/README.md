@@ -59,6 +59,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 
 | 接口 | 说明 |
 |---|---|
+| `enrollment::EnrollmentServer::probe_addresses` | 按 `bind_addresses` 相同的套接字设置与地址族降级规则试绑节点地址，返回前释放全部套接字。该操作不开始监听，调用者另行检查计划内的地址重叠。 |
 | `NodeKeypair` | `generate()` 生成随机 Ed25519 密钥；`from_private_key`、`public_key`、`private_key`、`fingerprint()`（OpenSSH `SHA256:` 指纹）、`from_openssh(pem)`（只接受 Ed25519）、`write_openssh(writer)`、`is_ed25519()`、`node_id()`（公钥 SHA-256 指纹的 64 位小写 hex）；`Debug` 不输出私钥材料 |
 | `ServerConfig` | `new(host_key, authorized_client_keys)`、`with_handshake_timeout(Duration)`；默认握手超时 10 秒（`DEFAULT_HANDSHAKE_TIMEOUT`），只对已接入 TCP 连接后的 SSH 握手与认证计时 |
 | `TransportListener` | `bind(addr, config)`、`local_addr()`、`accepted_connections()`、`accept()`（先等待 TCP 连接接入，再等待 SSH 握手与认证完成返回 `TransportSession`；接入前的等待不受默认 10 秒握手超时限制） |

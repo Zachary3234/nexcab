@@ -211,7 +211,7 @@ fn prepare_config(ctx: &Context, ledger: &mut Value, p: &Preflight, path: &Path)
     Ok(())
 }
 
-fn edit_config(contents: &str, changes: &Value) -> Result<String> {
+pub(super) fn edit_config(contents: &str, changes: &Value) -> Result<String> {
     let mut document = contents
         .parse::<DocumentMut>()
         .map_err(|_| blocked("the copied configuration cannot be parsed as TOML"))?;
@@ -244,7 +244,7 @@ fn edit_config(contents: &str, changes: &Value) -> Result<String> {
     Ok(document.to_string())
 }
 
-fn toml_value(value: &Value) -> Result<TomlValue> {
+pub(super) fn toml_value(value: &Value) -> Result<TomlValue> {
     match value {
         Value::String(value) => Ok(value.as_str().into()),
         Value::Number(value) => value

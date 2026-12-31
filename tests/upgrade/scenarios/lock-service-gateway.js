@@ -17,6 +17,7 @@ const {
   run,
   makeTempDir,
   buildLinuxPackage,
+  buildSuccessorPackage,
   extractArchive,
   freeLoopbackPort,
   runUpgrade,
@@ -1112,7 +1113,7 @@ test("active managed service holding the instance lock and listening on configur
       // Active service holds the lock but a foreign listener occupies the
       // configured gateway port after the stop: preflight defers, stop is
       // confirmed, the post-stop re-check rejects without rewriting files.
-      const foreign = await listenOn("127.0.0.1", 0);
+      const foreign = await listenOn("127.0.0.1", await freeLoopbackPort([nodePort, gatewayPort]));
       const foreignPort = foreign.port;
       try {
         const nodePort = await freeLoopbackPort([foreignPort]);
@@ -1133,6 +1134,46 @@ test("active managed service holding the instance lock and listening on configur
         assert.equal(fileSha256(scene.dbPath), dbBefore, "database unchanged after post-stop port rejection");
         assert.equal(fileSha256(configPath), configBefore, "config unchanged after post-stop port rejection");
         await waitFree([active2]);
+        fs.rmSync(path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json"), { force: true });
+
+        // A foreign listener on only the transformed gateway also has to be
+        // detected after stop confirmation, before backing up or cutting over.
+        fs.writeFileSync(configPath, originalConfig);
+        const targetArchive = buildSuccessorPackage(scene.work, "post-stop-target-port", {
+          version: "0.1.0",
+          fromVersions: ["0.1.0"],
+          schemaFrom: 1,
+          schemaTo: 1,
+          plan: [],
+          transform: { set: { "daemon.gateway": `127.0.0.1:${foreignPort}` } },
+          expectRootKeys: ["daemon"],
+        });
+        const targetExtract = extractArchive(targetArchive, path.join(scene.work, "extract-post-stop-target"));
+        const activeWithTransform = await startHolder(path.join(scene.work, "holder-transform"), []);
+        holders.push(activeWithTransform);
+        const stubTransform = activeWithTransform.makeStub(path.join(scene.work, "stub-transform"));
+        const env = { ...managerEnv, PATH: `${stubTransform}:${realPath}` };
+        const preview = runUpgrade(targetExtract, targetArchive, scene, ["--dry-run"], env);
+        assert.equal(preview.status, ENGINE.EXIT_OK, combinedOutput(preview));
+        assert.equal(readLedger(scene), null, "the preview has not started an upgrade");
+        assert.equal(ENGINE.probeInstanceLock(scene.lockPath), "held", "the preview did not stop the service");
+        const transformed = runUpgrade(targetExtract, targetArchive, scene, [], env);
+        const transformOutput = combinedOutput(transformed);
+        assert.equal(transformed.status, ENGINE.EXIT_REJECTED, transformOutput);
+        assert.match(transformOutput, /after stop/i);
+        assert.match(transformOutput, /gateway/i);
+        assert.match(transformOutput, /occupied|foreign process/i);
+        assert.equal(ENGINE.probeInstanceLock(scene.lockPath), "free", "the instance lock was released after stop");
+        assert.ok(foreign.server.listening, "the foreign target listener is still running");
+        const transformLedger = readLedger(scene);
+        assert.equal(transformLedger.phase, "failed");
+        assert.equal(transformLedger.steps["backed-up"], undefined, "the post-stop rejection precedes backup");
+        assert.equal(transformLedger.steps.switched, undefined, "the post-stop rejection precedes cutover");
+        assert.equal(fileSha256(path.join(scene.installDir, "bin", "nexcabd")), programBefore, "program unchanged after transformed port rejection");
+        assert.equal(fileSha256(scene.dbPath), dbBefore, "database unchanged after transformed port rejection");
+        assert.deepEqual(fs.readFileSync(configPath), originalConfig, "source config unchanged after transformed port rejection");
+        await waitFree([activeWithTransform]);
+        fs.writeFileSync(configPath, `[daemon]\nport = ${nodePort}\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${foreignPort}"\n`);
         fs.rmSync(path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json"), { force: true });
 
         // Stop cannot be confirmed (stop rc != 0, lock still held): reject

@@ -177,7 +177,7 @@ fn perform(
                 "the service did not release the instance lock after stop",
             ));
         }
-        preflight::check_ports(&p.config, &mut Vec::new(), false).map_err(|e| {
+        ports::check(&p.config.listeners, &p.target_listeners, false).map_err(|e| {
             rejected(format!(
                 "preflight rejected after stop: {e}; no installation file was changed"
             ))

@@ -48,12 +48,21 @@ fn check_inputs(
         backup::check_source(&ctx.db_path, ledger, "the live database")?;
     }
     check_program(ctx, ledger, p, pkg, &paths.program)?;
-    if stage::wants_transform(p) {
-        check_config(ctx, artifacts, &paths.config)?;
+    let target = if stage::wants_transform(p) {
+        check_config(ctx, artifacts, &paths.config)?
     } else {
-        stage::validate_config(&ctx.config_path)?;
+        stage::validate_config(&ctx.config_path)?
+    };
+    if target.listeners != p.target_listeners {
+        return Err(manual(
+            "the verified listener plan differs from the upgrade declaration",
+        ));
     }
-    check_database(ledger, p, &paths.db, prepared)
+    check_database(ledger, p, &paths.db, prepared)?;
+    if !prepared {
+        ports::check(&p.config.listeners, &target.listeners, false)?;
+    }
+    Ok(())
 }
 
 fn check_program(
@@ -148,7 +157,7 @@ fn checked_mode(path: &Path, expected: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_config(ctx: &Context, artifacts: &Value, staged: &Path) -> Result<()> {
+fn check_config(ctx: &Context, artifacts: &Value, staged: &Path) -> Result<Config> {
     if !plain_file(&ctx.config_path) {
         return Err(manual(
             "the live config is missing or unsafe before the switch",
@@ -171,7 +180,7 @@ fn check_config(ctx: &Context, artifacts: &Value, staged: &Path) -> Result<()> {
             "the staged config digest does not match the recorded staged config digest",
         ));
     }
-    stage::validate_config(staged).map(|_| ())
+    stage::validate_config(staged)
 }
 
 fn check_database(ledger: &Value, p: &Preflight, db: &Path, prepared: bool) -> Result<()> {

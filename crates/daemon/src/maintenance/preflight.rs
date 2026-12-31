@@ -1,6 +1,4 @@
 //! Checks shared by a fresh upgrade, dry-run, and pre-switch resumption.
-use std::net::Ipv4Addr;
-
 use super::*;
 
 fn checked(
@@ -68,9 +66,15 @@ pub(super) fn installation(ctx: &Context) -> Result<&Record> {
     Ok(record)
 }
 
-fn validate_transform(declaration: &Value) -> Result<()> {
+// Project only the listener fields. In particular, recovery must never replay
+// the transform against the frozen staging file to discover the target.
+fn validate_transform(
+    declaration: &Value,
+    source: &config::Listeners,
+) -> Result<config::Listeners> {
+    let mut target = source.clone();
     if declaration.is_null() {
-        return Ok(());
+        return Ok(target);
     }
     let invalid =
         || rejected("unsupported config transform. The target must declare native daemon settings");
@@ -88,19 +92,18 @@ fn validate_transform(declaration: &Value) -> Result<()> {
             "daemon.name" => value.is_string(),
             "daemon.mode" => matches!(value.as_str(), Some("active" | "passive")),
             "daemon.gateway" => {
-                config::gateway_address(value.as_str())?;
+                target.gateway = config::gateway_address(value.as_str())?;
                 true
             }
             "daemon.port" => {
-                config::listener_port(value.as_i64())?;
+                target.node.port = config::listener_port(value.as_i64())?;
                 true
             }
-            "daemon.listen" => value.as_array().is_some_and(|list| {
-                list.iter().all(|v| {
-                    v.as_str()
-                        .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
-                })
-            }),
+            "daemon.listen" => {
+                target.node.listen =
+                    config::listener_addresses(stage::toml_value(value).ok().as_ref())?;
+                true
+            }
             "daemon.tcp_pool" => {
                 config::validate_tcp_pool(value)?;
                 true
@@ -119,7 +122,7 @@ fn validate_transform(declaration: &Value) -> Result<()> {
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(target)
 }
 
 fn path_kind(
@@ -144,7 +147,6 @@ fn path_kind(
     {
         return Err(rejected("invalid upgrade declaration"));
     }
-    validate_transform(&declaration["config"])?;
     let schema = &declaration["schema"];
     let migration = &declaration["migration"];
     let source = &record.version;
@@ -366,29 +368,6 @@ fn source_database(
     Ok((info, id.to_string(), database_bytes))
 }
 
-pub(super) fn check_ports(config: &Config, checks: &mut Vec<Value>, defer: bool) -> Result<()> {
-    if defer {
-        for name in ["node-port-free", "gateway-port-free"] {
-            checks.push(json!({"name":name,"status":"deferred","detail":"deferred until the active managed service is stopped and the instance lock is released"}));
-        }
-    } else {
-        checked(
-            checks,
-            "node-port-free",
-            port_free(SocketAddr::from((Ipv4Addr::LOCALHOST, config.node_port)))?,
-            "the node listener port configured by daemon.port is occupied by another process",
-        )?;
-        checked(
-            checks,
-            "gateway-port-free",
-            port_free(config.gateway)
-                .map_err(|error| rejected(format!("gateway port probe failed: {error}")))?,
-            "the gateway port configured by daemon.gateway is occupied by another process",
-        )?;
-    }
-    Ok(())
-}
-
 fn backup_location(ctx: &Context, id: &str, prior: Option<&Value>) -> Result<PathBuf> {
     let path = match prior {
         Some(record) => PathBuf::from(string(record, "backup_dir")?),
@@ -462,6 +441,8 @@ pub(super) fn check(
         "unfinished upgrade guard",
     )?;
     let config = parse_config(&ctx.config_path)?;
+    let target_listeners =
+        validate_transform(&pkg.manifest["upgrade"]["config"], &config.listeners)?;
     let service = service::inspect(ctx)?;
     if cfg!(windows) {
         checked(
@@ -497,7 +478,7 @@ pub(super) fn check(
     )?;
     let (db_info, node_id, database_bytes) = source_database(ctx, &mut checks, held)?;
     let path_kind = path_kind(ctx, pkg, record, &db_info, &mut checks)?;
-    check_ports(&config, &mut checks, held)?;
+    check_ports(&config.listeners, &target_listeners, &mut checks, held)?;
     let backup_dir = backup_location(ctx, id, prior)?;
     space::check(
         ctx,
@@ -521,6 +502,7 @@ pub(super) fn check(
         node_id,
         db_info,
         config,
+        target_listeners,
         service,
         source_version: record.version.clone(),
         target_version: string(&pkg.manifest, "version")?.to_owned(),
@@ -528,6 +510,27 @@ pub(super) fn check(
         backup_dir,
         old_program,
     })
+}
+
+fn check_ports(
+    source: &config::Listeners,
+    target: &config::Listeners,
+    checks: &mut Vec<Value>,
+    held: bool,
+) -> Result<()> {
+    ports::check(source, target, held)?;
+    let (status, detail) = if held {
+        (
+            "deferred",
+            "deferred until the active managed service is stopped and the instance lock is released",
+        )
+    } else {
+        ("ok", "")
+    };
+    for name in ["node-port-free", "gateway-port-free"] {
+        checks.push(json!({"name": name, "status": status, "detail": detail}));
+    }
+    Ok(())
 }
 
 pub(super) fn recheck(ctx: &Context, p: &Preflight, pkg: &Package, ledger: &Value) -> Result<()> {
@@ -595,7 +598,7 @@ mod space;
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::net::{Ipv4Addr, TcpListener};
 
     use super::*;
 
@@ -617,7 +620,8 @@ mod tests {
             ("daemon.tcp_pool", json!([1, "private-port-fixture"])),
         ] {
             let declaration = json!({"transform": {"set": {(key): value}}});
-            let error = validate_transform(&declaration).unwrap_err();
+            let error =
+                validate_transform(&declaration, &config::Listeners::default()).unwrap_err();
             assert_eq!(error.code, 2);
             assert!(error.message.contains(key));
             assert!(error.message.contains("non-zero"));
@@ -627,11 +631,14 @@ mod tests {
             assert!(!error.message.contains("[::1]:0"));
         }
         assert!(
-            validate_transform(&json!({"transform": {"set": {
-                "daemon.port": 65535,
-                "daemon.gateway": "[::1]:1",
-                "daemon.tcp_pool": [1, 65535],
-            }}}))
+            validate_transform(
+                &json!({"transform": {"set": {
+                    "daemon.port": 65535,
+                    "daemon.gateway": "[::1]:1",
+                    "daemon.tcp_pool": [1, 65535],
+                }}}),
+                &config::Listeners::default()
+            )
             .is_ok()
         );
     }
@@ -645,21 +652,62 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "[daemon]\nport = {}\ngateway = '{gateway}'\n",
+                "[daemon]\nport = {}\nlisten = ['127.0.0.1']\ngateway = '127.0.0.2:{}'\n",
+                gateway.port(),
                 gateway.port()
             ),
         )
         .unwrap();
         let config = parse_config(&path).unwrap();
+        let plan = &config.listeners;
         let mut checks = Vec::new();
-        check_ports(&config, &mut checks, true).unwrap();
+        check_ports(plan, plan, &mut checks, true).unwrap();
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0]["name"], "node-port-free");
         assert_eq!(checks[1]["name"], "gateway-port-free");
         assert!(checks.iter().all(|check| check["status"] == "deferred"));
-        let error = check_ports(&config, &mut Vec::new(), false).unwrap_err();
+        let error = ports::check(plan, plan, false).unwrap_err();
         assert_eq!(error.code, 2);
         assert!(error.message.contains("node-port-free"));
         assert!(error.message.contains("daemon.port"));
+    }
+
+    #[test]
+    fn listener_projection_preserves_omitted_settings_and_matches_the_staged_edit() {
+        for text in [
+            "[daemon]\nport = 5023\nlisten = ['127.0.0.1']\n",
+            "daemon = { gateway = '[::1]:5090', listen = ['::1'] }\n",
+        ] {
+            let source = config::parse_text(text).unwrap().listeners;
+            for set in [
+                json!({"daemon.listen": []}),
+                json!({"daemon.name": "Local node"}),
+                json!({"daemon.gateway": "127.0.0.2:5024", "daemon.port": 5024}),
+                json!({"daemon.listen": ["::1", "127.0.0.1"], "daemon.port": 65535}),
+            ] {
+                let declaration = json!({"transform": {"set": set}});
+                let projected = validate_transform(&declaration, &source).unwrap();
+                let staged = stage::edit_config(text, &set).unwrap();
+                assert_eq!(projected, config::parse_text(&staged).unwrap().listeners);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_listener_lists_are_rejected_without_disclosing_the_input() {
+        let source = config::Listeners::default();
+        for value in [
+            json!("private-address"),
+            json!(["private-address"]),
+            json!([{}]),
+            json!(["::1", "0:0:0:0:0:0:0:1"]),
+        ] {
+            let declaration = json!({"transform": {"set": {"daemon.listen": value}}});
+            let error = validate_transform(&declaration, &source).unwrap_err();
+            assert_eq!(error.code, 2);
+            assert!(error.message.contains("daemon.listen"));
+            assert!(!error.message.contains("private-address"));
+            assert!(!error.message.contains("::1"));
+        }
     }
 }

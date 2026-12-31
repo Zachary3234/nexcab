@@ -10,6 +10,7 @@ mod fixture;
 mod ledger;
 mod operation;
 mod paths;
+mod ports;
 mod preflight;
 mod recovery;
 mod restore;
@@ -22,12 +23,10 @@ mod tests;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
-use socket2::{Domain, Protocol, Socket, Type};
 
 use arguments::Options;
 use config::{Config, parse as parse_config};
@@ -71,6 +70,7 @@ struct Preflight {
     node_id: String,
     db_info: Value,
     config: Config,
+    target_listeners: config::Listeners,
     service: Value,
     source_version: String,
     target_version: String,
@@ -157,20 +157,6 @@ fn db_backup(source: &Path, destination: &Path) -> Result<()> {
         .open(destination)?
         .sync_all()?;
     Ok(())
-}
-
-fn port_free(address: SocketAddr) -> io::Result<bool> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    #[cfg(unix)]
-    socket.set_reuse_address(true)?;
-    if address.is_ipv6() {
-        socket.set_only_v6(true)?;
-    }
-    Ok(socket.bind(&address.into()).is_ok())
 }
 
 fn dispatch(args: &[OsString], report: &mut Value) -> Result<u8> {

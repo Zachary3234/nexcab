@@ -298,11 +298,24 @@ mod tests {
 
     #[test]
     fn gateway_probe_maps_wildcard_addresses_to_loopback() {
-        for (wildcard, loopback) in [("0.0.0.0", "127.0.0.1"), ("::", "::1")] {
+        for (wildcard, loopback) in [
+            ("0.0.0.0:5080", "127.0.0.1:5080"),
+            ("[::]:5080", "[::1]:5080"),
+        ] {
             assert_eq!(
-                verify::probe_ip(wildcard.parse().unwrap()).to_string(),
+                verify::probe_address(wildcard.parse().unwrap()).to_string(),
                 loopback
             );
         }
+    }
+
+    #[test]
+    fn gateway_probe_preserves_the_configured_ipv6_interface_scope() {
+        let address = nexcab_daemon::config::parse_gateway_address("[fe80::1%3]:5080").unwrap();
+        let SocketAddr::V6(scoped) = verify::probe_address(address) else {
+            panic!("expected an IPv6 probe");
+        };
+        assert_eq!(scoped.scope_id(), 3);
+        assert_eq!(SocketAddr::V6(scoped), address);
     }
 }

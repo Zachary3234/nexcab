@@ -523,7 +523,8 @@ pub fn parse_listener_port(raw: i64) -> Result<u16, ConfigError> {
     })
 }
 
-fn parse_daemon_listen(value: &Value) -> Result<Vec<IpAddr>, ConfigError> {
+/// Parses the explicit node bind addresses for startup and offline maintenance.
+pub fn parse_daemon_listen(value: &Value) -> Result<Vec<IpAddr>, ConfigError> {
     let array = value.as_array().ok_or_else(|| {
         ConfigError::InvalidDaemon(
             "daemon.listen must be an array of IP address strings (for example [\"127.0.0.1\"] or [])"

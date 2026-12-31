@@ -144,11 +144,16 @@ fn check_status(output: &[u8], expected: &Expected<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn probe_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
-        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
-        ip => ip,
+pub(super) fn probe_address(address: SocketAddr) -> SocketAddr {
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()))
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, address.port()))
+        }
+        // A specific IPv6 endpoint may need its original interface scope.
+        _ => address,
     }
 }
 
@@ -159,7 +164,7 @@ fn verification_gateway(ctx: &Context) -> Result<SocketAddr> {
         ));
     }
     parse_config(&ctx.config_path)
-        .map(|config| config.gateway)
+        .map(|config| config.listeners.gateway)
         .map_err(|error| blocked(format!("cannot verify the listener configuration: {error}")))
 }
 
@@ -213,7 +218,7 @@ fn check_instance(
         )));
     }
     let gateway = verification_gateway(ctx)?;
-    let probe = SocketAddr::new(probe_ip(gateway.ip()), gateway.port());
+    let probe = probe_address(gateway);
     if TcpStream::connect_timeout(&probe, Duration::from_secs(3)).is_err() {
         return Err(blocked(
             "the gateway port configured by daemon.gateway is not listening",

@@ -14,12 +14,15 @@ const { freeLoopbackPorts } = require("../../fixtures/ports.cjs");
 
 const {
   ENGINE,
+  spawnNative,
   fileSha256,
   run,
   buildLinuxPackage,
   extractArchive,
   buildSuccessorPackage,
   freeLoopbackPort,
+  listenOn,
+  closeServer,
   prepareHome,
   prepareRuntime,
   startDaemon,
@@ -41,6 +44,7 @@ const {
   killProcessGroup,
   waitChildExit,
   programLayout,
+  sampleSceneState,
   withScene,
   CRASH_SUCCESSOR_SPEC,
   prepareSwitchState,
@@ -269,7 +273,7 @@ test("daemon config semantics allow valid root and inline tables through cutover
 });
 
 test("daemon config semantics reject invalid transformed and retained config before cutover", async () => {
-  const duplicate = "192.168.1.10";
+  const duplicate = "127.0.0.2";
   for (const [label, set] of [
     ["blank-name", { "daemon.name": "  " }],
     ["duplicate-listen", { "daemon.listen": [duplicate, duplicate] }],
@@ -288,6 +292,20 @@ test("daemon config semantics reject invalid transformed and retained config bef
         })
         : buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
       const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+      if (label === "duplicate-listen") {
+        for (const args of [["--dry-run"], []]) {
+          const result = runUpgrade(extract, archive, scene, args);
+          assert.equal(result.status, ENGINE.EXIT_REJECTED, combinedOutput(result));
+          assert.match(combinedOutput(result), /daemon\.listen/);
+          assert.ok(!combinedOutput(result).includes(duplicate), "listener values are redacted");
+          assert.equal(readLedger(scene), null);
+          assert.ok(!fs.existsSync(path.join(scene.prefix, "backups")));
+          assert.deepEqual(snapshotTree(scene.installDir), programBefore);
+          assert.equal(fileSha256(scene.dbPath), dbBefore);
+          assert.equal(fs.readFileSync(scene.configPath, "utf8"), configBefore);
+        }
+        return;
+      }
       const result = runUpgrade(extract, archive, scene);
       assert.equal(result.status, ENGINE.EXIT_BLOCKED, combinedOutput(result));
       assert.match(combinedOutput(result), /configuration does not pass daemon validation/i);
@@ -311,11 +329,13 @@ test("daemon config semantics reject invalid transformed and retained config bef
 });
 
 test("daemon config semantics recheck frozen staging even when the recorded digest matches", async () => {
-  for (const { key, value } of [
+  for (const { key, value, drift } of [
     { key: "name", value: "  " },
     { key: "gateway", value: "127.0.0.1:0" },
     { key: "port", value: 0 },
     { key: "tcp_pool", value: [0, 50000] },
+    { key: "listen", value: ["127.0.0.2", "127.0.0.2"] },
+    { key: "listen", value: ["127.0.0.2"], drift: true },
   ]) {
     await withScene("config-invalid-frozen-stage-" + key, "0.1.0", async (scene) => {
       const archive = buildSuccessorPackage(scene.work, "frozen-config", {
@@ -345,8 +365,15 @@ test("daemon config semantics recheck frozen staging even when the recorded dige
 
       const result = runUpgradeTool(extract, recoverArgs(scene), scene);
       assert.equal(result.status, ENGINE.EXIT_MANUAL, combinedOutput(result));
-      assert.match(combinedOutput(result), /prepared staging evidence is invalid.*daemon validation/i);
-      if (key !== "name") {
+      if (drift) {
+        assert.match(combinedOutput(result), /prepared staging evidence is invalid.*listener plan differs/i);
+      } else {
+        assert.match(combinedOutput(result), /prepared staging evidence is invalid.*daemon validation/i);
+      }
+      if (key === "listen") {
+        assert.ok(!combinedOutput(result).includes("127.0.0.2"), "staged addresses are redacted");
+        if (!drift) assert.match(combinedOutput(result), /daemon\.listen/);
+      } else if (key !== "name") {
         assert.ok(combinedOutput(result).includes("daemon." + key), "the offending setting is named");
         assert.match(combinedOutput(result), /non-zero/);
       }
@@ -618,10 +645,13 @@ test("migration cutover re-entry refuses to replace a newer database committed a
 });
 
 
-test("migration config transform moves the gateway and verification probes the post-switch address", async () => {
+test("migration checks source and transformed listener conflicts and verifies the new gateway address", async () => {
   await withScene("gateway-transform", "0.1.0", async (scene) => {
     const newPort = await freeLoopbackPort([scene.gatewayPort, scene.nodePort]);
-    const transform = configTransform({ "daemon.gateway": `127.0.0.1:${newPort}` });
+    const transform = configTransform({
+      "daemon.port": newPort,
+      "daemon.gateway": `127.0.0.1:${newPort}`,
+    });
     const bArchive = buildSuccessorPackage(scene.work, "gateway-transform", {
       version: "0.1.0",
       fromVersions: ["0.1.0"],
@@ -632,13 +662,152 @@ test("migration config transform moves the gateway and verification probes the p
       expectRootKeys: ["daemon"],
     });
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
+    const original = fs.readFileSync(scene.configPath, "utf8");
+    const configWithNodeListeners = (addresses) =>
+      original.replace('listen = ["127.0.0.1"]', "listen = " + JSON.stringify(addresses));
+    const stateDir = path.join(scene.prefix, "lib", "nexcab-upgrade-state");
+    const snapshots = () => ({
+      source: sampleSceneState(scene),
+      cli: fileSha256(path.join(scene.installDir, "bin", "nexcab")),
+      layout: programLayout(scene),
+      journal: fs.existsSync(scene.dbPath + "-journal"),
+      wal: fs.existsSync(scene.dbPath + "-wal"),
+      shm: fs.existsSync(scene.dbPath + "-shm"),
+      ledger: fs.existsSync(path.join(stateDir, ".upgrade-state.json")),
+      history: fs.existsSync(path.join(stateDir, "history")),
+      backups: fs.existsSync(path.join(scene.prefix, "backups")),
+    });
+    const refuse = (label, listener, reason, args) => {
+      const before = snapshots();
+      const result = runUpgrade(bExtract, bArchive, scene, args);
+      const output = combinedOutput(result);
+      assert.equal(result.status, ENGINE.EXIT_REJECTED, label + ": " + output);
+      assert.match(output, listener, label);
+      assert.match(output, reason, label);
+      assert.deepEqual(snapshots(), before, label + ": original files and upgrade evidence are unchanged");
+    };
+
+    fs.writeFileSync(scene.configPath, configWithNodeListeners(["127.0.0.2"]));
+    for (const { host, port, listener, label, modes } of [
+      { host: "127.0.0.1", port: scene.gatewayPort, listener: /gateway/i, label: "source gateway only", modes: [["--dry-run"]] },
+      { host: "127.0.0.2", port: scene.nodePort, listener: /node/i, label: "source node only", modes: [[]] },
+      { host: "127.0.0.1", port: newPort, listener: /gateway/i, label: "target gateway only", modes: [["--dry-run"], []] },
+      { host: "127.0.0.2", port: newPort, listener: /node/i, label: "target node only", modes: [[]] },
+    ]) {
+      const blocker = await listenOn(host, port);
+      try {
+        for (const args of modes) refuse(label, listener, /occupied/i, args);
+      } finally {
+        await closeServer(blocker.server);
+      }
+    }
+
+    fs.writeFileSync(scene.configPath, configWithNodeListeners(["127.0.0.1"]));
+    refuse("target node overlaps the target gateway", /node|gateway/i, /overlap|conflict|occupied|already in use/i, ["--dry-run"]);
+
+    const blockerV6 = await listenOn("::1", newPort).catch((error) => {
+      if (!["EAFNOSUPPORT", "EADDRNOTAVAIL", "EPROTONOSUPPORT"].includes(error.code)) throw error;
+      return null;
+    });
+    if (blockerV6) {
+      try {
+        fs.writeFileSync(scene.configPath, configWithNodeListeners(["::1"]));
+        refuse("target IPv6 node only", /node/i, /occupied/i, ["--dry-run"]);
+      } finally {
+        await closeServer(blockerV6.server);
+      }
+    }
+
+    // The same numeric port can serve the two transformed listeners on distinct addresses.
+    fs.writeFileSync(scene.configPath, configWithNodeListeners(["127.0.0.2"]));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `upgrade with gateway transform failed: ${combinedOutput(upgrade)}`);
     const configText = fs.readFileSync(scene.configPath, "utf8");
     assert.match(configText, new RegExp(`gateway = "127\\.0\\.0\\.1:${newPort}"`), "transformed config switched in place");
+    assert.equal(parseToml(configText).daemon.port, newPort, "transformed node port switched in place");
     assert.equal(readLedger(scene).phase, "completed");
   });
 });
+
+
+for (const recovering of [false, true]) {
+  const operation = recovering ? "recovery" : "upgrade";
+  test(`${operation} refuses a transformed port occupied after preflight and before cutover`, async () => {
+    await withScene(`${operation}-late-port-conflict`, "0.1.0", async (scene) => {
+      const port = await freeLoopbackPort([scene.nodePort, scene.gatewayPort]);
+      const archive = buildSuccessorPackage(scene.work, "late-port-conflict", {
+        version: "0.1.0",
+        fromVersions: ["0.1.0"],
+        schemaFrom: 1,
+        schemaTo: 1,
+        plan: [],
+        transform: configTransform({ "daemon.gateway": `127.0.0.1:${port}` }),
+        expectRootKeys: ["daemon"],
+      });
+      const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+      if (recovering) await interruptUpgrade(extract, archive, scene, "prepared");
+
+      const ready = path.join(scene.work, "migrated-ready");
+      const resume = path.join(scene.work, "migrated-resume");
+      const barrier = {
+        NEXCAB_FIXTURE_POINT: "migrated",
+        TEST_FIXTURE_READY: ready,
+        TEST_FIXTURE_CONTINUE: resume,
+      };
+      const child = recovering
+        ? spawnNative(recoverArgs(scene), {
+          env: { ...process.env, HOME: scene.homeRoot, ...barrier },
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: true,
+        })
+        : spawnUpgradeChild(extract, archive, scene, barrier);
+      let output = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
+      child.stderr.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
+      let blocker;
+      try {
+        await waitFor(() => fs.existsSync(ready) || child.exitCode !== null || child.signalCode !== null,
+          60000, `${operation} did not reach the pre-cutover checkpoint`);
+        assert.ok(fs.existsSync(ready), output);
+        const staged = readLedger(scene);
+        assert.ok(staged.steps.migrated.result_at, "staging is complete");
+        assert.equal(staged.steps.switched, undefined, "the checkpoint precedes switch intent");
+        const { program_stage, db_stage, config_stage } = staged.artifacts;
+        assert.equal(parseToml(fs.readFileSync(config_stage, "utf8")).daemon.gateway, `127.0.0.1:${port}`);
+        const snapshot = () => ({
+          source: sampleSceneState(scene),
+          programPaths: programLayout(scene),
+          stagedProgram: fileSha256(path.join(program_stage, "manifest.json")),
+          stagedDatabase: fileSha256(db_stage),
+          stagedConfig: fileSha256(config_stage),
+          homeEntries: fs.readdirSync(scene.home).sort(),
+          dataEntries: fs.readdirSync(path.dirname(scene.dbPath)).sort(),
+        });
+        const before = snapshot();
+
+        blocker = await listenOn("127.0.0.1", port);
+        fs.writeFileSync(resume, "");
+        const { code, signal } = await waitChildExit(child, 60000);
+        assert.equal(signal, null, output);
+        assert.equal(code, ENGINE.EXIT_MANUAL, output);
+        const failed = readLedger(scene);
+        assert.equal(failed.phase, "needs-manual");
+        assert.match(failed.failure.reason, /gateway/i);
+        assert.match(failed.failure.reason, /occupied/i);
+        assert.equal(failed.opid, staged.opid);
+        assert.ok(!failed.commit_point_at && !failed.switch_progress, "cutover never committed");
+        assert.ok(!failed.steps.switched?.result_at, "no switch result was written");
+        assert.deepEqual(snapshot(), before, "original, backup and staging remain available for manual recovery");
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          killProcessGroup(child);
+          await waitChildExit(child, 5000);
+        }
+        if (blocker) await closeServer(blocker.server);
+      }
+    });
+  });
+}
 
 
 test("migration cutover progress=3 re-entry validates pre_db and live database evidence", async () => {

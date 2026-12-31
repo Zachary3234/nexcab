@@ -2,6 +2,7 @@
 
 use super::*;
 use rusqlite::{Connection, params};
+use std::net::SocketAddr;
 use tempfile::tempdir;
 
 #[test]
@@ -185,9 +186,9 @@ fn config_parse_reads_only_the_requested_config_and_redacts_errors() {
     "#;
     fs::write(&config, valid).unwrap();
     let parsed = parse_config(&config).unwrap();
-    assert_eq!(parsed.node_port, u16::MAX);
+    assert_eq!(parsed.listeners.node.port, u16::MAX);
     assert_eq!(
-        parsed.gateway,
+        parsed.listeners.gateway,
         nexcab_daemon::config::DEFAULT_GATEWAY_ADDRESS
     );
     assert_eq!(
@@ -261,8 +262,14 @@ fn maintenance_config_rejects_explicit_invalid_listener_values_without_echoing_t
     }
     fs::write(&config, "daemon = { gateway = '[::1]:1' }\n").unwrap();
     let parsed = parse_config(&config).unwrap();
-    assert_eq!(parsed.node_port, nexcab_daemon::config::DEFAULT_DAEMON_PORT);
-    assert_eq!(parsed.gateway, "[::1]:1".parse::<SocketAddr>().unwrap());
+    assert_eq!(
+        parsed.listeners.node.port,
+        nexcab_daemon::config::DEFAULT_DAEMON_PORT
+    );
+    assert_eq!(
+        parsed.listeners.gateway,
+        "[::1]:1".parse::<SocketAddr>().unwrap()
+    );
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -284,18 +291,4 @@ fn restore_rename_refuses_an_existing_directory_atomically() {
     assert!(!source.exists());
     assert_eq!(fs::read(destination.join("marker")).unwrap(), b"preserve");
     assert!(publish(&source, &destination, false).is_err());
-}
-
-#[test]
-fn port_free_checks_numeric_loopback() {
-    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
-
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address = listener.local_addr().unwrap();
-    assert!(!port_free(address).unwrap());
-    drop(listener);
-    assert!(port_free(address).unwrap());
-    if let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
-        assert!(!port_free(listener.local_addr().unwrap()).unwrap());
-    }
 }
