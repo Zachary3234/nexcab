@@ -9,7 +9,7 @@
 | 常用命令、快捷写法和管理退出码 | `nexcab` 或 `nexcab --help` |
 | 节点入网、引用规则、别名与拨号地址 | `nexcab node --help` |
 | 服务组管理和远端 TCP 映射 | `nexcab service --help` |
-| 离线升级、状态、恢复和升级退出码 | `nexcab update --help` |
+| 检查新版本、下载、离线升级、状态、恢复和升级退出码 | `nexcab update --help` |
 
 四处 `--help` 都可写成 `-h`。查看帮助无需启动守护进程或指定数据目录，帮助写入标准输出，退出码为 0。
 
@@ -50,6 +50,8 @@ nexcab
 │   └── tcp <NODE:ENTRY> <PORT|auto>
 └── update
     ├── -h, --help
+    ├── --check [--json]
+    ├── --download <X.Y.Z> --expected-sha256 <SHA256> [--output-dir <DIR>] [--json]
     ├── --status
     ├── --archive <FILE> --expected-sha256 <SHA256>
     │   [--backup-dir <DIR>] [--service|--no-service] [--dry-run]
@@ -57,7 +59,7 @@ nexcab
     └── --restore <BACKUP_DIR> --restore-prefix <NEW_DIR> --restore-home <NEW_DIR>
 ```
 
-方括号表示可选项，尖括号表示要替换的参数，竖线表示任选一项。`update` 除帮助外的四种操作都接受 `[--prefix <DIR>] [--home <DIR>] [--json]`。
+方括号表示可选项，尖括号表示要替换的参数，竖线表示任选一项。`update` 的四种离线操作都接受 `[--prefix <DIR>] [--home <DIR>] [--json]`。
 
 `--version` 显示本地客户端的软件版本，无需连接。`status` 查询当前用户的守护进程，依次输出 `daemon`、`software_version`、`node_id`、`schema_version`。两个程序可以位于不同目录，排查版本时请分别核对。版本来源见[版本策略](../../docs/protocols/2026-12-24-版本策略.md)。
 
@@ -134,6 +136,10 @@ nexcab service reload
 - `service enable` 和 `service disable` 改变整个组的启用状态。`service remove` 移除该组及受管文件。直接在磁盘编辑了服务目录时，先检查内容再运行 `service reload` 加载整个目录。任何一组无效都会保留原快照。尚未加载的同名文件、外部修改或删除受到保护。
 - `service list <GROUP>` 或 `services <GROUP>` 查询本机组。`service list <NODE:ENTRY>` 或 `services <NODE:ENTRY>` 查看远端 TCP 映射。按第一个冒号分割，节点部分使用上述节点引用规则，条目 ID 是远端原始值。显示名含冒号时，请使用节点 ID 或别名。
 - `service tcp <NODE:ENTRY> <PORT>` 指定本机回环端口，取值 1–65535。末尾用小写 `auto` 恢复端口池自动分配。映射详情包含来源节点、条目 ID、分配端口、模式、状态和最近错误。本机 TCP 服务直接使用上游端口。
+
+## 检查新版本和下载
+
+从独立安装或已核验的解包目录运行 `nexcab update --check`。指定版本下载时，必须提供从独立可信渠道取得的 SHA-256。只有这两项会主动访问 GitHub Releases。详见[检查和下载发行包](../../docs/guides/2026-12-24-升级迁移与恢复指南.md#检查和下载发行包)。
 
 ## 离线升级
 

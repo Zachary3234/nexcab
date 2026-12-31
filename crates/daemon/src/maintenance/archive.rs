@@ -21,7 +21,7 @@ mod tarball;
 mod zip;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const SHARED: &[(&str, u32)] = &[
     ("DEPENDENCIES.md", 0o644),
@@ -153,6 +153,22 @@ struct VerifiedFile {
 
 pub(super) fn extract(source: &Path, expected: &str, dest: &Path) -> Result<Package> {
     extract_using(source, expected, dest, NATIVE)
+}
+
+/// Inspect the exact bytes selected by an independent digest without extracting them.
+pub(super) fn verify_release(archive: &[u8], expected: &str, version: &str) -> Result<()> {
+    if !sha256(archive).eq_ignore_ascii_case(expected) {
+        return Err(rejected("external archive SHA-256 mismatch"));
+    }
+    let manifest = verify(
+        archive,
+        NATIVE,
+        Some(Instant::now() + Duration::from_secs(120)),
+    )?;
+    if manifest["version"] != version || manifest["channel"] != "release" {
+        return Err(rejected("not the requested official release"));
+    }
+    Ok(())
 }
 
 pub(super) fn matches_manifest_inventory(entries: &[Value]) -> bool {

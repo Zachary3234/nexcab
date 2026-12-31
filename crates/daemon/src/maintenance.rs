@@ -1,4 +1,4 @@
-//! Offline package operations. None of these paths initialize the resident daemon.
+//! Package operations. Only explicit release queries and downloads use the network.
 mod archive;
 mod arguments;
 mod backup;
@@ -8,6 +8,7 @@ mod files;
 #[cfg(all(test, target_os = "linux"))]
 mod fixture;
 mod ledger;
+mod online;
 mod operation;
 mod paths;
 mod ports;
@@ -162,6 +163,12 @@ fn db_backup(source: &Path, destination: &Path) -> Result<()> {
 }
 
 fn dispatch(args: &[OsString], report: &mut Value) -> Result<u8> {
+    if matches!(
+        args.first().and_then(|a| a.to_str()),
+        Some("--check" | "--download")
+    ) {
+        return online::run(args, report);
+    }
     let options = Options::parse(args).map_err(Error::with_usage)?;
     report["mode"] = json!(options.mode());
     if options.status {

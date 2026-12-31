@@ -14,7 +14,10 @@ const PACKAGE_FILES: (&str, &str) = ("nexcab.exe", "nexcabd.exe");
 
 const PACKAGE_GUIDANCE: &str = "For a standalone installation, use bin/nexcab (bin/nexcab.exe on Windows) from the verified, extracted target package. For a package-managed installation, use its original package manager. If unsure, check the installation source before continuing.";
 const HELP: &str = "\
-Usage: nexcab update --archive <FILE> --expected-sha256 <SHA256>
+Usage: nexcab update --check [--json]
+       nexcab update --download <X.Y.Z> --expected-sha256 <SHA256>
+                     [--output-dir <DIR>] [--json]
+       nexcab update --archive <FILE> --expected-sha256 <SHA256>
                      [--prefix <DIR>] [--home <DIR>] [--backup-dir <DIR>]
                      [--service|--no-service] [--dry-run] [--json]
        nexcab update --status [--prefix <DIR>] [--home <DIR>] [--json]
@@ -22,6 +25,10 @@ Usage: nexcab update --archive <FILE> --expected-sha256 <SHA256>
        nexcab update --restore <DIR> [--prefix <DIR>] [--home <DIR>]
                      --restore-prefix <NEW_DIR> --restore-home <NEW_DIR> [--json]
        nexcab update --help
+
+Check GitHub Releases or download a verified archive for this platform.
+These two operations work from an installation or an extracted package.
+Downloads never overwrite files, run new programs, or change the installation.
 
 Offline upgrade, status, recovery, and isolated backup restore.
 Before running the target package, verify its archive using a SHA-256 digest
@@ -45,7 +52,8 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         _ => {}
     }
 
-    let entry = match std::env::current_exe().and_then(package_entry) {
+    let online = matches!(args[0].to_str(), Some("--check" | "--download"));
+    let entry = match std::env::current_exe().and_then(|exe| package_entry(exe, online)) {
         Ok(entry) => entry,
         Err(error) => {
             eprintln!("nexcab update: {error}");
@@ -58,7 +66,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
     ExitCode::from(1)
 }
 
-fn package_entry(exe: PathBuf) -> io::Result<PathBuf> {
+fn package_entry(exe: PathBuf, online: bool) -> io::Result<PathBuf> {
     let (cli, daemon) = PACKAGE_FILES;
     let bin = exe.parent().filter(|bin| {
         exe.is_absolute()
@@ -75,24 +83,33 @@ fn package_entry(exe: PathBuf) -> io::Result<PathBuf> {
     }
 
     let install_record = root.join(".nexcab-install.env");
-    match fs::symlink_metadata(&install_record) {
+    let installed = match fs::symlink_metadata(&install_record) {
+        Ok(_) if online => {
+            require_plain(&install_record, false)?;
+            true
+        }
         Ok(_) => return Err(io::Error::other("this is an installed copy of NexCab")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
-    }
+    };
 
     let worker = bin.join(daemon);
     let manifest = root.join("manifest.json");
-    let sums = root.join("SHA256SUMS");
-    for path in [&exe, &worker, &manifest, &sums] {
+    for path in [&exe, &worker, &manifest] {
         require_plain(path, false)?;
     }
-    // The user verifies the target archive independently. These checks bind
-    // the hand-off to that extracted pair, even when the working directory
-    // contains another installation or files have been mixed between builds.
-    let sums = fs::read_to_string(sums)?;
+    // An installation keeps the manifest, but not the archive's SHA256SUMS.
+    // Only read-only release discovery and acquisition can use that pair.
     let data = fs::read(manifest)?;
-    check_sum(&sums, "manifest.json", &data)?;
+    let sums = if installed {
+        None
+    } else {
+        let path = root.join("SHA256SUMS");
+        require_plain(&path, false)?;
+        let sums = fs::read_to_string(path)?;
+        check_sum(&sums, "manifest.json", &data)?;
+        Some(sums)
+    };
     let pkg: Value = serde_json::from_slice(&data)?;
     let files = pkg["files"]
         .as_array()
@@ -108,7 +125,10 @@ fn package_entry(exe: PathBuf) -> io::Result<PathBuf> {
     for (name, path) in [(cli, &exe), (daemon, &worker)] {
         let name = format!("bin/{name}");
         let data = fs::read(path)?;
-        let digest = check_sum(&sums, &name, &data)?;
+        let digest = match &sums {
+            Some(sums) => check_sum(sums, &name, &data)?,
+            None => hex::encode(Sha256::digest(&data)),
+        };
         let mut entries = files.iter().filter(|file| file["path"] == name);
         let item = entries
             .next()

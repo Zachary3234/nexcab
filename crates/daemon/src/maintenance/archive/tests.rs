@@ -4,6 +4,14 @@ use rawzip::{CompressionMethod, Header, ZipArchive, ZipArchiveWriter, extra_fiel
 use serde_json::json;
 use std::io::Write;
 
+pub(in crate::maintenance) fn release_fixture(channel: &str) -> Vec<u8> {
+    let members = files(NATIVE, |manifest| manifest["channel"] = json!(channel));
+    #[cfg(unix)]
+    return tar_archive(&members, None);
+    #[cfg(windows)]
+    return zip_archive(&members, &["bin/"]);
+}
+
 struct Fixture {
     name: String,
     mode: u32,

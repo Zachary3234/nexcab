@@ -40,7 +40,7 @@ Usage: nexcab status                      Show daemon status
        nexcab services [GROUP|NODE:ENTRY] List services or inspect one
        nexcab node <COMMAND>              Manage nodes and local aliases
        nexcab service <COMMAND>           Manage groups and TCP mappings
-       nexcab update <OPERATION>          Run an offline upgrade or restore
+       nexcab update <OPERATION>          Check releases, download or run an offline upgrade
 
 Shortcuts:
   nexcab nodes [PEER]                 = nexcab node list [PEER]
@@ -49,7 +49,7 @@ Shortcuts:
 Command help:
   nexcab node --help      Invite, join, revoke, list, alias and address
   nexcab service --help   Add, remove, enable, disable, reload, list and tcp
-  nexcab update --help    Upgrade, check status, recover and restore
+  nexcab update --help    Check and download releases. Upgrade, recover or restore
                           using the verified, extracted target package
 
 Options:

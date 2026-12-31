@@ -112,6 +112,8 @@ fn help_and_missing_operation_need_no_home_or_package() {
         for option in [
             "--archive",
             "--expected-sha256",
+            "--check",
+            "--download <X.Y.Z>",
             "--status",
             "--recover",
             "--restore <DIR>",
@@ -132,6 +134,28 @@ fn help_and_missing_operation_need_no_home_or_package() {
         String::from_utf8(missing.stderr).unwrap(),
         "nexcab update: specify an operation\nRun 'nexcab update --help' for usage.\n"
     );
+}
+
+#[test]
+fn installation_can_fetch_but_cannot_replace_itself() {
+    let (_guard, tmp) = sandbox();
+    let installed = package(tmp.path());
+    fs::write(tmp.path().join(".nexcab-install.env"), "installed").unwrap();
+    fs::remove_file(tmp.path().join("SHA256SUMS")).unwrap();
+    let run = |args: &[&str]| {
+        cli(&installed, tmp.path())
+            .arg("update")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["--check", "--json"]).status.success());
+    let args = ["--download", "0.2.0", "--expected-sha256", &"a".repeat(64)];
+    assert!(run(&args).status.success());
+    assert_rejected(run(&["--archive", "package"]));
+    assert_rejected(run(&["--recover"]));
+    fs::write(tmp.path().join(ENTRY), "stale program").unwrap();
+    assert_rejected(run(&["--check"]));
 }
 
 #[test]
