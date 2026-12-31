@@ -8,6 +8,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { ROOT, PLATFORMS, cargoVersion, digest } = require("../../scripts/release/rehearse.js");
 const { encoded, writeArchive } = require("./fixtures.js");
+const { releaseUpgrade } = require("../../scripts/lib/upgrade.js");
 
 const COMMIT = "a".repeat(40);
 const TREE = "b".repeat(40);
@@ -296,6 +297,27 @@ test("rejects inconsistent source and build evidence", async (t) => {
   for (const [alter, reason] of cases) {
     await fixture.package("windows", { alter });
     fixture.reject(reason);
+  }
+});
+
+test("release summary requires the exact successor declaration on both platforms", async (t) => {
+  const exact = { from_versions: ["0.1.0"], schema: { from: 1, to: 1 } };
+  assert.deepEqual(releaseUpgrade("release", "0.2.0"), exact);
+  for (const [channel, version] of [["dev", "0.2.0"], ["candidate", "0.2.0-rc.1"],
+    ["release", "0.1.0"], ["release", "0.2.1"]]) {
+    assert.equal(releaseUpgrade(channel, version), undefined);
+  }
+  const fixture = new SummaryFixture(t, "release");
+  fixture.useSourceVersion("0.2.0");
+  for (const platform of Object.keys(PLATFORMS)) {
+    await fixture.package(platform, { alter(manifest) { manifest.upgrade = exact; } });
+  }
+  const result = fixture.run({ extra: ["--inputs-sha256", INPUTS] });
+  assert.equal(result.status, 0, result.stderr);
+  for (const upgrade of [undefined, null, { ...exact, from_versions: ["0.0.9"] },
+    { ...exact, schema: { from: 1, to: 2 } }, { ...exact, config: {} }]) {
+    await fixture.package("windows", { alter(manifest) { manifest.upgrade = upgrade; } });
+    fixture.reject(/unexpected product or upgrade fixture/, { out: "rejected", extra: ["--inputs-sha256", INPUTS] });
   }
 });
 

@@ -207,6 +207,13 @@ fn path_kind(
                 .as_u64()
                 .filter(|to| *to >= current && *to <= i32::MAX as u64)
                 .ok_or_else(|| rejected("invalid schema.to"))?;
+            // A program-only successor leaves the database and config in place.
+            if current == to
+                && declaration.get("migration").is_none()
+                && declaration.get("config").is_none()
+            {
+                return Ok("successor".into());
+            }
             checked(
                 checks,
                 "successor-driver",

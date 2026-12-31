@@ -178,6 +178,43 @@ test("same-version replacement completes and preserves business state", async ()
 });
 
 
+test("program-only successor preserves schema and can recheck the installed package", async () => {
+  // The source version is synthetic. The target must match the actual verification daemon.
+  const target = require("../../../scripts/release/rehearse.js").cargoVersion();
+  await withScene("program-only", "0.0.9", async (scene) => {
+    const descriptor = path.join(scene.work, "upgrade.json");
+    for (const to of [2, 1]) {
+      const upgrade = { from_versions: ["0.0.9"], schema: { from: 1, to } };
+      fs.writeFileSync(descriptor, JSON.stringify({ upgrade }));
+      const archive = buildLinuxPackage(path.join(scene.work, "dist-" + to), target, descriptor);
+      const extract = extractArchive(archive, path.join(scene.work, "extract-" + to));
+      const preview = runUpgrade(extract, archive, scene, ["--dry-run"]);
+      if (to === 2) {
+        assert.equal(preview.status, ENGINE.EXIT_REJECTED, combinedOutput(preview));
+        assert.match(combinedOutput(preview), /builtin migration driver/);
+        continue;
+      }
+      assert.equal(preview.status, ENGINE.EXIT_OK, combinedOutput(preview));
+      assert.equal(parseUpgradeJson(preview.stdout).path_kind, "successor");
+      const result = runUpgrade(extract, archive, scene);
+      assert.equal(result.status, ENGINE.EXIT_OK, combinedOutput(result));
+      const ledger = readLedger(scene);
+      assert.equal(ledger.phase, "completed");
+      assert.ok(fs.existsSync(ledger.backup_dir));
+      assert.equal(ENGINE.dbInfo(scene.dbPath).user_version, 1);
+      const after = dbSnapshot(scene.dbPath);
+      assert.equal(after.node_id, scene.before.nodeId);
+      for (const [table, before] of Object.entries(scene.before.tables)) {
+        if (table !== "local_directory_publications") assert.deepEqual(after.tables[table], before, table);
+      }
+      assert.equal(configDigest(scene.configPath), scene.before.config);
+      const retry = runUpgrade(extract, archive, scene, ["--dry-run"]);
+      assert.equal(retry.status, ENGINE.EXIT_OK, combinedOutput(retry));
+      assert.equal(parseUpgradeJson(retry.stdout).path_kind, "replacement");
+    }
+  });
+});
+
 test("successor verification failure keeps the switched database and backup for manual recovery (no rollback)", async () => {
   await withScene("successor-manual", "0.1.0", async (scene) => {
     const bArchive = buildSuccessorPackage(scene.work, "successor", {

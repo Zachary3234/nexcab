@@ -16,6 +16,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { readTarGz, readZip, validateZipEntries, writeTarGz, writeZip } = require("../lib/archive.js");
 const { parseStrictJson } = require("../lib/metadata.js");
+const { releaseUpgrade } = require("../lib/upgrade.js");
 
 const { build, getSource, parseWorkspace, windowsBuildEnvironment } = require("./build.js");
 const { checkWindowsRuntime, inspectBinary } = require("./inspect.js");
@@ -642,7 +643,8 @@ async function buildArchive(options) {
       process.platform !== (windows ? "win32" : "linux"))) {
     fail("candidate and release packages require native Linux musl or Windows MSVC with static CRT");
   }
-  const upgrade = loadUpgradeDescriptor(options.upgrade);
+  if (controlled && options.upgrade !== null) fail("--upgrade is permitted only for dev fixtures");
+  const fixture = loadUpgradeDescriptor(options.upgrade);
   const lockPath = path.join(REPO_ROOT, "Cargo.lock");
   const lockSha256 = fileSha256(lockPath);
   const inputs = options.binDir ? null : inputDigest(controlled);
@@ -656,6 +658,7 @@ async function buildArchive(options) {
   }
   const version = options.version || metadata.version;
   if (!VALID_VERSION.test(version)) fail("invalid version");
+  const upgrade = fixture ?? releaseUpgrade(channel, version);
   const directory = crt === "dynamic" ? `${target}-dynamic` : result.target || `prebuilt-${platform}`;
   const outDir = path.resolve(options.out || path.join(process.env.NEXCAB_DIST_DIR || path.join(REPO_ROOT, "dist"), channel, directory));
 

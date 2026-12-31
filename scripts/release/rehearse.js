@@ -9,6 +9,7 @@ const path = require("node:path");
 const { isDeepStrictEqual: equal, parseArgs } = require("node:util");
 const { readTarGz, readZip } = require("../lib/archive.js");
 const { parseStrictJson, parseToml } = require("../lib/metadata.js");
+const { releaseUpgrade } = require("../lib/upgrade.js");
 
 const ROOT = fs.realpathSync(path.join(__dirname, "../.."));
 const PLATFORMS = { linux: "tar.gz", windows: "zip" };
@@ -184,7 +185,8 @@ async function verifyInventory(archive, platform, inspectBuild) {
   requireCheck(equal(files.get("SHA256SUMS"), Buffer.from(sums)), "SHA256SUMS");
   const actual = Object.fromEntries(manifest.files.map((entry) => [entry.path, entry.mode]));
   requireCheck(equal(actual, modes), "file permissions");
-  requireCheck(manifest.product === "nexcab" && manifest.arch === "x86_64" && !Object.hasOwn(manifest, "upgrade"),
+  requireCheck(manifest.product === "nexcab" && manifest.arch === "x86_64"
+    && equal(manifest.upgrade, releaseUpgrade(manifest.channel, manifest.version)),
     "unexpected product or upgrade fixture");
   // A development summary can supply independently inspected cross-build imports.
   // Formal rehearsal always checks the original native notice byte for byte.

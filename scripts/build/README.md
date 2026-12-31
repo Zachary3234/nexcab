@@ -125,7 +125,7 @@ node scripts/build/package.js --help
 
 原生例子使用 Linux GNU。容器打包在一次性文件系统里安装锁定的 npm 依赖。开发版 `--version` 带 `+dev.<sha12>`，工作树有改动时追加 `.dirty`。源码 ZIP 可用于开发构建，没有 Git 来源时显示 `+dev.unknown`。程序默认写入 `target/dev-<sha12>[-dirty][-dynamic]/<triple>/<release 或 debug>/`，也可用 `CARGO_TARGET_DIR` 更改输出根。以日志给出的实际路径为准。
 
-[打包入口](package.js)接受 `--platform linux|windows`、`--arch x86_64`、`--target <triple>`、MSVC 的 `--crt static|dynamic`、`--out <dir>`、`--offline`，以及需附带升级描述符时的 `--upgrade <descriptor.json>`。预编译程序只可用在 `dev`，用 `--bin-dir <dir>` 导入同一套两程序，可附带 `--skip-build` 和 `--version <x.y.z>`。原生导入核对两个程序的实际版本，交叉导入只做静态检查，其版本实读字段保留空值。调用时可传入绝对输入和输出路径。
+[打包入口](package.js)接受 `--platform linux|windows`、`--arch x86_64`、`--target <triple>`、MSVC 的 `--crt static|dynamic`、`--out <dir>`、`--offline`，以及仅供开发夹具使用的 `--upgrade <descriptor.json>`。正式包从[仓内声明](../lib/upgrade.js)按版本精确取得可升级来源，受控构建拒绝外部描述符。预编译程序只可用在 `dev`，用 `--bin-dir <dir>` 导入同一套两程序，可附带 `--skip-build` 和 `--version <x.y.z>`。原生导入核对两个程序的实际版本，交叉导入只做静态检查，其版本实读字段保留空值。调用时可传入绝对输入和输出路径。
 
 默认归档位于 `dist/<channel>/<triple>/`，动态 MSVC 用 `x86_64-pc-windows-msvc-dynamic`，预编译导入用 `prebuilt-<platform>`。Linux 生成 `nexcab-<版本>-linux-x86_64.tar.gz`，Windows 生成 `nexcab-<版本>-windows-x86_64.zip`。保留同名 `.sha256` 旁车。开发渠道只有原归档和旁车字节均一致时才复用同名输出，重打包时使用独立输出目录。随包素材见[安装维护文件](packaging/)。
 
