@@ -588,6 +588,23 @@ fn dispatch_request(
             },
             None => missing_nodes(negotiated),
         },
+        AdminRequestBody::InviteRestricted {
+            mode,
+            ttl_secs,
+            allowed_source_cidrs,
+        } => match nodes {
+            Some(nodes) => match nodes.invite_restricted(&mode, ttl_secs, &allowed_source_cidrs) {
+                Ok((invite, allowed_source_cidrs)) => AdminResponse {
+                    protocol: negotiated,
+                    body: AdminResponseBody::InviteRestricted {
+                        invite,
+                        allowed_source_cidrs,
+                    },
+                },
+                Err(error) => node_error_response(negotiated, error),
+            },
+            None => missing_nodes(negotiated),
+        },
         AdminRequestBody::Link {
             address,
             token,
@@ -1618,6 +1635,29 @@ mod tests {
             send(AdminRequestBody::ServiceCatalog {
                 query: nexcab_protocol::admin::CatalogQuery::All,
             }),
+            AdminResponseBody::Error {
+                code: AdminErrorCode::UnsupportedRequest,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn restricted_invite_is_rejected_at_management_1_0() {
+        let baseline = AdminProtocolVersion::new(1, 0);
+        let payload = encode_request(&AdminRequest {
+            protocol: baseline,
+            body: AdminRequestBody::InviteRestricted {
+                mode: "outbound".to_owned(),
+                ttl_secs: 600,
+                allowed_source_cidrs: vec!["127.0.0.1/32".to_owned()],
+            },
+        })
+        .expect("encode restricted invite");
+        let response = respond_to(&sample_status(), None, &payload);
+        assert_eq!(response.protocol, baseline);
+        assert!(matches!(
+            response.body,
             AdminResponseBody::Error {
                 code: AdminErrorCode::UnsupportedRequest,
                 ..

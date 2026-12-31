@@ -15,6 +15,7 @@ use nexcab_protocol::admin::{
     NodeOperationView, NodeRelationView, NodeSummaryView, ServiceCatalog, ServiceChange,
     ServiceListResult, ServiceShowResult, TcpMappingView, decode_response, encode_request,
 };
+use nexcab_protocol::cidr::InviteSourceCidrs;
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
 /// Errors returned by the local administration client.
@@ -334,6 +335,29 @@ impl AdminClient {
             ttl_secs,
         })? {
             AdminResponseBody::Invite { invite } => Ok(invite),
+            _ => Err(AdminError::UnexpectedResponse),
+        }
+    }
+
+    /// Creates a signed source-restricted invitation using management protocol 1.1.
+    pub fn invite_restricted(
+        &mut self,
+        mode: &str,
+        ttl_secs: u64,
+        allowed_source_cidrs: &InviteSourceCidrs,
+    ) -> Result<(NodeInviteResult, Vec<String>), AdminError> {
+        let requested = allowed_source_cidrs.to_strings();
+        match self.request(AdminRequestBody::InviteRestricted {
+            mode: mode.to_owned(),
+            ttl_secs,
+            allowed_source_cidrs: requested.clone(),
+        })? {
+            AdminResponseBody::InviteRestricted {
+                invite,
+                allowed_source_cidrs,
+            } if invite.token.starts_with("v2:") && allowed_source_cidrs == requested => {
+                Ok((invite, allowed_source_cidrs))
+            }
             _ => Err(AdminError::UnexpectedResponse),
         }
     }

@@ -275,6 +275,7 @@ mod tests {
                 nonce: nexcab_transport::random_hex(16),
                 mode: "mutual".to_owned(),
                 expires_at: now + 60,
+                allowed_source_cidrs: None,
             };
             store
                 .insert_invite(

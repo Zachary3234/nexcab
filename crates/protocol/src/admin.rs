@@ -21,7 +21,8 @@
 //! mapping management (`tcp_mapping_list`, `tcp_mapping_show`,
 //! `tcp_mapping_set_port`, `tcp_mapping_set_auto`), together with all 18 typed
 //! response bodies, the error response body, and all 27 error codes. Protocol
-//! 1.1 adds a read-only service catalog. The outer envelope is validated before inner
+//! 1.1 adds a read-only service catalog and source-restricted invitations.
+//! The outer envelope is validated before inner
 //! decoding and before any business dispatch. Unknown request types and
 //! malformed inner payloads are rejected with an `unsupported_request` error
 //! response. Unknown fields inside a known inner message are ignored so that
@@ -184,6 +185,15 @@ pub enum AdminRequestBody {
         /// Token validity in seconds (1..=3600).
         ttl_secs: u64,
     },
+    /// Create a v2 invitation that restricts initial enrollment to source CIDRs (1.1).
+    InviteRestricted {
+        /// Invite mode: `outbound` or `mutual`.
+        mode: String,
+        /// Token validity in seconds (1..=3600).
+        ttl_secs: u64,
+        /// Nonempty list of allowed IPv4 or IPv6 source networks.
+        allowed_source_cidrs: Vec<String>,
+    },
     /// Consume an invitation and establish directed relations.
     Link {
         /// Issuer numeric socket address (`IP:port`).
@@ -272,7 +282,7 @@ impl AdminRequestBody {
     /// Lowest negotiated minor that can execute this request.
     pub fn minimum_minor(&self) -> u16 {
         match self {
-            Self::ServiceCatalog { .. } => 1,
+            Self::ServiceCatalog { .. } | Self::InviteRestricted { .. } => 1,
             _ => 0,
         }
     }
@@ -953,6 +963,13 @@ pub enum AdminResponseBody {
     Invite {
         /// Invitation token metadata.
         invite: NodeInviteResult,
+    },
+    /// Response to a successful restricted invite request.
+    InviteRestricted {
+        /// Invitation token metadata.
+        invite: NodeInviteResult,
+        /// Canonical source networks signed into the token.
+        allowed_source_cidrs: Vec<String>,
     },
     /// Response to a successful link request.
     Linked {

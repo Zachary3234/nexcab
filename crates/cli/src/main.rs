@@ -26,6 +26,7 @@ use nexcab_protocol::admin::{
     NodeOperationView, NodeRelationView, NodeSummaryView, ServiceChange, ServiceGroupView,
     ServiceHealthCheck, TcpMappingView,
 };
+use nexcab_protocol::cidr::InviteSourceCidrs;
 
 use nexcab_core::{validate_alias, validate_node_reference};
 
@@ -68,7 +69,7 @@ Management exit codes:
 const NODE_HELP: &str = "\
 Usage: nexcab node list [PEER]
        nexcab nodes [PEER]
-       nexcab node invite [--mode <mutual|outbound>] [--ttl <SECONDS>]
+       nexcab node invite [--mode <mutual|outbound>] [--ttl <SECONDS>] [--allow-cidr <CIDR>]...
        nexcab node join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
        nexcab node revoke <PEER> [--direction <outbound|inbound>]
        nexcab node alias <PEER> [<ALIAS>|--clear]
@@ -78,6 +79,10 @@ Commands:
   list       List enrolled nodes with aliases and state, or inspect one peer
   invite     Create a one-time invitation (default mutual, TTL 600s).
              TTL must be 1..=3600s. Outbound lets the invitee call you.
+             Repeat --allow-cidr to limit initial enrollment by TCP peer IP.
+             Use IPv4 or IPv6 networks with zero host bits. Up to 32 CIDRs
+             and 512 bytes including separators. NAT and proxies may change
+             the peer IP. A /0 permits every address in its IP family.
   join       Join using the issuer's IP:port, token and SSH pin
   revoke     Revoke both directions or only the specified one
   alias      Show the local alias, set a new one or clear it
@@ -172,6 +177,7 @@ enum Command {
     NodeInvite {
         mode: String,
         ttl_secs: u64,
+        source_cidrs: Option<InviteSourceCidrs>,
     },
     NodeJoin {
         address: String,
@@ -240,6 +246,7 @@ const MAX_PIN_BYTES: usize = 256;
 fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
     let mut mode: Option<String> = None;
     let mut ttl_secs: Option<u64> = None;
+    let mut source_values = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].to_string_lossy();
@@ -271,6 +278,16 @@ fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
                 ttl_secs = Some(parsed);
                 index += 2;
             }
+            "--allow-cidr" => {
+                let value = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| {
+                        "node invite --allow-cidr requires an IPv4 or IPv6 CIDR".to_owned()
+                    })?;
+                source_values.push(value);
+                index += 2;
+            }
             // Argument values are never echoed: a mistyped flag must not
             // print a token or other secret to the terminal.
             _ => return Err("unknown node invite argument".to_owned()),
@@ -281,9 +298,18 @@ fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
     if mode != "outbound" && mode != "mutual" {
         return Err("node invite --mode must be outbound or mutual".to_owned());
     }
+    let source_cidrs = if source_values.is_empty() {
+        None
+    } else {
+        Some(
+            InviteSourceCidrs::parse(source_values)
+                .map_err(|error| format!("node invite --allow-cidr: {error}"))?,
+        )
+    };
     Ok(Command::NodeInvite {
         mode,
         ttl_secs: ttl_secs.unwrap_or(600),
+        source_cidrs,
     })
 }
 
@@ -748,13 +774,28 @@ fn run_command(command: Command) -> ExitCode {
         },
         Command::ServiceCatalog(query) => catalog::run(&mut client, query),
         Command::ServiceReload => print_change_result(client.reload()),
-        Command::NodeInvite { mode, ttl_secs } => match client.invite(&mode, ttl_secs) {
-            Ok(invite) => {
-                print_invite(&invite);
-                ExitCode::from(EXIT_OK)
+        Command::NodeInvite {
+            mode,
+            ttl_secs,
+            source_cidrs,
+        } => {
+            let result = match source_cidrs {
+                Some(cidrs) => client.invite_restricted(&mode, ttl_secs, &cidrs),
+                None => client
+                    .invite(&mode, ttl_secs)
+                    .map(|invite| (invite, Vec::new())),
+            };
+            match result {
+                Ok((invite, allowed_source_cidrs)) => {
+                    print_invite(&invite);
+                    if !allowed_source_cidrs.is_empty() {
+                        println!("allowed_source_cidrs: {}", allowed_source_cidrs.join(", "));
+                    }
+                    ExitCode::from(EXIT_OK)
+                }
+                Err(error) => report_enrollment_error(error),
             }
-            Err(error) => report_enrollment_error(error),
-        },
+        }
         Command::NodeJoin {
             address,
             token,

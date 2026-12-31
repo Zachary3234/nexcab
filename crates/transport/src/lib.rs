@@ -44,7 +44,8 @@ pub use keys::{
     ENROLLMENT_PROOF_NAMESPACE, INVITE_TOKEN_NAMESPACE, InviteTokenClaims, MAX_TOKEN_BYTES,
     NodeKeypair, invite_nonce_hash, node_id_for_public_key, parse_invite_token_claims,
     parse_public_key, public_key_fingerprint, public_key_openssh, random_hex, sha256_hex,
-    sign_enrollment_proof, sign_invite_token, verify_enrollment_proof, verify_invite_token,
+    sign_enrollment_proof, sign_invite_token, sign_restricted_invite_token,
+    verify_enrollment_proof, verify_invite_token,
 };
 pub use russh::keys::PublicKey;
 pub use server::{ServerConfig, TransportListener};

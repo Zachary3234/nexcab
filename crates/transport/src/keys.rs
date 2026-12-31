@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use nexcab_protocol::cidr::InviteSourceCidrs;
 use russh::keys::ssh_key::rand_core::Rng;
 use russh::keys::ssh_key::{LineEnding, SshSig};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
@@ -27,6 +28,8 @@ pub struct InviteTokenClaims {
     pub mode: String,
     /// Unix expiry timestamp in seconds.
     pub expires_at: u64,
+    /// Source networks required for initial enrollment by a v2 invite.
+    pub allowed_source_cidrs: Option<InviteSourceCidrs>,
 }
 
 /// Returns the lowercase SHA-256 hex digest of `bytes`.
@@ -116,6 +119,27 @@ pub fn sign_invite_token(
     mode: &str,
     expires_at: u64,
 ) -> Result<String, TransportError> {
+    sign_token(issuer, nonce, mode, expires_at, None)
+}
+
+/// Creates a signed v2 invitation with a nonempty list of allowed source networks.
+pub fn sign_restricted_invite_token(
+    issuer: &NodeKeypair,
+    nonce: &str,
+    mode: &str,
+    expires_at: u64,
+    allowed_source_cidrs: &InviteSourceCidrs,
+) -> Result<String, TransportError> {
+    sign_token(issuer, nonce, mode, expires_at, Some(allowed_source_cidrs))
+}
+
+fn sign_token(
+    issuer: &NodeKeypair,
+    nonce: &str,
+    mode: &str,
+    expires_at: u64,
+    allowed_source_cidrs: Option<&InviteSourceCidrs>,
+) -> Result<String, TransportError> {
     if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(TransportError::InvalidInput(
             "nonce must be 32 hex".to_owned(),
@@ -127,7 +151,13 @@ pub fn sign_invite_token(
         ));
     }
     let issuer_id = issuer.node_id();
-    let payload = format!("v1:{issuer_id}:{nonce}:{mode}:{expires_at}");
+    let payload = match allowed_source_cidrs {
+        None => format!("v1:{issuer_id}:{nonce}:{mode}:{expires_at}"),
+        Some(cidrs) => {
+            let cidr_list = cidrs.to_strings().join(",");
+            format!("v2:{issuer_id}:{nonce}:{mode}:{expires_at}:{cidr_list}")
+        }
+    };
     let signature = issuer
         .private_key()
         .sign(INVITE_TOKEN_NAMESPACE, HashAlg::Sha256, payload.as_bytes())
@@ -152,32 +182,64 @@ pub fn public_key_fingerprint(pubkey: &PublicKey) -> String {
 /// Unverified token claims parsed from the wire format (signature still must be
 /// verified by the issuer; used by the applicant to select invite mode).
 pub fn parse_invite_token_claims(token: &str) -> Result<InviteTokenClaims, TransportError> {
+    parse_invite_token(token).map(|(claims, _)| claims)
+}
+
+fn parse_invite_token(token: &str) -> Result<(InviteTokenClaims, &str), TransportError> {
     if token.len() > MAX_TOKEN_BYTES {
         return Err(TransportError::InvalidInput(
             "token exceeds 8 KiB".to_owned(),
         ));
     }
     let parts: Vec<&str> = token.splitn(6, ':').collect();
-    if parts.len() != 6 || parts[0] != "v1" {
+    let [version, issuer, nonce, mode, expires_at, tail] = parts.as_slice() else {
         return Err(TransportError::InvalidInput("bad token shape".to_owned()));
-    }
-    let nonce = parts[2];
+    };
+    let (allowed_source_cidrs, signature) = match *version {
+        "v1" => (None, *tail),
+        "v2" => {
+            // IPv6 CIDRs contain colons; the final separator precedes the hex signature.
+            let (list, sig) = tail
+                .rsplit_once(':')
+                .ok_or_else(|| TransportError::InvalidInput("bad token shape".to_owned()))?;
+            let cidrs = InviteSourceCidrs::parse(list.split(','))
+                .map_err(|message| TransportError::InvalidInput(message.to_owned()))?;
+            if cidrs.to_strings().join(",") != list {
+                return Err(TransportError::InvalidInput(
+                    "noncanonical token CIDRs".to_owned(),
+                ));
+            }
+            if sig.is_empty()
+                || !sig.len().is_multiple_of(2)
+                || !sig.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(TransportError::InvalidInput(
+                    "bad token signature encoding".to_owned(),
+                ));
+            }
+            (Some(cidrs), sig)
+        }
+        _ => return Err(TransportError::InvalidInput("bad token shape".to_owned())),
+    };
     if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(TransportError::InvalidInput("bad nonce".to_owned()));
     }
-    let mode = parts[3];
-    if mode != "outbound" && mode != "mutual" {
+    if !matches!(*mode, "outbound" | "mutual") {
         return Err(TransportError::InvalidInput("bad mode".to_owned()));
     }
-    let expires_at: u64 = parts[4]
+    let expires_at = expires_at
         .parse()
         .map_err(|_| TransportError::InvalidInput("bad expiry".to_owned()))?;
-    Ok(InviteTokenClaims {
-        issuer: parts[1].to_owned(),
-        nonce: nonce.to_owned(),
-        mode: mode.to_owned(),
-        expires_at,
-    })
+    Ok((
+        InviteTokenClaims {
+            issuer: (*issuer).to_owned(),
+            nonce: (*nonce).to_owned(),
+            mode: (*mode).to_owned(),
+            expires_at,
+            allowed_source_cidrs,
+        },
+        signature,
+    ))
 }
 
 /// Verifies a signed invite token at `now` (Unix seconds).
@@ -186,46 +248,31 @@ pub fn verify_invite_token(
     token: &str,
     now: u64,
 ) -> Result<InviteTokenClaims, TransportError> {
-    if token.len() > MAX_TOKEN_BYTES {
-        return Err(TransportError::InvalidInput(
-            "token exceeds 8 KiB".to_owned(),
-        ));
-    }
-    let parts: Vec<&str> = token.splitn(6, ':').collect();
-    if parts.len() != 6 || parts[0] != "v1" {
-        return Err(TransportError::InvalidInput("bad token shape".to_owned()));
-    }
-    let issuer_id = parts[1];
-    let nonce = parts[2];
-    let mode = parts[3];
-    let expires_at: u64 = parts[4]
-        .parse()
-        .map_err(|_| TransportError::InvalidInput("bad expiry".to_owned()))?;
-    if issuer_id != issuer.node_id() {
+    let (claims, signature) = parse_invite_token(token)?;
+    if claims.issuer != issuer.node_id() {
         return Err(TransportError::InvalidInput("issuer mismatch".to_owned()));
     }
-    if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(TransportError::InvalidInput("bad nonce".to_owned()));
-    }
-    if mode != "outbound" && mode != "mutual" {
-        return Err(TransportError::InvalidInput("bad mode".to_owned()));
-    }
-    if now >= expires_at {
+    if now >= claims.expires_at {
         return Err(TransportError::InvalidInput("token expired".to_owned()));
     }
-    let sig_bytes = hex_decode(parts[5])?;
+    let sig_bytes = hex_decode(signature)?;
     let sig = SshSig::from_pem(&sig_bytes).map_err(TransportError::Key)?;
-    let payload = format!("v1:{issuer_id}:{nonce}:{mode}:{expires_at}");
+    let v1_payload;
+    let payload = if claims.allowed_source_cidrs.is_some() {
+        &token[..token.len() - signature.len() - 1]
+    } else {
+        // Retain v1's original signed representation of the expiry timestamp.
+        v1_payload = format!(
+            "v1:{}:{}:{}:{}",
+            claims.issuer, claims.nonce, claims.mode, claims.expires_at
+        );
+        &v1_payload
+    };
     issuer
         .public_key()
         .verify(INVITE_TOKEN_NAMESPACE, payload.as_bytes(), &sig)
         .map_err(TransportError::Key)?;
-    Ok(InviteTokenClaims {
-        issuer: issuer_id.to_owned(),
-        nonce: nonce.to_owned(),
-        mode: mode.to_owned(),
-        expires_at,
-    })
+    Ok(claims)
 }
 
 /// Signs an enrollment proof binding challenge, token and operation id.
@@ -362,7 +409,7 @@ impl NodeKeypair {
 
 #[cfg(test)]
 mod tests {
-    use super::NodeKeypair;
+    use super::*;
     use crate::TransportError;
 
     fn generate_non_ed25519_pem() -> String {
@@ -405,6 +452,49 @@ mod tests {
             NodeKeypair::from_openssh(pem.as_bytes()),
             Err(TransportError::UnsupportedKeyAlgorithm)
         ));
+    }
+
+    #[test]
+    fn invite_token_versions_preserve_expiry_and_authenticate_canonical_source_networks() {
+        let key = NodeKeypair::generate().unwrap();
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let old = sign_invite_token(&key, nonce, "outbound", 100).unwrap();
+        assert!(old.starts_with("v1:"));
+        assert!(
+            verify_invite_token(&key, &old, 99)
+                .unwrap()
+                .allowed_source_cidrs
+                .is_none()
+        );
+        assert!(verify_invite_token(&key, &old, 100).is_err());
+
+        let cidrs = InviteSourceCidrs::parse(["192.0.2.0/24", "2001:DB8::/32"]).unwrap();
+        let token = sign_restricted_invite_token(&key, nonce, "mutual", 100, &cidrs).unwrap();
+        let claims = verify_invite_token(&key, &token, 99).unwrap();
+        assert_eq!(claims, parse_invite_token_claims(&token).unwrap());
+        assert_eq!(claims.allowed_source_cidrs, Some(cidrs));
+        assert!(verify_invite_token(&key, &token, 100).is_err());
+
+        let (_, signature) = token.rsplit_once(':').unwrap();
+        let expected_prefix = format!(
+            "v2:{}:{nonce}:mutual:100:192.0.2.0/24,2001:db8::/32",
+            key.node_id()
+        );
+        assert_eq!(token, format!("{expected_prefix}:{signature}"));
+        for changed in [
+            token.replace("192.0.2.0/24", "192.0.0.0/16"),
+            format!("v1:{}:{nonce}:mutual:100:{signature}", key.node_id()),
+        ] {
+            assert!(parse_invite_token_claims(&changed).is_ok());
+            assert!(verify_invite_token(&key, &changed, 99).is_err());
+        }
+        for malformed in [
+            token.replace("192.0.2.0/24,2001:db8::/32", ""),
+            token.replace("192.0.2.0/24", "192.0.2.1/24"),
+            token.replace("192.0.2.0/24", "192.0.2.0/24,192.0.2.0/24"),
+        ] {
+            assert!(parse_invite_token_claims(&malformed).is_err());
+        }
     }
 
     #[test]

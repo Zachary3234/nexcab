@@ -34,7 +34,7 @@ nexcab
 ├── node
 │   ├── -h, --help
 │   ├── list [PEER]
-│   ├── invite [--mode mutual|outbound] [--ttl <SECONDS>]
+│   ├── invite [--mode mutual|outbound] [--ttl <SECONDS>] [--allow-cidr <CIDR>]...
 │   ├── join <ADDRESS> --token <TOKEN> --pin <SHA256_FINGERPRINT>
 │   ├── revoke <PEER> [--direction inbound|outbound]
 │   ├── alias <PEER> [<ALIAS>|--clear]
@@ -80,6 +80,8 @@ node: <id> name=<name> alias=<alias|-> state=<state> offline_reason=<reason|->
 ### 邀请、加入与撤销
 
 - `node invite` 签发一次性邀请，输出 `token`、`mode`、`expires_at` 和 `issuer`。默认 `--mode mutual` 允许双向调用，`--mode outbound` 只允许受邀方调用邀请方的共享服务。`--ttl` 的单位是秒，默认 600，可选 1–3600。请保管好 token。
+- 重复使用 `--allow-cidr` 可限制邀请的首次入网来源，例如 `nexcab node invite --allow-cidr 192.168.0.0/16 --allow-cidr 2001:db8::/32`。对端 IP 命中任一网段即可使用邀请。每个网段必须是 IPv4 或 IPv6 的网络地址，主机位必须全为零。最多 32 项，使用逗号连接时最多 512 字节。结果按首次出现顺序回显规范化去重后的 `allowed_source_cidrs`。省略该选项时继续签发无限制邀请。
+- `0.0.0.0/0` 和 `::/0` 允许相应地址族的全部来源，请按实际需要选择网段。签发方使用 TCP 对端 IP，经 NAT、端口转发或代理后可能看到转换后的地址。此限制仅在首次入网时检查。签发和使用受限邀请时，双方均需支持该功能。
 - `node join` 使用邀请方的数值 IP 和端口、邀请 token 和通过独立可信渠道核对的 SSH 主机密钥指纹。`--token` 与 `--pin` 必填。指纹以 `SHA256:` 开头，邀请中的 `issuer` 是节点 ID，不能代作指纹。核对指纹后才发送 token。成功时输出操作 ID、模式、状态和各条授权记录。
 - `node revoke` 默认撤销两个方向的关系。`--direction outbound` 撤销本机调用对方的关系，`--direction inbound` 撤销对方调用本机的关系。成功时每条撤销记录占一行。撤销不会替用户删除本机别名。
 

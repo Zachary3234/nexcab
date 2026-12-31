@@ -16,7 +16,8 @@ use nexcab_daemon::enrollment::{
 };
 use nexcab_daemon::identity::Identity;
 use nexcab_platform::AdminEndpoint;
-use nexcab_protocol::admin::AdminErrorCode;
+use nexcab_protocol::admin::{AdminErrorCode, AdminRequestBody, AdminResponseBody};
+use nexcab_protocol::enrollment::{EnrollmentMessage, EnrollmentState};
 use nexcab_transport::enrollment::{EnrollmentClientConfig, EnrollmentClientError, enroll_recover};
 use nexcab_transport::{
     NodeKeypair, parse_invite_token_claims, public_key_fingerprint, public_key_openssh,
@@ -539,4 +540,142 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
     assert!(status.success());
     let status = daemon_b.stop();
     assert!(status.success());
+}
+
+#[test]
+fn restricted_invite_checks_real_peer_before_binding_and_still_allows_recovery() {
+    let temp = tempfile::tempdir().expect("isolated enrollment homes");
+    let issuer_home = temp.path().join("home-a");
+    let rejected_home = temp.path().join("home-b");
+    let allowed_home = temp.path().join("home-c");
+    let issuer_port = free_port();
+    let ipv4_address = format!("127.0.0.1:{issuer_port}");
+    let ipv6_address = format!("[::1]:{issuer_port}");
+
+    let config = loopback_config(issuer_port).replace(
+        "listen = [\"127.0.0.1\"]",
+        "listen = [\"127.0.0.1\", \"::1\"]",
+    );
+    write_config(&issuer_home, &config);
+    write_config(&rejected_home, &loopback_config(free_port()));
+    write_config(&allowed_home, &loopback_config(free_port()));
+    let mut issuer = Daemon::spawn(temp.path().join("run-a"), issuer_home.clone());
+    let mut rejected = Daemon::spawn(temp.path().join("run-b"), rejected_home.clone());
+    let mut allowed = Daemon::spawn(temp.path().join("run-c"), allowed_home.clone());
+    issuer.wait_for_socket();
+    rejected.wait_for_socket();
+    allowed.wait_for_socket();
+
+    let mut issuer_client = connect(&issuer.endpoint());
+    let issuer_id = issuer_client.status().unwrap().node_id;
+    let pin = pin_for(&identity_for(&issuer_home));
+    let allowed_id = connect(&allowed.endpoint()).status().unwrap().node_id;
+    let restricted_request = |allowed_source_cidrs| AdminRequestBody::InviteRestricted {
+        mode: "outbound".to_owned(),
+        ttl_secs: 600,
+        allowed_source_cidrs,
+    };
+    for invalid in [vec![], vec!["2001:db8::1/32".to_owned()]] {
+        let error = issuer_client
+            .request(restricted_request(invalid))
+            .unwrap_err();
+        assert_eq!(admin_error_code(error), AdminErrorCode::InvalidNodeRequest);
+    }
+
+    let db = Connection::open_with_flags(
+        issuer_home.join("data").join("nexcab.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open issuer database read-only");
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM invites", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "invalid restricted requests must not create invitations"
+    );
+    let response = issuer_client
+        .request(restricted_request(vec![
+            "0:0:0:0:0:0:0:1/128".to_owned(),
+            "::1/128".to_owned(),
+        ]))
+        .expect("issue restricted invitation");
+    let AdminResponseBody::InviteRestricted {
+        invite,
+        allowed_source_cidrs,
+    } = response
+    else {
+        panic!("expected restricted invitation");
+    };
+    assert_eq!(allowed_source_cidrs, ["::1/128"]);
+    assert!(invite.token.starts_with("v2:"));
+
+    let error = connect(&rejected.endpoint())
+        .link(&ipv4_address, &invite.token, &pin)
+        .expect_err("IPv4 peer must be rejected for an IPv6-only invite");
+    assert!(!error.to_string().contains(&invite.token));
+    assert_eq!(admin_error_code(error), AdminErrorCode::NodeTokenInvalid);
+    let invitation_state: (String, Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT state, applicant, operation_id FROM invites",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(invitation_state, ("pending".to_owned(), None, None));
+    let issuer_counts: (i64, i64, i64) = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM enrollment_operations),
+                    (SELECT COUNT(*) FROM peers),
+                    (SELECT COUNT(*) FROM relations)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(issuer_counts, (0, 0, 0));
+    assert!(read_live_relations(&rejected_home, &issuer_id).is_empty());
+
+    let linked = connect(&allowed.endpoint())
+        .link(&ipv6_address, &invite.token, &pin)
+        .expect("IPv6 peer can use the same invitation");
+    assert_eq!(linked.state, "committed");
+    assert_eq!(linked.grants.len(), 1);
+    assert_eq!(read_live_relations(&issuer_home, &allowed_id).len(), 1);
+    let state: String = db
+        .query_row("SELECT state FROM invites", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(state, "consumed");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let config =
+        EnrollmentClientConfig::new_pinned(identity_for(&allowed_home).keypair().clone(), &pin);
+    let recovered = runtime
+        .block_on(enroll_recover(
+            ipv4_address.parse().unwrap(),
+            &config,
+            &linked.operation_id,
+        ))
+        .expect("the bound applicant can recover independently of source CIDRs");
+    let EnrollmentMessage::Status(recovered) = recovered else {
+        panic!("expected enrollment status");
+    };
+    assert_eq!(recovered.state, EnrollmentState::Committed);
+
+    let unrestricted = issuer_client
+        .invite("outbound", 600)
+        .expect("issue unrestricted invitation");
+    assert!(unrestricted.token.starts_with("v1:"));
+    let linked = connect(&rejected.endpoint())
+        .link(&ipv4_address, &unrestricted.token, &pin)
+        .expect("unrestricted v1 invitation permits IPv4 enrollment");
+    assert_eq!(linked.state, "committed");
+
+    drop(db);
+    drop(issuer_client);
+    assert!(rejected.stop().success());
+    assert!(allowed.stop().success());
+    assert!(issuer.stop().success());
 }

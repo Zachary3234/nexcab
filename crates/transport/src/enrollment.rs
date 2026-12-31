@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -500,7 +500,7 @@ async fn serve_listener(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else { break; };
+                let Ok((stream, peer)) = accepted else { break; };
                 let _ = stream.set_nodelay(true);
                 let config = Arc::clone(&config);
                 tokio::spawn(async move {
@@ -511,6 +511,7 @@ async fn serve_listener(
                     let states = Arc::new(ChannelPeerStates::new());
                     let handler = ServerHandlerImpl::new(
                         config.clone(),
+                        peer.ip(),
                         Some(incoming_tx),
                         Some(established_tx),
                         Arc::clone(&order),
@@ -579,6 +580,7 @@ enum Role {
 }
 
 struct ServerHandlerImpl {
+    source_ip: IpAddr,
     config: Arc<EnrollmentServerConfig>,
     role: Role,
     challenge: Option<String>,
@@ -594,6 +596,7 @@ struct ServerHandlerImpl {
 impl ServerHandlerImpl {
     fn new(
         config: Arc<EnrollmentServerConfig>,
+        source_ip: IpAddr,
         incoming: Option<mpsc::Sender<TransportStream>>,
         established: Option<oneshot::Sender<(russh::server::Handle, AuthenticatedPeer)>>,
         order: Arc<StreamOrder>,
@@ -601,6 +604,7 @@ impl ServerHandlerImpl {
     ) -> Self {
         Self {
             config,
+            source_ip,
             role: Role::Pending,
             challenge: None,
             control_open: false,
@@ -681,6 +685,13 @@ impl ServerHandlerTrait for ServerHandlerImpl {
         let Ok(claims) = verify_invite_token(&self.config.host_key, token, now) else {
             return Ok(Auth::reject());
         };
+        if claims
+            .allowed_source_cidrs
+            .as_ref()
+            .is_some_and(|cidrs| !cidrs.contains(self.source_ip))
+        {
+            return Ok(Auth::reject());
+        }
         let Ok(applicant_node) = self
             .config
             .authority

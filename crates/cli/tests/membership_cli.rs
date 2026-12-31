@@ -9,8 +9,9 @@ use std::process::Command;
 use std::thread;
 
 use nexcab_protocol::admin::{
-    ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminRequest, AdminRequestBody, AdminResponse,
-    AdminResponseBody, NodeGrantView, NodeInviteResult, NodeOperationView, NodeRelationView,
+    ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody,
+    AdminResponse, AdminResponseBody, NodeGrantView, NodeInviteResult, NodeOperationView,
+    NodeRelationView,
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
 
@@ -153,6 +154,7 @@ fn invite_defaults_to_mutual_mode_and_600s_ttl() {
     assert!(run.stderr.is_empty());
     assert!(run.stdout.contains("token: v1:issuer:nonce:mutual:1:sig"));
     assert!(run.stdout.contains("mode: mutual"));
+    assert!(!run.stdout.contains("allowed_source_cidrs"));
     assert!(run.stdout.contains("expires_at: 1234567890"));
     assert!(run.stdout.contains(&format!("issuer: {}", node_id('a'))));
 }
@@ -192,6 +194,122 @@ fn invite_accepts_ttl_without_mode_and_keeps_outbound_mode() {
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert!(run.stdout.contains("mode: outbound"));
+}
+
+#[test]
+fn restricted_invite_sends_a_distinct_request_and_prints_canonical_networks() {
+    let run = run_cli_against(
+        |stream| {
+            let request = read_request(stream);
+            let expected = vec!["192.0.2.0/24".to_owned(), "2001:db8::/32".to_owned()];
+            assert_eq!(request.protocol, AdminProtocolVersion::new(1, 1));
+            assert_eq!(
+                request.body,
+                AdminRequestBody::InviteRestricted {
+                    mode: "mutual".to_owned(),
+                    ttl_secs: 600,
+                    allowed_source_cidrs: expected.clone(),
+                }
+            );
+            let AdminResponseBody::Invite { mut invite } = invite_result("mutual").body else {
+                unreachable!()
+            };
+            invite.token = "v2:issuer:nonce:mutual:1:192.0.2.0/24,2001:db8::/32:sig".to_owned();
+            respond(
+                stream,
+                &AdminResponse {
+                    protocol: ADMIN_PROTOCOL_VERSION,
+                    body: AdminResponseBody::InviteRestricted {
+                        invite,
+                        allowed_source_cidrs: expected,
+                    },
+                },
+            );
+        },
+        &[
+            "node",
+            "invite",
+            "--allow-cidr",
+            "192.0.2.0/24",
+            "--allow-cidr",
+            "::FFFF:C000:0200/120",
+            "--allow-cidr",
+            "2001:DB8::/32",
+        ],
+    );
+    assert!(run.status.success(), "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("token: v2:"));
+    assert!(
+        run.stdout
+            .contains("allowed_source_cidrs: 192.0.2.0/24, 2001:db8::/32")
+    );
+}
+
+#[test]
+fn restricted_invite_rejects_a_1_0_daemon_without_resending() {
+    let version = AdminProtocolVersion::new(1, 0);
+    let run = run_cli_against(
+        |stream| {
+            assert!(matches!(
+                read_request(stream).body,
+                AdminRequestBody::InviteRestricted { .. }
+            ));
+            respond(
+                stream,
+                &AdminResponse::error(
+                    version,
+                    AdminErrorCode::UnsupportedRequest,
+                    "unknown request",
+                ),
+            );
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            assert!(
+                read_frame(stream)
+                    .expect("read through client close")
+                    .is_none()
+            );
+        },
+        &["node", "invite", "--allow-cidr", "192.0.2.0/24"],
+    );
+    assert_eq!(run.status.code(), Some(4));
+    assert!(run.stdout.is_empty());
+    assert!(
+        run.stderr
+            .contains("incompatible management protocol version")
+    );
+}
+
+#[test]
+fn restricted_invite_rejects_invalid_cidr_arguments_before_connecting() {
+    let runtime = tempfile::tempdir().unwrap();
+    for value in [
+        "192.0.2.1/24",
+        "192.0.2.0/33",
+        "2001:db8::/129",
+        "PRIVATE_MISTYPED_VALUE",
+    ] {
+        let run = run_cli(
+            runtime.path(),
+            None,
+            &["node", "invite", "--allow-cidr", value],
+        );
+        assert_eq!(run.status.code(), Some(2), "stderr: {}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert!(!run.stderr.contains(value));
+    }
+    for (value, count) in [
+        ("::/0", 33),
+        ("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128", 12),
+    ] {
+        let mut args = vec!["node", "invite"];
+        for _ in 0..count {
+            args.extend(["--allow-cidr", value]);
+        }
+        let run = run_cli(runtime.path(), None, &args);
+        assert_eq!(run.status.code(), Some(2), "stderr: {}", run.stderr);
+    }
 }
 
 #[test]

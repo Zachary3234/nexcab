@@ -112,6 +112,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | 模块导出 |
 | [`src/frame.rs`](src/frame.rs) | 本机管理帧有界编解码 |
+| [`src/cidr.rs`](src/cidr.rs) | 受限邀请的来源网段校验、规范化与匹配 |
 | [`src/framing.rs`](src/framing.rs) | 节点帧有界编解码与增量 `NodeFrameDecoder` |
 | [`src/message.rs`](src/message.rs) | 节点消息结构、外信封与内层命名映射编解码、原始形状校验 |
 | [`src/enrollment.rs`](src/enrollment.rs) | 入网控制消息、外信封、严格字段与状态聚合校验 |
@@ -153,7 +154,7 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 - 14 类节点消息的结构、强制外信封、内层命名映射编解码、原始形状校验、重复键拒绝、未知内层可选字段兼容、地址与字段校验。
 - 节点协议版本与能力协商规则（major 兼容、取较小 minor、最高共同能力版本）；`tcp:1`/`tcp.complete:1`/`websocket:1` 精确门限且无 minor 前提；无交集或旧 `tcp:3` 停用。
 - 入网协议 1.0 的 7 类控制消息外信封编解码、严格已知字段校验、版本错误分类、`pending`/`expired` 空状态与逐边聚合一致性校验。
-- 管理协议 1.0 的既有请求、响应及错误出口和 1.1 的服务目录查询；请求与响应强制外信封；协商同 major 取小、major 不同/0 拒绝。
+- 管理协议 1.0 的既有请求、响应及错误出口和 1.1 的服务目录查询与受限邀请；请求与响应强制外信封；协商同 major 取小、major 不同/0 拒绝。
 - 协议样本的完整帧十六进制 fixture 读取与往返/拒绝验证；旧平铺样本作为 `legacy_*` 固定外层拒绝输入保留。
 
 ## 部分实现 / 原型 / 未实现项

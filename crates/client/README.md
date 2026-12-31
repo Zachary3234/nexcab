@@ -38,6 +38,8 @@ println!(
 | `service_list()` / `service_show(group_id)` | 读取当前快照的服务列表/单组视图，返回 `ServiceListResult` / `ServiceShowResult` |
 | `service_catalog(query)` | 管理协议 1.1 的只读服务目录查询，返回 `ServiceCatalog`，支持总览、指定节点、组或条目 |
 | `reload()` | 请求守护进程从磁盘重载全部服务文件 |
+| `invite(mode, ttl_secs)` | 签发无来源限制的 v1 邀请，使用管理协议 1.0 定义的 `invite` 请求 |
+| `invite_restricted(mode, ttl_secs, cidrs)` | 发送管理协议 1.1 的 `invite_restricted`，返回 v2 邀请与实际签发的规范网段，遇旧 daemon 直接返回版本错误 |
 | `node_list()` | 发送 `NodeList`（1.0），返回有有效入网关系的 `NodeSummaryView` 列表 |
 | `node_show(peer)` | 发送 `NodeShow { peer }`，返回 `NodeDetailView`。无有效关系返回 `ServerError { code: node_not_found }` |
 | `node_alias_show(peer)` | 返回完整节点 ID 与可选别名 |

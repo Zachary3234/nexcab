@@ -5,10 +5,12 @@ use std::time::Instant;
 
 use nexcab_gateway::SignalCheck;
 use nexcab_protocol::admin::{NodeInviteResult, NodeRelationView};
+use nexcab_protocol::cidr::InviteSourceCidrs;
 use nexcab_protocol::enrollment::GrantRef as ProtocolGrantRef;
 use nexcab_protocol::message::RelationRevoke;
 use nexcab_transport::{
     NodeKeypair, invite_nonce_hash, public_key_openssh, random_hex, sign_invite_token,
+    sign_restricted_invite_token,
 };
 
 use crate::enrollment::{
@@ -208,13 +210,27 @@ impl NodeManager {
 
     /// Creates a signed invitation token and persists its nonce hash.
     pub fn invite(&self, mode_text: &str, ttl_secs: u64) -> Result<NodeInviteResult, NodeError> {
-        self.invite_with_clock(mode_text, ttl_secs, now_secs)
+        self.invite_with_clock(mode_text, ttl_secs, None, now_secs)
+    }
+
+    /// Creates a signed v2 invitation restricted to canonical source CIDRs.
+    pub fn invite_restricted(
+        &self,
+        mode_text: &str,
+        ttl_secs: u64,
+        allowed_source_cidrs: &[String],
+    ) -> Result<(NodeInviteResult, Vec<String>), NodeError> {
+        let cidrs = InviteSourceCidrs::parse(allowed_source_cidrs.iter().map(String::as_str))
+            .map_err(|error| NodeError::InvalidRequest(error.to_owned()))?;
+        let invite = self.invite_with_clock(mode_text, ttl_secs, Some(&cidrs), now_secs)?;
+        Ok((invite, cidrs.to_strings()))
     }
 
     fn invite_with_clock(
         &self,
         mode_text: &str,
         ttl_secs: u64,
+        cidrs: Option<&InviteSourceCidrs>,
         now_secs: impl Fn() -> u64,
     ) -> Result<NodeInviteResult, NodeError> {
         let mode = InviteMode::parse(mode_text).ok_or_else(|| {
@@ -234,11 +250,20 @@ impl NodeManager {
             let now = now_secs();
             let expires_at = now.saturating_add(ttl_secs);
             if !matches!(signed, Some((until, _)) if until == expires_at) {
-                let token =
-                    match sign_invite_token(&self.host_key, &nonce, mode.as_str(), expires_at) {
-                        Ok(token) => token,
-                        Err(error) => return Ok(Err(NodeError::Internal(error.to_string()))),
-                    };
+                let result = match cidrs {
+                    Some(cidrs) => sign_restricted_invite_token(
+                        &self.host_key,
+                        &nonce,
+                        mode.as_str(),
+                        expires_at,
+                        cidrs,
+                    ),
+                    None => sign_invite_token(&self.host_key, &nonce, mode.as_str(), expires_at),
+                };
+                let token = match result {
+                    Ok(token) => token,
+                    Err(error) => return Ok(Err(NodeError::Internal(error.to_string()))),
+                };
                 signed = Some((expires_at, token));
             }
             retry::lock(&self.store, repeated)?.insert_invite(
@@ -511,7 +536,7 @@ pub(super) mod tests {
         let temp = tempfile::tempdir().expect("isolated test directory");
         let (manager, contended) = contended_manager(&temp);
         let invite = manager
-            .invite_with_clock("mutual", 1, || {
+            .invite_with_clock("mutual", 1, None, || {
                 if contended.load(Ordering::Relaxed) {
                     102
                 } else {

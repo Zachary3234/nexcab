@@ -8,6 +8,9 @@ const daemon = "-p nexcab-daemon";
 const groups = [
   "-p nexcab-core -p nexcab-client -- --test-threads=2",
   "-p nexcab-protocol --lib admin::",
+  "-p nexcab-protocol --lib cidr::tests::",
+  "-p nexcab-transport --lib keys::tests::invite_token_versions_preserve_expiry_and_authenticate_canonical_source_networks -- --exact",
+  `${daemon} --test enrollment_e2e restricted_invite_checks_real_peer_before_binding_and_still_allows_recovery -- --exact`,
   "-p nexcab-protocol --test admin_protocol --test directory_protocol --test service_protocol --test tcp_protocol --test websocket_protocol",
   "-p nexcab-cli -- --test-threads=2",
   `${daemon} --lib -- services::gateway:: services::invoke:: services::view:: node::status:: storage::template:: storage::snapshot:: storage::connection:: storage::scheduler:: tcp::mapping:: directory::sync:: peer::directory:: peer::session::directory_result_tests:: --test-threads=1`,

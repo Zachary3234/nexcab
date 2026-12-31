@@ -7,7 +7,7 @@
 传输层与其他模块按以下方式分工。
 
 - 业务流内的 `service.invoke` 元数据、`hello` 握手、协议版本/能力协商与错误帧属于 `nexcab-protocol` 和 `nexcab-daemon::session` dispatcher；本 crate 只提供认证上下文（`AuthenticatedPeer`）与会话/流类型；
-- 本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 绑定签名 token 与申请者公钥持有证明，过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流。守护进程在同一监听上接入 Ready 角色：`EnrollmentServerConfig::with_ready_sessions(sender)` 配置后，通过 `ready_key_authorized` 的节点以 `READY_USER`（用户名 `nexcab`）公钥认证成功并打开控制/业务通道时，服务器以 `TransportSession`（含认证身份 `AuthenticatedPeer`）交给 daemon 会话 dispatcher；未配置 sink 时 Ready 认证被拒绝，入网/恢复隔离不变。远端撤销通知（`relation.revoke` 控制流消息）与在途宽限期由 daemon 层实现。
+- 本 crate 的 `enrollment` 模块实现受限入网认证适配：初始入网使用 `keyboard-interactive` 验证签名 token 与申请者公钥持有证明。对 v2 邀请，验证后还要求 TCP 对端 IP 匹配签名覆盖的 CIDR，才绑定操作并消费邀请。过期恢复使用 `publickey` 仅接受已绑定申请者公钥，入网/恢复会话仅允许单条受限控制通道并禁止业务流。守护进程在同一监听上接入 Ready 角色：`EnrollmentServerConfig::with_ready_sessions(sender)` 配置后，通过 `ready_key_authorized` 的节点以 `READY_USER`（用户名 `nexcab`）公钥认证成功并打开控制/业务通道时，服务器以 `TransportSession`（含认证身份 `AuthenticatedPeer`）交给 daemon 会话 dispatcher；未配置 sink 时 Ready 认证被拒绝，入网/恢复隔离不变。远端撤销通知（`relation.revoke` 控制流消息）与在途宽限期由 daemon 层实现。
 - 对端状态机、地址重解析、退避与重连属于守护进程的 `peer` 模块；传输层管理活动会话内的通道状态，不负责自动重连；
 - 网关 HTTP 转发、TCP 监听转发与目录同步分别属于 `nexcab-gateway`、守护进程的 TCP 模块和目录模块。
 
