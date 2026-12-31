@@ -167,7 +167,29 @@ jobs:
 
       - name: Test upgrade and recovery pipeline
         if: runner.os == 'Linux'
-        run: npm run test-upgrade
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/nexcab-upgrade
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          NEXCAB_TEST_PROFILE: debug
+        run: |
+          set -euo pipefail
+          if [ -e "$CARGO_TARGET_DIR" ] || [ -L "$CARGO_TARGET_DIR" ]; then
+            echo "Upgrade build directory already exists: $CARGO_TARGET_DIR" >&2
+            exit 1
+          fi
+
+          cargo build --workspace --locked
+          # The upgrade fixture can fall back to the ordinary workspace binaries.
+          for binary in nexcab nexcabd; do
+            file="$CARGO_TARGET_DIR/debug/$binary"
+            if [ ! -f "$file" ] || [ ! -x "$file" ]; then
+              echo "Missing executable upgrade test binary: $file" >&2
+              exit 1
+            fi
+          done
+          npm run test-upgrade
 
       - name: Test build entry points and binary inspection
         if: runner.os == 'Linux'

@@ -5,6 +5,12 @@
 - 在 Linux 上运行 `npm run test-upgrade`。[测试入口](test-upgrade.js)加载 [scenarios](scenarios/) 下的六组场景，它们使用[共享环境](fixtures/scene.cjs)创建隔离目录和测试数据。
 - 在 Windows 上运行 `npm run test-archives`，其中的[原生解包测试](test-upgrade-windows.js)会使用当前构建的 Windows 程序。其他平台跳过这些 Windows 专项用例。
 
+## Linux CI 构建配方
+
+[CI 的 Linux 升级步骤](../../.github/workflows/ci.yml)在运行器临时目录下使用全新的 `CARGO_TARGET_DIR`，以 `CARGO_PROFILE_DEV_DEBUG=0` 和 `CARGO_PROFILE_TEST_DEBUG=0` 分别为普通程序和故障注入驱动关闭调试信息。`NEXCAB_TEST_PROFILE=debug` 选择这组调试构建，保留调试断言。升级会反复校验和复制程序，减小文件体积有助于在现有时限内到达预期故障点。
+
+该步骤先执行 `cargo build --workspace --locked`，再核对 `debug/nexcab` 和 `debug/nexcabd` 都是可执行文件。目录已存在或任一程序缺失时，步骤会在调用 `npm run test-upgrade` 前失败，避免夹具回退到工作区的普通调试产物。配方只在该步骤生效。
+
 ## 被测入口与夹具
 
 - 常规端到端用例使用真实安装包、`nexcab update` 和配套的原生守护进程，覆盖预检、一致性备份、暂存、同卷切换、验证与隔离恢复。通过 CLI 写入本机别名，检查同版本升级保留原拼写、完整 ID 和映射，在恢复副本中查询并清除后核对原库与备份。畸形别名数据和同名错误索引须在切换前拒绝。命令行用例验证 `--recover` 续做及 `--restore` 恢复到独立目录。

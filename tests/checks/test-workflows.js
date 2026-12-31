@@ -86,12 +86,57 @@ test('CI checks both platforms and calls the explicit Rust test whitelist', () =
   for (const command of [
     'node scripts/build/build.js --debug --target x86_64-pc-windows-msvc --crt static',
     'node scripts/build/prepare-russh.js', 'cargo fmt --all -- --check', 'cargo check --workspace --locked',
-    'cargo clippy --workspace --all-targets --locked -- -D warnings', 'cargo build --workspace --locked',
+    'cargo clippy --workspace --all-targets --locked -- -D warnings',
     'node scripts/checks/versions.js --mode dev --check-ci', 'node scripts/checks/rust-tests.js', 'npm run test-workflows',
   ]) assert.ok(commands.includes(command), command);
+  const locked = job.steps.filter(step => step.run?.trim() === 'cargo build --workspace --locked');
+  assert.equal(locked.length, 1, 'both platforms need the independent locked build');
+  assert.equal(locked[0].if, undefined);
+  assert.equal(locked[0].env?.CARGO_TARGET_DIR, undefined);
   const whitelist = job.steps.find(step => step.run?.trim() === 'node scripts/checks/rust-tests.js');
   assert.equal(whitelist.if, undefined);
   assert.doesNotMatch(JSON.stringify(workflow.jobs), /\bcargo\s+(?:\+\S+\s+)?test\b/);
+});
+
+test('Linux CI builds fresh paired debug executables before running upgrade tests', () => {
+  const workflow = loadWorkflow('ci');
+  const { verify } = workflow.jobs;
+  const [upgrade, ...duplicates] = verify.steps.filter(step => /\bnpm run test-upgrade\b/.test(step.run));
+  assert.ok(upgrade);
+  assert.equal(duplicates.length, 0);
+  assert.equal(upgrade.if, "runner.os == 'Linux'");
+  assert.equal(upgrade.shell, 'bash');
+  assert.deepEqual(upgrade.env, {
+    CARGO_TARGET_DIR: '${{ runner.temp }}/nexcab-upgrade',
+    CARGO_PROFILE_DEV_DEBUG: '0',
+    CARGO_PROFILE_TEST_DEBUG: '0',
+    NEXCAB_TEST_PROFILE: 'debug',
+  });
+  for (const key of ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_PROFILE_TEST_DEBUG']) {
+    for (const scope of [workflow, ...Object.values(workflow.jobs),
+      ...Object.values(workflow.jobs).flatMap(job => job.steps).filter(step => step !== upgrade)]) {
+      assert.equal(scope.env?.[key], undefined, `${key} must be scoped to the upgrade step`);
+    }
+  }
+  assert.ok(verify.steps.slice(0, verify.steps.indexOf(upgrade))
+    .some(step => step.run === 'node scripts/build/prepare-russh.js'));
+  const commands = upgrade.run.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  assert.deepEqual(commands, [
+    'set -euo pipefail',
+    'if [ -e "$CARGO_TARGET_DIR" ] || [ -L "$CARGO_TARGET_DIR" ]; then',
+    'echo "Upgrade build directory already exists: $CARGO_TARGET_DIR" >&2',
+    'exit 1',
+    'fi',
+    'cargo build --workspace --locked',
+    'for binary in nexcab nexcabd; do',
+    'file="$CARGO_TARGET_DIR/debug/$binary"',
+    'if [ ! -f "$file" ] || [ ! -x "$file" ]; then',
+    'echo "Missing executable upgrade test binary: $file" >&2',
+    'exit 1',
+    'fi',
+    'done',
+    'npm run test-upgrade',
+  ]);
 });
 
 test('package builds both platforms and verifies original artifacts from the current run attempt', () => {
