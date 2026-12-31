@@ -22,6 +22,7 @@ const { test } = require("node:test");
 const { parseToml } = require("../../scripts/lib/metadata.js");
 const { readTarGz, readZip, writeTarGz, writeZip } = require("../../scripts/lib/archive.js");
 const { windowsBuildEnvironment, checkWindowsRuntime } = require("../../scripts/build/package.js");
+const { freeLoopbackPorts } = require("../fixtures/ports.cjs");
 
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const PACKAGE_JS = require.resolve("../../scripts/build/package.js");
@@ -230,12 +231,13 @@ async function stopDaemon(child) {
   return code;
 }
 
-function prepareHome(home) {
+async function prepareHome(home) {
+  const [nodePort, gatewayPort] = await freeLoopbackPorts(2);
   fs.mkdirSync(home, { recursive: true });
   fs.chmodSync(home, 0o700);
   fs.writeFileSync(
     path.join(home, "config.toml"),
-    '[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:0"\n',
+    `[daemon]\nport = ${nodePort}\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${gatewayPort}"\n`,
   );
 }
 
@@ -573,8 +575,8 @@ test("Linux foreground and installed service share the same default node and CLI
     XDG_RUNTIME_DIR: runtime, PATH: `${stub}:${process.env.PATH}`,
   };
   prepareRuntime(runtime);
-  prepareHome(home);
   const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  await prepareHome(home);
   const direct = startDaemon(t, extract, undefined, runtime, env);
   const status = await waitForStatus(extract, runtime, env);
   assert.equal(status.status, 0, status.stderr);
@@ -744,10 +746,10 @@ test("install, daemon lifecycle, reinstall, version conflict and uninstall", asy
   const home = path.join(homeRoot, "数据 home");
   const runtimeDir = fs.mkdtempSync(path.join(TMP_ROOT, "r-"));
   prepareRuntime(runtimeDir);
-  prepareHome(home);
 
   const archive = buildLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
+  await prepareHome(home);
   const installed = install({
     extractDir: extract,
     args: ["--prefix", prefix, "--home", home, "--no-service"],
@@ -916,7 +918,7 @@ test("diagnostics never print synthetic sensitive sentinels", async (t) => {
   const home = path.join(homeRoot, "home");
   const runtimeDir = fs.mkdtempSync(path.join(TMP_ROOT, "r-"));
   prepareRuntime(runtimeDir);
-  prepareHome(home);
+  await prepareHome(home);
   const sentinel = "SENTINEL-TOKEN-DO-NOT-PRINT-9f2c4a";
 
   const archive = buildLinuxPackage(path.join(work, "dist"));
@@ -958,7 +960,7 @@ test("diagnostics never print synthetic sensitive sentinels", async (t) => {
   }
 });
 
-test("service unit content and systemctl stub interactions", () => {
+test("service unit content and systemctl stub interactions", async () => {
   const work = makeTempDir("install-unit");
   const homeRoot = path.join(work, "user");
   fs.mkdirSync(homeRoot, { recursive: true });
@@ -966,7 +968,7 @@ test("service unit content and systemctl stub interactions", () => {
   const home = path.join(homeRoot, "home");
   const configHome = path.join(work, "config");
   fs.mkdirSync(configHome, { recursive: true });
-  prepareHome(home);
+  await prepareHome(home);
 
   const archive = buildLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
@@ -1747,13 +1749,13 @@ test("verify rejects escaping and stray directory entries before extraction", as
   assertNoVerifyFootprint("untampered verify", before);
 });
 
-test("uninstaller ownership boundaries refuse foreign, unowned and registered units", () => {
+test("uninstaller ownership boundaries refuse foreign, unowned and registered units", async () => {
   const work = makeTempDir("uninstall-boundaries");
   const homeRoot = path.join(work, "user");
   fs.mkdirSync(homeRoot, { recursive: true });
   const prefix = path.join(homeRoot, "prefix");
   const home = path.join(homeRoot, "home");
-  prepareHome(home);
+  await prepareHome(home);
   const configHome = path.join(work, "config");
   const unitPath = path.join(configHome, "systemd", "user", "nexcab.service");
   fs.mkdirSync(path.dirname(unitPath), { recursive: true });
@@ -1898,12 +1900,12 @@ test("uninstaller ownership boundaries refuse foreign, unowned and registered un
   }
 });
 
-test("symlinked service units are refused by installer and uninstaller", () => {
+test("symlinked service units are refused by installer and uninstaller", async () => {
   const work = makeTempDir("unit-symlink");
   const homeRoot = path.join(work, "user");
   fs.mkdirSync(homeRoot, { recursive: true });
   const home = path.join(homeRoot, "home");
-  prepareHome(home);
+  await prepareHome(home);
   const prefix = path.join(homeRoot, "prefix");
   const configHome = path.join(work, "config");
   const unitPath = path.join(configHome, "systemd", "user", "nexcab.service");
@@ -2654,7 +2656,7 @@ test.after(() => {
   fs.rmSync(TMP_ROOT, { recursive: true, force: true });
 });
 
-test("Linux package maintenance requires a complete ledger without a language runtime", () => {
+test("Linux package maintenance requires a complete ledger without a language runtime", async () => {
   const work = makeTempDir("native-ledger");
   const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
   const homeRoot = path.join(work, "user");
@@ -2662,7 +2664,7 @@ test("Linux package maintenance requires a complete ledger without a language ru
   const home = path.join(homeRoot, "home");
   const config = path.join(work, "config");
   const runtime = path.join(work, "runtime");
-  prepareHome(home);
+  await prepareHome(home);
   prepareRuntime(runtime);
   const log = path.join(work, "systemctl.log");
   const stubDir = makeSystemctlStub(work, "stubs", log);

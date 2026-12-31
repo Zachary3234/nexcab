@@ -185,7 +185,15 @@ struct Issuer {
     home: PathBuf,
 }
 
-fn start_issuer(home: PathBuf, listen: SocketAddr) -> Issuer {
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
+fn start_issuer(home: PathBuf) -> Issuer {
+    start_issuer_on(home, SocketAddr::from(([127, 0, 0, 1], free_port())))
+}
+
+fn start_issuer_on(home: PathBuf, listen: SocketAddr) -> Issuer {
     let identity = make_identity(&home);
     let db = home.join("data").join("nexcab.sqlite");
     let store = open_store(&db);
@@ -208,7 +216,7 @@ fn restart_issuer(issuer: Issuer) -> Issuer {
     let listen = issuer.listen;
     issuer.service.stop_and_join().expect("stop issuer");
     drop(issuer.manager);
-    start_issuer(home, listen)
+    start_issuer_on(home, listen)
 }
 
 fn applicant_manager(home: &Path) -> (Identity, NodeManager, PathBuf) {
@@ -224,7 +232,7 @@ fn r2_issue1_lost_prepared_response_resumes_same_operation_after_restart() {
     let temp = tempfile::tempdir().expect("tempdir");
     let a_home = temp.path().join("a");
     let b_home = temp.path().join("b");
-    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(a_home);
     let proxy = FaultProxy::spawn(issuer.listen);
     let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 600).expect("invite");
@@ -299,7 +307,7 @@ fn r2_issue2_new_invite_does_not_return_old_committed_operation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let a_home = temp.path().join("a");
     let b_home = temp.path().join("b");
-    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(a_home);
     let proxy = FaultProxy::spawn(issuer.listen);
     let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 600).expect("invite");
@@ -486,7 +494,7 @@ fn r2_issue2_same_mode_and_cross_mode_opposite_invites() {
         let temp = tempfile::tempdir().expect("tempdir");
         let a_home = temp.path().join("a");
         let b_home = temp.path().join("b");
-        let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+        let issuer = start_issuer(a_home);
         let proxy = FaultProxy::spawn(issuer.listen);
         let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
         let old_invite = issuer.manager.invite(old_mode, 600).expect("old invite");
@@ -614,7 +622,7 @@ fn r2_issue1_bound_and_unbound_operations_expire_without_activation() {
         let temp = tempfile::tempdir().expect("tempdir");
         let a_home = temp.path().join("a");
         let b_home = temp.path().join("b");
-        let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+        let issuer = start_issuer(a_home);
         let proxy = FaultProxy::spawn(issuer.listen);
         let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
         let invite = issuer.manager.invite("mutual", 2).expect("invite");
@@ -682,7 +690,7 @@ fn r2_issue1_bound_and_unbound_operations_expire_without_activation() {
         let temp = tempfile::tempdir().expect("tempdir");
         let a_home = temp.path().join("a");
         let b_home = temp.path().join("b");
-        let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+        let issuer = start_issuer(a_home);
         let proxy = FaultProxy::spawn(issuer.listen);
         let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
         let invite = issuer.manager.invite("mutual", 2).expect("invite");
@@ -784,7 +792,7 @@ fn r2_stage_b_expired_empty_status_terminates_without_relations_or_tombstones() 
     let temp = tempfile::tempdir().expect("tempdir");
     let a_home = temp.path().join("a");
     let b_home = temp.path().join("b");
-    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(a_home);
     let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 2).expect("invite");
     let (b_identity, b_manager, b_db) = applicant_manager(&b_home);
@@ -871,7 +879,7 @@ fn malformed_settlement_phase_blocks_link_entry_before_recovery_or_confirmation(
     let temp = tempfile::tempdir().expect("tempdir");
     let a_home = temp.path().join("a");
     let b_home = temp.path().join("b");
-    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(a_home);
     let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
     let invite = issuer.manager.invite("outbound", 600).expect("invite");
     let (_b_identity, b_manager, b_db) = applicant_manager(&b_home);
@@ -977,7 +985,7 @@ fn recovery_after_expiry_applies_issuer_only_revoked_edge_and_never_activates() 
     let temp = tempfile::tempdir().expect("tempdir");
     let a_home = temp.path().join("a");
     let b_home = temp.path().join("b");
-    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(a_home);
     let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 2).expect("short invite");
     let (b_identity, b_manager, b_db) = applicant_manager(&b_home);
@@ -1117,7 +1125,7 @@ fn recovery_after_expiry_applies_issuer_only_superseded_edge_and_preserves_expir
     let temp = tempfile::tempdir().expect("tempdir");
     let a_home = temp.path().join("a");
     let b_home = temp.path().join("b");
-    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(a_home);
     let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
     let invite = issuer
         .manager
@@ -1288,7 +1296,7 @@ fn revoked_applicant_operation_retains_token_metadata_across_restart_and_expiry_
     let temp = tempfile::tempdir().expect("tempdir");
     let a_home = temp.path().join("a");
     let b_home = temp.path().join("b");
-    let issuer = start_issuer(a_home, "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(a_home);
     let pin = public_key_fingerprint(issuer._identity.keypair().public_key());
     let invite = issuer
         .manager

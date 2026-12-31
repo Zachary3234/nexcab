@@ -359,8 +359,12 @@ pub(super) fn restore(opts: &Options, report: &mut Value) -> Result<u8> {
             backup.display()
         )));
     }
-    let check = || {
-        backup::validate(&backup).map_err(|e| rejected(format!("backup failed verification: {e}")))
+    let check = || -> Result<Value> {
+        let metadata = backup::validate(&backup)
+            .map_err(|e| rejected(format!("backup failed verification: {e}")))?;
+        // A valid older backup can still contain listeners that cannot be restored.
+        parse_config(&backup.join(backup::BACKUP_CONFIG))?;
+        Ok(metadata)
     };
     let initial = check()?;
     let _leases = leases(&hint, &target)?;

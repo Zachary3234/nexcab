@@ -9,6 +9,9 @@ pub mod directory;
 pub mod enrollment;
 pub mod node;
 pub mod peer;
+#[cfg(test)]
+#[path = "../tests/common/ports.rs"]
+mod ports;
 pub mod runtime;
 pub mod services;
 pub mod storage;

@@ -16,6 +16,10 @@ use nexcab_protocol::admin::{
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Documented clean-shutdown budget after SIGINT/SIGTERM.
@@ -50,9 +54,13 @@ impl DaemonProcess {
         }
         let config_path = home.join("config.toml");
         if !config_path.exists() {
+            let node_port = free_port();
+            let gateway_port = free_port();
             std::fs::write(
                 &config_path,
-                "# test config: isolated ephemeral gateway endpoint\n[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
+                format!(
+                    "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+                ),
             )
             .expect("write test config");
             std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))

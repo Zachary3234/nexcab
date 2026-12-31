@@ -1102,7 +1102,7 @@ fn main() {
             // is invalid and the daemon rejects the config before any bind.
             write_file(
                 &invalid_home.join("config.toml"),
-                "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"localhost:8787\"\n",
+                "[daemon]\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"localhost:8787\"\n",
             );
             let invalid = Command::new(bin_dir.join("nexcabd.exe"))
                 .args(["--home", &invalid_home.to_string_lossy()])
@@ -1123,14 +1123,16 @@ fn main() {
             let occupied_addr = occupied.local_addr().unwrap();
             let conflict_home = root.join("home-port-conflict");
             private_dir(&conflict_home);
-            // The node listener stays on an ephemeral loopback socket so only
-            // the gateway bind can fail on the occupied port.
+            // Reserve the node port while the occupied gateway socket is open.
+            let node = TcpListener::bind("127.0.0.1:0").expect("reserve node listener");
+            let node_port = node.local_addr().unwrap().port();
             write_file(
                 &conflict_home.join("config.toml"),
                 &format!(
-                    "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"{occupied_addr}\"\n"
+                    "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"{occupied_addr}\"\n"
                 ),
             );
+            drop(node);
             let conflict = Command::new(bin_dir.join("nexcabd.exe"))
                 .args(["--home", &conflict_home.to_string_lossy()])
                 .stdin(Stdio::null())

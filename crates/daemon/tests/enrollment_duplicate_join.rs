@@ -47,12 +47,17 @@ struct Issuer {
     db: PathBuf,
 }
 
-fn start_issuer(home: PathBuf, listen: SocketAddr) -> Issuer {
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
+fn start_issuer(home: PathBuf) -> Issuer {
     std::fs::create_dir_all(&home).expect("issuer home");
     let identity = make_identity(&home);
     let db = home.join("data").join("nexcab.sqlite");
     let store = open_store(&db);
     let manager = Arc::new(NodeManager::new(store, &identity).expect("manager"));
+    let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let service = EnrollmentService::spawn(listen, &manager, &identity, Duration::from_secs(5))
         .expect("spawn enrollment service");
     let listen = service.local_addr();
@@ -126,7 +131,7 @@ fn assert_applicant_authorized_once(db: &Path) {
 #[test]
 fn concurrent_duplicate_join_authorizes_once_on_the_same_node() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let issuer = start_issuer(temp.path().join("a"), "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(temp.path().join("a"));
     let pin = public_key_fingerprint(issuer.identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 600).expect("invite");
     let (_b_identity, b_manager, b_db) = applicant_manager(&temp.path().join("b"));
@@ -188,7 +193,7 @@ fn concurrent_duplicate_join_authorizes_once_on_the_same_node() {
 #[test]
 fn two_applicants_racing_one_invitation_authorize_once() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let issuer = start_issuer(temp.path().join("a"), "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(temp.path().join("a"));
     let pin = public_key_fingerprint(issuer.identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 600).expect("invite");
     let (_b_identity, b_manager, b_db) = applicant_manager(&temp.path().join("b"));
@@ -280,7 +285,7 @@ fn sample_status() -> DaemonStatus {
 #[test]
 fn concurrent_join_requests_over_admin_ipc_authorize_once() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let issuer = start_issuer(temp.path().join("a"), "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(temp.path().join("a"));
     let pin = public_key_fingerprint(issuer.identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 600).expect("invite");
     let (_b_identity, b_manager, b_db) = applicant_manager(&temp.path().join("b"));
@@ -442,7 +447,7 @@ fn forward_delayed(client: std::net::TcpStream, target: SocketAddr, delay: Durat
 #[test]
 fn distinct_invitations_recover_after_a_slow_concurrent_join() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let issuer = start_issuer(temp.path().join("a"), "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(temp.path().join("a"));
     let pin = public_key_fingerprint(issuer.identity.keypair().public_key());
     let first = issuer.manager.invite("mutual", 600).expect("invite one");
     let second = issuer.manager.invite("mutual", 600).expect("invite two");
@@ -510,7 +515,7 @@ fn distinct_invitations_recover_after_a_slow_concurrent_join() {
 #[test]
 fn expired_invitation_refuses_join_without_authorizing() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let issuer = start_issuer(temp.path().join("a"), "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(temp.path().join("a"));
     let pin = public_key_fingerprint(issuer.identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 1).expect("invite");
     let (_b_identity, b_manager, b_db) = applicant_manager(&temp.path().join("b"));
@@ -543,7 +548,7 @@ fn expired_invitation_refuses_join_without_authorizing() {
 #[test]
 fn revoked_relation_is_not_reactivated_by_replaying_the_invitation() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let issuer = start_issuer(temp.path().join("a"), "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(temp.path().join("a"));
     let pin = public_key_fingerprint(issuer.identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 600).expect("invite");
     let (_b_identity, b_manager, b_db) = applicant_manager(&temp.path().join("b"));
@@ -592,7 +597,7 @@ fn revoked_relation_is_not_reactivated_by_replaying_the_invitation() {
 #[test]
 fn daemon_link_errors_never_echo_invitation_token_or_pin() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let issuer = start_issuer(temp.path().join("a"), "127.0.0.1:0".parse().expect("addr"));
+    let issuer = start_issuer(temp.path().join("a"));
     let pin = public_key_fingerprint(issuer.identity.keypair().public_key());
     let invite = issuer.manager.invite("mutual", 600).expect("invite");
     let (_b_identity, b_manager, _b_db) = applicant_manager(&temp.path().join("b"));

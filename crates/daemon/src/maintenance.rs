@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use arguments::Options;
+use config::{Config, parse as parse_config};
 use files::*;
 use ledger::*;
 use paths::*;
@@ -62,13 +63,14 @@ struct Package {
     manifest: Value,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 struct Preflight {
     checks: Vec<Value>,
     path_kind: String,
     node_id: String,
     db_info: Value,
-    config: Value,
+    config: Config,
     service: Value,
     source_version: String,
     target_version: String,
@@ -139,10 +141,6 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| rejected(format!("missing or invalid {key}")))
 }
 
-fn parse_config(path: &Path) -> Result<Value> {
-    config::parse(path).ok_or_else(|| rejected("configuration parsing failed"))
-}
-
 fn verify_db(path: &Path) -> Result<Value> {
     database::verify(path).map_err(|_| rejected("database verification failed"))
 }
@@ -161,15 +159,7 @@ fn db_backup(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn port_free(host: &str, port: &str) -> io::Result<bool> {
-    let invalid_address = || io::Error::from(io::ErrorKind::InvalidInput);
-    let port: u16 = port.parse().map_err(|_| invalid_address())?;
-    let address: SocketAddr = if host.contains(':') {
-        format!("[{host}]:{port}").parse()
-    } else {
-        format!("{host}:{port}").parse()
-    }
-    .map_err(|_| invalid_address())?;
+fn port_free(address: SocketAddr) -> io::Result<bool> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::STREAM,

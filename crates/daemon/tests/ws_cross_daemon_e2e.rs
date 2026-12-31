@@ -59,7 +59,12 @@ fn endpoint_for(runtime_dir: &Path) -> AdminEndpoint {
     AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
 }
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
 fn write_config(home: &Path, node_port: u16, mode: &str) {
+    let gateway_port = free_port();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -69,7 +74,7 @@ fn write_config(home: &Path, node_port: u16, mode: &str) {
     std::fs::write(
         &path,
         format!(
-            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"{mode}\"\ngateway = \"127.0.0.1:0\"\n"
+            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"{mode}\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
         ),
     )
     .expect("write config");
@@ -193,11 +198,6 @@ impl Drop for Daemon {
 
 fn identity_for(home: &Path) -> Identity {
     Identity::load_or_create(&home.join("identity")).expect("local identity")
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
 }
 
 // ===== test upstream (HTTP echo + WebSocket echo, loopback) =====

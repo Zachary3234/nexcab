@@ -354,12 +354,10 @@ impl EnrollmentServer {
         })
     }
 
-    /// Binds one independent socket per address (new-style `[daemon]` plans).
+    /// Binds one independent socket per fixed address in a daemon listener plan.
     ///
     /// Every IPv6 socket is configured IPv6-only (`IPV6_V6ONLY`) so IPv4 and
-    /// IPv6 listeners never overlap. When the plan uses an ephemeral port (0)
-    /// with several addresses, later sockets reuse the port assigned to the
-    /// first. A bind failure closes every socket already bound before
+    /// IPv6 listeners never overlap. A bind failure closes every socket already bound before
     /// returning an error. With `allow_family_fallback`, an unspecified
     /// (wildcard) address whose address family is unavailable on this host is
     /// skipped as long as another socket binds; explicit addresses never
@@ -390,24 +388,16 @@ impl EnrollmentServer {
                 "enrollment listener bind list must not be empty".to_owned(),
             ));
         }
+        if addresses.iter().any(|address| address.port() == 0) {
+            return Err(TransportError::InvalidInput(
+                "enrollment listener ports must be non-zero".to_owned(),
+            ));
+        }
         let mut listeners = Vec::with_capacity(addresses.len());
-        let mut shared_port: Option<u16> = None;
         let mut last_degraded: Option<io::Error> = None;
-        for address in addresses {
-            let mut target = *address;
-            if target.port() == 0
-                && let Some(port) = shared_port
-            {
-                target.set_port(port);
-            }
+        for &target in addresses {
             match bind_one(target) {
-                Ok(listener) => {
-                    let assigned = listener.local_addr().map_err(TransportError::Io)?.port();
-                    if shared_port.is_none() && target.port() == 0 {
-                        shared_port = Some(assigned);
-                    }
-                    listeners.push(listener);
-                }
+                Ok(listener) => listeners.push(listener),
                 Err(error) => {
                     let degrade = allow_family_fallback
                         && addresses.len() > 1
@@ -1751,11 +1741,33 @@ mod tests {
         }
     }
 
+    fn loopback_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("select a loopback port")
+            .local_addr()
+            .expect("loopback address")
+            .port()
+    }
+
+    #[tokio::test]
+    async fn zero_port_in_any_address_rejects_the_plan_before_binding() {
+        let plan = [
+            "127.0.0.1:5022".parse().unwrap(),
+            "[::1]:0".parse().unwrap(),
+        ];
+        let result = EnrollmentServer::bind_addresses_with(&plan, true, test_config(), |_| {
+            panic!("invalid plan reached bind")
+        })
+        .await;
+        assert!(matches!(result, Err(TransportError::InvalidInput(_))));
+    }
+
     #[tokio::test]
     async fn default_dual_stack_plan_degrades_to_available_family_and_serves_until_stop() {
-        let plan: Vec<SocketAddr> = vec![
-            "0.0.0.0:0".parse().expect("IPv4 wildcard"),
-            "[::]:0".parse().expect("IPv6 wildcard"),
+        let port = loopback_port();
+        let plan = [
+            SocketAddr::from(([0; 4], port)),
+            SocketAddr::from(([0; 8], port)),
         ];
         let server = EnrollmentServer::bind_addresses_with(&plan, true, test_config(), |address| {
             if address.is_ipv6() {
@@ -1774,8 +1786,7 @@ mod tests {
             "only the available IPv4 family stays bound: {addrs:?}"
         );
         assert_eq!(addrs[0].ip().to_string(), "0.0.0.0");
-        let port = addrs[0].port();
-        assert!(port > 0, "ephemeral port must be assigned");
+        assert_eq!(addrs[0].port(), port);
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(server.serve_until(shutdown_rx));
@@ -1802,8 +1813,8 @@ mod tests {
     #[tokio::test]
     async fn default_dual_stack_plan_errors_when_both_families_are_unavailable() {
         let plan: Vec<SocketAddr> = vec![
-            "0.0.0.0:0".parse().expect("IPv4 wildcard"),
-            "[::]:0".parse().expect("IPv6 wildcard"),
+            "0.0.0.0:5022".parse().expect("IPv4 wildcard"),
+            "[::]:5022".parse().expect("IPv6 wildcard"),
         ];
         let result = EnrollmentServer::bind_addresses_with(&plan, true, test_config(), |address| {
             let code = if address.is_ipv6() {
@@ -1824,9 +1835,10 @@ mod tests {
     async fn explicit_addresses_do_not_degrade_and_partial_bind_is_released() {
         let bound_port = Arc::new(AtomicU16::new(0));
         let recorder = Arc::clone(&bound_port);
-        let plan: Vec<SocketAddr> = vec![
-            "127.0.0.1:0".parse().expect("IPv4 loopback"),
-            "[::1]:0".parse().expect("IPv6 loopback"),
+        let port = loopback_port();
+        let plan = [
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
         ];
         // Even when the API boundary allows family fallback, an explicit
         // non-wildcard address must fail and close sockets bound earlier.
@@ -1845,8 +1857,7 @@ mod tests {
             matches!(result, Err(TransportError::Io(_))),
             "explicit IPv6 address failure must not degrade"
         );
-        let port = bound_port.load(Ordering::SeqCst);
-        assert!(port > 0, "first explicit socket must have bound");
+        assert_eq!(bound_port.load(Ordering::SeqCst), port);
         let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
         assert!(
             rebound.is_ok(),
@@ -1919,18 +1930,17 @@ mod tests {
 
     #[tokio::test]
     async fn new_style_explicit_ipv6_wildcard_stays_ipv6_only() {
-        if std::net::TcpListener::bind("[::]:0").is_err() {
+        let Ok(probe) = std::net::TcpListener::bind("[::]:0") else {
             eprintln!("skipping: host has no IPv6 wildcard support");
             return;
-        }
-        let server = EnrollmentServer::bind_addresses(
-            &["[::]:0".parse().expect("addr")],
-            false,
-            test_config(),
-        )
-        .await
-        .expect("new-style bind");
-        let port = server.local_addr().expect("addr").port();
+        };
+        let address = probe.local_addr().expect("IPv6 wildcard");
+        drop(probe);
+        let server = EnrollmentServer::bind_addresses(&[address], false, test_config())
+            .await
+            .expect("bind the configured port");
+        assert_eq!(server.local_addr().expect("addr"), address);
+        let port = address.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(server.serve_until(shutdown_rx));
         let v6_ok = tokio::net::TcpStream::connect(("::1", port)).await.is_ok();

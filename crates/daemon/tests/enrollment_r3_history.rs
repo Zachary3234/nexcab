@@ -39,13 +39,17 @@ fn open_store(db: &Path) -> Arc<Mutex<EnrollmentStore>> {
     Arc::new(Mutex::new(EnrollmentStore::open(db).expect("store")))
 }
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
 fn start_issuer(home: PathBuf) -> Issuer {
     let identity = make_identity(&home);
     let db = home.join("data").join("nexcab.sqlite");
     let store = open_store(&db);
     let manager = NodeManager::new(store, &identity).expect("manager");
     let service = EnrollmentService::spawn(
-        "127.0.0.1:0".parse().expect("addr"),
+        SocketAddr::from(([127, 0, 0, 1], free_port())),
         &manager,
         &identity,
         Duration::from_secs(5),

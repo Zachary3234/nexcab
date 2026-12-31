@@ -31,9 +31,15 @@ fn endpoint_for(runtime_dir: &Path) -> AdminEndpoint {
     AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
+fn loopback_config(node_port: u16) -> String {
+    let gateway_port = free_port();
+    format!(
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+    )
 }
 
 fn write_config(home: &Path, config: &str) {
@@ -184,18 +190,8 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
     let port_a = free_port();
     let port_b = free_port();
     let address_a = format!("127.0.0.1:{port_a}");
-    write_config(
-        &home_a,
-        &format!(
-            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
-        ),
-    );
-    write_config(
-        &home_b,
-        &format!(
-            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
-        ),
-    );
+    write_config(&home_a, &loopback_config(port_a));
+    write_config(&home_b, &loopback_config(port_b));
 
     let mut daemon_a = Daemon::spawn(runtime_a, home_a.clone());
     let mut daemon_b = Daemon::spawn(runtime_b, home_b.clone());
@@ -312,13 +308,11 @@ fn daemon_invite_link_wrong_pin_unlink_restart_and_listener_release() {
 }
 
 #[test]
-fn daemon_configuration_can_use_loopback_ephemeral_node_listener() {
+fn daemon_configuration_uses_configured_loopback_node_listener() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home-loopback");
-    write_config(
-        &home,
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
-    );
+    let port = free_port();
+    write_config(&home, &loopback_config(port));
     let mut daemon = Daemon::spawn(temp.path().join("run-loopback"), home.clone());
     daemon.wait_for_socket();
     let endpoint = daemon.endpoint();
@@ -326,7 +320,7 @@ fn daemon_configuration_can_use_loopback_ephemeral_node_listener() {
     assert_eq!(status.schema_version, 1);
     let log = std::fs::read_to_string(home.join("logs").join("nexcabd.log")).expect("log");
     assert!(
-        log.contains("node enrollment listening: 127.0.0.1:"),
+        log.contains(&format!("node enrollment listening: 127.0.0.1:{port}")),
         "explicit node listener must bind loopback: {log}"
     );
     assert!(!log.contains("node enrollment listening: 0.0.0.0"));
@@ -341,12 +335,7 @@ fn occupied_node_port_fails_startup_cleanly_and_restart_succeeds() {
     let home = temp.path().join("home-conflict");
     let occupant = TcpListener::bind("127.0.0.1:0").expect("occupy port");
     let port = occupant.local_addr().expect("occupied addr").port();
-    write_config(
-        &home,
-        &format!(
-            "[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
-        ),
-    );
+    write_config(&home, &loopback_config(port));
     let runtime = temp.path().join("run-conflict");
     let mut daemon = Daemon::spawn(runtime.clone(), home.clone());
     let status = daemon.wait_exit();
@@ -389,18 +378,8 @@ fn lost_response_recovery_after_restart_and_token_expiry_over_real_ssh() {
     let port_a = free_port();
     let port_b = free_port();
     let address_a = format!("127.0.0.1:{port_a}");
-    write_config(
-        &home_a,
-        &format!(
-            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
-        ),
-    );
-    write_config(
-        &home_b,
-        &format!(
-            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
-        ),
-    );
+    write_config(&home_a, &loopback_config(port_a));
+    write_config(&home_b, &loopback_config(port_b));
 
     let mut daemon_a = Daemon::spawn(runtime_a.clone(), home_a.clone());
     daemon_a.wait_for_socket();

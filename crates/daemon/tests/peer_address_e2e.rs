@@ -5,7 +5,6 @@
 
 #![cfg(unix)]
 
-use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -30,12 +29,12 @@ fn endpoint_for(runtime_dir: &Path) -> AdminEndpoint {
     AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
-}
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
 
 fn write_config(home: &Path, port: u16, mode: &str) {
+    let gateway_port = free_port();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -45,7 +44,7 @@ fn write_config(home: &Path, port: u16, mode: &str) {
     std::fs::write(
         &path,
         format!(
-            "[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\nmode = \"{mode}\"\ngateway = \"127.0.0.1:0\"\n"
+            "[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\nmode = \"{mode}\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
         ),
     )
     .expect("write config");

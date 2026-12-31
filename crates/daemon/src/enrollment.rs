@@ -182,11 +182,7 @@ mod sql_busy_tests {
         nexcab_platform::ensure_directory(&home, nexcab_platform::DirectoryPolicy::OwnerOnly)
             .unwrap();
         let config = home.join("config.toml");
-        std::fs::write(
-            &config,
-            "[daemon]\nport = 0\nmode = \"passive\"\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n",
-        )
-        .unwrap();
+        std::fs::write(&config, crate::config::passive_test_config()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

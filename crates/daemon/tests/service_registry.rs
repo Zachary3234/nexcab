@@ -30,15 +30,23 @@ use nexcab_protocol::frame::{read_frame, write_frame};
 use nexcab_protocol::message::DirectoryUpdate;
 use rusqlite::Connection;
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
 /// Writes an isolated new-schema config so parallel tests never bind the
 /// default fixed node or gateway ports.
 fn write_isolated_daemon_config(home: &Path) {
     nexcab_platform::ensure_directory(home, nexcab_platform::DirectoryPolicy::OwnerOnly)
         .expect("private home");
     let path = home.join("config.toml");
+    let node_port = free_port();
+    let gateway_port = free_port();
     std::fs::write(
         &path,
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n",
+        format!(
+            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+        ),
     )
     .expect("write config");
     #[cfg(unix)]

@@ -22,6 +22,10 @@ use nexcab_protocol::admin::{AdminErrorCode, NodeConnectionState, NodeOfflineRea
 use nexcab_transport::public_key_fingerprint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::{free_port, free_port_on};
+
 /// Serializes the daemon lifecycle cases in this binary so the fixed shutdown
 /// budget assertions are not measured under concurrent process load.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -40,11 +44,6 @@ const OLD_PLACEHOLDER: &str = "# NexCab static runtime configuration.\n# Created
 
 fn endpoint_for(runtime_dir: &Path) -> AdminEndpoint {
     AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
 }
 
 fn ipv6_wildcard_available() -> bool {
@@ -311,21 +310,17 @@ fn explicit_ipv6_wildcard_listener_is_ipv6_only_and_independent() {
     }
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home-v6");
+    let port = free_port_on("::1");
+    let gateway_port = free_port();
     write_config(
         &home,
-        "[daemon]\nport = 0\nlisten = [\"::\"]\ngateway = \"127.0.0.1:0\"\n",
+        &format!(
+            "[daemon]\nport = {port}\nlisten = [\"::\"]\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+        ),
     );
     let mut daemon = Daemon::spawn(temp.path().join("run-v6"), home.clone());
     daemon.wait_for_socket();
-    let log = wait_for_log(&home, "node enrollment listening: [::]:");
-    let port = log
-        .lines()
-        .find(|line| line.contains("node enrollment listening: [::]:"))
-        .and_then(|line| line.split("node enrollment listening: [::]:").nth(1))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|text| text.parse::<u16>().ok())
-        .expect("IPv6 listener port in log");
-    assert!(port > 0, "ephemeral port must be assigned: {log}");
+    wait_for_log(&home, &format!("node enrollment listening: [::]:{port} "));
     let _ = wait_ready(&home);
 
     TcpStream::connect_timeout(
@@ -360,9 +355,10 @@ fn explicit_bind_conflict_errors_and_releases_partial_binds() {
     let home = temp.path().join("home-conflict");
     let occupant = TcpListener::bind("127.0.0.1:0").expect("occupy IPv4 port");
     let port = occupant.local_addr().expect("occupied addr").port();
+    let gateway_port = free_port();
     // ::1 binds first, then 127.0.0.1 fails with the occupied port.
     let config = format!(
-        "[daemon]\nport = {port}\nlisten = [\"::1\", \"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n"
+        "[daemon]\nport = {port}\nlisten = [\"::1\", \"127.0.0.1\"]\ngateway = \"127.0.0.1:{gateway_port}\"\n"
     );
     write_config(&home, &config);
     let runtime = temp.path().join("run-conflict");
@@ -476,6 +472,101 @@ fn unsupported_prototype_configs_fail_without_binding_and_preserve_original_byte
         for port in [node_port, gateway_port] {
             let addr = ("127.0.0.1", port);
             assert!(TcpListener::bind(addr).is_ok(), "port {port} remains free");
+        }
+    }
+}
+
+#[test]
+fn zero_listener_ports_are_rejected_without_startup_writes() {
+    let _serial = serial();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let existing = temp.path().join("home-existing");
+    let node_port = free_port();
+    let gateway_port = free_port();
+    let config = format!(
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+    );
+    write_config(&existing, &config);
+    let seeded = Daemon::spawn(temp.path().join("run-seed"), existing.clone());
+    let _ = wait_ready(&existing);
+    assert_eq!(exit_code(seeded.stop()), Some(0));
+
+    let artifacts = [
+        "identity/node_key",
+        "data/nexcab.sqlite",
+        "logs/nexcabd.log",
+    ];
+    let original = artifacts.map(|path| {
+        std::fs::read(existing.join(path)).unwrap_or_else(|error| panic!("read {path}: {error}"))
+    });
+    let cases = [
+        (
+            format!(
+                "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+            ),
+            "daemon.port",
+        ),
+        (
+            format!(
+                "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n"
+            ),
+            "daemon.gateway",
+        ),
+        (
+            format!(
+                "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\ngateway = \"[::1]:0\"\n"
+            ),
+            "daemon.gateway",
+        ),
+        (
+            format!(
+                "daemon = {{ port = 0, listen = [\"127.0.0.1\"], gateway = \"127.0.0.1:{gateway_port}\" }}\n"
+            ),
+            "daemon.port",
+        ),
+        (
+            format!(
+                "daemon = {{ port = {node_port}, listen = [\"127.0.0.1\"], gateway = \"127.0.0.1:0\" }}\n"
+            ),
+            "daemon.gateway",
+        ),
+    ];
+    for (index, (invalid, field)) in cases.into_iter().enumerate() {
+        let fresh = temp.path().join(format!("home-fresh-{index}"));
+        for (kind, home) in [("fresh", &fresh), ("existing", &existing)] {
+            let runtime = temp.path().join(format!("run-{kind}-{index}"));
+            write_config(home, &invalid);
+            let mut daemon = Daemon::spawn(runtime.clone(), home.to_path_buf());
+            assert_eq!(exit_code(daemon.wait_exit()), Some(1), "{kind}: {invalid}");
+            let stderr = daemon.take_stderr();
+            assert!(
+                stderr.contains("invalid [daemon] config")
+                    && stderr.contains(field)
+                    && stderr.contains("non-zero"),
+                "{kind}: {invalid} {stderr}"
+            );
+            assert!(
+                !endpoint_for(&runtime).as_path().exists(),
+                "{kind}: {invalid}"
+            );
+            assert_eq!(
+                std::fs::read(home.join("config.toml")).expect("original config"),
+                invalid.as_bytes()
+            );
+        }
+        for (path, bytes) in artifacts.into_iter().zip(&original) {
+            assert!(!fresh.join(path).exists(), "{invalid} created {path}");
+            assert_eq!(
+                &std::fs::read(existing.join(path)).expect("original data"),
+                bytes,
+                "{invalid} changed {path}"
+            );
+        }
+        for directory in ["services", "identity", "logs", "cache"] {
+            assert!(
+                !fresh.join(directory).exists(),
+                "{invalid} created {directory}"
+            );
         }
     }
 }
@@ -656,12 +747,14 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
     let home_b = temp.path().join("home-b");
     let port_a = free_port();
     let port_b = free_port();
+    let gateway_a = free_port();
+    let gateway_b = free_port();
     let address_a = format!("127.0.0.1:{port_a}");
     let address_b = format!("127.0.0.1:{port_b}");
     write_config(
         &home_a,
         &format!(
-            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
+            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_a}\"\n"
         ),
     );
     // The active applicant reuses the recorded issuer address
@@ -669,7 +762,7 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
     write_config(
         &home_b,
         &format!(
-            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"active\"\ngateway = \"127.0.0.1:0\"\n"
+            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"active\"\ngateway = \"127.0.0.1:{gateway_b}\"\n"
         ),
     );
 
@@ -918,9 +1011,12 @@ fn non_loopback_gateway_logs_security_warning_and_serves_http() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home-gateway");
     let port = free_port();
+    let node_port = free_port();
     write_config(
         &home,
-        &format!("[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"0.0.0.0:{port}\"\n"),
+        &format!(
+            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\ngateway = \"0.0.0.0:{port}\"\n"
+        ),
     );
     let mut daemon = Daemon::spawn(temp.path().join("run-gateway"), home.clone());
     daemon.wait_for_socket();
@@ -956,11 +1052,13 @@ fn tcp_pool_accepts_closed_interval_bounds_and_rejects_invalid_daemon_configs() 
     let _serial = serial();
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home-pool");
-    let pool_start = 50000;
+    let pool_start = free_port();
+    let node_port = free_port();
+    let gateway_port = free_port();
     write_config(
         &home,
         &format!(
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\ntcp_pool = [{pool_start}, {pool_start}]\n"
+            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:{gateway_port}\"\ntcp_pool = [{pool_start}, {pool_start}]\n"
         ),
     );
     let mut daemon = Daemon::spawn(temp.path().join("run-pool"), home.clone());
@@ -986,27 +1084,27 @@ fn tcp_pool_accepts_closed_interval_bounds_and_rejects_invalid_daemon_configs() 
 
     let invalid_configs = [
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50999, 50000]\n",
+            "[daemon]\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50999, 50000]\n",
             "start <= end",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ntcp_pool = [0, 50000]\n",
+            "[daemon]\nlisten = [\"127.0.0.1\"]\ntcp_pool = [0, 50000]\n",
             "between 1 and 65535",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50000, 65536]\n",
+            "[daemon]\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50000, 65536]\n",
             "65536",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50000]\n",
+            "[daemon]\nlisten = [\"127.0.0.1\"]\ntcp_pool = [50000]\n",
             "exactly two integers",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nextra = 1\n",
+            "[daemon]\nlisten = [\"127.0.0.1\"]\nextra = 1\n",
             "unknown field",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\n\n[node]\nlisten = \"127.0.0.1:0\"\n",
+            "[daemon]\nlisten = [\"127.0.0.1\"]\n\n[node]\nlisten = \"127.0.0.1:5022\"\n",
             "unsupported prototype config section [node]",
         ),
     ];

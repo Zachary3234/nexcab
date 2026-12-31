@@ -10,6 +10,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { parse: parseToml } = require("smol-toml");
 const { withDatabase } = require("../fixtures/database.cjs");
+const { freeLoopbackPorts } = require("../../fixtures/ports.cjs");
 
 const {
   ENGINE,
@@ -18,7 +19,8 @@ const {
   buildLinuxPackage,
   extractArchive,
   buildSuccessorPackage,
-  freeGatewayPort,
+  freeLoopbackPort,
+  prepareHome,
   prepareRuntime,
   startDaemon,
   runInstalledCli,
@@ -247,7 +249,7 @@ test("daemon config semantics allow valid root and inline tables through cutover
   for (const layout of ["root", "inline"]) {
     await withScene(`config-valid-${layout}`, "0.1.0", async (scene) => {
       if (layout === "inline") {
-        fs.writeFileSync(scene.configPath, `daemon = { port = 0, listen = ["127.0.0.1"], mode = "passive", gateway = "127.0.0.1:${scene.gatewayPort}" }\n`);
+        fs.writeFileSync(scene.configPath, `daemon = { port = ${scene.nodePort}, listen = ["127.0.0.1"], mode = "passive", gateway = "127.0.0.1:${scene.gatewayPort}" }\n`);
       }
       const archive = buildSuccessorPackage(scene.work, "valid-config", {
         ...sameSchemaConfig,
@@ -309,40 +311,57 @@ test("daemon config semantics reject invalid transformed and retained config bef
 });
 
 test("daemon config semantics recheck frozen staging even when the recorded digest matches", async () => {
-  await withScene("config-invalid-frozen-stage", "0.1.0", async (scene) => {
-    const archive = buildSuccessorPackage(scene.work, "frozen-config", {
-      ...sameSchemaConfig,
-      transform: configTransform({ "daemon.name": "Staged node" }),
-      expectRootKeys: ["daemon"],
-    });
-    const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
-    const state = prepareSwitchState(scene, archive, extract, "prepared-evidence");
-    const configBefore = fs.readFileSync(scene.configPath, "utf8");
-    const dbBefore = fileSha256(scene.dbPath);
-    const programBefore = snapshotTree(scene.installDir);
-    const backupBefore = snapshotTree(state.ledger.backup_dir);
-    const stagingBefore = fs.readFileSync(state.staging.configStage, "utf8");
-    assert.equal(parseToml(stagingBefore).daemon.name, "Staged node");
-    const staged = stagingBefore.replace('"Staged node"', '"  "');
-    fs.writeFileSync(state.staging.configStage, staged);
-    // Simulate earlier staging that recorded a digest after validating TOML syntax alone.
-    state.ledger.artifacts.config_stage_sha256 = fileSha256(state.staging.configStage);
-    saveLedger(state.ctx, state.ledger);
+  for (const { key, value } of [
+    { key: "name", value: "  " },
+    { key: "gateway", value: "127.0.0.1:0" },
+    { key: "port", value: 0 },
+    { key: "tcp_pool", value: [0, 50000] },
+  ]) {
+    await withScene("config-invalid-frozen-stage-" + key, "0.1.0", async (scene) => {
+      const archive = buildSuccessorPackage(scene.work, "frozen-config", {
+        ...sameSchemaConfig,
+        transform: configTransform({
+          "daemon.name": "Staged node",
+          "daemon.tcp_pool": [50000, 50999],
+        }),
+        expectRootKeys: ["daemon"],
+      });
+      const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+      const state = prepareSwitchState(scene, archive, extract, "prepared-evidence");
+      const configBefore = fs.readFileSync(scene.configPath, "utf8");
+      const dbBefore = fileSha256(scene.dbPath);
+      const programBefore = snapshotTree(scene.installDir);
+      const backupBefore = snapshotTree(state.ledger.backup_dir);
+      const stagingBefore = fs.readFileSync(state.staging.configStage, "utf8");
+      assert.equal(parseToml(stagingBefore).daemon.name, "Staged node");
+      const field = new RegExp("^" + key + " = .*$", "m");
+      assert.match(stagingBefore, field);
+      const staged = stagingBefore.replace(field, key + " = " + JSON.stringify(value));
+      assert.deepEqual(parseToml(staged).daemon[key], value);
+      fs.writeFileSync(state.staging.configStage, staged);
+      // Simulate earlier staging that recorded a digest after validating TOML syntax alone.
+      state.ledger.artifacts.config_stage_sha256 = fileSha256(state.staging.configStage);
+      saveLedger(state.ctx, state.ledger);
 
-    const result = runUpgradeTool(extract, recoverArgs(scene), scene);
-    assert.equal(result.status, ENGINE.EXIT_MANUAL, combinedOutput(result));
-    assert.match(combinedOutput(result), /prepared staging evidence is invalid.*daemon validation/i);
-    const ledger = readLedger(scene);
-    assert.equal(ledger.phase, "needs-manual");
-    assert.ok(!ledger.steps.prepared.result_at, "invalid staging did not record a prepared result");
-    assert.ok(!ledger.steps.switched && !fs.existsSync(state.oldProgram), "cutover did not start");
-    assert.equal(ledger.artifacts.config_stage_sha256, state.ledger.artifacts.config_stage_sha256);
-    assert.equal(fs.readFileSync(state.staging.configStage, "utf8"), staged);
-    assert.deepEqual(snapshotTree(state.ledger.backup_dir), backupBefore);
-    assert.deepEqual(snapshotTree(scene.installDir), programBefore);
-    assert.equal(fileSha256(scene.dbPath), dbBefore);
-    assert.equal(fs.readFileSync(scene.configPath, "utf8"), configBefore);
-  });
+      const result = runUpgradeTool(extract, recoverArgs(scene), scene);
+      assert.equal(result.status, ENGINE.EXIT_MANUAL, combinedOutput(result));
+      assert.match(combinedOutput(result), /prepared staging evidence is invalid.*daemon validation/i);
+      if (key !== "name") {
+        assert.ok(combinedOutput(result).includes("daemon." + key), "the offending setting is named");
+        assert.match(combinedOutput(result), /non-zero/);
+      }
+      const ledger = readLedger(scene);
+      assert.equal(ledger.phase, "needs-manual");
+      assert.ok(!ledger.steps.prepared.result_at, "invalid staging did not record a prepared result");
+      assert.ok(!ledger.steps.switched && !fs.existsSync(state.oldProgram), "cutover did not start");
+      assert.equal(ledger.artifacts.config_stage_sha256, state.ledger.artifacts.config_stage_sha256);
+      assert.equal(fs.readFileSync(state.staging.configStage, "utf8"), staged);
+      assert.deepEqual(snapshotTree(state.ledger.backup_dir), backupBefore);
+      assert.deepEqual(snapshotTree(scene.installDir), programBefore);
+      assert.equal(fileSha256(scene.dbPath), dbBefore);
+      assert.equal(fs.readFileSync(scene.configPath, "utf8"), configBefore);
+    });
+  }
 });
 
 test("mid-DDL migration failure leaves the original database untouched", async () => {
@@ -601,9 +620,7 @@ test("migration cutover re-entry refuses to replace a newer database committed a
 
 test("migration config transform moves the gateway and verification probes the post-switch address", async () => {
   await withScene("gateway-transform", "0.1.0", async (scene) => {
-    const oldPort = scene.gatewayPort;
-    let newPort = await freeGatewayPort();
-    if (newPort === oldPort) newPort = await freeGatewayPort();
+    const newPort = await freeLoopbackPort([scene.gatewayPort, scene.nodePort]);
     const transform = configTransform({ "daemon.gateway": `127.0.0.1:${newPort}` });
     const bArchive = buildSuccessorPackage(scene.work, "gateway-transform", {
       version: "0.1.0",
@@ -1178,13 +1195,9 @@ test("manual recovery command safely shell-quotes paths with spaces and literal 
     const aExtract = extractArchive(aArchive, path.join(work, "extract-a"));
     const installed = install(aExtract, prefix, home, { HOME: homeRoot });
     assert.equal(installed.status, 0, `install into space/dollar path failed: ${installed.stderr}`);
-    const gatewayPort = await freeGatewayPort();
-    fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(
-      path.join(home, "config.toml"),
-      `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${gatewayPort}"\n`,
-      { mode: 0o600 },
-    );
+    const [nodePort, gatewayPort] = await freeLoopbackPorts(2);
+    prepareHome(home, nodePort, gatewayPort);
+    fs.chmodSync(path.join(home, "config.toml"), 0o600);
     const installDir = path.join(prefix, "lib", "nexcab");
     daemon = startDaemon(installDir, home, runtimeDir);
     const status = await waitForStatus(installDir, runtimeDir);

@@ -10,8 +10,11 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { staircase, limits } from './ladder.mjs'
 import { exercise } from './faults.mjs'
+import ports from '../fixtures/ports.cjs'
 
 const HOST = '127.0.0.1'
+const LADDER_START = 21000
+const LADDER_SIZE = 600
 const exec = promisify(execFile)
 let cleaning = false, cancelled = false
 const cancellation = new AbortController()
@@ -88,18 +91,19 @@ function upstream() {
   return server
 }
 async function allocate(ladder) {
-  const servers = [net.createServer(), net.createServer(), net.createServer()]
+  checkCancelled()
+  if (!ladder) return ports.freeLoopbackPorts(6)
+  const check = net.createServer()
+  await listen(check, LADDER_START)
   try {
-    const ports = []
-    for (const server of servers) ports.push(await listen(server))
-    if (ladder) { const check = net.createServer(); await listen(check, 21000); await close(check); ports[2] = 21000 }
-    return ports
-  } finally { for (const server of servers) if (server.listening) await close(server) }
+    const pool = Array.from({length: LADDER_SIZE}, (_, index) => LADDER_START + index)
+    return [...await ports.freeLoopbackPorts(5, pool), LADDER_START]
+  } finally { await close(check) }
 }
-async function daemon(binary, root, name, record, ladder = false) {
+async function daemon(binary, root, name, record, [node, gateway, mapping], poolSize = 1) {
   const home = path.join(root, name); fs.mkdirSync(home, {mode: 0o700})
   const env = {...process.env, XDG_RUNTIME_DIR: home}
-  const [node, gateway, mapping] = await allocate(ladder), end = ladder ? mapping + 599 : mapping
+  const end = mapping + poolSize - 1
   checkCancelled()
   record('pool', {start: mapping, end}); record('allocated', {name, node, gateway, mapping})
   fs.writeFileSync(path.join(home, 'config.toml'), `[daemon]\nname = "${name}"\nport = ${node}\nlisten = ["${HOST}"]\nmode = "${name}"\ngateway = "${HOST}:${gateway}"\ntcp_pool = [${mapping}, ${end}]\n`)
@@ -158,7 +162,9 @@ async function main() {
     root = fs.mkdtempSync(path.join(path.dirname(output), 'nx-smoke-')); record('begin', {root, seconds})
     webServer = upstream(); const web = await listen(webServer)
     tcpServer = net.createServer(socket => { socket.setTimeout(10000, () => socket.destroy()); socket.on('error', () => {}); socket.pipe(socket) }); const tcp = await listen(tcpServer)
-    owner = await daemon(bin, root, 'passive', record); client = await daemon(bin, root, 'active', record, flags.has('--ladder'))
+    const ladder = flags.has('--ladder'), allocated = await allocate(ladder)
+    owner = await daemon(bin, root, 'passive', record, allocated.slice(0, 3))
+    client = await daemon(bin, root, 'active', record, allocated.slice(3), ladder ? LADDER_SIZE : 1)
     const {cli, gateway, mapping, pid} = client, identity = owner.identity
     const service = path.join(root, 'smoke.toml')
     fs.writeFileSync(service, `name = "Stability"\nvisibility = "shared"\n[[entries]]\nid = "probe"\nendpoint_type = "http_path"\nendpoint = "/probe/"\nupstream = "http://${HOST}:${web}/"\nwebsocket = true\nws_allow_missing_origin = true\n[[entries]]\nid = "echo"\nendpoint_type = "tcp_port"\nupstream = "${HOST}:${tcp}"\n`)
@@ -177,7 +183,7 @@ async function main() {
     await new Promise((resolve, reject) => { const socket = net.connect(mapping, HOST, () => socket.write('probe')); socket.setTimeout(5000, () => socket.destroy(Error('timeout'))); socket.once('data', b => { socket.destroy(); b.equals(Buffer.from('probe')) ? resolve() : reject(Error('mapped TCP echo failed')) }); socket.on('error', reject) })
     record('forwarding', {http: web, tcp})
     checkCancelled()
-    if (flags.has('--ladder')) {
+    if (ladder) {
       await limits(mapping, record, waitFor)
       checkCancelled()
       await staircase(owner.cli, cli, root, tcp, pid, identity, record, waitFor)

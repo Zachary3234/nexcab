@@ -25,6 +25,10 @@ use nexcab_protocol::frame::{read_frame, write_frame};
 use nexcab_transport::public_key_fingerprint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port as free_daemon_port;
+
 const WAIT: Duration = Duration::from_secs(20);
 const TAIL: &[u8] = b"tail-after-client-eof";
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -289,6 +293,7 @@ fn mapping(home: &Path, owner: &str) -> Option<(Option<u16>, String)> {
 }
 
 fn config(home: &Path, port: u16, mode: &str, pool: u16) {
+    let gateway_port = free_daemon_port();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -296,7 +301,7 @@ fn config(home: &Path, port: u16, mode: &str, pool: u16) {
         .unwrap();
     let path = home.join("config.toml");
     std::fs::write(&path, format!(
-        "[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\nmode = \"{mode}\"\ngateway = \"127.0.0.1:0\"\ntcp_pool = [{pool}, {pool}]\n"
+        "[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\nmode = \"{mode}\"\ngateway = \"127.0.0.1:{gateway_port}\"\ntcp_pool = [{pool}, {pool}]\n"
     )).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
@@ -1112,9 +1117,22 @@ fn admin_1_5_tcp_mapping_management_commands() {
     assert_eq!(view.mode, MappingMode::Manual);
     assert_eq!(view.assigned_port, Some(manual_port));
 
-    // Conflict with another mapping: classified error, old row preserved and
-    // the old mapping keeps forwarding bytes.
+    // The management endpoint rejects port zero even without CLI validation.
     let before = nodes.mapping_row(&nodes.consumer_home, "echo2");
+    let (code, message) = server_error(
+        &mut client,
+        AdminRequestBody::TcpMappingSetPort {
+            source_node_ref: nodes.owner_id.clone(),
+            entry_id: "echo2".to_owned(),
+            port: 0,
+        },
+    );
+    assert_eq!(code, AdminErrorCode::InvalidTcpRequest);
+    assert_eq!(message, "invalid tcp mapping request");
+    assert_eq!(before, nodes.mapping_row(&nodes.consumer_home, "echo2"));
+    drop(open_confirmed(manual_port));
+
+    // A conflict must also preserve the old mapping.
     let (code, message) = server_error(
         &mut client,
         AdminRequestBody::TcpMappingSetPort {

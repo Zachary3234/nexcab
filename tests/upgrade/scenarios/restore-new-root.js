@@ -334,6 +334,46 @@ test("restore rejects tampered backup evidence and leaves the current installati
 });
 
 
+test("restore rejects zero listener ports in a complete backup before creating temporary roots", async () => {
+  await withScene("restore-invalid-listener", "0.1.0", async (scene) => {
+    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+    const upgrade = runUpgrade(extract, archive, scene);
+    assert.equal(upgrade.status, ENGINE.EXIT_OK, combinedOutput(upgrade));
+    const backup = readLedger(scene).backup_dir;
+    const manifest = path.join(backup, "metadata.json");
+    const config = path.join(backup, "home", "config.toml");
+    const metadata = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    const entry = metadata.files.find((file) => file.path === "home/config.toml");
+    assert.ok(entry);
+    const parent = path.join(scene.work, "restore-targets");
+    fs.mkdirSync(parent, { mode: 0o700 });
+    const args = ["--restore", backup, "--prefix", scene.prefix, "--home", scene.home,
+      "--restore-prefix", path.join(parent, "prefix"), "--restore-home", path.join(parent, "home"), "--json"];
+    const ledger = readLedger(scene);
+    const source = [scene.dbPath, scene.configPath, path.join(backup, "home", "data", "nexcab.sqlite")];
+    const before = source.map((file) => fileSha256(file));
+    for (const [key, value] of [["port", 0], ["gateway", "[::1]:0"], ["tcp_pool", [1, 0]]]) {
+      // Model an older backup with a valid file list, digest and permission binding.
+      fs.writeFileSync(config, "[daemon]\n" + key + " = " + JSON.stringify(value) + "\n");
+      entry.size = fs.statSync(config).size;
+      entry.sha256 = fileSha256(config);
+      fs.writeFileSync(manifest, JSON.stringify(metadata, null, 2) + "\n");
+      const digest = fileSha256(manifest);
+      const result = runUpgradeTool(extract, args, scene);
+      const output = combinedOutput(result);
+      assert.equal(result.status, ENGINE.EXIT_REJECTED, output);
+      assert.ok(output.includes("daemon." + key), output);
+      assert.match(output, /non-zero/);
+      assert.deepEqual(fs.readdirSync(parent), [], "no temporary or published roots");
+      assert.deepEqual(source.map((file) => fileSha256(file)), before);
+      assert.deepEqual(readLedger(scene), ledger);
+      assert.equal(fileSha256(config), entry.sha256);
+      assert.equal(fileSha256(manifest), digest);
+    }
+  });
+});
+
 test("restore-to-new-root confirms the verification daemon stop before reporting success", async () => {
   await withRestoreVerification("restore-newroot-confirmed", STUB_RESTORE_DAEMON_CLEAN, true, (f) => {
     const result = runRestore(f);

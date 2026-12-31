@@ -68,7 +68,7 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 [daemon]
 # Name for local runtime logs. Defaults to the system host name.
 name = "home-pc"
-# SSH node port. Use 0 to request an ephemeral port.
+# SSH node port (1-65535).
 port = 5022
 # An empty list binds both families with independent sockets. Example: ["127.0.0.1", "::1"]
 listen = []
@@ -80,7 +80,7 @@ gateway = "127.0.0.1:5080"
 tcp_pool = [50000, 50999]
 ```
 
-`[daemon]` 表（或内联 `daemon = { ... }`）仅允许上述六个字段，未知字段拒绝。`name` 非空且 ≤255 字符、无控制字符；`port` 为 0–65535 整数；`listen` 仅接受不带端口的数值 IP 字符串且不重复；`mode` 仅 `active`/`passive`；`gateway` 为数值 `IP:port`（允许非回环，拒绝域名）；`tcp_pool` 恰为两个 1–65535 整数且 `start <= end`。缺失的 `config.toml` 在首次启动时写入带英文注释的 `[daemon]` 模板（`[daemon]` 表头生效、六字段全部注释出默认值），既有文件永不覆盖。
+`[daemon]` 表（或内联 `daemon = { ... }`）仅允许上述六个字段，未知字段拒绝。`name` 非空且 ≤255 字符、无控制字符；`port` 为 1–65535 整数，所有监听地址共用此端口；`listen` 仅接受不带端口的数值 IP 字符串且不重复；`mode` 仅 `active`/`passive`；`gateway` 为数值 `IP:port`（端口 1–65535，允许非回环，拒绝域名）；`tcp_pool` 恰为两个 1–65535 整数且 `start <= end`。缺失的 `config.toml` 在首次启动时写入带英文注释的 `[daemon]` 模板（`[daemon]` 表头生效、六字段全部注释出默认值），既有文件永不覆盖。
 
 网关入站凭据校验为可选的根级 `[gateway_auth]` 表（或内联 `gateway_auth = { ... }`），与 `[daemon]` 同时使用。
 
@@ -149,7 +149,7 @@ gateway listening: http://<actual-addr> pid=<pid>
 admin endpoint listening: <endpoint>
 ```
 
-实际端口通过该日志行发现（支持 `listen` 端口 `0`）；`nexcab status` 输出四行状态（`daemon: running`、`software_version`、`node_id`、`schema_version`）。停止时按序写入诊断：
+可通过日志确认当前进程绑定的网关地址。`nexcab status` 输出四行状态（`daemon: running`、`software_version`、`node_id`、`schema_version`）。停止时按序写入诊断：
 
 ```text
 gateway shutdown budget: ...
@@ -339,7 +339,7 @@ shutdown: closing storage and log
 - CAB-006 管理面：本机端点绑定、管理协议 1.0 请求分派（`ping`/`status`）、未知/畸形/版本不兼容错误响应、单连接多请求、64 KiB 响应出口与错误短消息回退。
 - CAB-007 服务注册：严格 TOML 导入、组/条目/上游/健康检查校验、组 ID 跨平台规则、提交锁串行化、候选完整快照校验（含 `service_list`/`service_show` 真实编码 ≤64 KiB 预校验）、原子文件持久化、版本推进、不可变快照发布、有界通知队列（容量 32）、`reload_required` 外部修改检测、`reload` 全量校验、重启恢复（版本从 0 重新计数）。
 - CAB-004/CAB-005 SQLite 持久化基础：`directory_snapshots` 表、目录快照事务替换/读取/删除、完整 v1 单步建库契约校验与识别预检（基线重置后无逐版迁移路径）。
-- CAB-008 网关接入：`RegistryRouteSource` 快照消费与通知恢复；`[daemon].gateway` 配置；专用线程启动握手与真实地址日志发现；真实进程默认/自定义/IPv6/端口 0 启动；端口占用、管理端点冲突、非法配置、日志打开失败的失败清理；SIGINT/SIGTERM 分阶段关闭、在途排空/有界中止、任务归零与日志偏序；阻塞管理残帧与网关线程 panic 的同生产核心子进程场景；`nexcab` CLI 真实 E2E。
+- CAB-008 网关接入：`RegistryRouteSource` 快照消费与通知恢复；`[daemon].gateway` 配置；专用线程启动握手与真实地址日志发现；真实进程的默认、自定义与 IPv6 监听，端口 0 启动拒绝；端口占用、管理端点冲突、非法配置、日志打开失败的失败清理；SIGINT/SIGTERM 分阶段关闭、在途排空/有界中止、任务归零与日志偏序；阻塞管理残帧与网关线程 panic 的同生产核心子进程场景；`nexcab` CLI 真实 E2E。
 - P5 CAB-008/014 访问认证：`[gateway_auth]` 配置校验（fail closed）与两种布局正交解析；`GatewayTokenStore` 配置驱动凭据存储（无进程内运行期撤销集，撤销为改配置并重启）；`GatewayService::spawn` 可选注入 `CredentialValidator`；`tests/gateway_auth_e2e.rs` 真实进程验证：管理 IPC `status` RPC 就绪（非 socket 存在/固定等待）、缺失/错误凭据统一 401、有效凭据 token→cookie、keep-alive 复用重验、日志无凭据、关闭后退出 0、默认关闭不变、非法配置绑定前拒绝。
 - 网络切换与连接恢复：本地换址提交后旧 Ready 会话即失效并立即向新地址重建，换址时并存的在途旧地址拨号/握手随之取消且迟到事件不能安装或影响重试，双 active 最终仅保留字典序较小端发起的那一条传输连接且不抖动，对端离线期间按住配置退避增长重试并在对端回到同一地址后恢复（会话关闭后从基础延迟重新计时），退避窗口内或在途拨号/握手期间撤销最后一条边即取消待重试并停止一切新拨号；`network_recovery` 用真实 SSH 环回、计数代理与受控握手门控覆盖，Windows 实机验证另行安排。
 - `[daemon]` 配置与双栈监听见[配置示例](#配置示例)。首次缺文件时创建模板，既有配置按原件验证。主动对端拨号默认复用入网记录中的地址，并使用入网凭据验证身份。
@@ -371,7 +371,7 @@ shutdown: closing storage and log
 ## 已知限制
 
 - **文件系统与路径**：短 `TMPDIR`/107 字节 Unix socket 路径限制、断电/目录同步未验证、外部编辑与文件安装竞态未锁、临时 `.tmp` 残留不导入、Windows 无目录同步。
-- **HTTP 网关边界**：`[daemon]` 默认回环 `127.0.0.1:5080`，允许显式非回环地址（启动 WARN 说明访问范围与远端服务暴露风险、不改防火墙），端口 0 请求临时端口；入站仅明文 HTTP/1.0/1.1、无入站 TLS 终止/HTTP2/健康拦截或远端目录 HTTP 转发；WebSocket/Upgrade 数据面与跨节点升级已实现（P5，见已实现功能）；上游 `https://` TLS 拨号已支持（见 `nexcab-gateway` 的 `tls` 模块）。
+- **HTTP 网关边界**：`[daemon]` 默认回环 `127.0.0.1:5080`，允许显式非回环地址（启动 WARN 说明访问范围与远端服务暴露风险、不改防火墙），监听端口须在 1–65535 内；入站仅明文 HTTP/1.0/1.1、无入站 TLS 终止/HTTP2/健康拦截或远端目录 HTTP 转发；WebSocket/Upgrade 数据面与跨节点升级已实现（P5，见已实现功能）；上游 `https://` TLS 拨号已支持（见 `nexcab-gateway` 的 `tls` 模块）。
 - **生命周期与资源**：进程停止以 T0+200ms 为共享总截止（网关排空、节点/探针线程 join、管理端点与存储/日志关闭线程共用；组件等待预留 50ms、存储关闭等待预留 20ms 进程退出），超时线程（`health-probe`、`node-listener`、`storage-close`）被 detach 并在最终预算摘要报告未收齐线程、清理错误与 `log_sync_incomplete`，退出 1；正常存储/日志关闭在预算内完成并干净退出 0。SQLite 以 WAL + FULL 提交事务，已提交状态可能仍在 WAL 中，末连接关闭也纳入同一停机预算；慢关闭下日志 `sync_all` 可能未完成（已写行保留）。阻塞的同步 I/O、DNS 或长事务仍可能影响其他阶段计时；不承诺 panic=abort/双 panic/强杀下优雅退出；排空截止后未完成任务会被 abort（记录诊断且退出 1），不保证其副作用回滚。
 - **认证与信任**：管理面仅依赖本机 IPC 用户边界，无管理令牌；节点身份私钥以 OpenSSH PEM 明文存储，依赖文件/目录权限（Unix `0600`/`0700`；Windows 身份目录受保护仅属主 DACL，`SYSTEM`/`Administrators` 可信）；节点会话使用 Ed25519 公钥认证与已绑定公钥/指纹 pin，本地地址覆盖只影响拨号目标；不提供 TLS 之上的额外节点加密。
 - **配置与通知** 守护进程在启动时读取和校验 [daemon 配置](#配置示例)。单栈宿主降级路径通过原生错误码注入回归（Linux strace 注入 `EAFNOSUPPORT` 后默认双栈降级为 IPv4 可连接并可停止，以及 transport 绑定流程单测覆盖单族成功、两族失败、显式失败与端口冲突释放），未在真实无 IPv6 内核/宿主实跑；端口池用于 TCP 映射自动分配与回环监听（手动指定端口可在池外）；对端连接时序（30s/90s、退避 1/2/4/8/16/30s）当前为内置默认值，未开放 `config.toml` 配置；服务配置无自动热加载；通知为有界尽力提示；快照版本重启归零，不代表跨节点目录同步版本。

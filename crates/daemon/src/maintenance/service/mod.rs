@@ -36,7 +36,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 const LOCK_FILE: &str = ".upgrade-lock";
-const DEFAULT_GATEWAY: &str = "127.0.0.1:5080";
 
 fn run(mut command: Command, timeout: Duration) -> io::Result<Output> {
     const LIMIT: u64 = 1024 * 1024;
@@ -194,31 +193,6 @@ pub(super) fn wait_released(lock: &Path) -> bool {
     }
 }
 
-fn gateway_address(config: &Value) -> Result<SocketAddr> {
-    let raw = match config["daemon"].get("gateway") {
-        Some(value) => value
-            .as_str()
-            .ok_or_else(|| rejected("daemon.gateway must be a numeric IP:port string"))?,
-        None => DEFAULT_GATEWAY,
-    };
-    raw.trim()
-        .parse()
-        .map_err(|_| rejected(format!("invalid daemon.gateway: {raw}")))
-}
-
-pub(super) fn check_gateway(config: &Value) -> Result<()> {
-    gateway_address(config).map(|_| ())
-}
-
-pub(super) fn gateway_free(config: &Value) -> Result<bool> {
-    let gateway = gateway_address(config)?;
-    if gateway.port() == 0 {
-        return Ok(true);
-    }
-    port_free(&gateway.ip().to_string(), &gateway.port().to_string())
-        .map_err(|error| rejected(format!("port probe failed: {error}")))
-}
-
 pub(super) fn inspect(ctx: &Context) -> Result<Value> {
     platform::inspect(ctx)
 }
@@ -323,19 +297,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gateway_accepts_numeric_addresses_and_uses_the_default() {
-        assert_eq!(
-            gateway_address(&json!({})).unwrap().to_string(),
-            DEFAULT_GATEWAY
-        );
-        assert!(check_gateway(&json!({"daemon":{"gateway":" [::1]:0 "}})).is_ok());
-        assert!(check_gateway(&json!({"daemon":{"gateway":"localhost:1"}})).is_err());
-        assert!(check_gateway(&json!({"daemon":{"gateway":123}})).is_err());
-        let any_v4 = gateway_address(&json!({"daemon":{"gateway":"0.0.0.0:5099"}})).unwrap();
-        let any_v6 = gateway_address(&json!({"daemon":{"gateway":"[::]:5099"}})).unwrap();
-        assert!(any_v4.ip().is_unspecified());
-        assert!(any_v6.ip().is_unspecified());
-        assert_eq!(verify::probe_ip(any_v4.ip()).to_string(), "127.0.0.1");
-        assert_eq!(verify::probe_ip(any_v6.ip()).to_string(), "::1");
+    fn gateway_probe_maps_wildcard_addresses_to_loopback() {
+        for (wildcard, loopback) in [("0.0.0.0", "127.0.0.1"), ("::", "::1")] {
+            assert_eq!(
+                verify::probe_ip(wildcard.parse().unwrap()).to_string(),
+                loopback
+            );
+        }
     }
 }

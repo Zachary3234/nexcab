@@ -179,17 +179,23 @@ fn config_parse_reads_only_the_requested_config_and_redacts_errors() {
     let config = root.path().join("config.toml");
     let valid = r#"
         test_date = 2026-12-29
-        daemon = { name = "日本語", listen = ["127.0.0.1", "::1"], port = 0, custom = { nested = [1, true] } }
+        daemon = { name = "日本語", listen = ["127.0.0.1", "::1"], port = 65535, custom = { nested = [1, true] } }
         [gateway_auth]
         tokens = ["fixture-data"]
     "#;
     fs::write(&config, valid).unwrap();
+    let parsed = parse_config(&config).unwrap();
+    assert_eq!(parsed.node_port, u16::MAX);
     assert_eq!(
-        parse_config(&config).unwrap(),
+        parsed.gateway,
+        nexcab_daemon::config::DEFAULT_GATEWAY_ADDRESS
+    );
+    assert_eq!(
+        parsed.snapshot,
         json!({
             "parsed": true,
             "root_keys": ["daemon", "gateway_auth", "test_date"],
-            "daemon": {"name": "日本語", "listen": ["127.0.0.1", "::1"], "port": 0, "custom": {"nested": [1, true]}},
+            "daemon": {"name": "日本語", "listen": ["127.0.0.1", "::1"], "port": 65535, "custom": {"nested": [1, true]}},
         })
     );
     assert_eq!(fs::read_to_string(&config).unwrap(), valid);
@@ -214,6 +220,51 @@ fn config_parse_reads_only_the_requested_config_and_redacts_errors() {
     }
 }
 
+#[test]
+fn maintenance_config_rejects_explicit_invalid_listener_values_without_echoing_them() {
+    let root = tempdir().unwrap();
+    let config = root.path().join("config.toml");
+    for (key, value) in [
+        ("port", "0"),
+        ("port", "-1"),
+        ("port", "65536"),
+        ("port", "1.0"),
+        ("port", "false"),
+        ("port", "2026-12-29"),
+        ("port", "'private-node-value'"),
+        ("gateway", "'127.0.0.1:0'"),
+        ("gateway", "'[::1]:0'"),
+        ("gateway", "'private-gateway-value:5080'"),
+        ("gateway", "'[::ffff:127.0.0.1]:5080'"),
+        ("gateway", "123"),
+        ("gateway", "2026-12-29"),
+        ("tcp_pool", "[0, 50000]"),
+        ("tcp_pool", "[1, 0]"),
+        ("tcp_pool", "[50000, 49999]"),
+        ("tcp_pool", "[1, 'private-port-fixture']"),
+        ("tcp_pool", "[1979-05-27, 50000]"),
+        ("tcp_pool", "[inf, 50000]"),
+    ] {
+        let contents = format!(
+            "[daemon]\n{key} = {value}\n[gateway_auth]\ntokens = ['private-token-fixture']\n"
+        );
+        fs::write(&config, &contents).unwrap();
+        let error = parse_config(&config).unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains(&format!("daemon.{key}")));
+        assert!(error.message.contains("non-zero"));
+        assert!(error.message.contains("between 1 and 65535"));
+        assert!(!error.message.contains("private-"));
+        assert!(!error.message.contains("127.0.0.1:0"));
+        assert!(!error.message.contains("[::1]:0"));
+        assert_eq!(fs::read_to_string(&config).unwrap(), contents);
+    }
+    fs::write(&config, "daemon = { gateway = '[::1]:1' }\n").unwrap();
+    let parsed = parse_config(&config).unwrap();
+    assert_eq!(parsed.node_port, nexcab_daemon::config::DEFAULT_DAEMON_PORT);
+    assert_eq!(parsed.gateway, "[::1]:1".parse::<SocketAddr>().unwrap());
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn restore_rename_refuses_an_existing_directory_atomically() {
@@ -236,19 +287,15 @@ fn restore_rename_refuses_an_existing_directory_atomically() {
 }
 
 #[test]
-fn port_free_checks_numeric_loopback_without_resolving_names() {
+fn port_free_checks_numeric_loopback() {
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
-    let (host, port) = (address.ip().to_string(), address.port().to_string());
-    assert!(!port_free(&host, &port).unwrap());
+    assert!(!port_free(address).unwrap());
     drop(listener);
-    assert!(port_free(&host, &port).unwrap());
-    assert!(port_free("localhost", &port).is_err());
-    assert!(port_free(&host, "65536").is_err());
+    assert!(port_free(address).unwrap());
     if let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
-        let address = listener.local_addr().unwrap();
-        assert!(!port_free(&address.ip().to_string(), &address.port().to_string()).unwrap());
+        assert!(!port_free(listener.local_addr().unwrap()).unwrap());
     }
 }

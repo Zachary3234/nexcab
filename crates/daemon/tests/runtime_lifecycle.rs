@@ -22,6 +22,10 @@ use nexcab_protocol::framing::NodeFrameDecoder;
 use nexcab_protocol::message::{DirectoryUpdate, NodeMessage, decode_message};
 use rusqlite::Connection;
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
 const SAMPLE_FRAME_HEX: &str =
     include_str!("../../../docs/protocols/samples/directory_update.frame.hex");
 
@@ -69,27 +73,28 @@ fn assert_log_has_no_key_material(log: &str, key_pem: &str) {
     }
 }
 
-/// Writes a new-schema config with isolated ephemeral listeners so parallel
-/// tests never contend for the default fixed node and gateway ports.
-fn write_isolated_daemon_config(home_path: &Path) {
+/// Writes a config with separate loopback ports for parallel tests.
+fn write_isolated_daemon_config(home_path: &Path) -> String {
     nexcab_platform::ensure_directory(home_path, nexcab_platform::DirectoryPolicy::OwnerOnly)
         .expect("private directory");
     let config_path = home_path.join("config.toml");
-    std::fs::write(
-        &config_path,
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n",
-    )
-    .expect("write isolated daemon config");
+    let config = default_isolated_config();
+    std::fs::write(&config_path, &config).expect("write isolated daemon config");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
             .expect("private config");
     }
+    config
 }
 
-fn default_isolated_config() -> &'static str {
-    "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n"
+fn default_isolated_config() -> String {
+    let node_port = free_port();
+    let gateway_port = free_port();
+    format!(
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+    )
 }
 
 fn write_config(home: &Path, content: &str) {
@@ -154,9 +159,10 @@ fn daemon_config_logs_gateway_exposure_warning() {
     nexcab_platform::ensure_directory(&daemon_home, nexcab_platform::DirectoryPolicy::OwnerOnly)
         .expect("private directory");
     let config_path = daemon_home.join("config.toml");
+    let node_port = free_port();
     std::fs::write(
         &config_path,
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"192.168.1.20:5080\"\n",
+        format!("[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\ngateway = \"192.168.1.20:5080\"\n"),
     )
     .expect("write daemon config");
     #[cfg(unix)]
@@ -185,7 +191,7 @@ fn daemon_config_logs_gateway_exposure_warning() {
 fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     let temp = tempfile::tempdir().expect("temp directory");
     let home_path = temp.path().join("home");
-    write_isolated_daemon_config(&home_path);
+    let expected_config = write_isolated_daemon_config(&home_path);
     let mut runtime =
         DaemonRuntime::initialize(Some(&home_path)).expect("initialize daemon runtime");
 
@@ -201,7 +207,7 @@ fn initialize_creates_private_layout_migrated_storage_and_keyless_log() {
     assert!(home.database_path().is_file());
     assert_eq!(
         std::fs::read_to_string(home.config_path()).expect("read config"),
-        default_isolated_config()
+        expected_config
     );
 
     let node_id = runtime.node_id().to_owned();
@@ -1066,11 +1072,14 @@ fn post_first_visible_listener_failure_preserves_database_config_and_log() {
     let temp = tempfile::tempdir().expect("temp directory");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blocking port");
     let port = listener.local_addr().expect("addr").port();
+    let gateway_port = free_port();
     let home = temp.path().join("listener-home");
     ensure_private_dir(&home);
     write_config(
         &home,
-        &format!("[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n"),
+        &format!(
+            "[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+        ),
     );
     let config_before = fs::read(home.join("config.toml")).expect("config");
     let error = initialize_home_preserving_cleanup(&home).expect_err("bind must fail");
@@ -1114,7 +1123,7 @@ fn new_partial_layout_preserves_existing_config_identity_and_rejects_invalid_con
     let temp = tempfile::tempdir().expect("temp directory");
     let home = temp.path().join("partial-new");
     ensure_private_dir(&home);
-    write_config(&home, default_isolated_config());
+    write_config(&home, &default_isolated_config());
     let config_before = fs::read(home.join("config.toml")).expect("config");
     let identity = Identity::load_or_create(&home.join("identity")).expect("existing identity");
     let node_id = identity.node_id().to_owned();
@@ -1171,7 +1180,7 @@ fn new_partial_layout_symlinked_services_fails_before_database_creation() {
         let temp = tempfile::tempdir().expect("temp directory");
         let home = temp.path().join("bad-layout");
         ensure_private_dir(&home);
-        write_config(&home, default_isolated_config());
+        write_config(&home, &default_isolated_config());
         let target = temp.path().join("target");
         ensure_private_dir(&target);
         symlink(&target, home.join("services")).expect("services symlink");
@@ -1280,7 +1289,7 @@ fn already_exists_defense_reuses_matching_external_database_with_same_identity()
     for attempt in 0..5 {
         let home = temp.path().join(format!("race-match-{attempt}"));
         ensure_private_dir(&home);
-        write_config(&home, default_isolated_config());
+        write_config(&home, &default_isolated_config());
         let identity = Identity::load_or_create(&home.join("identity")).expect("identity");
         let node_id = identity.node_id().to_owned();
         let external = temp.path().join(format!("external-match-{attempt}.sqlite"));

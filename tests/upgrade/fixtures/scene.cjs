@@ -19,6 +19,7 @@ const os = require("node:os");
 
 const path = require("node:path");
 
+const { listenOn, closeServer, freeLoopbackPort, freeLoopbackPorts } = require("../../fixtures/ports.cjs");
 
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 
@@ -188,13 +189,12 @@ function buildSuccessorPackage(work, label, spec) {
 
 // --- scene helpers -----------------------------------------------------------
 
-function prepareHome(home, gatewayPort) {
+function prepareHome(home, nodePort, gatewayPort) {
   fs.mkdirSync(home, { recursive: true });
   fs.chmodSync(home, 0o700);
-  const port = Number.isInteger(gatewayPort) && gatewayPort > 0 ? gatewayPort : 5080;
   fs.writeFileSync(
     path.join(home, "config.toml"),
-    `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${port}"\n`,
+    `[daemon]\nport = ${nodePort}\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${gatewayPort}"\n`,
   );
 }
 
@@ -210,14 +210,6 @@ function writeVerificationConfig(configPath, config) {
   }
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, text, { mode: 0o600 });
-}
-
-
-// Pick a free loopback TCP port for a scene's fixed gateway configuration.
-async function freeGatewayPort() {
-  const { server, port } = await listenEphemeral();
-  await closeServer(server);
-  return port;
 }
 
 
@@ -316,7 +308,7 @@ function configDigest(configPath) {
 // The full installed-scene fixture: install A, run the daemon, create real
 // business state (an invite and a private alias), stop cleanly, and snapshot everything the tests
 // assert against. Returns the scene.
-async function setupScene(label, aVersion, { defaultHome = false } = {}) {
+async function setupScene(label, aVersion, { defaultHome = false, excludedPorts = [] } = {}) {
   const work = makeTempDir(label);
   const homeRoot = path.join(work, "home-root");
   fs.mkdirSync(homeRoot, { recursive: true });
@@ -324,11 +316,10 @@ async function setupScene(label, aVersion, { defaultHome = false } = {}) {
   const home = path.join(homeRoot, defaultHome ? ".nexcab" : "data");
   const runtimeDir = fs.mkdtempSync(path.join(TMP_ROOT, "r-"));
   prepareRuntime(runtimeDir);
-  const gatewayPort = await freeGatewayPort();
-  prepareHome(home, gatewayPort);
-
   const aArchive = buildLinuxPackage(path.join(work, "dist-a"), aVersion);
   const aExtract = extractArchive(aArchive, path.join(work, "extract-a"));
+  const [nodePort, gatewayPort] = await freeLoopbackPorts(2, excludedPorts);
+  prepareHome(home, nodePort, gatewayPort);
   const env = { HOME: homeRoot, NEXCAB_HOME: undefined, XDG_CONFIG_HOME: path.join(homeRoot, ".config") };
   const installed = install(aExtract, prefix, defaultHome ? undefined : home, env);
   if (installed.status !== 0) {
@@ -362,7 +353,7 @@ async function setupScene(label, aVersion, { defaultHome = false } = {}) {
     tables: snapshot.tables,
     config: configDigest(configPath),
   };
-  return { work, homeRoot, prefix, home, runtimeDir, installDir, aArchive, aExtract, lockPath, dbPath, configPath, before, gatewayPort };
+  return { work, homeRoot, prefix, home, runtimeDir, installDir, aArchive, aExtract, lockPath, dbPath, configPath, before, gatewayPort, nodePort };
 }
 
 
@@ -652,7 +643,8 @@ function killHolder(holder) {
 
 
 // Shared verification scene for managed and transient daemon tests.
-function makeVerifyFixture(label) {
+async function makeVerifyFixture(label, { config, gateway } = {}) {
+  config ??= { daemon: { gateway: gateway ?? `127.0.0.1:${await freeLoopbackPort()}` } };
   const dir = makeTempDir(label);
   const dataDir = path.join(dir, "data");
   const stateDir = path.join(dir, "state");
@@ -668,7 +660,7 @@ function makeVerifyFixture(label) {
   const programDir = path.join(dir, "program");
   const unitPath = writeOwnedUnit(path.join(dir, "config", "systemd", "user", "nexcab.service"), programDir, dir);
   const configPath = path.join(dir, "config.toml");
-  writeVerificationConfig(configPath, { daemon: { gateway: "127.0.0.1:0" } });
+  writeVerificationConfig(configPath, config);
   const ctx = {
     options: { service: true },
     prefix: dir,
@@ -702,7 +694,7 @@ function makeVerifyFixture(label) {
     failure: null,
     switch_progress: 4,
   };
-  return { dir, ctx, ledger, dbPath, oldDbPath, backupDir, liveDigest: fileSha256(dbPath) };
+  return { dir, ctx, ledger, config, dbPath, oldDbPath, backupDir, liveDigest: fileSha256(dbPath) };
 }
 
 
@@ -786,10 +778,9 @@ exit 1
 `;
 
 
-function makeTransientVerifyFixture(label, { daemonScript, cliScript, gateway = "127.0.0.1:0" }) {
-  const fixture = makeVerifyFixture(label);
+async function makeTransientVerifyFixture(label, { daemonScript, cliScript, gateway }) {
+  const fixture = await makeVerifyFixture(label, { gateway });
   fixture.ledger.service = { managed_by_systemd: false, active: "inactive" };
-  writeVerificationConfig(fixture.ctx.configPath, { daemon: { gateway } });
   const binDir = path.join(fixture.ctx.programDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   fs.writeFileSync(path.join(binDir, "nexcabd"), daemonScript, { mode: 0o755 });
@@ -797,13 +788,13 @@ function makeTransientVerifyFixture(label, { daemonScript, cliScript, gateway = 
   return fixture;
 }
 
-function makeTransientPreflight() {
+function makeTransientPreflight({ config }) {
   return {
     upgradeDeclaration: null,
     service: { managed_by_systemd: false, active: "inactive" },
     targetVersion: "0.2.0",
     nodeId: FIXTURE_NODE_ID,
-    config: { daemon: { gateway: "127.0.0.1:0" } },
+    config,
   };
 }
 
@@ -881,44 +872,14 @@ function repackWithManifestMutation(work, sourceArchive, mutate) {
 
 
 function listenEphemeral() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer((socket) => socket.end());
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      resolve({ server, port: server.address().port });
-    });
-  });
+  return listenOn("127.0.0.1", 0);
 }
 
 
-function closeServer(server) {
-  return new Promise((resolve) => server.close(() => resolve()));
-}
-
-
-function listenOn(host, port) {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer((socket) => socket.end());
-    server.on("error", reject);
-    server.listen({ host, port }, () => {
-      resolve({ server, port: server.address().port });
-    });
-  });
-}
-
-
-async function closedPort() {
-  const { server, port } = await listenEphemeral();
-  await closeServer(server);
-  return port;
-}
-
-
-function makeSystemdVerifyFixture(label, {
-  statusFields, serviceListStatus = 0, serviceListCommand, gateway = "127.0.0.1:0", config, mainPid = process.pid, managedListener,
+async function makeSystemdVerifyFixture(label, {
+  statusFields, serviceListStatus = 0, serviceListCommand, gateway, config, mainPid = process.pid, managedListener,
 }) {
-  const f = makeVerifyFixture(label);
-  writeVerificationConfig(f.ctx.configPath, config || { daemon: { gateway } });
+  const f = await makeVerifyFixture(label, { config, gateway });
   const binDir = path.join(f.ctx.programDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   const lines = ["#!/bin/sh", 'case "$1" in', "  status)"];
@@ -942,7 +903,7 @@ function makeSystemdVerifyFixture(label, {
     service: { managed_by_systemd: true, active: "active" },
     targetVersion: "0.1.0",
     nodeId: FIXTURE_NODE_ID,
-    config: config || { daemon: { gateway } },
+    config: f.config,
   };
   if (!holder) return { ...f, stub, preflight };
 
@@ -1034,13 +995,6 @@ function prepareSwitchState(scene, bArchive, bExtract, point = "switch-intent") 
 
 // --- B4: business state preservation and real-daemon post-upgrade checks ------
 
-function freeTcpPort() {
-  const result = run(process.execPath, [NETWORK_FIXTURE, "port"]);
-  if (result.status !== 0) throw new Error(`freeTcpPort failed: ${result.stderr}`);
-  return Number.parseInt(result.stdout.trim(), 10);
-}
-
-
 function tcpConnect(port, timeoutMs = 2000) {
   return new Promise((resolve) => {
     const socket = net.createConnection({ host: "127.0.0.1", port });
@@ -1063,29 +1017,15 @@ async function setupBusinessScene(label) {
   const home = path.join(homeRoot, "data");
   const runtimeDir = fs.mkdtempSync(path.join(TMP_ROOT, "r-"));
   prepareRuntime(runtimeDir);
-  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  fs.chmodSync(home, 0o700);
-  const usedPorts = new Set();
-  const pickPort = () => {
-    let value = freeTcpPort();
-    while (usedPorts.has(value)) value = freeTcpPort();
-    usedPorts.add(value);
-    return value;
-  };
-  const gatewayPort = pickPort();
-  const upstreamPort = pickPort();
-  const fixedPort = pickPort();
-  fs.writeFileSync(
-    path.join(home, "config.toml"),
-    `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${gatewayPort}"\n`,
-  );
+  const aArchive = buildLinuxPackage(path.join(work, "dist-a"), "0.1.0");
+  const aExtract = extractArchive(aArchive, path.join(work, "extract-a"));
+  const [nodePort, gatewayPort, upstreamPort, fixedPort] = await freeLoopbackPorts(4);
+  prepareHome(home, nodePort, gatewayPort);
   fs.mkdirSync(path.join(home, "services"), { recursive: true, mode: 0o700 });
   fs.writeFileSync(
     path.join(home, "services", "web.toml"),
     `name = "Web"\nvisibility = "local"\nenabled = true\n\n[[entries]]\nid = "http"\nname = "Web HTTP"\nendpoint_type = "http_path"\nendpoint = "/web/"\nupstream = "http://127.0.0.1:${upstreamPort}"\n`,
   );
-  const aArchive = buildLinuxPackage(path.join(work, "dist-a"), "0.1.0");
-  const aExtract = extractArchive(aArchive, path.join(work, "extract-a"));
   const installed = install(aExtract, prefix, home, { HOME: homeRoot });
   if (installed.status !== 0) throw new Error(`install of A failed: ${installed.stderr}`);
   const installDir = path.join(prefix, "lib", "nexcab");
@@ -1267,7 +1207,8 @@ module.exports = {
   buildLinuxPackage,
   extractArchive,
   buildSuccessorPackage,
-  freeGatewayPort,
+  freeLoopbackPort,
+  prepareHome,
   prepareRuntime,
   startDaemon,
   runInstalledCli,
@@ -1314,7 +1255,6 @@ module.exports = {
   listenEphemeral,
   closeServer,
   listenOn,
-  closedPort,
   makeSystemdVerifyFixture,
   stopTestDaemonPid,
   CRASH_SUCCESSOR_SPEC,

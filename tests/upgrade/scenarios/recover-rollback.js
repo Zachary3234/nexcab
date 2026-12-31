@@ -17,7 +17,7 @@ const {
   buildLinuxPackage,
   extractArchive,
   buildSuccessorPackage,
-  freeGatewayPort,
+  freeLoopbackPort,
   runInstalledCli,
   runUpgrade,
   setupScene,
@@ -203,15 +203,15 @@ test("verification save errors use only results and hashes actually published to
 });
 
 test("a transient daemon leaving a journal on a clean stop cannot verify the database", async () => {
-  const port = await freeGatewayPort();
-  const f = makeTransientVerifyFixture("verify-stop-journal", {
+  const port = await freeLoopbackPort();
+  const f = await makeTransientVerifyFixture("verify-stop-journal", {
     daemonScript: stubVerificationDaemon(port, false, true),
     cliScript: STUB_CLI_READY.replace("  status)", `  status)
     bash -c ': </dev/tcp/127.0.0.1/${port}' 2>/dev/null || exit 1`),
     gateway: `127.0.0.1:${port}`,
   });
   assert.throws(() => callNative({
-    op: "service-verify", ctx: f.ctx, ledger: f.ledger, preflight: makeTransientPreflight(),
+    op: "service-verify", ctx: f.ctx, ledger: f.ledger, preflight: makeTransientPreflight(f),
   }), (error) => error.exitClass === 4 && /post-verification database.*companion/.test(error.message));
   const saved = JSON.parse(fs.readFileSync(f.ctx.stateFile, "utf8"));
   cleanupVerifyRuntime(saved);
@@ -222,8 +222,8 @@ test("a transient daemon leaving a journal on a clean stop cannot verify the dat
 });
 
 test("post-verification unconfirmed stop records needs-manual with the manual recovery path (no rollback)", async () => {
-  const port = await freeGatewayPort();
-  const f = makeTransientVerifyFixture("transient-stop-unconfirmed", {
+  const port = await freeLoopbackPort();
+  const f = await makeTransientVerifyFixture("transient-stop-unconfirmed", {
     daemonScript: stubVerificationDaemon(port, true),
     cliScript: STUB_CLI_READY.replace("  status)", `  status)
     bash -c ': </dev/tcp/127.0.0.1/${port}' 2>/dev/null || exit 1`),
@@ -233,7 +233,7 @@ test("post-verification unconfirmed stop records needs-manual with the manual re
   let saved;
   const startedAt = Date.now();
   try {
-    callNative({ op: "service-verify", ctx: f.ctx, ledger: f.ledger, preflight: makeTransientPreflight() });
+    callNative({ op: "service-verify", ctx: f.ctx, ledger: f.ledger, preflight: makeTransientPreflight(f) });
   } catch (error) {
     thrown = error;
   } finally {

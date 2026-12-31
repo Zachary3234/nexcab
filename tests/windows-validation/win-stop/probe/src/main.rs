@@ -349,14 +349,17 @@ fn write_file(path: &Path, content: &str) -> ProbeResult<()> {
     std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-fn free_port() -> ProbeResult<u16> {
+fn reserve_port() -> ProbeResult<(TcpListener, u16)> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind port: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("addr: {e}"))?
         .port();
-    drop(listener);
-    Ok(port)
+    Ok((listener, port))
+}
+
+fn free_port() -> ProbeResult<u16> {
+    reserve_port().map(|(_, port)| port)
 }
 
 fn parse_duration_ms(token: &str) -> Option<f64> {
@@ -474,12 +477,14 @@ impl Probe {
         private_dir(&home)?;
         private_dir(&home.join("services"))?;
         if let Some(port) = port {
-            // The gateway listens on the case port; the node listener uses an
-            // ephemeral loopback socket and the node stays passive.
+            let (_reservation, mut node_port) = reserve_port()?;
+            if node_port == port {
+                node_port = free_port()?;
+            }
             write_file(
                 &home.join("config.toml"),
                 &format!(
-                    "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{port}\"\n"
+                    "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{port}\"\n"
                 ),
             )?;
         }
@@ -1968,8 +1973,8 @@ fn wait_accepted(accepted: &Arc<Mutex<usize>>, timeout: Duration) -> ProbeResult
 
 fn case_gateway_active_stream(probe: &mut Probe) -> ProbeResult<String> {
     let case = "gateway_active_stream";
-    let port = free_port()?;
     let upstream = start_upstream(Duration::from_millis(40), false)?;
+    let port = free_port()?;
     let service = service_toml(
         "Svc",
         &[("api", "/svc/", &format!("http://{}/", upstream.addr))],
@@ -2027,8 +2032,8 @@ fn case_gateway_active_stream(probe: &mut Probe) -> ProbeResult<String> {
 
 fn case_gateway_long_stream(probe: &mut Probe) -> ProbeResult<String> {
     let case = "gateway_long_stream_timeout";
-    let port = free_port()?;
     let upstream = start_upstream(Duration::ZERO, true)?;
+    let port = free_port()?;
     let service = service_toml(
         "Svc",
         &[("api", "/svc/", &format!("http://{}/", upstream.addr))],
@@ -2103,8 +2108,8 @@ fn case_gateway_long_stream(probe: &mut Probe) -> ProbeResult<String> {
 
 fn case_repeat_break(probe: &mut Probe) -> ProbeResult<String> {
     let case = "repeat_break";
-    let port = free_port()?;
     let upstream = start_upstream(Duration::from_millis(60), false)?;
+    let port = free_port()?;
     let service = service_toml(
         "Svc",
         &[("api", "/svc/", &format!("http://{}/", upstream.addr))],
@@ -2976,13 +2981,12 @@ fn main() {
         });
     });
     run(&mut probe, "startup_barrier_registered", &|p| {
-        let port = free_port().unwrap_or(0);
         run_named(p, "startup_barrier_registered", |p| {
             case_barrier(
                 p,
                 "startup_barrier_registered",
                 "registered",
-                port,
+                free_port()?,
                 true,
                 30,
                 false,
@@ -2990,13 +2994,12 @@ fn main() {
         })
     });
     run(&mut probe, "startup_barrier_initialize", &|p| {
-        let port = free_port().unwrap_or(0);
         run_named(p, "startup_barrier_initialize", |p| {
             case_barrier(
                 p,
                 "startup_barrier_initialize",
                 "initialize",
-                port,
+                free_port()?,
                 true,
                 140,
                 false,
@@ -3004,19 +3007,25 @@ fn main() {
         })
     });
     run(&mut probe, "startup_barrier_bound", &|p| {
-        let port = free_port().unwrap_or(0);
         run_named(p, "startup_barrier_bound", |p| {
-            case_barrier(p, "startup_barrier_bound", "bound", port, true, 30, false)
+            case_barrier(
+                p,
+                "startup_barrier_bound",
+                "bound",
+                free_port()?,
+                true,
+                30,
+                false,
+            )
         })
     });
     run(&mut probe, "startup_barrier_ready_wait", &|p| {
-        let port = free_port().unwrap_or(0);
         run_named(p, "startup_barrier_ready_wait", |p| {
             case_barrier(
                 p,
                 "startup_barrier_ready_wait",
                 "ready_wait",
-                port,
+                free_port()?,
                 true,
                 30,
                 false,
@@ -3024,13 +3033,12 @@ fn main() {
         })
     });
     run(&mut probe, "startup_barrier_between_flushes", &|p| {
-        let port = free_port().unwrap_or(0);
         run_named(p, "startup_barrier_between_flushes", |p| {
             case_barrier(
                 p,
                 "startup_barrier_between_flushes",
                 "between_flushes",
-                port,
+                free_port()?,
                 true,
                 30,
                 true,
@@ -3038,13 +3046,12 @@ fn main() {
         })
     });
     run(&mut probe, "startup_barrier_ready_handshake", &|p| {
-        let port = free_port().unwrap_or(0);
         run_named(p, "startup_barrier_ready_handshake", |p| {
             case_barrier(
                 p,
                 "startup_barrier_ready_handshake",
                 "ready_handshake",
-                port,
+                free_port()?,
                 true,
                 30,
                 false,

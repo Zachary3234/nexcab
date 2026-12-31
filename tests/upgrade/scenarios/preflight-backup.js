@@ -15,6 +15,7 @@ const {
   fileSha256,
   run,
   buildLinuxPackage,
+  buildSuccessorPackage,
   extractArchive,
   runUpgrade,
   readLedger,
@@ -56,6 +57,89 @@ function treeDigestMap(root) {
   }
   return result;
 }
+
+
+test("preflight rejects zero listener ports in the source config and successor transform", async () => {
+  await withScene("reject-zero-listener-ports", "0.1.0", async (scene) => {
+    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
+    const stateDir = path.join(scene.prefix, "lib", "nexcab-upgrade-state");
+    const ledgerFile = path.join(stateDir, ".upgrade-state.json");
+    const backups = path.join(scene.prefix, "backups");
+    const manifest = path.join(scene.installDir, "manifest.json");
+    const sourceConfig = fs.readFileSync(scene.configPath, "utf8") + "tcp_pool = [50000, 50999]\n";
+    const invalidPorts = [
+      { key: "gateway", field: /daemon\.gateway/, value: "127.0.0.1:0" },
+      { key: "port", field: /daemon\.port/, value: 0 },
+      { key: "tcp_pool", field: /daemon\.tcp_pool/, value: [0, 50000] },
+    ];
+
+    const fileEvidence = (file) => {
+      if (!fs.existsSync(file)) return null;
+      const { ino, mtimeNs } = fs.statSync(file, { bigint: true });
+      return { ino, mtimeNs, digest: fileSha256(file) };
+    };
+    const snapshot = () => ({
+      db: fileEvidence(scene.dbPath),
+      companions: ["-journal", "-wal", "-shm"].map((suffix) => fileEvidence(scene.dbPath + suffix)),
+      config: fileEvidence(scene.configPath),
+      manifest: fileEvidence(manifest),
+      ledger: fileEvidence(ledgerFile),
+      ledgerHistory: fs.existsSync(stateDir)
+        ? fs.readdirSync(stateDir).filter((name) => name.endsWith(".json")).sort()
+        : [],
+      backups: fs.existsSync(backups) ? { entries: fs.readdirSync(backups).sort(), files: treeDigestMap(backups) } : null,
+    });
+    const checkRejected = (packageExtract, packageArchive, { key, field }) => {
+      const before = snapshot();
+      for (const args of [["--dry-run"], []]) {
+        const result = runUpgrade(packageExtract, packageArchive, scene, args);
+        const output = combinedOutput(result);
+        const label = key + " " + (args.length ? "--dry-run" : "--archive");
+        assert.equal(result.status, ENGINE.EXIT_REJECTED, label + ": " + output);
+        assert.match(output, field, label);
+        assert.match(output, /non-zero/, label);
+        assert.match(output, /between 1 and 65535/, label);
+        assert.deepEqual(snapshot(), before, label + ": source, ledger and backups preserved");
+      }
+    };
+
+    const checkSource = () => {
+      for (const invalid of invalidPorts) {
+        const pattern = new RegExp("^" + invalid.key + " = .*$", "m");
+        assert.match(sourceConfig, pattern);
+        const value = JSON.stringify(invalid.value);
+        fs.writeFileSync(scene.configPath, sourceConfig.replace(pattern, invalid.key + " = " + value));
+        checkRejected(extract, archive, invalid);
+      }
+      fs.writeFileSync(scene.configPath, sourceConfig);
+    };
+
+    assert.ok(!fs.existsSync(ledgerFile) && !fs.existsSync(backups), "a new scene has no upgrade evidence");
+    checkSource();
+    for (const invalid of invalidPorts) {
+      const label = "zero-" + invalid.key;
+      const successor = buildSuccessorPackage(scene.work, label, {
+        version: "0.2.0",
+        fromVersions: ["0.1.0"],
+        schemaFrom: 1,
+        schemaTo: 1,
+        plan: [],
+        transform: { set: { ["daemon." + invalid.key]: invalid.value } },
+        expectRootKeys: ["daemon"],
+      });
+      const successorExtract = extractArchive(successor, path.join(scene.work, "extract-" + label));
+      checkRejected(successorExtract, successor, invalid);
+    }
+
+    const completed = runUpgrade(extract, archive, scene);
+    assert.equal(completed.status, ENGINE.EXIT_OK, combinedOutput(completed));
+    const ledger = readLedger(scene);
+    assert.equal(ledger.phase, "completed");
+    assert.ok(fs.existsSync(path.join(ledger.backup_dir, "home", "data", "nexcab.sqlite")));
+    checkSource();
+  });
+});
 
 
 test("preflight rejects a downgrade without changing anything", async () => {
@@ -344,7 +428,9 @@ test("two independent prefixes sharing one custom backup directory allow only on
   let childA = null;
   let childB = null;
   try {
-    sceneB = await setupScene("backup-race-b", "0.1.0");
+    sceneB = await setupScene("backup-race-b", "0.1.0", {
+      excludedPorts: [sceneA.nodePort, sceneA.gatewayPort],
+    });
     const bArchive = buildLinuxPackage(path.join(sceneA.work, "dist-b"), "0.1.0");
     const archiveDigest = fileSha256(bArchive);
     const backupParent = path.join(sceneA.work, "shared-backup-parent");

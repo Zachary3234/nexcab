@@ -18,7 +18,7 @@ const {
   makeTempDir,
   buildLinuxPackage,
   extractArchive,
-  freeGatewayPort,
+  freeLoopbackPort,
   runUpgrade,
   readLedger,
   parseUpgradeJson,
@@ -45,7 +45,6 @@ const {
   listenEphemeral,
   closeServer,
   listenOn,
-  closedPort,
   makeSystemdVerifyFixture,
   stubVerificationDaemon,
   NETWORK_FIXTURE,
@@ -91,7 +90,7 @@ async function stopDatabaseHolder(holder) {
 
 
 async function withManagedVerifyFixture(label, options, managedListener, check) {
-  const f = makeSystemdVerifyFixture(label, { ...options, managedListener });
+  const f = await makeSystemdVerifyFixture(label, { ...options, managedListener });
   await withStartedHolder(f.holder, () => check(f));
 }
 
@@ -258,7 +257,7 @@ test("systemd verification failure never rolls back while the stop is unconfirme
       service: { managed_by_systemd: true, active: "active" },
       targetVersion: "0.1.0",
       nodeId: scene.before.nodeId,
-      config: { daemon: { gateway: "127.0.0.1:0" } },
+      config: { daemon: { gateway: `127.0.0.1:${scene.gatewayPort}` } },
     };
     const holder = holdInstanceLock(scene.lockPath);
     const realPath = process.env.PATH;
@@ -300,14 +299,14 @@ test("systemd verification failure never rolls back while the stop is unconfirme
 test("systemd verification failure after a confirmed stop keeps manual state and never starts the old service", async () => {
   const base = makeTempDir("sysd-confirmed");
   const stub = makeSystemctlStub(path.join(base, "run"), { stop: 0, start: 1, active: "inactive" });
-  const f = makeVerifyFixture("sysd-confirmed-run");
+  const f = await makeVerifyFixture("sysd-confirmed-run");
   const liveDigest = fileSha256(f.dbPath);
   const preflight = {
     upgradeDeclaration: null,
     service: { managed_by_systemd: true, active: "active" },
     targetVersion: "0.1.0",
     nodeId: FIXTURE_NODE_ID,
-    config: { daemon: { gateway: "127.0.0.1:0" } },
+    config: f.config,
   };
   const realPath = process.env.PATH;
   let thrown = null;
@@ -331,12 +330,12 @@ test("systemd verification failure after a confirmed stop keeps manual state and
 });
 
 
-test("a daemon that exits during the readiness wait fails promptly (no full-timeout wait)", () => {
-  const f = makeTransientVerifyFixture("transient-early-exit", {
+test("a daemon that exits during the readiness wait fails promptly (no full-timeout wait)", async () => {
+  const f = await makeTransientVerifyFixture("transient-early-exit", {
     daemonScript: STUB_DAEMON_EARLY_EXIT,
     cliScript: STUB_CLI_NEVER_READY,
   });
-  const preflight = makeTransientPreflight();
+  const preflight = makeTransientPreflight(f);
   let thrown = null;
   const startedAt = Date.now();
   try {
@@ -374,7 +373,7 @@ test("a daemon that exits during the readiness wait fails promptly (no full-time
 
 
 test("systemd verification path checks status identity/schema, service list and gateway listen", async () => {
-  const port = await closedPort();
+  const port = await freeLoopbackPort();
   await withManagedVerifyFixture("sysd-verify-ok", {
     statusFields: {
       software_version: "0.1.0",
@@ -407,7 +406,7 @@ test("systemd verification path checks status identity/schema, service list and 
       fixture: async () =>
         makeSystemdVerifyFixture("sysd-verify-gateway", {
           statusFields: { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" },
-          gateway: `127.0.0.1:${await closedPort()}`,
+          gateway: `127.0.0.1:${await freeLoopbackPort()}`,
         }),
       expect: /gateway port .* is not listening/,
     },
@@ -448,8 +447,8 @@ test("systemd verification path checks status identity/schema, service list and 
 });
 
 
-test("the database gate rejects a managed start without requesting a stop", () => {
-  const f = makeSystemdVerifyFixture("sysd-db-before-start", {
+test("the database gate rejects a managed start without requesting a stop", async () => {
+  const f = await makeSystemdVerifyFixture("sysd-db-before-start", {
     statusFields: { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" },
   });
   f.stub = makeSystemctlStub(path.join(f.dir, "observe-only"), { active: "active" });
@@ -489,7 +488,7 @@ test("managed readiness cannot publish verification with invalid database eviden
         problem: /post-verification database companion file.*-journal/,
       },
     ]) {
-      const f = makeSystemdVerifyFixture("sysd-db-after-start-" + name, {
+      const f = await makeSystemdVerifyFixture("sysd-db-after-start-" + name, {
         statusFields,
         gateway: "127.0.0.1:" + port,
         serviceListCommand: (scene) => [process.execPath, "-e", code, scene.dbPath],
@@ -687,16 +686,18 @@ test("active managed service holding the instance lock is allowed into the stop 
 
     // Preflight rejects an occupied gateway on an explicit IPv4 address,
     // IPv6 loopback and the default 5080 (never skipped).
-    const checkRejected = (expected) => {
+    const checkRejected = () => {
       const result = runUpgrade(bExtract, bArchive, scene, ["--dry-run"], managerEnv);
       assert.equal(result.status, ENGINE.EXIT_REJECTED, combinedOutput(result));
-      assert.match(combinedOutput(result), expected);
+      assert.match(combinedOutput(result), /gateway-port-free/);
+      assert.match(combinedOutput(result), /gateway port configured by daemon\.gateway is occupied/);
       assert.equal(readLedger(scene), null, "a rejected dry run does not start a ledger");
     };
     const v4 = await listenOn("127.0.0.1", 0);
     try {
-      fs.writeFileSync(configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${v4.port}"\n`);
-      checkRejected(/gateway port/);
+      const nodePort = await freeLoopbackPort([v4.port]);
+      fs.writeFileSync(configPath, `[daemon]\nport = ${nodePort}\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${v4.port}"\n`);
+      checkRejected();
     } finally {
       await closeServer(v4.server);
     }
@@ -708,8 +709,9 @@ test("active managed service holding the instance lock is allowed into the stop 
     }
     if (v6) {
       try {
-        fs.writeFileSync(configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "[::1]:${v6.port}"\n`);
-        checkRejected(/gateway port/);
+        const nodePort = await freeLoopbackPort([v6.port]);
+        fs.writeFileSync(configPath, `[daemon]\nport = ${nodePort}\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "[::1]:${v6.port}"\n`);
+        checkRejected();
       } finally {
         await closeServer(v6.server);
       }
@@ -721,8 +723,9 @@ test("active managed service holding the instance lock is allowed into the stop 
       defaultListener = null;
     }
     try {
-      fs.writeFileSync(configPath, `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\n`);
-      checkRejected(/gateway port.*5080/);
+      const nodePort = await freeLoopbackPort([5080]);
+      fs.writeFileSync(configPath, `[daemon]\nport = ${nodePort}\nlisten = ["127.0.0.1"]\nmode = "passive"\n`);
+      checkRejected();
     } finally {
       if (defaultListener) await closeServer(defaultListener.server);
       fs.writeFileSync(configPath, originalConfig);
@@ -815,7 +818,7 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
     });
 
   // Explicit IPv4 address.
-  await runSuccessWithListener({ host: "127.0.0.1", port: await closedPort() });
+  await runSuccessWithListener({ host: "127.0.0.1", port: await freeLoopbackPort() });
 
   // IPv6 loopback [::1]:port (skipped only when the host lacks IPv6).
   let v6;
@@ -830,7 +833,7 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
   }
   // Explicit wildcard maps the connect probe to loopback.
   {
-    const port = await closedPort();
+    const port = await freeLoopbackPort();
     await runSuccessWithListener({ host: "127.0.0.1", port, gateway: `0.0.0.0:${port}` });
   }
   // Default 5080: occupied by our listener succeeds; after closing it the
@@ -846,16 +849,16 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
     await runSuccessWithListener({
       host: "127.0.0.1",
       port: 5080,
-      config: { daemon: { port: 0 } },
+      config: { daemon: {} },
     });
-    const f = makeSystemdVerifyFixture("gw-default-missing", {
+    const f = await makeSystemdVerifyFixture("gw-default-missing", {
       statusFields,
-      config: { daemon: { port: 0 } },
+      config: { daemon: {} },
       mainPid: process.pid,
     });
     const { thrown } = runSystemdVerify(f);
     assert.ok(thrown instanceof Error, "missing default 5080 listener must fail verification");
-    assert.match(thrown.message, /gateway port 5080|gateway port .* not listening/);
+    assert.match(thrown.message, /gateway port configured by daemon\.gateway is not listening/);
   }
   // Unrelated listener on the configured port: the listener PID does not
   // belong to the started daemon pid -> rejected.
@@ -863,7 +866,7 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
     const { server, port } = await listenOn("127.0.0.1", 0);
     const unrelated = spawn("sleep", ["30"], { stdio: "ignore" });
     try {
-      const f = makeSystemdVerifyFixture("gw-unrelated", {
+      const f = await makeSystemdVerifyFixture("gw-unrelated", {
         statusFields,
         gateway: `127.0.0.1:${port}`,
         mainPid: unrelated.pid,
@@ -1082,9 +1085,7 @@ test("active managed service holding the instance lock and listening on configur
     try {
       // Use two separate loopback ports so the managed-service fixture can
       // coexist with any instance on the default ports.
-      const nodePort = scene.gatewayPort;
-      let gatewayPort = await freeGatewayPort();
-      while (gatewayPort === nodePort) gatewayPort = await freeGatewayPort();
+      const { nodePort, gatewayPort } = scene;
       fs.writeFileSync(
         configPath,
         "[daemon]\nport = " + nodePort + '\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:' + gatewayPort + '"\n',
@@ -1114,9 +1115,10 @@ test("active managed service holding the instance lock and listening on configur
       const foreign = await listenOn("127.0.0.1", 0);
       const foreignPort = foreign.port;
       try {
+        const nodePort = await freeLoopbackPort([foreignPort]);
         fs.writeFileSync(
           configPath,
-          `[daemon]\nport = 0\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${foreignPort}"\n`,
+          `[daemon]\nport = ${nodePort}\nlisten = ["127.0.0.1"]\nmode = "passive"\ngateway = "127.0.0.1:${foreignPort}"\n`,
         );
         const programBefore = fileSha256(path.join(scene.installDir, "bin", "nexcabd"));
         const dbBefore = fileSha256(scene.dbPath);
@@ -1175,20 +1177,20 @@ test("gateway socket ownership matches the configured bind address across same-p
   };
   // Sibling processes on the same port cannot satisfy each other's address proof.
   {
-    const port = await freeGatewayPort();
+    const port = await freeLoopbackPort();
     const foreign = await spawnListener("127.0.0.2", port);
     try {
       const gateway = "127.0.0.1:" + port;
       await withManagedVerifyFixture("gw-diff-address-ok", {
         statusFields, gateway,
-      }, { host: "127.0.0.1", port }, (configured) => {
+      }, { host: "127.0.0.1", port }, async (configured) => {
         const success = runSystemdVerify(configured);
         assert.ok(!success.thrown, "configured-address listener should verify: " + (success.thrown && success.thrown.message));
         assert.ok(listenerMatches(port, "127.0.0.1", configured.holder.pid), "configured address listener matched");
         assert.ok(!listenerMatches(port, "127.0.0.1", foreign.pid), "different IPv4 address on the same port must not match");
         assert.ok(listenerMatches(port, "127.0.0.2", foreign.pid), "foreign address matched on its own address");
         assert.ok(!listenerMatches(port, "127.0.0.2", configured.holder.pid), "configured listener is not attributed to the foreign address");
-        const f = makeSystemdVerifyFixture("gw-diff-address-fail", {
+        const f = await makeSystemdVerifyFixture("gw-diff-address-fail", {
           statusFields, gateway, mainPid: foreign.pid,
         });
         const { thrown } = runSystemdVerify(f);
@@ -1244,12 +1246,12 @@ test("gateway socket ownership matches the configured bind address across same-p
 
 
 test("ledger no-service policy is honored on re-entry even when --service is passed", async () => {
-  const port = await freeGatewayPort();
+  const port = await freeLoopbackPort();
   const daemonScript = stubVerificationDaemon(port).replace(
     ".listen({ host, port, backlog: 16 });",
     '.listen({ host, port, backlog: 16 }, () => fs.writeFileSync(path.join(process.env.XDG_RUNTIME_DIR, "verification-ready"), ""));',
   );
-  const f = makeTransientVerifyFixture("policy-no-service", {
+  const f = await makeTransientVerifyFixture("policy-no-service", {
     daemonScript,
     cliScript: STUB_CLI_READY.replace("  status)", '  status)\n    [ -e "$XDG_RUNTIME_DIR/verification-ready" ] || exit 1'),
     gateway: `127.0.0.1:${port}`,
@@ -1284,8 +1286,8 @@ test("ledger no-service policy is honored on re-entry even when --service is pas
 });
 
 
-test("gateway port 0 is a configuration failure and never skipped during verification", () => {
-  const f = makeSystemdVerifyFixture("gw-port-zero", {
+test("gateway port 0 is a configuration failure and never skipped during verification", async () => {
+  const f = await makeSystemdVerifyFixture("gw-port-zero", {
     statusFields: { software_version: "0.1.0", node_id: FIXTURE_NODE_ID, schema_version: "1" },
     gateway: "127.0.0.1:0",
     mainPid: process.pid,
@@ -1293,6 +1295,7 @@ test("gateway port 0 is a configuration failure and never skipped during verific
   const { thrown } = runSystemdVerify(f);
   assert.ok(thrown instanceof Error, `gateway port 0 must fail verification, got ${thrown}`);
   assert.equal(thrown.exitClass, ENGINE.EXIT_MANUAL, `config verification failure exits manual: ${thrown.message}`);
-  assert.match(thrown.message, /gateway configuration error|port is 0/i);
+  assert.match(thrown.message, /daemon\.gateway/);
+  assert.match(thrown.message, /non-zero/);
   assert.match(f.stub.readLog(), /stop nexcab\.service/, "service stopped after the config verification failure");
 });

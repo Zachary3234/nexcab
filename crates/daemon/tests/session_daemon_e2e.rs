@@ -25,9 +25,15 @@ fn endpoint_for(runtime_dir: &Path) -> AdminEndpoint {
     AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
 }
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
+fn loopback_config(node_port: u16) -> String {
+    let gateway_port = free_port();
+    format!(
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+    )
 }
 
 fn write_config(home: &Path, config: &str) {
@@ -158,18 +164,8 @@ async fn daemon_node_listener_accepts_ready_handshake_and_rejects_revoked_peer()
     let port_a = free_port();
     let port_b = free_port();
     let address_a = format!("127.0.0.1:{port_a}");
-    write_config(
-        &home_a,
-        &format!(
-            "[daemon]\nport = {port_a}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
-        ),
-    );
-    write_config(
-        &home_b,
-        &format!(
-            "[daemon]\nport = {port_b}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
-        ),
-    );
+    write_config(&home_a, &loopback_config(port_a));
+    write_config(&home_b, &loopback_config(port_b));
 
     let mut daemon_a = Daemon::spawn(runtime_a, home_a.clone());
     let mut daemon_b = Daemon::spawn(runtime_b, home_b.clone());

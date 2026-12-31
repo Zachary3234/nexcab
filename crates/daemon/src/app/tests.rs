@@ -124,7 +124,7 @@ fn partial_reader_pool_failure_leaves_a_reopenable_database() {
     write_private_dir(&runtime);
     write_private_file(
         &home.join("config.toml"),
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
+        &crate::config::passive_test_config(),
     );
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -200,7 +200,7 @@ fn r04_blocked_admin_residual_frame_with_gateway_panic_exits_cleanly() {
     });
     write_private_file(
         &home.join("config.toml"),
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
+        &crate::config::passive_test_config(),
     );
     write_private_file(
         &home.join("services").join("svc.toml"),
@@ -356,12 +356,6 @@ fn write_publication_test_config(home: &Path, node_port: u16, gateway_port: u16,
     write_private_file(&home.join("config.toml"), &config);
 }
 
-/// Probes a free loopback port by binding and releasing port 0.
-fn probe_free_loopback_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("probe loopback port");
-    listener.local_addr().expect("probe addr").port()
-}
-
 /// Child driver for the publication contention tests: runs the real
 /// `run_daemon` with an optional single barrier stage so the parent can hold
 /// an external SQLite write lock before the first publication attempt.
@@ -502,9 +496,9 @@ fn startup_publication_short_external_lock_retries_and_publishes_once() {
     let barrier_dir = temp.path().join("barrier");
     write_private_dir(&runtime_dir);
     write_private_dir(&barrier_dir);
-    let node_port = probe_free_loopback_port();
-    let gateway_port = probe_free_loopback_port();
-    let pool_port = probe_free_loopback_port();
+    let node_port = crate::ports::free_port();
+    let gateway_port = crate::ports::free_port();
+    let pool_port = crate::ports::free_port();
     write_publication_test_config(&home, node_port, gateway_port, pool_port);
 
     let log_path = home.join("logs").join("nexcabd.log");
@@ -569,9 +563,9 @@ fn startup_publication_sustained_external_lock_fails_startup_and_cleans_listener
     let barrier_dir = temp.path().join("barrier");
     write_private_dir(&runtime_dir);
     write_private_dir(&barrier_dir);
-    let node_port = probe_free_loopback_port();
-    let gateway_port = probe_free_loopback_port();
-    let pool_port = probe_free_loopback_port();
+    let node_port = crate::ports::free_port();
+    let gateway_port = crate::ports::free_port();
+    let pool_port = crate::ports::free_port();
     write_publication_test_config(&home, node_port, gateway_port, pool_port);
 
     let log_path = home.join("logs").join("nexcabd.log");
@@ -654,9 +648,9 @@ fn startup_publication_stop_during_contention_wait_cancels_startup() {
     let barrier_dir = temp.path().join("barrier");
     write_private_dir(&runtime_dir);
     write_private_dir(&barrier_dir);
-    let node_port = probe_free_loopback_port();
-    let gateway_port = probe_free_loopback_port();
-    let pool_port = probe_free_loopback_port();
+    let node_port = crate::ports::free_port();
+    let gateway_port = crate::ports::free_port();
+    let pool_port = crate::ports::free_port();
     write_publication_test_config(&home, node_port, gateway_port, pool_port);
 
     let admin_socket = runtime_dir.join("nexcab").join("admin.sock");

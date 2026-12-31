@@ -163,11 +163,13 @@ pub(super) fn prepare(
     save(ctx, ledger)
 }
 
-pub(super) fn validate_config(path: &Path) -> Result<()> {
+pub(super) fn validate_config(path: &Path) -> Result<Config> {
     // Parser diagnostics can echo configuration values or complete TOML lines.
-    nexcab_daemon::config::load_config(path)
-        .map(|_| ())
-        .map_err(|_| blocked("the resulting configuration does not pass daemon validation"))
+    let invalid = "the resulting configuration does not pass daemon validation";
+    let text = fs::read_to_string(path).map_err(|_| blocked(invalid))?;
+    let config = config::parse_text(&text).map_err(|e| blocked(format!("{invalid}: {e}")))?;
+    nexcab_daemon::config::parse_config(&text).map_err(|_| blocked(invalid))?;
+    Ok(config)
 }
 
 fn prepare_config(ctx: &Context, ledger: &mut Value, p: &Preflight, path: &Path) -> Result<()> {
@@ -185,19 +187,14 @@ fn prepare_config(ctx: &Context, ledger: &mut Value, p: &Preflight, path: &Path)
         ))
     })?;
     fs::write(path, edited)?;
-    validate_config(path).map_err(|error| {
+    let parsed = validate_config(path).map_err(|error| {
         blocked(format!(
             "{error}; the original config is untouched and the staged copy is preserved for inspection"
         ))
     })?;
-    let parsed = parse_config(path).map_err(|error| {
-        blocked(format!(
-            "the transformed config cannot be parsed: {error}; the staged copy is preserved for inspection"
-        ))
-    })?;
     if let Some(keys) = config["expect"]["root_keys"].as_array() {
         for key in keys {
-            if !parsed["root_keys"]
+            if !parsed.snapshot["root_keys"]
                 .as_array()
                 .is_some_and(|actual| actual.contains(key))
             {

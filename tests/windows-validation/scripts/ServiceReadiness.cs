@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -279,8 +281,22 @@ internal static class ServiceReadiness
     private static string MakeHome(string name)
     {
         string home = Directory.CreateDirectory(Path.Combine(caseDir, name)).FullName;
-        File.WriteAllText(Path.Combine(home, "config.toml"),
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n");
+        var node = new TcpListener(IPAddress.Loopback, 0);
+        var gateway = new TcpListener(IPAddress.Loopback, 0);
+        try
+        {
+            node.Start();
+            gateway.Start();
+            File.WriteAllText(Path.Combine(home, "config.toml"),
+                "[daemon]\nport = " + Decimal(((IPEndPoint)node.LocalEndpoint).Port) +
+                "\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:" +
+                Decimal(((IPEndPoint)gateway.LocalEndpoint).Port) + "\"\n");
+        }
+        finally
+        {
+            gateway.Stop();
+            node.Stop();
+        }
         return home;
     }
 

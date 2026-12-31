@@ -9,13 +9,21 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::{free_port, free_port_on};
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_BUDGET: Duration = Duration::from_millis(200);
-/// Isolated `[daemon]` config: ephemeral loopback node listener (passive, like
-/// the former legacy default) plus an ephemeral loopback gateway listener.
-const GATEWAY_CONFIG_PORT_ZERO: &str =
-    "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n";
+
+fn isolated_gateway_config() -> String {
+    let node_port = free_port();
+    let gateway_port = free_port();
+    format!(
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+    )
+}
 
 fn nex_cab_binary() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_nexcabd"))
@@ -449,19 +457,21 @@ fn default_config_gateway_cli_restart_and_default_port_conflict() {
 }
 
 #[test]
-fn custom_config_port_zero_cli_flows_h1_h2_and_status_compatibility() {
+fn custom_gateway_port_preserves_cli_flows_h1_h2_and_status_compatibility() {
     let upstream = FixedUpstream::start(Duration::ZERO, "ok");
     // Unknown root keys (`setting`, `[other]`) are preserved and ignored; the
     // gateway listener comes from the `[daemon]` table.
-    let custom_config =
-        "# custom configuration\nsetting = 1\n\n[other]\nname = \"keep\"\n\n[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n"
-            .to_owned();
+    let node_port = free_port();
+    let gateway_port = free_port();
+    let custom_config = format!(
+        "# custom configuration\nsetting = 1\n\n[other]\nname = \"keep\"\n\n[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+    );
     let temp = setup_home(Some(&custom_config), &[]);
     let home = temp.path().join("home");
     let runtime = runtime_dir();
     let daemon = TestDaemon::spawn_and_wait(runtime.path(), &home);
     let addr = daemon.gateway_addr;
-    assert_ne!(addr.port(), 0);
+    assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], gateway_port)));
     assert_eq!(
         std::fs::read_to_string(home.join("config.toml")).expect("config preserved"),
         custom_config
@@ -566,7 +576,8 @@ fn custom_config_port_zero_cli_flows_h1_h2_and_status_compatibility() {
 fn invalid_config_and_log_failure_exit_nonzero_without_touching_existing_data() {
     let upstream = FixedUpstream::start(Duration::ZERO, "ok");
     let runtime = runtime_dir();
-    let temp = setup_home(Some(GATEWAY_CONFIG_PORT_ZERO), &[]);
+    let valid_config = isolated_gateway_config();
+    let temp = setup_home(Some(&valid_config), &[]);
     let home = temp.path().join("home");
     let daemon = TestDaemon::spawn_and_wait(runtime.path(), &home);
     let file = home.join("web.toml");
@@ -588,7 +599,7 @@ fn invalid_config_and_log_failure_exit_nonzero_without_touching_existing_data() 
         "[daemon]\ngateway = \"127.0.0.1:70000\"\n",
         "[daemon]\ngateway = 5080\n",
         "[daemon]\ngateway = \"[::ffff:127.0.0.1]:5080\"\n",
-        "[daemon\nport = 0\n",
+        "[daemon\nport = 5022\n",
     ];
     for invalid in invalid_configs {
         write_private_file(&home.join("config.toml"), invalid);
@@ -622,7 +633,7 @@ fn invalid_config_and_log_failure_exit_nonzero_without_touching_existing_data() 
     }
 
     // Log failure (log path is a directory) fails startup cleanly.
-    let log_fail_temp = setup_home(Some(GATEWAY_CONFIG_PORT_ZERO), &[]);
+    let log_fail_temp = setup_home(Some(&isolated_gateway_config()), &[]);
     let log_fail_home = log_fail_temp.path().join("home");
     std::fs::create_dir(log_fail_home.join("logs")).expect("create logs dir");
     std::fs::set_permissions(
@@ -642,7 +653,7 @@ fn invalid_config_and_log_failure_exit_nonzero_without_touching_existing_data() 
     assert!(!admin_socket(runtime.path()).exists());
 
     // Restore valid config and confirm original data remains usable.
-    write_private_file(&home.join("config.toml"), GATEWAY_CONFIG_PORT_ZERO);
+    write_private_file(&home.join("config.toml"), &valid_config);
     let daemon = TestDaemon::spawn_and_wait(runtime.path(), &home);
     let listed = run_cli(runtime.path(), &["service", "list"]);
     assert!(listed.status.success());
@@ -663,7 +674,8 @@ fn invalid_config_and_log_failure_exit_nonzero_without_touching_existing_data() 
 fn gateway_port_bind_failure_cleans_own_handles_and_preserves_occupant_and_data() {
     let upstream_test = FixedUpstream::start(Duration::ZERO, "ok");
     let runtime = runtime_dir();
-    let temp = setup_home(Some(GATEWAY_CONFIG_PORT_ZERO), &[]);
+    let valid_config = isolated_gateway_config();
+    let temp = setup_home(Some(&valid_config), &[]);
     let home = temp.path().join("home");
     // Seed existing identity/DB/service through one clean run.
     let seeded = TestDaemon::spawn_and_wait(runtime.path(), &home);
@@ -683,6 +695,7 @@ fn gateway_port_bind_failure_cleans_own_handles_and_preserves_occupant_and_data(
     // Occupy a fixed port with another service.
     let occupant = TcpListener::bind("127.0.0.1:0").expect("bind occupant");
     let occupied_addr = occupant.local_addr().expect("occupant addr");
+    let node_port = free_port();
     let occupant_thread = thread::spawn(move || {
         if let Ok((mut stream, _)) = occupant.accept() {
             let _ = stream.write_all(b"occupant");
@@ -690,7 +703,7 @@ fn gateway_port_bind_failure_cleans_own_handles_and_preserves_occupant_and_data(
         }
     });
     let fixed_config = format!(
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"{occupied_addr}\"\n"
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"{occupied_addr}\"\n"
     );
     write_private_file(&home.join("config.toml"), &fixed_config);
     let mut failing = TestDaemon::spawn(runtime.path(), &home);
@@ -728,7 +741,7 @@ fn gateway_port_bind_failure_cleans_own_handles_and_preserves_occupant_and_data(
     );
 
     // Fix config and restart with restored data.
-    write_private_file(&home.join("config.toml"), GATEWAY_CONFIG_PORT_ZERO);
+    write_private_file(&home.join("config.toml"), &valid_config);
     let recovered = TestDaemon::spawn_and_wait(runtime.path(), &home);
     let listed = run_cli(runtime.path(), &["service", "list"]);
     assert!(listed.status.success());
@@ -742,8 +755,8 @@ fn gateway_port_bind_failure_cleans_own_handles_and_preserves_occupant_and_data(
 #[test]
 fn existing_admin_endpoint_failure_preserves_other_daemon_and_cleanup() {
     let runtime = runtime_dir();
-    let home_a = setup_home(Some(GATEWAY_CONFIG_PORT_ZERO), &[]);
-    let home_b = setup_home(Some(GATEWAY_CONFIG_PORT_ZERO), &[]);
+    let home_a = setup_home(Some(&isolated_gateway_config()), &[]);
+    let home_b = setup_home(Some(&isolated_gateway_config()), &[]);
     let path_a = home_a.path().join("home");
     let path_b = home_b.path().join("home");
     let daemon_a = TestDaemon::spawn_and_wait(runtime.path(), &path_a);
@@ -789,7 +802,7 @@ fn shutdown_idle_keepalive_and_short_inflight_request_graceful() {
     let runtime = runtime_dir();
     let upstream = FixedUpstream::start(Duration::from_millis(60), "short");
     let temp = setup_home(
-        Some(GATEWAY_CONFIG_PORT_ZERO),
+        Some(&isolated_gateway_config()),
         &[("slow", &service_toml("/slow/", &upstream.url("/")))],
     );
     let home = temp.path().join("home");
@@ -834,7 +847,7 @@ fn shutdown_idle_keepalive_and_short_inflight_request_graceful() {
     let runtime2 = runtime_dir();
     let upstream2 = FixedUpstream::start(Duration::from_millis(60), "short");
     let temp2 = setup_home(
-        Some(GATEWAY_CONFIG_PORT_ZERO),
+        Some(&isolated_gateway_config()),
         &[("slow", &service_toml("/slow/", &upstream2.url("/")))],
     );
     let home2 = temp2.path().join("home");
@@ -1025,7 +1038,7 @@ fn service_setup_with_upstream(
 ) -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
     let runtime = runtime_dir();
     let temp = setup_home(
-        Some(GATEWAY_CONFIG_PORT_ZERO),
+        Some(&isolated_gateway_config()),
         &[("svc", &service_toml("/svc/", &format!("http://{addr}/")))],
     );
     let home = temp.path().join("home");
@@ -1290,22 +1303,24 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
 }
 
 #[test]
-fn ipv6_loopback_port_zero_starts_when_available() {
+fn ipv6_loopback_gateway_uses_configured_port_when_available() {
     if TcpListener::bind("[::1]:0").is_err() {
         eprintln!("IPv6 loopback unavailable; skipping IPv6 listener test");
         return;
     }
     let runtime = runtime_dir();
-    let temp = setup_home(
-        Some(
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"[::1]:0\"\n",
-        ),
-        &[],
+    let node_port = free_port();
+    let gateway_port = free_port_on("::1");
+    let config = format!(
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"[::1]:{gateway_port}\"\n"
     );
+    let temp = setup_home(Some(&config), &[]);
     let home = temp.path().join("home");
     let daemon = TestDaemon::spawn_and_wait(runtime.path(), &home);
-    assert!(daemon.gateway_addr.is_ipv6());
-    assert_ne!(daemon.gateway_addr.port(), 0);
+    assert_eq!(
+        daemon.gateway_addr.to_string(),
+        format!("[::1]:{gateway_port}")
+    );
     let addr = daemon.gateway_addr;
     let (status, _) = http_get(addr, "/api/directory");
     assert_eq!(status, 200);

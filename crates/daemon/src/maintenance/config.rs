@@ -1,18 +1,97 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 
+use nexcab_daemon::config::{
+    DEFAULT_DAEMON_PORT, DEFAULT_GATEWAY_ADDRESS, parse_gateway_address, parse_listener_port,
+    parse_tcp_pool_bounds,
+};
 use serde_json::{Map, Number, Value, json};
 use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 
-pub(super) fn parse(path: &Path) -> Option<Value> {
-    let document = fs::read_to_string(path).ok()?.parse::<DocumentMut>().ok()?;
-    if document.contains_key("node") || document.contains_key("gateway") {
-        return None;
+use super::{Result, rejected};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Config {
+    pub(super) snapshot: Value,
+    pub(super) node_port: u16,
+    pub(super) gateway: SocketAddr,
+}
+
+#[cfg(test)]
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            snapshot: Value::Null,
+            node_port: DEFAULT_DAEMON_PORT,
+            gateway: DEFAULT_GATEWAY_ADDRESS,
+        }
     }
-    let daemon = table_value(document.get("daemon")?.as_table_like()?)?;
+}
+
+pub(super) fn parse(path: &Path) -> Result<Config> {
+    let text = fs::read_to_string(path).map_err(|_| rejected("configuration parsing failed"))?;
+    parse_text(&text)
+}
+
+pub(super) fn parse_text(text: &str) -> Result<Config> {
+    // TOML and daemon parser errors can include configuration values.
+    let failed = || rejected("configuration parsing failed");
+    let document = text.parse::<DocumentMut>().map_err(|_| failed())?;
+    if document.contains_key("node") || document.contains_key("gateway") {
+        return Err(failed());
+    }
+    let daemon = document
+        .get("daemon")
+        .and_then(Item::as_table_like)
+        .ok_or_else(failed)?;
+    let node_port = match daemon.get("port") {
+        Some(item) => listener_port(item.as_integer())?,
+        None => DEFAULT_DAEMON_PORT,
+    };
+    let gateway = match daemon.get("gateway") {
+        Some(item) => gateway_address(item.as_str())?,
+        None => DEFAULT_GATEWAY_ADDRESS,
+    };
+    if let Some(pool) = daemon.get("tcp_pool") {
+        validate_tcp_pool(&item_value(pool).unwrap_or(Value::Null))?;
+    }
+    let daemon = table_value(daemon).ok_or_else(failed)?;
     let mut keys: Vec<_> = document.iter().map(|(key, _)| key).collect();
     keys.sort_unstable();
-    Some(json!({"parsed": true, "root_keys": keys, "daemon": daemon}))
+    Ok(Config {
+        snapshot: json!({"parsed": true, "root_keys": keys, "daemon": daemon}),
+        node_port,
+        gateway,
+    })
+}
+
+pub(super) fn listener_port(raw: Option<i64>) -> Result<u16> {
+    raw.and_then(|port| parse_listener_port(port).ok())
+        .ok_or_else(|| {
+            rejected("daemon.port must be a non-zero integer TCP port between 1 and 65535")
+        })
+}
+
+pub(super) fn validate_tcp_pool(pool: &Value) -> Result<()> {
+    if let Some([start, end]) = pool.as_array().map(Vec::as_slice)
+        && let (Some(start), Some(end)) = (start.as_i64(), end.as_i64())
+        && parse_tcp_pool_bounds([start, end]).is_ok()
+    {
+        return Ok(());
+    }
+    Err(rejected(
+        "daemon.tcp_pool must contain two non-zero ports between 1 and 65535 with start <= end",
+    ))
+}
+
+pub(super) fn gateway_address(raw: Option<&str>) -> Result<SocketAddr> {
+    raw.and_then(|text| parse_gateway_address(text).ok())
+        .ok_or_else(|| {
+            rejected(
+                "daemon.gateway must be a numeric IP:port address with a non-zero port between 1 and 65535",
+            )
+        })
 }
 
 fn table_value(table: &dyn TableLike) -> Option<Value> {

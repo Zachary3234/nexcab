@@ -544,7 +544,7 @@ mod tests {
             directory.clone(),
             Arc::new(registry),
         ));
-        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listen = SocketAddr::from(([127, 0, 0, 1], crate::ports::free_port()));
         let config = DaemonConfig {
             node_listener: NodeListener {
                 port: listen.port(),

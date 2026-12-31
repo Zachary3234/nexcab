@@ -54,10 +54,9 @@ const QUERY_BUDGET: Duration = Duration::from_millis(700);
 /// Scenario attempts before giving up; each attempt uses a fresh home.
 const MAX_ATTEMPTS: usize = 3;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
-}
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
 
 fn write_config(home: &Path, gateway_port: u16, node_port: u16) {
     std::fs::DirBuilder::new()

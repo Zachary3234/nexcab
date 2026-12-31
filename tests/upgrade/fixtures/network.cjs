@@ -14,12 +14,6 @@ async function listen(host, port) {
 
 async function main([mode, ...args]) {
   switch (mode) {
-    case "port": {
-      const server = await listen("127.0.0.1", 0);
-      console.log(server.address().port);
-      server.close();
-      break;
-    }
     case "listen": {
       const [host, port] = args;
       await listen(host, Number(port));

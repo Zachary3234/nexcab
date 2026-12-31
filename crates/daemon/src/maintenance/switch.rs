@@ -171,7 +171,7 @@ fn check_config(ctx: &Context, artifacts: &Value, staged: &Path) -> Result<()> {
             "the staged config digest does not match the recorded staged config digest",
         ));
     }
-    stage::validate_config(staged)
+    stage::validate_config(staged).map(|_| ())
 }
 
 fn check_database(ledger: &Value, p: &Preflight, db: &Path, prepared: bool) -> Result<()> {

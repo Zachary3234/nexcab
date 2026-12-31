@@ -152,6 +152,17 @@ pub(super) fn probe_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+fn verification_gateway(ctx: &Context) -> Result<SocketAddr> {
+    if !plain_file(&ctx.config_path) {
+        return Err(blocked(
+            "the verification config is missing or unsafe; the gateway address cannot be verified",
+        ));
+    }
+    parse_config(&ctx.config_path)
+        .map(|config| config.gateway)
+        .map_err(|error| blocked(format!("cannot verify the listener configuration: {error}")))
+}
+
 fn check_instance(
     ctx: &Context,
     runtime: &Path,
@@ -161,6 +172,9 @@ fn check_instance(
 ) -> Result<()> {
     let status =
         wait_ready(&ctx.program_dir, runtime, process.as_deref_mut()).ok_or_else(|| {
+            if let Err(error) = verification_gateway(ctx) {
+                return error;
+            }
             let subject = if managed { "service" } else { "daemon" };
             let prefix = if !managed
                 && process
@@ -198,45 +212,23 @@ fn check_instance(
             short_output(&output.stderr)
         )));
     }
-    if !plain_file(&ctx.config_path) {
-        return Err(blocked(format!(
-            "the post-switch config is missing ({}); the gateway address cannot be verified",
-            ctx.config_path.display()
-        )));
-    }
-    let config = parse_config(&ctx.config_path)
-        .map_err(|error| blocked(format!("the post-switch config cannot be parsed: {error}")))?;
-    let gateway = gateway_address(&config).map_err(|error| {
-        blocked(format!(
-            "the configured gateway address is invalid: {error}"
-        ))
-    })?;
-    if gateway.port() == 0 {
-        return Err(blocked(
-            "gateway configuration error: the configured gateway port is 0 (ephemeral) and cannot be verified; configure a fixed daemon.gateway port",
-        ));
-    }
+    let gateway = verification_gateway(ctx)?;
     let probe = SocketAddr::new(probe_ip(gateway.ip()), gateway.port());
     if TcpStream::connect_timeout(&probe, Duration::from_secs(3)).is_err() {
-        return Err(blocked(format!(
-            "the gateway port {} on {} is not listening after the switch",
-            gateway.port(),
-            probe.ip()
-        )));
+        return Err(blocked(
+            "the gateway port configured by daemon.gateway is not listening",
+        ));
     }
     let pid = match process.as_ref() {
         Some(process) => Some(process.pid()),
         None => platform::managed_pid(ctx),
     }
-    .ok_or_else(|| blocked(format!(
-        "the gateway port {} listener cannot be attributed to the started daemon (no daemon pid available)",
-        gateway.port()
-    )))?;
+    .ok_or_else(|| {
+        blocked("the gateway listener cannot be attributed to the started daemon (no daemon pid available)")
+    })?;
     if !platform::listener_matches(gateway, pid) {
         return Err(blocked(format!(
-            "the gateway port {} on {} is listened on by an unrelated process or only on a different local address (expected daemon pid {pid})",
-            gateway.port(),
-            gateway.ip()
+            "the gateway port configured by daemon.gateway is listened on by an unrelated process or only on a different local address (expected daemon pid {pid})"
         )));
     }
     if !endpoint_matches(runtime, process) {
@@ -466,8 +458,10 @@ pub(in crate::maintenance) fn verify_restored(
         ..Context::default()
     };
     let runtime = platform::make_runtime(&opid(), true)?;
+    // The backed-up daemon may predate the fixed-port configuration rule.
     let launch = check_database(&ctx.db_path, &expected, "pre-start restored database")
-        .and_then(|()| platform::launch(program, home, &runtime));
+        .and_then(|()| verification_gateway(&ctx))
+        .and_then(|_| platform::launch(program, home, &runtime));
     let (mut child, mut problem) = match launch {
         Ok(child) => (Some(child), None),
         Err(error) => (None, Some(error)),

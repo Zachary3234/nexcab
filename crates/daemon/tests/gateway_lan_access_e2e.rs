@@ -6,8 +6,8 @@
 //!
 //! Readiness is verified with the management IPC handshake: the `status` RPC
 //! must succeed. Socket existence and fixed waits are never the readiness
-//! signal. The actual gateway address (for ephemeral ports) is read from the
-//! `gateway listening:` startup log, which is address discovery only.
+//! signal. The gateway address reported by the startup log is checked against
+//! the configured listener.
 
 #![cfg(unix)]
 
@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 use nexcab_client::AdminClient;
 use nexcab_platform::AdminEndpoint;
+
+#[path = "common/ports.rs"]
+mod ports;
+use ports::{free_port, free_port_on};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,11 +44,6 @@ fn write_private_file(path: &Path, content: &str) {
     std::fs::write(path, content).expect("write private file");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .expect("set private file permissions");
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
 }
 
 fn ipv6_loopback_available() -> bool {
@@ -321,20 +320,21 @@ fn assert_port_bindable(addr: SocketAddr) {
 /// warning; non-loopback and wildcard forms warn and still serve.
 #[test]
 fn dual_stack_gateway_listen_forms_and_warnings() {
-    // IPv4 loopback: local trust domain, no warning, serves on the ephemeral port.
+    // IPv4 loopback: local trust domain, no warning, serves on the configured port.
     {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("run-v4-loopback");
         let home = temp.path().join("home-v4-loopback");
-        let daemon = TestDaemon::spawn(
-            &runtime,
-            &home,
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n",
-            &[],
+        let node_port = free_port();
+        let gateway_port = free_port();
+        let config = format!(
+            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
         );
-        assert!(daemon.gateway_addr.ip().is_ipv4());
-        assert!(daemon.gateway_addr.ip().is_loopback());
-        assert_ne!(daemon.gateway_addr.port(), 0);
+        let daemon = TestDaemon::spawn(&runtime, &home, &config, &[]);
+        assert_eq!(
+            daemon.gateway_addr.to_string(),
+            format!("127.0.0.1:{gateway_port}")
+        );
         let log = daemon.read_log();
         assert!(
             !log.contains("security warning"),
@@ -350,15 +350,16 @@ fn dual_stack_gateway_listen_forms_and_warnings() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("run-v6-loopback");
         let home = temp.path().join("home-v6-loopback");
-        let daemon = TestDaemon::spawn(
-            &runtime,
-            &home,
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"[::1]:0\"\n",
-            &[],
+        let node_port = free_port();
+        let gateway_port = free_port_on("::1");
+        let config = format!(
+            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"[::1]:{gateway_port}\"\n"
         );
-        assert!(daemon.gateway_addr.ip().is_ipv6());
-        assert_eq!(daemon.gateway_addr.ip().to_string(), "::1");
-        assert_ne!(daemon.gateway_addr.port(), 0);
+        let daemon = TestDaemon::spawn(&runtime, &home, &config, &[]);
+        assert_eq!(
+            daemon.gateway_addr.to_string(),
+            format!("[::1]:{gateway_port}")
+        );
         let log = daemon.read_log();
         assert!(
             !log.contains("security warning"),
@@ -372,11 +373,12 @@ fn dual_stack_gateway_listen_forms_and_warnings() {
     // IPv4 wildcard: explicit non-loopback exposure warns and serves.
     {
         let port = free_port();
+        let node_port = free_port();
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("run-v4-wildcard");
         let home = temp.path().join("home-v4-wildcard");
         let config = format!(
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"0.0.0.0:{port}\"\n"
+            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"0.0.0.0:{port}\"\n"
         );
         let daemon = TestDaemon::spawn(&runtime, &home, &config, &[]);
         assert_eq!(daemon.gateway_addr.to_string(), format!("0.0.0.0:{port}"));
@@ -402,12 +404,13 @@ fn dual_stack_gateway_listen_forms_and_warnings() {
 
     // IPv6 wildcard: explicit non-loopback exposure over IPv6 warns and serves.
     if ipv6_wildcard_available() {
-        let port = free_port();
+        let port = free_port_on("::1");
+        let node_port = free_port();
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("run-v6-wildcard");
         let home = temp.path().join("home-v6-wildcard");
         let config = format!(
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"[::]:{port}\"\n"
+            "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"[::]:{port}\"\n"
         );
         let daemon = TestDaemon::spawn(&runtime, &home, &config, &[]);
         assert_eq!(daemon.gateway_addr.to_string(), format!("[::]:{port}"));
@@ -440,10 +443,14 @@ fn forged_forwarding_headers_do_not_change_access_or_dial_upstream() {
     let temp = tempfile::tempdir().expect("tempdir");
     let runtime = temp.path().join("run-forged");
     let home = temp.path().join("home-forged");
-    let config = "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:0\"\n";
+    let node_port = free_port();
+    let gateway_port = free_port();
+    let config = format!(
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway_port}\"\n"
+    );
     let service = service_toml("/svc/", &upstream.url("/"));
     let services = [("svc", service.as_str())];
-    let daemon = TestDaemon::spawn(&runtime, &home, config, &services);
+    let daemon = TestDaemon::spawn(&runtime, &home, &config, &services);
     let addr = daemon.gateway_addr;
 
     let forged = [
@@ -513,27 +520,25 @@ fn invalid_gateway_config_rejected_before_bind_without_upstream() {
     let legacy_gateway_port = free_port();
     for (invalid, expected) in [
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"localhost:5080\"\n"
-                .to_owned(),
+            "[daemon]\nlisten = [\"127.0.0.1\"]\ngateway = \"localhost:5080\"\n".to_owned(),
             "invalid [daemon] config",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1\"\n".to_owned(),
+            "[daemon]\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1\"\n".to_owned(),
             "invalid [daemon] config",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:70000\"\n"
-                .to_owned(),
+            "[daemon]\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:70000\"\n".to_owned(),
             "invalid [daemon] config",
         ),
         (
-            "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"[::ffff:127.0.0.1]:5080\"\n"
+            "[daemon]\nlisten = [\"127.0.0.1\"]\ngateway = \"[::ffff:127.0.0.1]:5080\"\n"
                 .to_owned(),
             "IPv4-mapped IPv6",
         ),
         (
             format!(
-                "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:0\"\n\
+                "[daemon]\nlisten = [\"127.0.0.1\"]\ngateway = \"127.0.0.1:5080\"\n\
                  [gateway]\nlisten = \"127.0.0.1:{legacy_gateway_port}\"\n"
             ),
             "unsupported prototype config section [gateway]",
@@ -616,6 +621,7 @@ fn non_loopback_tcp_redirect_is_rejected_without_location() {
     };
     let upstream = CountingUpstream::start("ok");
     let port = free_port();
+    let node_port = free_port();
     let service = format!(
         "name = \"TCP redirect\"\n[[entries]]\nid = \"echo\"\nendpoint_type = \"tcp_port\"\nupstream = \"127.0.0.1:{}\"\n",
         upstream.addr.port()
@@ -624,7 +630,7 @@ fn non_loopback_tcp_redirect_is_rejected_without_location() {
     let runtime = temp.path().join("run-tcp-redirect");
     let home = temp.path().join("home-tcp-redirect");
     let config = format!(
-        "[daemon]\nport = 0\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"0.0.0.0:{port}\"\n"
+        "[daemon]\nport = {node_port}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"0.0.0.0:{port}\"\n"
     );
     let daemon = TestDaemon::spawn(&runtime, &home, &config, &[("tcp", &service)]);
 

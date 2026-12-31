@@ -960,6 +960,7 @@ fn initialize_new(
     home: HomeLayout,
     owner: StartupOwner<'_>,
 ) -> Result<DaemonRuntime, RuntimeError> {
+    validate_config_read_only(&home)?;
     // Full private layout, config, identity, staging database, hard-link commit.
     home.prepare()?;
     ensure_config_file(&home.config_path())?;
@@ -1465,11 +1466,11 @@ mod tests {
             fs::read_to_string(&config).expect("config"),
             INITIAL_CONFIG_CONTENT
         );
-        fs::write(&config, "[daemon]\nport = 0\n").expect("custom config");
+        fs::write(&config, "[daemon]\nport = 5023\n").expect("custom config");
         ensure_config_file(&config).expect("existing config accepted");
         assert_eq!(
             fs::read_to_string(&config).expect("config"),
-            "[daemon]\nport = 0\n"
+            "[daemon]\nport = 5023\n"
         );
         fs::write(&config, b"custom").expect("custom");
         fs::remove_file(&config).expect("remove");

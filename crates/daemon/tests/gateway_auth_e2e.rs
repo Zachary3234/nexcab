@@ -7,7 +7,7 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 use nexcab_client::{AdminClient, AdminError};
 use nexcab_platform::AdminEndpoint;
 
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -25,11 +29,6 @@ const WRONG_TOKEN: &str = "e2e-wrong-token";
 
 fn endpoint_for(runtime_dir: &Path) -> AdminEndpoint {
     AdminEndpoint::from_path(runtime_dir.join("nexcab").join("admin.sock"))
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
 }
 
 fn write_config(home: &Path, config: &str) {
@@ -317,11 +316,11 @@ fn parse_probe(raw: &str) -> ProbeResponse {
     }
 }
 
-fn enabled_config(port: u16) -> String {
+fn enabled_config(node_port: u16, port: u16) -> String {
     format!(
         "\
 [daemon]
-port = 0
+port = {node_port}
 listen = [\"127.0.0.1\"]
 mode = \"passive\"
 gateway = \"127.0.0.1:{port}\"
@@ -339,7 +338,8 @@ fn enabled_gateway_auth_gates_the_local_entry_and_logs_no_credentials() {
     let home = temp.path().join("home-auth");
     let runtime = temp.path().join("run-auth");
     let port = free_port();
-    write_config(&home, &enabled_config(port));
+    let node_port = free_port();
+    write_config(&home, &enabled_config(node_port, port));
     let daemon = Daemon::spawn(runtime, home.clone());
     daemon.wait_ready();
     let addr = parse_gateway_addr(&daemon.read_log());
@@ -420,12 +420,13 @@ fn disabled_gateway_auth_keeps_the_trusted_network_default() {
     let home = temp.path().join("home-noauth");
     let runtime = temp.path().join("run-noauth");
     let port = free_port();
+    let node_port = free_port();
     write_config(
         &home,
         &format!(
             "\
 [daemon]
-port = 0
+port = {node_port}
 listen = [\"127.0.0.1\"]
 mode = \"passive\"
 gateway = \"127.0.0.1:{port}\"
@@ -452,6 +453,7 @@ fn invalid_gateway_auth_config_fails_startup_before_binding() {
     let home = temp.path().join("home-badauth");
     let runtime = temp.path().join("run-badauth");
     let port = free_port();
+    let node_port = free_port();
     // Enabled without tokens fails closed at config validation, before any
     // listener binds.
     write_config(
@@ -459,7 +461,7 @@ fn invalid_gateway_auth_config_fails_startup_before_binding() {
         &format!(
             "\
 [daemon]
-port = 0
+port = {node_port}
 listen = [\"127.0.0.1\"]
 mode = \"passive\"
 gateway = \"127.0.0.1:{port}\"
@@ -495,10 +497,11 @@ fn withdrawn_token_fails_auth_after_config_change_and_restart() {
     let home = temp.path().join("home-withdraw");
     let runtime = temp.path().join("run-withdraw");
     let port = free_port();
+    let node_port = free_port();
 
     // First generation: the token is configured; it authenticates and seeds a
     // session cookie.
-    write_config(&home, &enabled_config(port));
+    write_config(&home, &enabled_config(node_port, port));
     let daemon = Daemon::spawn(runtime.clone(), home.clone());
     daemon.wait_ready();
     let addr = parse_gateway_addr(&daemon.read_log());
@@ -519,7 +522,7 @@ fn withdrawn_token_fails_auth_after_config_change_and_restart() {
         &format!(
             "\
 [daemon]
-port = 0
+port = {node_port}
 listen = [\"127.0.0.1\"]
 mode = \"passive\"
 gateway = \"127.0.0.1:{port}\"

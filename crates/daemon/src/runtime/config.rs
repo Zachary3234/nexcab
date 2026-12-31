@@ -58,7 +58,7 @@ pub const DAEMON_CONFIG_TEMPLATE: &str = "\
 # Defaults to the system host name. It does not change the node identity.
 # name = \"home-pc\"
 
-# TCP port for the SSH node listener.
+# TCP port for the SSH node listener (1-65535).
 # port = 5022
 
 # IP addresses the SSH node listener binds to.
@@ -69,7 +69,7 @@ pub const DAEMON_CONFIG_TEMPLATE: &str = "\
 # Peer connection mode: \"active\" dials enrolled peers, \"passive\" only accepts.
 # mode = \"active\"
 
-# HTTP gateway listener as a numeric IP:port address.
+# HTTP gateway listener as a numeric IP:port address (port 1-65535).
 # A non-loopback address is allowed explicitly and logs a startup security
 # warning: clients that can reach it may use the gateway and the remote node
 # services it routes to. Firewall rules are never changed by the daemon.
@@ -143,7 +143,7 @@ impl fmt::Display for TcpPool {
 /// SSH node listener port and bind IP list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeListener {
-    /// TCP port shared by all bound sockets (0 requests an ephemeral port).
+    /// Fixed TCP port shared by all bound sockets.
     pub port: u16,
     /// Explicit bind IP list; empty means all IPv4 and IPv6 interfaces.
     pub listen: Vec<IpAddr>,
@@ -245,7 +245,7 @@ impl From<io::Error> for ConfigError {
 pub struct DaemonConfig {
     /// Display-only node name (defaults to the system host name).
     pub name: String,
-    /// HTTP gateway listener address; port 0 requests an ephemeral port.
+    /// HTTP gateway listener address with a fixed port.
     pub gateway_listen: SocketAddr,
     /// Peer connection mode; defaults to active.
     pub node_mode: NodeMode,
@@ -449,8 +449,12 @@ fn parse_daemon_entries<'a>(
                 config.name = parse_daemon_name(value)?;
             }
             "port" => {
-                let value = daemon_value("port", value)?;
-                config.node_listener.port = parse_daemon_port(value)?;
+                let port = daemon_value("port", value)?.as_integer().ok_or_else(|| {
+                    ConfigError::InvalidDaemon(
+                        "daemon.port must be an integer between 1 and 65535".to_owned(),
+                    )
+                })?;
+                config.node_listener.port = parse_listener_port(port)?;
             }
             "listen" => {
                 let value = daemon_value("listen", value)?;
@@ -461,8 +465,10 @@ fn parse_daemon_entries<'a>(
                 config.node_mode = parse_daemon_mode(value)?;
             }
             "gateway" => {
-                let value = daemon_value("gateway", value)?;
-                config.gateway_listen = parse_daemon_gateway(value)?;
+                let address = daemon_value("gateway", value)?.as_str().ok_or_else(|| {
+                    ConfigError::InvalidDaemon("daemon.gateway must be a numeric IP:port string (for example \"127.0.0.1:5080\")".to_owned())
+                })?;
+                config.gateway_listen = parse_gateway_address(address)?;
             }
             "tcp_pool" => {
                 let value = daemon_value("tcp_pool", value)?;
@@ -504,14 +510,16 @@ fn parse_daemon_name(value: &Value) -> Result<String, ConfigError> {
     Ok(trimmed.to_owned())
 }
 
-fn parse_daemon_port(value: &Value) -> Result<u16, ConfigError> {
-    let raw = value.as_integer().ok_or_else(|| {
-        ConfigError::InvalidDaemon("daemon.port must be an integer between 0 and 65535".to_owned())
-    })?;
-    u16::try_from(raw).map_err(|_| {
-        ConfigError::InvalidDaemon(format!(
-            "daemon.port {raw} is out of range (must be between 0 and 65535)"
-        ))
+fn checked_port(raw: i64) -> Option<u16> {
+    u16::try_from(raw).ok().filter(|port| *port != 0)
+}
+
+/// Checks the node listener port for startup and offline maintenance.
+pub fn parse_listener_port(raw: i64) -> Result<u16, ConfigError> {
+    checked_port(raw).ok_or_else(|| {
+        ConfigError::InvalidDaemon(
+            "daemon.port must be a non-zero TCP port between 1 and 65535".to_owned(),
+        )
     })
 }
 
@@ -557,18 +565,18 @@ fn parse_daemon_mode(value: &Value) -> Result<NodeMode, ConfigError> {
     }
 }
 
-fn parse_daemon_gateway(value: &Value) -> Result<SocketAddr, ConfigError> {
-    let text = value.as_str().ok_or_else(|| {
-        ConfigError::InvalidDaemon(
-            "daemon.gateway must be a numeric IP:port string (for example \"127.0.0.1:5080\")"
-                .to_owned(),
-        )
-    })?;
+/// Checks the gateway bind address for startup and offline maintenance.
+pub fn parse_gateway_address(text: &str) -> Result<SocketAddr, ConfigError> {
     let address = text.parse::<SocketAddr>().map_err(|_| {
         ConfigError::InvalidDaemon(format!(
             "daemon.gateway {text:?} must be a numeric IP:port address (for example \"127.0.0.1:5080\")"
         ))
     })?;
+    if address.port() == 0 {
+        return Err(ConfigError::InvalidDaemon(
+            "daemon.gateway requires a non-zero TCP port between 1 and 65535".to_owned(),
+        ));
+    }
     // An IPv4-mapped IPv6 listen address is ambiguous: its loopback
     // classification and bind behavior depend on the OS dual-stack semantics.
     // Require the plain IPv4 or IPv6 form so the trust model stays explicit.
@@ -594,30 +602,37 @@ fn parse_daemon_tcp_pool(value: &Value) -> Result<TcpPool, ConfigError> {
             array.len()
         )));
     }
-    let mut bounds = [0u16; 2];
+    let mut bounds = [0; 2];
     for (index, item) in array.iter().enumerate() {
-        let raw = item.as_integer().ok_or_else(|| {
+        bounds[index] = item.as_integer().ok_or_else(|| {
             ConfigError::InvalidDaemon("daemon.tcp_pool entries must be integers".to_owned())
         })?;
-        bounds[index] = u16::try_from(raw)
-            .ok()
-            .filter(|port| *port > 0)
-            .ok_or_else(|| {
-                ConfigError::InvalidDaemon(format!(
-                    "daemon.tcp_pool entry {raw} must be a TCP port between 1 and 65535"
-                ))
-            })?;
     }
-    if bounds[0] > bounds[1] {
+    parse_tcp_pool_bounds(bounds)
+}
+
+/// Checks the inclusive mapping range for startup and offline maintenance.
+pub fn parse_tcp_pool_bounds(bounds: [i64; 2]) -> Result<TcpPool, ConfigError> {
+    let [Some(start), Some(end)] = bounds.map(checked_port) else {
         return Err(ConfigError::InvalidDaemon(format!(
-            "daemon.tcp_pool [{}, {}] must satisfy start <= end",
-            bounds[0], bounds[1]
+            "daemon.tcp_pool {bounds:?} must contain non-zero TCP ports between 1 and 65535"
+        )));
+    };
+    if start > end {
+        return Err(ConfigError::InvalidDaemon(format!(
+            "daemon.tcp_pool [{start}, {end}] must satisfy start <= end"
         )));
     }
-    Ok(TcpPool {
-        start: bounds[0],
-        end: bounds[1],
-    })
+    Ok(TcpPool { start, end })
+}
+
+#[cfg(test)]
+pub(crate) fn passive_test_config() -> String {
+    let node = crate::ports::free_port();
+    let gateway = crate::ports::free_port();
+    format!(
+        "[daemon]\nport = {node}\nlisten = [\"127.0.0.1\"]\nmode = \"passive\"\ngateway = \"127.0.0.1:{gateway}\"\n"
+    )
 }
 
 /// Returns the system host name used as the default display-only node name.
@@ -696,7 +711,7 @@ mod tests {
         let content = "\
 [daemon]
 name = \"home-pc\"
-port = 0
+port = 1
 listen = [\"127.0.0.1\", \"::1\"]
 mode = \"passive\"
 gateway = \"192.168.1.20:5080\"
@@ -707,7 +722,7 @@ tcp_pool = [50001, 50001]
         assert_eq!(
             config.node_listener,
             NodeListener {
-                port: 0,
+                port: 1,
                 listen: vec![
                     "127.0.0.1".parse().expect("ipv4"),
                     "::1".parse().expect("ipv6"),
@@ -725,11 +740,11 @@ tcp_pool = [50001, 50001]
         );
         assert!(config.gateway_exposure_warning().is_some());
 
-        let inline = "daemon = { name = \"box\", port = 5022, mode = \"active\", gateway = \"127.0.0.1:0\", tcp_pool = [1, 65535] }\n";
+        let inline = "daemon = { name = \"box\", port = 5022, mode = \"active\", gateway = \"127.0.0.1:65535\", tcp_pool = [1, 65535] }\n";
         let config = parse_config(inline).expect("inline daemon table");
         assert_eq!(config.name, "box");
         assert_eq!(config.node_mode, NodeMode::Active);
-        assert_eq!(config.gateway_listen.to_string(), "127.0.0.1:0");
+        assert_eq!(config.gateway_listen.to_string(), "127.0.0.1:65535");
         assert_eq!(
             config.node_listener,
             NodeListener {
@@ -808,7 +823,7 @@ tcp_pool = [50001, 50001]
             ("node = 1\n[daemon]\n".to_owned(), "[node]"),
             ("[[node]]\n".to_owned(), "[node]"),
             (
-                format!("daemon = {{ port = 0 }}\nnode = {{ peers = {{ \"{peer}\" = [\"127.0.0.1:5000\"] }} }}\n"),
+                format!("daemon = {{ port = 5022 }}\nnode = {{ peers = {{ \"{peer}\" = [\"127.0.0.1:5000\"] }} }}\n"),
                 "[node.peers]",
             ),
             (
@@ -865,6 +880,33 @@ tcp_pool = [50001, 50001]
                 let message = error.to_string();
                 assert!(message.contains("unknown field"), "{message}");
             }
+        }
+    }
+
+    #[test]
+    fn fixed_ports_apply_to_tables_and_inline_config() {
+        for (field, invalid) in [
+            ("port", "0"),
+            ("gateway", "\"127.0.0.1:0\""),
+            ("gateway", "\"0.0.0.0:0\""),
+            ("gateway", "\"[::1]:0\""),
+            ("gateway", "\"[::]:0\""),
+        ] {
+            for input in [
+                format!("[daemon]\n{field} = {invalid}\n"),
+                format!("daemon = {{ {field} = {invalid} }}\n"),
+            ] {
+                let error = parse_config(&input).expect_err("zero is not a fixed port");
+                let message = error.to_string();
+                assert!(message.contains(&format!("daemon.{field}")), "{message}");
+                assert!(message.contains("non-zero"), "{message}");
+            }
+        }
+        for port in [1, u16::MAX] {
+            let input = format!("[daemon]\nport = {port}\ngateway = \"[::1]:{port}\"\n");
+            let config = parse_config(&input).expect("boundary ports");
+            assert_eq!(config.node_listener.port, port);
+            assert_eq!(config.gateway_listen.port(), port);
         }
     }
 
@@ -930,7 +972,6 @@ tcp_pool = [50001, 50001]
         // accepted; the listen address is the trust boundary.
         for (content, expected) in [
             ("[daemon]\ngateway = \"127.0.0.1:5080\"\n", "127.0.0.1:5080"),
-            ("[daemon]\ngateway = \"127.0.0.1:0\"\n", "127.0.0.1:0"),
             ("[daemon]\ngateway = \"[::1]:5080\"\n", "[::1]:5080"),
             ("[daemon]\ngateway = \"0.0.0.0:5080\"\n", "0.0.0.0:5080"),
             ("[daemon]\ngateway = \"[::]:5080\"\n", "[::]:5080"),
@@ -977,7 +1018,7 @@ tcp_pool = [50001, 50001]
 
     #[test]
     fn gateway_auth_defaults_to_disabled() {
-        let daemon = parse_config("[daemon]\ngateway = \"127.0.0.1:0\"\n").expect("daemon config");
+        let daemon = parse_config("[daemon]\n").expect("daemon config");
         assert!(!daemon.gateway_auth.enabled);
         assert!(daemon.gateway_auth.tokens.is_empty());
 
@@ -990,13 +1031,13 @@ tcp_pool = [50001, 50001]
     #[test]
     fn parses_gateway_auth_table_and_inline_forms() {
         let table = parse_config(
-            "[daemon]\ngateway = \"127.0.0.1:0\"\n[gateway_auth]\nenabled = true\ntokens = [\"tok-a\", \"tok-b\"]\n",
+            "[daemon]\ngateway = \"127.0.0.1:5080\"\n[gateway_auth]\nenabled = true\ntokens = [\"tok-a\", \"tok-b\"]\n",
         )
         .expect("gateway auth table");
         assert!(table.gateway_auth.enabled);
         assert_eq!(table.gateway_auth.tokens, vec!["tok-a", "tok-b"]);
 
-        let inline = "daemon = { gateway = \"127.0.0.1:0\" }\ngateway_auth = { enabled = true, tokens = [\"tok-a\"] }\n";
+        let inline = "daemon = { gateway = \"127.0.0.1:5080\" }\ngateway_auth = { enabled = true, tokens = [\"tok-a\"] }\n";
         let inline = parse_config(inline).expect("gateway auth inline");
         assert!(inline.gateway_auth.enabled);
         assert_eq!(inline.gateway_auth.tokens, vec!["tok-a"]);
