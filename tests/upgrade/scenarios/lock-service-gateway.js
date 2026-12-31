@@ -621,20 +621,28 @@ test("shared upgrade lock: stale takeover, non-terminal ledger guard, rotation a
     const stateDirBefore = snapshotTree(stateDir);
     const programBeforeTree = snapshotTree(scene.installDir);
     const ledgerBefore = fs.readFileSync(stateFile, "utf8");
-    const holder = spawn("flock", ["-xn", lockPath, "-c", "sleep 30"], { stdio: "ignore", detached: true });
+    // Keep the lock until the parent closes the pipe, even on slow builds.
+    // With --no-fork the reader is the only process that inherits the lock.
+    const holder = spawn("flock", ["-xnF", lockPath, "cat"], { stdio: ["pipe", "ignore", "ignore"] });
+    const conflict = 91;
+    const lockStatus = () => spawnSync("flock", ["-xn", "-E", String(conflict), lockPath, "true"]).status;
+    const assertHeld = (step) => assert.equal(lockStatus(), conflict, `upgrade lock lost during ${step}`);
     try {
-      await waitFor(() => spawnSync("flock", ["-xn", lockPath, "true"]).status !== 0, 15000, "the bash-compatible lock holder did not take the lock");
+      await waitFor(() => lockStatus() === conflict, 15000, "the bash-compatible lock holder did not take the lock");
       result = runUpgrade(bExtract, bArchive, scene);
+      assertHeld("upgrade");
       assert.equal(result.status, ENGINE.EXIT_REJECTED, `upgrade vs lock: ${combinedOutput(result)}`);
       const installed = run("bash", [path.join(bExtract, "install.sh"), "--prefix", scene.prefix, "--home", scene.home, "--no-service"], {
         env: { ...process.env, HOME: scene.homeRoot },
       });
+      assertHeld("install");
       assert.notEqual(installed.status, 0, "install must be rejected while the upgrade lock is held");
       assert.match(combinedOutput(installed), /in progress|upgrade lock|flock/i);
       assert.equal(fileSha256(path.join(scene.installDir, "bin", "nexcabd")), programBefore, "install changed the program while locked");
       const uninstall = run("bash", [path.join(bExtract, "uninstall.sh"), "--prefix", scene.prefix, "--home", scene.home], {
         env: { ...process.env, HOME: scene.homeRoot },
       });
+      assertHeld("uninstall");
       assert.notEqual(uninstall.status, 0, "uninstall must be rejected while the upgrade lock is held");
       assert.match(combinedOutput(uninstall), /in progress|upgrade lock|flock/i);
       assert.ok(fs.existsSync(path.join(scene.installDir, "bin", "nexcabd")), "uninstall removed the program while locked");
@@ -642,6 +650,7 @@ test("shared upgrade lock: stale takeover, non-terminal ledger guard, rotation a
       // acquire or write the upgrade lock, even while another process holds
       // it. It must return 0 without modifying the ledger/state/DB/program.
       const recover = runUpgradeTool(bExtract, recoverArgs(scene), scene);
+      assertHeld("completed recover");
       assert.equal(recover.status, ENGINE.EXIT_OK, `completed read-only recover must exit 0 despite held lock: ${combinedOutput(recover)}`);
       assert.match(combinedOutput(recover), /read-only|no-op/i, "completed recover reports read-only no-op");
       assert.deepEqual(snapshotTree(stateDir), stateDirBefore, "read-only completed recover wrote no state or lock file");
@@ -660,6 +669,7 @@ test("shared upgrade lock: stale takeover, non-terminal ledger guard, rotation a
         ],
         scene,
       );
+      assertHeld("restore");
       assert.equal(restore.status, ENGINE.EXIT_REJECTED, `restore vs lock: ${combinedOutput(restore)}`);
       assert.ok(
         !fs.existsSync(path.join(scene.homeRoot, "lock-restore-prefix")) &&
@@ -668,9 +678,15 @@ test("shared upgrade lock: stale takeover, non-terminal ledger guard, rotation a
       );
       assert.equal(fileSha256(scene.dbPath), dbDigestBefore, "locked concurrency did not change the database");
     } finally {
-      killHolder(holder);
+      holder.stdin.end();
+      const result = await waitChildExit(holder, 5000).catch(async (error) => {
+        holder.kill("SIGKILL");
+        await waitChildExit(holder, 5000);
+        throw error;
+      });
+      assert.deepEqual(result, { code: 0, signal: null }, "the lock holder exited normally after EOF");
     }
-    await waitFor(() => spawnSync("flock", ["-xn", lockPath, "true"]).status === 0, 15000, "the lock was not released after the holder died");
+    await waitFor(() => lockStatus() === 0, 15000, "the lock was not released after closing the pipe");
   });
 });
 
