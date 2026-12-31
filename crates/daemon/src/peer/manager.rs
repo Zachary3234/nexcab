@@ -11,6 +11,7 @@ use nexcab_transport::{NodeKeypair, TransportSession, TransportStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::config::NodeMode;
 use crate::directory_sync::DirectorySyncCoordinator;
 use crate::health::HealthCoordinator;
 use crate::invoke::InvocationCoordinator;
@@ -178,12 +179,25 @@ impl PeerManager {
 
     /// Spawns workers for all peers currently known to the directory.
     pub fn start(&self) {
+        self.start_known_peers(false);
+    }
+
+    /// Called once after binding the node listener, before exposing management.
+    pub(crate) fn start_at_boot(&self, mode: NodeMode) {
+        self.start_known_peers(mode == NodeMode::Startup);
+    }
+
+    fn start_known_peers(&self, startup_dial: bool) {
         match self.inner.directory.checked_peers() {
             Ok(peers) => {
                 for peer in peers {
-                    self.ensure_worker(&peer);
+                    // Only enumerate the peers here. Each worker reads its own
+                    // credentials and addresses at the time of the decision.
+                    self.ensure_worker_at_start(&peer, startup_dial);
                 }
             }
+            // A delayed enumeration can restore ordinary workers, but cannot
+            // grant a dial opportunity after the startup snapshot.
             Err(error) if error.is_sqlite_contention() => self.retry_discovery(),
             Err(_) => self.log_discovery_failure(),
         }
@@ -235,6 +249,10 @@ impl PeerManager {
     }
 
     fn ensure_worker(&self, peer: &str) -> Option<WorkerHandle> {
+        self.ensure_worker_at_start(peer, false)
+    }
+
+    fn ensure_worker_at_start(&self, peer: &str, startup_dial: bool) -> Option<WorkerHandle> {
         // The stopped check, worker creation and join registration all happen
         // under the same state lock that shutdown takes, so a worker cannot be
         // created after shutdown has cleared the manager.
@@ -285,6 +303,7 @@ impl PeerManager {
             Arc::clone(&refresh),
             Arc::clone(&self.inner.stop_gate),
             cmd_rx,
+            startup_dial,
         );
         let handle = WorkerHandle {
             command: cmd_tx,

@@ -90,7 +90,10 @@ fn validate_transform(
     for (key, value) in set {
         let valid = match key.as_str() {
             "daemon.name" => value.is_string(),
-            "daemon.mode" => matches!(value.as_str(), Some("active" | "passive")),
+            "daemon.mode" => value
+                .as_str()
+                .and_then(nexcab_daemon::config::NodeMode::parse)
+                .is_some(),
             "daemon.gateway" => {
                 target.gateway = config::gateway_address(value.as_str())?;
                 true
@@ -689,6 +692,7 @@ mod tests {
             for set in [
                 json!({"daemon.listen": []}),
                 json!({"daemon.name": "Local node"}),
+                json!({"daemon.mode": "startup"}),
                 json!({"daemon.gateway": "127.0.0.2:5024", "daemon.port": 5024}),
                 json!({"daemon.listen": ["::1", "127.0.0.1"], "daemon.port": 65535}),
             ] {

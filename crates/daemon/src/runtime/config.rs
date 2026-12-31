@@ -66,7 +66,8 @@ pub const DAEMON_CONFIG_TEMPLATE: &str = "\
 # dual-stack sockets (IPv6 sockets are IPv6-only). Example: [\"127.0.0.1\", \"::1\"]
 # listen = []
 
-# Peer connection mode: \"active\" dials enrolled peers, \"passive\" only accepts.
+# Peer connection mode: \"active\" dials enrolled peers and retries.
+# \"passive\" only accepts; \"startup\" tries known peers once at startup.
 # mode = \"active\"
 
 # HTTP gateway listener as a numeric IP:port address (port 1-65535).
@@ -87,14 +88,27 @@ pub enum NodeMode {
     Passive,
     /// Listen and dial peers that have an active relation.
     Active,
+    /// Dial each eligible peer once at startup, then only accept.
+    Startup,
 }
 
 impl NodeMode {
+    /// Parses a connection mode accepted by the daemon and offline maintenance.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "active" => Some(Self::Active),
+            "passive" => Some(Self::Passive),
+            "startup" => Some(Self::Startup),
+            _ => None,
+        }
+    }
+
     /// Returns the configuration text for this mode.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Passive => "passive",
             Self::Active => "active",
+            Self::Startup => "startup",
         }
     }
 }
@@ -555,13 +569,13 @@ pub fn parse_daemon_listen(value: &Value) -> Result<Vec<IpAddr>, ConfigError> {
 
 fn parse_daemon_mode(value: &Value) -> Result<NodeMode, ConfigError> {
     match value.as_str() {
-        Some("active") => Ok(NodeMode::Active),
-        Some("passive") => Ok(NodeMode::Passive),
-        Some(other) => Err(ConfigError::InvalidDaemon(format!(
-            "daemon.mode {other:?} must be \"active\" or \"passive\""
-        ))),
+        Some(mode) => NodeMode::parse(mode).ok_or_else(|| {
+            ConfigError::InvalidDaemon(format!(
+                "daemon.mode {mode:?} must be \"active\", \"passive\", or \"startup\""
+            ))
+        }),
         None => Err(ConfigError::InvalidDaemon(
-            "daemon.mode must be a string (\"active\" or \"passive\")".to_owned(),
+            "daemon.mode must be a string (\"active\", \"passive\", or \"startup\")".to_owned(),
         )),
     }
 }

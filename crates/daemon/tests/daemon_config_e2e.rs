@@ -6,7 +6,7 @@
 
 #![cfg(unix)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -1003,6 +1003,166 @@ fn active_passive_nodes_interoperate_via_enrollment_address_and_reconnect_after_
     assert_eq!(exit_code(stopped), Some(0));
     let stopped = restarted_b.stop();
     assert_eq!(exit_code(stopped), Some(0));
+}
+
+#[test]
+fn startup_mode_dials_once_and_uses_the_ready_session() {
+    let _serial = serial();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home_a = temp.path().join("a");
+    let home_b = temp.path().join("b");
+    let address_a = format!("127.0.0.1:{}", free_port());
+    let address_b = format!("127.0.0.1:{}", free_port());
+    let gateway_b: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    for (home, node, mode, gateway) in [
+        (
+            &home_a,
+            &address_a,
+            "passive",
+            format!("127.0.0.1:{}", free_port()),
+        ),
+        (&home_b, &address_b, "startup", gateway_b.to_string()),
+    ] {
+        let port = node.parse::<SocketAddr>().unwrap().port();
+        write_config(
+            home,
+            &format!(
+                "[daemon]\nport = {port}\nlisten = [\"127.0.0.1\"]\nmode = \"{mode}\"\ngateway = \"{gateway}\"\n"
+            ),
+        );
+    }
+
+    let daemon_a = Daemon::spawn(temp.path().join("ra"), home_a.clone());
+    let daemon_b = Daemon::spawn(temp.path().join("rb"), home_b.clone());
+    wait_ready(&home_a);
+    wait_ready(&home_b);
+    let mut owner = connect(&daemon_a.endpoint());
+    let mut caller = connect(&daemon_b.endpoint());
+    let node_a = owner.status().unwrap().node_id;
+    let node_b = caller.status().unwrap().node_id;
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    owner.service_add(
+        "startup",
+        &format!(
+            "name = \"Startup service\"\nvisibility = \"shared\"\n[[entries]]\nid = \"entry\"\nendpoint_type = \"http_path\"\nendpoint = \"/boot/\"\nupstream = \"http://{}/origin/\"\n",
+            upstream.local_addr().unwrap(),
+        ),
+    ).unwrap();
+    let identity_a = Identity::load_or_create(&home_a.join("identity")).unwrap();
+    let invite = owner.invite("outbound", 60).unwrap();
+    let linked = caller
+        .link(
+            &address_a,
+            &invite.token,
+            &public_key_fingerprint(identity_a.keypair().public_key()),
+        )
+        .unwrap();
+    assert_eq!(linked.state, "committed");
+    let fields = wait_peer_state(&home_b, &node_a, 0, "offline:passive_only ");
+    assert!(fields.contains("dial_attempts=0 "));
+    let path = format!("/node:{node_a}/api/boot/");
+    assert_eq!(http_get(gateway_b, &path).0, 503);
+    let source_version = publication_version(&home_a, &node_a);
+    assert!(daemon_b.stop().success());
+
+    let previous_lines = read_log(&home_b).lines().count();
+    let started = Instant::now();
+    let daemon_b = Daemon::spawn(temp.path().join("rb2"), home_b.clone());
+    let listener = format!("node enrollment listening: {address_b}");
+    let connecting = format!("peer {node_a} state=connecting ");
+    let mut listener_at = None;
+    let mut dial_at = None;
+    let limit = started + LOG_WAIT_TIMEOUT;
+    while listener_at.is_none() || dial_at.is_none() {
+        let log = read_log(&home_b);
+        let observed = Instant::now();
+        for line in log.lines().skip(previous_lines) {
+            if line.contains(&listener) {
+                listener_at.get_or_insert(observed);
+            }
+            if line.contains(&connecting) {
+                dial_at.get_or_insert(observed);
+            }
+        }
+        assert!(
+            Instant::now() < limit,
+            "missing node readiness or first dial"
+        );
+        if listener_at.is_none() || dial_at.is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    wait_for_log_count(&home_b, "admin endpoint listening: ", 2);
+    let state_b = wait_peer_state(&home_b, &node_a, previous_lines, "ready ");
+    assert_ready_peer(&state_b, true, &address_a);
+    assert!(state_b.contains("dial_attempts=1 "));
+    assert_ready_peer(&wait_peer_state(&home_a, &node_b, 0, "ready "), false, "-");
+    wait_directory_watermark(&home_b, &node_a, source_version);
+
+    upstream.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + LOG_WAIT_TIMEOUT;
+        let mut stream = loop {
+            match upstream.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no upstream HTTP connection");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("upstream accept: {err}"),
+            }
+        };
+        stream.set_read_timeout(Some(LOG_WAIT_TIMEOUT)).unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "GET /origin/ HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nboot-ok\n",
+            )
+            .unwrap();
+    });
+    let (status, response) = http_get(gateway_b, &path);
+    server.join().unwrap();
+    assert_eq!(status, 200, "{response}");
+    assert!(response.ends_with("boot-ok\n"), "{response}");
+    let available_at = Instant::now();
+    let listener_at = listener_at.unwrap();
+    let dial_at = dial_at.unwrap();
+    eprintln!(
+        "startup observation (10 ms log polling): spawn to listener {} ms, spawn to first dial {} ms, listener to first HTTP 200 {} ms",
+        (listener_at - started).as_millis(),
+        (dial_at - started).as_millis(),
+        (available_at - listener_at).as_millis(),
+    );
+
+    assert!(daemon_a.stop().success());
+    let disconnected = wait_peer_state(&home_b, &node_a, previous_lines, "offline:session_closed ");
+    assert!(disconnected.contains("dial_attempts=1 retry_ms=- "));
+    let owner = Daemon::spawn(temp.path().join("ra2"), home_a.clone());
+    wait_for_log_count(&home_a, "admin endpoint listening: ", 2);
+    let mut caller = connect(&daemon_b.endpoint());
+    caller
+        .node_address_set(&node_a, std::slice::from_ref(&address_a))
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(http_get(gateway_b, &path).0, 503);
+    }
+    assert_eq!(
+        caller.node_show(&node_a).unwrap().state,
+        NodeConnectionState::Offline
+    );
+    assert_eq!(read_log(&home_b).matches(&connecting).count(), 1);
+    assert!(owner.stop().success());
+    assert!(daemon_b.stop().success());
 }
 
 #[test]

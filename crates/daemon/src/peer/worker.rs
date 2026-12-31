@@ -185,6 +185,7 @@ pub(super) struct Worker {
     drivers: BTreeMap<u64, DriverSlot>,
     current_io: Option<u64>,
     dial_io: Option<u64>,
+    startup_dial: bool,
     reaping: JoinSet<()>,
     revocations: JoinSet<RevocationResult>,
     revocation_grace: Option<(u64, Instant)>,
@@ -231,6 +232,7 @@ impl Worker {
         refresh: Arc<RefreshSignal>,
         stop_gate: Arc<Mutex<bool>>,
         cmd_rx: mpsc::Receiver<PeerCommand>,
+        startup_dial: bool,
     ) -> JoinHandle<()> {
         let (events_tx, events_rx) = mpsc::channel(64);
         let core = PeerCore::new(local_node_id, peer_id.clone(), cfg.clone());
@@ -256,6 +258,7 @@ impl Worker {
             drivers: BTreeMap::new(),
             current_io: None,
             dial_io: None,
+            startup_dial,
             reaping: JoinSet::new(),
             revocations: JoinSet::new(),
             revocation_grace: None,
@@ -286,12 +289,15 @@ impl Worker {
                 if *stopped {
                     break;
                 }
+                // Serialize the grant snapshot and the decision using it with
+                // local revocation commits. Never hold this guard across await.
+                let refresh = Arc::clone(&self.refresh);
+                let local_revocation = refresh.lock_local_revocation();
                 if self.refresh.take() {
+                    self.startup_dial = false;
                     self.core.on_refresh(Instant::now());
                 }
                 if let Some((env, policy)) = self.read_environment(now) {
-                    let refresh = Arc::clone(&self.refresh);
-                    let local_revocation = refresh.lock_local_revocation();
                     let directive = self.plan_environment_locked(
                         &env,
                         policy.as_deref(),
@@ -335,6 +341,7 @@ impl Worker {
                         self.start_dial(&env, policy);
                     }
                 }
+                drop(local_revocation);
                 if let Some(generation) = self.core.on_ttl_expired(now) {
                     self.close_generation_driver(generation);
                 }
@@ -459,7 +466,12 @@ impl Worker {
     }
 
     fn read_environment(&mut self, now: Instant) -> Option<PolicyEnvironment> {
-        match self.directory.checked_address_policy(&self.peer_id) {
+        let result = self.directory.checked_address_policy(&self.peer_id);
+        if result.is_err() {
+            // A later successful read cannot revive the startup opportunity.
+            self.startup_dial = false;
+        }
+        match result {
             Ok(env) => {
                 self.environment_retry_deadline = None;
                 self.environment_retry_at = None;
@@ -575,6 +587,7 @@ impl Worker {
         now: Instant,
         local: &LocalRevocationState,
     ) -> super::state::CoreDirective {
+        let startup_dial = std::mem::take(&mut self.startup_dial);
         let generation = self.core.current_generation();
         let in_grace = self
             .revocation_grace
@@ -594,7 +607,8 @@ impl Worker {
             if !in_grace {
                 self.revocation_grace = None;
             }
-            self.core.plan_with_address_policy(env, address_policy, now)
+            self.core
+                .plan_with_address_policy(env, address_policy, startup_dial, now)
         }
     }
 
@@ -1074,6 +1088,7 @@ mod revocation_lifecycle_tests {
             drivers: BTreeMap::new(),
             current_io: None,
             dial_io: None,
+            startup_dial: false,
             reaping: JoinSet::new(),
             revocations: JoinSet::new(),
             revocation_grace: None,
@@ -1094,6 +1109,51 @@ mod revocation_lifecycle_tests {
             credential: None,
             mode: crate::config::NodeMode::Passive,
         }
+    }
+
+    #[tokio::test]
+    async fn startup_dial_reads_under_revocation_gate_and_skips_after_regrant() {
+        struct RegrantAfterFirstRead {
+            refresh: Arc<RefreshSignal>,
+            observed: AtomicBool,
+        }
+
+        impl PeerDirectory for RegrantAfterFirstRead {
+            fn peers(&self) -> Vec<String> {
+                vec![]
+            }
+
+            fn environment(&self, _: &str) -> PeerEnvironment {
+                use super::super::directory::DialCredential;
+                use crate::config::NodeMode;
+
+                assert!(matches!(
+                    self.refresh.local_revocation.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                PeerEnvironment {
+                    mode: NodeMode::Startup,
+                    has_active_grant: self.observed.swap(true, Ordering::SeqCst),
+                    addresses: vec!["127.0.0.1:12345".parse().unwrap()],
+                    credential: Some(DialCredential::Fingerprint("unused".into())),
+                }
+            }
+        }
+
+        let mut worker = worker();
+        worker.startup_dial = true;
+        worker.directory = Arc::new(RegrantAfterFirstRead {
+            refresh: Arc::clone(&worker.refresh),
+            observed: AtomicBool::new(false),
+        });
+        let (command, commands) = mpsc::channel(1);
+        command.try_send(PeerCommand::EnsureConnected).unwrap();
+        drop(command);
+
+        worker.run(commands).await;
+
+        assert!(worker.last_env.as_ref().unwrap().0.has_active_grant);
+        assert_eq!(worker.core.dial_attempts(), 0);
     }
 
     #[tokio::test]

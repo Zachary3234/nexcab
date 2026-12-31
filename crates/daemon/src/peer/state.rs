@@ -154,6 +154,7 @@ pub struct PeerCore {
     peer_node_id: String,
     cfg: PeerRuntimeConfig,
     stopped: bool,
+    mode: NodeMode,
     permanent_failure: Option<OfflineReason>,
     ready: Option<ReadyRecord>,
     offline: OfflineReason,
@@ -173,6 +174,7 @@ impl PeerCore {
             peer_node_id,
             cfg: cfg.normalized(),
             stopped: false,
+            mode: NodeMode::Active,
             permanent_failure: None,
             ready: None,
             offline: OfflineReason::NoActiveGrant,
@@ -217,18 +219,24 @@ impl PeerCore {
 
     /// Evaluates the environment and returns the next action for the worker.
     pub fn plan(&mut self, env: &PeerEnvironment, now: Instant) -> CoreDirective {
-        self.plan_with_address_policy(env, Some(&env.addresses), now)
+        self.plan_with_address_policy(env, Some(&env.addresses), false, now)
     }
 
     pub(super) fn plan_with_address_policy(
         &mut self,
         env: &PeerEnvironment,
         address_policy: Option<&[SocketAddr]>,
+        startup_dial: bool,
         now: Instant,
     ) -> CoreDirective {
         let mut directive = CoreDirective::default();
         if self.stopped {
             return directive;
+        }
+        self.mode = env.mode;
+        if self.mode == NodeMode::Startup {
+            self.next_dial_at = None;
+            self.last_retry_delay = None;
         }
         if !env.has_active_grant {
             self.next_dial_at = None;
@@ -303,6 +311,17 @@ impl PeerCore {
             self.connecting = false;
             directive.cancel_dial = true;
         }
+        if env.mode == NodeMode::Startup && !startup_dial {
+            if matches!(
+                self.offline,
+                OfflineReason::NoActiveGrant
+                    | OfflineReason::MissingAddress
+                    | OfflineReason::MissingCredential
+            ) {
+                self.offline = OfflineReason::PassiveOnly;
+            }
+            return directive;
+        }
         let due = match self.next_dial_at {
             Some(at) => at <= now,
             None => true,
@@ -318,7 +337,7 @@ impl PeerCore {
         directive
     }
 
-    /// Records a failed dial or handshake and schedules the next retry.
+    /// Records a failed dial or handshake and schedules retries in active mode.
     pub fn on_dial_failed(&mut self, failure: DialFailure, now: Instant) {
         self.connecting = false;
         if self.ready.is_some() {
@@ -345,6 +364,9 @@ impl PeerCore {
     }
 
     fn schedule_retry(&mut self, now: Instant) {
+        if self.mode == NodeMode::Startup {
+            return;
+        }
         if self.attempt == 0 {
             self.attempt = 1;
         }
@@ -370,10 +392,9 @@ impl PeerCore {
         base.saturating_add(extra).min(self.cfg.backoff_max)
     }
 
-    /// Re-reads the environment after a refresh, clearing permanent failures
-    /// and retrying immediately when no session is Ready.
+    /// Resets active retry state after an explicit environment refresh.
     pub fn on_refresh(&mut self, now: Instant) {
-        if self.stopped {
+        if self.stopped || self.mode == NodeMode::Startup {
             return;
         }
         self.permanent_failure = None;
@@ -782,6 +803,108 @@ mod tests {
     }
 
     #[test]
+    fn startup_dial_failure_preserves_diagnosis_without_scheduling_retry() {
+        let now = Instant::now();
+        let current = env(NodeMode::Startup, true, 2, true);
+        let first = current.addresses[0];
+        for (failure, reason) in [
+            (DialFailure::Transport, OfflineReason::DialFailed),
+            (DialFailure::Rejected, OfflineReason::CredentialRejected),
+            (DialFailure::Protocol, OfflineReason::ProtocolIncompatible),
+        ] {
+            let mut core = make_core("a", "b", fast_config());
+            core.on_refresh(now + Duration::from_millis(1));
+            assert!(
+                core.plan_with_address_policy(&current, None, true, now)
+                    .dial
+            );
+            core.set_dial_address(first);
+            let in_flight = core.plan(&current, now);
+            assert!(!in_flight.dial);
+            assert!(!in_flight.cancel_dial);
+            core.on_dial_failed(failure, now);
+            let later = now + Duration::from_secs(30);
+            core.on_refresh(later);
+            assert!(!core.plan(&current, later).dial);
+            assert_eq!(core.status().state, PeerConnectionState::Offline(reason));
+            assert_eq!(core.status().dial_attempts, 1);
+            assert!(core.next_wake().is_none());
+        }
+    }
+
+    #[test]
+    fn startup_dial_requires_current_inputs_and_is_cancelled_without_replacement() {
+        let now = Instant::now();
+        let current = env(NodeMode::Startup, true, 1, true);
+        let first = current.addresses[0];
+        let mut changed = current.clone();
+        changed.addresses[0].set_port(first.port() + 1);
+        for unavailable in [
+            env(NodeMode::Startup, false, 1, true),
+            env(NodeMode::Startup, true, 0, true),
+            env(NodeMode::Startup, true, 1, false),
+        ] {
+            let mut core = make_core("a", "b", fast_config());
+            assert!(
+                !core
+                    .plan_with_address_policy(&unavailable, None, true, now)
+                    .dial
+            );
+            core.on_refresh(now);
+            assert!(!core.plan(&current, now).dial);
+            assert_eq!(core.status().dial_attempts, 0);
+        }
+        let mut refreshed = make_core("a", "b", fast_config());
+        refreshed.on_refresh(now);
+        assert!(!refreshed.plan(&changed, now).dial);
+        for invalidated in [env(NodeMode::Startup, false, 1, true), changed] {
+            let mut core = make_core("a", "b", fast_config());
+            assert!(
+                core.plan_with_address_policy(&current, None, true, now)
+                    .dial
+            );
+            core.set_dial_address(first);
+            let directive = core.plan(&invalidated, now);
+            assert!(directive.cancel_dial);
+            assert!(!directive.dial);
+            assert_eq!(core.status().dial_attempts, 1);
+            assert!(core.next_wake().is_none());
+        }
+    }
+
+    #[test]
+    fn startup_dial_reuses_ready_arbitration_and_disconnect_has_no_retry() {
+        let now = Instant::now();
+        let current = env(NodeMode::Startup, true, 1, true);
+        let address = current.addresses[0];
+        let mut core = make_core("a", "b", fast_config());
+        assert!(
+            core.plan_with_address_policy(&current, Some(&current.addresses), true, now)
+                .dial
+        );
+        core.set_dial_address(address);
+        assert_eq!(
+            core.on_ready(1, false, current.addresses.clone(), now),
+            ReadyOutcome::Accepted
+        );
+        assert_eq!(
+            core.on_ready(2, true, current.addresses.clone(), now),
+            ReadyOutcome::Replaced { old_generation: 1 }
+        );
+        assert!(!core.on_session_closed(1, now));
+        assert!(core.on_session_closed(2, now));
+        assert!(core.next_wake().is_none());
+        assert!(!core.plan(&current, now).dial);
+        assert_eq!(core.status().dial_attempts, 1);
+
+        core.on_stop();
+        assert_eq!(
+            core.on_ready(3, false, current.addresses, now),
+            ReadyOutcome::Stopped
+        );
+    }
+
+    #[test]
     fn missing_inputs_are_reported_explicitly() {
         let local = "a".repeat(64);
         let peer = "b".repeat(64);
@@ -1182,7 +1305,7 @@ mod tests {
         core.on_ready_with_address_policy(1, true, (env.addresses.clone(), None), now);
         env.addresses.push("127.0.0.1:39300".parse().unwrap());
         assert_eq!(
-            core.plan_with_address_policy(&env, None, now)
+            core.plan_with_address_policy(&env, None, false, now)
                 .close_generation,
             None
         );
@@ -1190,13 +1313,13 @@ mod tests {
         // Setting an override with an unchanged list records the explicit
         // policy, allowing a later explicit reorder or clear to take effect.
         assert_eq!(
-            core.plan_with_address_policy(&env, Some(&env.addresses), now)
+            core.plan_with_address_policy(&env, Some(&env.addresses), false, now)
                 .close_generation,
             None,
         );
         env.addresses.reverse();
         assert_eq!(
-            core.plan_with_address_policy(&env, Some(&env.addresses), now)
+            core.plan_with_address_policy(&env, Some(&env.addresses), false, now)
                 .close_generation,
             Some(1),
         );
@@ -1207,7 +1330,7 @@ mod tests {
             now,
         );
         env.addresses.pop();
-        let clear = core.plan_with_address_policy(&env, None, now);
+        let clear = core.plan_with_address_policy(&env, None, false, now);
         assert_eq!(clear.close_generation, Some(2));
         assert!(clear.dial);
     }

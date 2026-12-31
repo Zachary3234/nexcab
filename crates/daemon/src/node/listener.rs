@@ -296,7 +296,7 @@ impl EnrollmentService {
                     });
                     return Err(error);
                 }
-                peer_manager.start();
+                peer_manager.start_at_boot(mode);
                 if ready_tx.send(Ok((addrs, peer_manager.clone()))).is_err() {
                     runtime.block_on(async {
                         peer_manager.shutdown().await;
