@@ -478,20 +478,37 @@ function noticeText(name) {
   return text;
 }
 
-function dependenciesText(metadata, lockSha256, platform, { target, crt, inspections } = {}) {
+function dependenciesText(metadata, lockSha256, platform, { target, cross, crt, inspections } = {}) {
   const members = metadata.members.map((member) => `- \`${member}\``).join("\n");
   const notices = noticeText("THIRD-PARTY-NOTICES.txt");
   let runtime = noticeText("TOOLCHAIN-NOTICES.txt");
   const windowsGnu = target === WINDOWS_GNU;
-  const dynamicWindows = windowsGnu || crt === "dynamic";
+  const externalWindows = platform === "windows" && target === null;
+  const alternateWindows = externalWindows || windowsGnu || crt === "dynamic" || (platform === "windows" && cross);
+  let windowsRuntime = `本机固定 NTFS 卷。由打包器原生构建的两个程序静态链接 Visual C++ 运行库
+和通用 C 运行库（UCRT），无需另装这两项运行库。程序使用 Windows 系统 DLL。`;
   let importDetails = "";
-  if (dynamicWindows) {
+  if (alternateWindows) {
     runtime = runtime.replace(/\r\n/g, "\n");
     const start = runtime.indexOf("\nWindows MSVC 目标\n");
     const end = runtime.indexOf("\n=== 288ceccbec5d ===", start);
     if (start < 0 || end <= start) fail("missing Windows MSVC section in toolchain notices");
-    const replacement = windowsGnu ? noticeText("MINGW-NOTICES.txt") :
-      "Windows MSVC 动态 CRT 开发目标\n程序使用目标机器提供的 Windows 系统 DLL 和导入表所列的运行库。\n";
+    let replacement;
+    if (windowsGnu) {
+      windowsRuntime = "本机固定 NTFS 卷。此开发包由打包器交叉构建，使用 GNU/MinGW-w64 目标，运行前请核对下列 DLL。";
+      replacement = noticeText("MINGW-NOTICES.txt");
+    } else if (externalWindows) {
+      windowsRuntime = "本机固定 NTFS 卷。两个程序从 --bin-dir 导入，构建工具链和链接方式由程序提供者说明。运行前请核对下列 DLL。";
+      replacement = "Windows 外部程序\n请向程序提供者核对所用运行库及许可。\n";
+    } else if (crt === "dynamic") {
+      const origin = cross ? "使用 cargo-xwin 交叉构建" : "原生构建";
+      windowsRuntime = `本机固定 NTFS 卷。此开发包由打包器${origin}，使用 MSVC 动态 CRT，运行前请核对下列 DLL。`;
+      replacement = "Windows MSVC 动态 CRT 开发目标\n程序使用目标机器提供的 Windows 系统 DLL 和导入表所列的运行库。\n";
+    } else {
+      windowsRuntime = `本机固定 NTFS 卷。打包器使用 cargo-xwin 交叉构建两个程序，静态链接 Visual C++ 运行库
+和通用 C 运行库（UCRT），无需另装这两项运行库。程序使用 Windows 系统 DLL。`;
+      replacement = "Windows MSVC 静态 CRT 交叉开发目标\n两个程序包含 Microsoft 启动代码、静态 Visual C++ 运行库及 Windows SDK 的静态通用 C 运行库（UCRT）。\n程序使用 Windows 系统 DLL。安装包不另附 Microsoft 运行库 DLL 或开发工具。\n";
+    }
     runtime = runtime.slice(0, start + 1) + replacement + runtime.slice(end);
     if (windowsGnu) {
       const source = "x86_64-pc-windows-msvc   Rust 1.100.0";
@@ -499,26 +516,27 @@ function dependenciesText(metadata, lockSha256, platform, { target, crt, inspect
       runtime = runtime.replace(source, "x86_64-pc-windows-gnu   Rust 1.100.0");
     }
     const dllList = (dlls) => [...new Set(dlls.map((dll) => dll.toLowerCase()))].sort().join(", ") || "无";
-    importDetails = "\n\n## PE 导入表\n\n以下为构建后检查到的程序级 DLL 导入。安装包不附带这些 DLL。\n\n" +
+    importDetails = "\n\n## PE 导入表\n\n以下为打包时检查到的程序级 DLL 导入。安装包不附带这些 DLL。\n\n" +
       ["nexcab.exe", "nexcabd.exe"].map((name) => {
         const { directImports, delayedImports } = inspections[name];
         return `- ${name} 普通导入：${dllList(directImports)}\n  延迟导入：${dllList(delayedImports)}\n`;
       }).join("");
   }
-  const windowsRuntime = dynamicWindows ?
-    `本机固定 NTFS 卷。此开发包使用 ${windowsGnu ? "GNU/MinGW-w64 目标" : "MSVC 动态 CRT"}，运行前请核对下列 DLL。` :
-    `本机固定 NTFS 卷。由打包器原生构建的两个程序静态链接 Visual C++ 运行库
-和通用 C 运行库（UCRT），无需另装这两项运行库。程序使用 Windows 系统 DLL。`;
   const linuxRuntime = target === LINUX_GNU ?
     "此开发包使用 Linux GNU 目标，系统库要求取决于实际链接结果。" :
     "Linux 可执行文件的系统库要求取决于实际构建目标及链接方式。首发 Linux x86_64\n分发包使用 musl 静态链接。";
-  const runtimeIntro = dynamicWindows ?
-    "本节列出此开发目标使用的标准库和原生运行库声明。" :
-    "以下说明适用于按首发工具链核定的分发包。自行构建或使用外部程序打包时，\n请按实际目标、编译器和链接内容重新核对运行要求与许可。";
+  const runtimeIntro = externalWindows ?
+    "以下标准库与原生运行库声明供参考。外部程序的组件和许可请向程序提供者核对。" :
+    alternateWindows ? "本节列出此开发目标使用的标准库和原生运行库声明。" :
+      "以下说明适用于按首发工具链核定的分发包。自行构建或使用外部程序打包时，\n请按实际目标、编译器和链接内容重新核对运行要求与许可。";
+  const lockIntro = externalWindows ?
+    `以下 Cargo 依赖说明以打包源码为准。生成本包时，打包源码的
+\`Cargo.lock\` 的 SHA-256 为 \`${lockSha256}\`。` :
+    `nexcab 与 nexcabd 由 Rust workspace 构建。构建依赖（含补丁 crate）以
+\`Cargo.lock\` 为准，生成本包时其 SHA-256 为 \`${lockSha256}\`。`;
   return `# NexCab 依赖说明
 
-nexcab 与 nexcabd 由 Rust workspace 构建。构建依赖（含补丁 crate）以
-\`Cargo.lock\` 为准，生成本包时其 SHA-256 为 \`${lockSha256}\`。
+${lockIntro}
 ${platform === "windows" ? `
 Windows 安装使用 PowerShell（含 Expand-Archive），程序目录与 home 使用
 ${windowsRuntime}
@@ -678,7 +696,7 @@ async function buildArchive(options) {
     );
     fs.writeFileSync(
       path.join(staging, "DEPENDENCIES.md"),
-      dependenciesText(metadata, lockSha256, platform, { target: result.target, crt, inspections }),
+      dependenciesText(metadata, lockSha256, platform, { target: result.target, cross, crt, inspections }),
     );
     if (upgrade) manifest.upgrade = upgrade;
     manifest.files = packagedFileList(platform, staging);

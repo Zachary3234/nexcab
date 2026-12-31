@@ -355,11 +355,35 @@ test("development notices describe the actual target and fail closed on missing 
   const msvc = "x86_64-pc-windows-msvc";
   const imports = { directImports: ["kernel32.dll", "VCRUNTIME140.dll", "KERNEL32.dll"], delayedImports: ["WS2_32.dll"] };
   const inspections = { "nexcab.exe": imports, "nexcabd.exe": { ...imports, delayedImports: [] } };
-  const dynamic = generate("windows", { target: msvc, crt: "dynamic", inspections });
-  assert.match(dynamic, /MSVC 动态 CRT/);
+  const native = generate("windows", { target: msvc, cross: false, crt: "static" });
+  assert.equal(native, generate("windows"));
+  assert.match(native, /由打包器原生构建的两个程序静态链接 Visual C\+\+/);
+  assert.match(native, /MSVC 14\.44\.35207[\s\S]*Windows SDK 10\.0\.26100\.0/);
+  checkToolchainNotices(native);
+  const dynamic = generate("windows", { target: msvc, cross: true, crt: "dynamic", inspections });
+  assert.match(dynamic, /cargo-xwin 交叉构建，使用 MSVC 动态 CRT/);
+  assert.match(generate("windows", { target: msvc, cross: false, crt: "dynamic", inspections }),
+    /由打包器原生构建，使用 MSVC 动态 CRT/);
   assert.match(dynamic, /nexcab\.exe 普通导入：kernel32\.dll, vcruntime140\.dll\n  延迟导入：ws2_32\.dll/);
   assert.match(dynamic, /nexcabd\.exe 普通导入：kernel32\.dll, vcruntime140\.dll\n  延迟导入：无/);
   assert.doesNotMatch(dynamic, /静态链接 Visual C\+\+|静态通用 C 运行库/);
+  const staticImports = { directImports: ["KERNEL32.dll"], delayedImports: [] };
+  const staticInspections = { "nexcab.exe": staticImports, "nexcabd.exe": staticImports };
+  const crossStatic = generate("windows", { target: msvc, cross: true, crt: "static", inspections: staticInspections });
+  assert.match(crossStatic, /cargo-xwin 交叉构建两个程序，静态链接 Visual C\+\+/);
+  assert.match(crossStatic, /静态通用 C 运行库（UCRT）/);
+  const external = generate("windows", { target: null, cross: true, inspections: staticInspections });
+  assert.match(external, /两个程序从 --bin-dir 导入/);
+  assert.match(external, /打包源码的\s+`Cargo.lock` 的 SHA-256/);
+  assert.doesNotMatch(external, /静态链接 Visual C\+\+|静态通用 C 运行库/);
+  for (const notice of [dynamic, crossStatic, external]) {
+    assert.doesNotMatch(notice, /14\.44\.35207|10\.0\.26100\.0|由打包器原生构建/);
+    assert.match(notice, /Copyright The Rust Project Developers/);
+    assert.match(notice, /=== 288ceccbec5d ===\nCopyright/);
+  }
+  for (const notice of [crossStatic, external]) {
+    assert.match(notice, /nexcab\.exe 普通导入：kernel32\.dll\n  延迟导入：无/);
+  }
   assert.match(generate("linux", { target: "x86_64-unknown-linux-gnu" }), /此开发包使用 Linux GNU 目标/);
 
   const read = fs.readFileSync;
@@ -374,6 +398,7 @@ test("development notices describe the actual target and fail closed on missing 
   const lstat = fs.lstatSync;
   const mingw = path.join(path.dirname(toolchain), "MINGW-NOTICES.txt");
   const windows = generate("windows", { target: windowsGnu, inspections });
+  assert.match(windows, /由打包器交叉构建，使用 GNU\/MinGW-w64 目标/);
   assert.ok(windows.includes(read(mingw, "utf8")));
   assert.match(windows, /MinGW-w64 runtime licensing/);
   assert.match(windows, /mingw-w64-libraries\/winpthreads\/COPYING/);
@@ -2395,8 +2420,10 @@ test("windows package builds, verifies and ships the expected entries", async ()
   assert.match(readme, /程序目录与 home 须位于本机固定 NTFS 卷，安装和卸载均适用/);
   assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
   assert.match(dependencies, /Windows 安装使用 PowerShell[\s\S]*本机固定 NTFS 卷[\s\S]*\.NET Framework v4 的 csc\.exe/);
-  assert.match(dependencies, /由打包器原生构建的两个程序静态链接 Visual C\+\+ 运行库\s+和通用 C 运行库（UCRT），无需另装这两项运行库/);
-  checkToolchainNotices(dependencies);
+  assert.match(dependencies, /两个程序从 --bin-dir 导入/);
+  assert.match(dependencies, /普通导入：kernel32\.dll\n  延迟导入：无/);
+  assert.match(dependencies, /Rust 标准库与随附源代码/);
+  assert.doesNotMatch(dependencies, /由打包器原生构建|静态链接 Visual C\+\+|14\.44\.35207|10\.0\.26100\.0/);
   assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
   assert.doesNotMatch(dependencies, /Koffi|glibc|flock/);
   assert.match(dependencies, /^pageant \S+ \| x86_64-pc-windows-msvc, x86_64-pc-windows-gnu \| Apache-2\.0 \|/m);

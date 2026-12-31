@@ -74,7 +74,7 @@ const PLATFORM_SCRIPTS = {
   windows: ["common.ps1", "diagnose.ps1", "install.ps1", "nexcab-service.ps1", "uninstall.ps1"],
 };
 
-function expectedDependencies(platform) {
+function expectedDependencies(platform, build) {
   // Derive first-party names without Cargo or any data from the archive.
   const lock = readRootLock();
   const members = parseToml(lock.toString("utf8")).package
@@ -82,7 +82,7 @@ function expectedDependencies(platform) {
     .map((entry) => entry.name)
     .sort();
   const { dependenciesText } = require("../build/package.js");
-  return Buffer.from(dependenciesText({ members }, digest(lock), platform));
+  return Buffer.from(dependenciesText({ members }, digest(lock), platform, build));
 }
 
 function checkSensitive(files) {
@@ -133,7 +133,7 @@ async function contents(archive, platform) {
   return files;
 }
 
-async function verifyInventory(archive, platform, checkBinaries) {
+async function verifyInventory(archive, platform, inspectBuild) {
   const env = { PATH: process.env.PATH, TMPDIR: path.dirname(archive), NODE_PATH: process.env.NODE_PATH };
   const result = spawnSync(process.execPath, [
     path.join(ROOT, "scripts/build/package.js"), "--verify", archive, "--platform", platform, "--arch", "x86_64",
@@ -151,7 +151,6 @@ async function verifyInventory(archive, platform, checkBinaries) {
   for (const [name, source] of Object.entries(sources)) {
     requireCheck(equal(fs.readFileSync(path.join(ROOT, source)), files.get(name)), `packaged source differs: ${name}`);
   }
-  requireCheck(equal(files.get("DEPENDENCIES.md"), expectedDependencies(platform)), "third-party notices differ");
   checkSensitive(files);
   const sums = [...files].filter(([name]) => name !== "SHA256SUMS")
     .map(([name, data]) => `${digest(data)}  ${name}\n`).sort().join("");
@@ -160,7 +159,10 @@ async function verifyInventory(archive, platform, checkBinaries) {
   requireCheck(equal(actual, modes), "file permissions");
   requireCheck(manifest.product === "nexcab" && manifest.arch === "x86_64" && !Object.hasOwn(manifest, "upgrade"),
     "unexpected product or upgrade fixture");
-  await checkBinaries?.(files);
+  // A development summary can supply independently inspected cross-build imports.
+  // Formal rehearsal always checks the original native notice byte for byte.
+  const build = await inspectBuild?.(files, manifest);
+  requireCheck(equal(files.get("DEPENDENCIES.md"), expectedDependencies(platform, build)), "third-party notices differ");
   return manifest;
 }
 

@@ -93,20 +93,23 @@ async function readPackage(platform, directory, temporary, expected, seen) {
   const snapshot = path.join(temporary, name);
   fs.writeFileSync(snapshot, archive);
   fs.writeFileSync(`${snapshot}.sha256`, sidecar);
-  const manifest = await verifyInventory(snapshot, platform, (files) => {
+  let source;
+  const manifest = await verifyInventory(snapshot, platform, (files, metadata) => {
+    requireCheck(metadata.channel === expected.channel && metadata.version === expected.version,
+      `${platform} package channel or version mismatch`);
+    requireCheck(metadata.source, `${platform} missing package source`);
+    source = checkSource(metadata.source, platform, expected);
     const windows = platform === "windows";
+    const inspections = {};
     for (const binary of BINARIES) {
       const name = windows ? `${binary}.exe` : binary;
       const file = path.join(temporary, name);
       fs.writeFileSync(file, files.get(`bin/${name}`), { mode: 0o600 });
       // Select LLVM for PE inspection regardless of the original build mode.
-      inspectBinary(file, { platform, target: TARGETS[platform], cross: windows, staticLinux: !windows });
+      inspections[name] = inspectBinary(file, { platform, target: source.target, cross: windows, staticLinux: !windows });
     }
+    if (source.cross) return { target: source.target, cross: true, inspections };
   });
-  requireCheck(manifest.channel === expected.channel && manifest.version === expected.version,
-    `${platform} package channel or version mismatch`);
-  requireCheck(manifest.source, `${platform} missing package source`);
-  const source = checkSource(manifest.source, platform, expected);
   const record = {
     platform, arch: "x86_64", version: expected.version, path: name, bytes: archive.length, sha256,
     sidecar: { path: sidecarName, bytes: sidecar.length, sha256: digest(sidecar) }, ...source, rebuild: null,

@@ -69,7 +69,10 @@ class SummaryFixture {
       name, sources[name] ? fs.readFileSync(path.join(sourceRoot, sources[name])) : Buffer.from("summary fixture"),
     ]));
     files.LICENSE = fs.readFileSync(path.join(sourceRoot, "LICENSE"));
-    files["DEPENDENCIES.md"] = expectedDependencies(platform);
+    const imports = { directImports: ["KERNEL32.dll"], delayedImports: [] };
+    files["DEPENDENCIES.md"] = expectedDependencies(platform, cross ? {
+      target: TARGETS.windows, cross, inspections: { "nexcab.exe": imports, "nexcabd.exe": imports },
+    } : undefined);
     const suffix = platform === "windows" ? ".exe" : "";
     for (const name of ["nexcab", "nexcabd"]) {
       files[`bin/${name}${suffix}`] = binaryFixture(platform);
@@ -194,6 +197,25 @@ test("candidate requires a clean native build with both exact version lines", as
   }
   fixture.version = `${VERSION}-rc.0`;
   fixture.reject(/version does not match channel/, { out: "rejected" }, 2);
+});
+
+test("development summaries bind xwin notices to the inspected import tables", async (t) => {
+  const fixture = new SummaryFixture(t);
+  const { expectedDependencies } = require("../../scripts/release/rehearse.js");
+  await fixture.package("linux");
+  for (const replace of [
+    () => expectedDependencies("windows"),
+    (text) => Buffer.from(text.replace("nexcab.exe 普通导入：kernel32.dll", "nexcab.exe 普通导入：other.dll")),
+    (text) => Buffer.from(text.replace("nexcabd.exe 普通导入：kernel32.dll\n  延迟导入：无",
+      "nexcabd.exe 普通导入：kernel32.dll\n  延迟导入：other.dll")),
+  ]) {
+    await fixture.package("windows", { cross: true, alter(_manifest, files) {
+      const original = files["DEPENDENCIES.md"];
+      files["DEPENDENCIES.md"] = replace(original.toString("utf8"));
+      assert.notDeepEqual(files["DEPENDENCIES.md"], original);
+    } });
+    fixture.reject(/third-party notices differ/);
+  }
 });
 
 test("release requires two distinct byte-identical builds of both platforms", async (t) => {
