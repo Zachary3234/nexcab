@@ -10,7 +10,7 @@
 //! minor version; a different major version is rejected with an explicit error
 //! response that carries the daemon protocol version.
 //!
-//! Protocol 1.0 contains the complete management set: two baseline requests
+//! Protocol 1.0 contains the baseline management set: two baseline requests
 //! (`ping` and `status`), service registration requests (`service_add`,
 //! `service_update`, `service_remove`, `service_enable`, `service_disable`,
 //! `service_list`, `service_show`, and `reload`), node invitation, enrollment
@@ -20,8 +20,8 @@
 //! (`node_address_list`, `node_address_set`, `node_address_clear`), and TCP
 //! mapping management (`tcp_mapping_list`, `tcp_mapping_show`,
 //! `tcp_mapping_set_port`, `tcp_mapping_set_auto`), together with all 18 typed
-//! response bodies, the error response body, and all 27 error codes. There are
-//! no per-request minor gates. The outer envelope is validated before inner
+//! response bodies, the error response body, and all 27 error codes. Protocol
+//! 1.1 adds a read-only service catalog. The outer envelope is validated before inner
 //! decoding and before any business dispatch. Unknown request types and
 //! malformed inner payloads are rejected with an `unsupported_request` error
 //! response. Unknown fields inside a known inner message are ignored so that
@@ -37,12 +37,9 @@ use crate::raw::{RawValue, parse_exact};
 /// Exact outer envelope identifier for all management protocol messages.
 pub const ADMIN_ENVELOPE: &str = "nexcab.admin.v1";
 
-/// Management protocol baseline version implemented by this build.
-///
-/// Version 1.0 contains the complete current request, response, and error set
-/// with no per-request minor gates.
+/// Highest supported local management protocol version.
 pub const ADMIN_PROTOCOL_VERSION: AdminProtocolVersion =
-    AdminProtocolVersion { major: 1, minor: 0 };
+    AdminProtocolVersion { major: 1, minor: 1 };
 
 /// Management protocol version exchanged by local administration messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -176,6 +173,8 @@ pub enum AdminRequestBody {
         /// Group id to query.
         group_id: String,
     },
+    /// Query visible service endpoints, optionally scoped to one peer.
+    ServiceCatalog { query: CatalogQuery },
     /// Reload all service files from disk.
     Reload,
     /// Create a signed node invitation token.
@@ -266,6 +265,82 @@ pub enum AdminRequestBody {
         source_node_ref: String,
         /// Remote entry id.
         entry_id: String,
+    },
+}
+
+impl AdminRequestBody {
+    /// Lowest negotiated minor that can execute this request.
+    pub fn minimum_minor(&self) -> u16 {
+        match self {
+            Self::ServiceCatalog { .. } => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// Scope of a service catalog query. Group details local to this daemon use service_show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum CatalogQuery {
+    All,
+    Node {
+        peer: String,
+    },
+    Target {
+        peer: String,
+        target: String,
+        group_only: bool,
+    },
+}
+
+/// Gateway and endpoints visible to this user. No HTTP upstream or credential fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceCatalog {
+    pub snapshot_version: u64,
+    pub gateway: String,
+    pub local: Vec<CatalogGroup>,
+    pub remote: Vec<CatalogNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogNode {
+    pub node: NodeSummaryView,
+    /// Unambiguous raw reference, or absent if only the full ID resolves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    pub cached: bool,
+    pub groups: Vec<CatalogGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogGroup {
+    pub group_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub entries: Vec<CatalogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    pub entry_id: String,
+    pub name: String,
+    pub status: crate::message::ServiceStatus,
+    pub access: CatalogAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CatalogAccess {
+    HttpPath {
+        endpoint: String,
+    },
+    Direct {
+        address: String,
+    },
+    TcpPort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mapping: Option<TcpMappingView>,
+        ready: bool,
     },
 }
 
@@ -865,6 +940,8 @@ pub enum AdminResponseBody {
         /// Sorted service groups.
         groups: Vec<ServiceGroupView>,
     },
+    /// Response to a service catalog request.
+    ServiceCatalog { catalog: ServiceCatalog },
     /// Response to a service show request.
     ServiceShow {
         /// Current snapshot version.
@@ -1280,7 +1357,13 @@ mod tests {
         let ping = decode_hex(
             "82a8656e76656c6f7065af6e65786361622e61646d696e2e7631a76d65737361676582a870726f746f636f6c82a56d616a6f7201a56d696e6f7200a4626f647981a474797065a470696e67",
         );
-        assert_eq!(decode_request(&ping), Ok(request));
+        assert_eq!(
+            decode_request(&ping),
+            Ok(AdminRequest {
+                protocol: AdminProtocolVersion::new(1, 0),
+                ..request
+            })
+        );
     }
 
     #[test]
@@ -1409,8 +1492,8 @@ mod tests {
         assert_eq!(v10.negotiate(v10), Ok(v10));
         assert_eq!(v10.negotiate(v11), Ok(v10));
         assert_eq!(v11.negotiate(v10), Ok(v10));
-        assert_eq!(ADMIN_PROTOCOL_VERSION, v10);
-        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v11), Ok(v10));
+        assert_eq!(ADMIN_PROTOCOL_VERSION, v11);
+        assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v11), Ok(v11));
         assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(v10), Ok(v10));
         assert!(matches!(
             v10.negotiate(v20),

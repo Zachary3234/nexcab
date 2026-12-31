@@ -8,7 +8,7 @@
 | --- | --- |
 | 常用命令、快捷写法和管理退出码 | `nexcab` 或 `nexcab --help` |
 | 节点入网、引用规则、别名与拨号地址 | `nexcab node --help` |
-| 服务组管理和远端 TCP 映射 | `nexcab service --help` |
+| 本机与远端服务、组管理和 TCP 映射 | `nexcab service --help` |
 | 检查新版本、下载、离线升级、状态、恢复和升级退出码 | `nexcab update --help` |
 
 四处 `--help` 都可写成 `-h`。查看帮助无需启动守护进程或指定数据目录，帮助写入标准输出，退出码为 0。
@@ -30,7 +30,7 @@ nexcab
 ├── --version
 ├── status
 ├── nodes [PEER]
-├── services [GROUP|NODE:ENTRY]
+├── services [TARGET | --node <NODE> | --group <NODE:GROUP>]
 ├── node
 │   ├── -h, --help
 │   ├── list [PEER]
@@ -41,7 +41,7 @@ nexcab
 │   └── address <PEER> [<ADDRESS>...|--clear]
 ├── service
 │   ├── -h, --help
-│   ├── list [GROUP|NODE:ENTRY]
+│   ├── list [TARGET | --node <NODE> | --group <NODE:GROUP>]
 │   ├── add <FILE>
 │   ├── remove <GROUP>
 │   ├── enable <GROUP>
@@ -87,7 +87,7 @@ node: <id> name=<name> alias=<alias|-> state=<state> offline_reason=<reason|->
 
 ## 节点引用解析与本地别名
 
-所有引用由本机守护进程解析。CLI 校验语法后，在一条管理请求中提交原始引用。网关的 `/node:<引用>/api/…`、`/node:<引用>/tcp/…` 和远端 TCP 映射命令使用相同的规则。引用最多 255 个字符，不能含控制字符。
+所有节点引用由本机守护进程解析。CLI 在节点查询中提交原始引用。网关的 `/node:<引用>/api/…`、`/node:<引用>/tcp/…` 和远端 TCP 映射命令使用相同的规则。引用最多 255 个字符，不能含控制字符。
 
 | 形式 | 规则 |
 | --- | --- |
@@ -119,9 +119,36 @@ node: <id> name=<name> alias=<alias|-> state=<state> offline_reason=<reason|->
 
 ## 服务管理
 
-`nexcab services` 等同于 `nexcab service list`。两者先请求本机组和远端 TCP 映射，均成功后才打印结果。没有映射时只显示本机部分。查询失败会返回错误，避免把查询失败误读成没有映射。
+`nexcab services` 等同于 `nexcab service list`。总览先列本机组，再列有共享服务的节点。在线节点优先，同类按别名（未设置时取显示名）、显示名和节点 ID 排序。组和条目分别按 ID 排序。
 
-指定一个目标可直接查看详情。例如，`nexcab services web` 查询本机服务组 `web`，`nexcab services nas:mysql` 查询节点 `nas` 上服务条目 `mysql` 的本机 TCP 映射。
+```text
+snapshot_version: 2
+
+local:
+  group: local-db (Database) enabled=true
+    entry: 127.0.0.1:15432 id=db (Database) endpoint_type=tcp_port mode=direct
+
+remote: node-9fcb90ff alias=nas state=online
+  group: tools (Tools)
+    entry: 127.0.0.1:50000 id=echo (Echo) endpoint_type=tcp_port mode=auto state=active
+    entry: http://127.0.0.1:5080/node:nas/api/web/ id=web (Web) endpoint_type=http_path
+```
+
+服务查询统一使用 `service list`。`services` 是等价的简写，接受相同的目标和选项。例如，运行 `services reload` 查看名为 `reload` 的组。
+
+| 示例 | 查询结果 |
+| --- | --- |
+| `nexcab services web` | 先查本机组，显示完整配置。仅在组不存在时把目标当作节点引用。 |
+| `nexcab service list --node nas` | 直接查节点，即使本机存在同名组。没有共享条目时显示 `(no shared services)`。 |
+| `nexcab service list nas:tools` | 首先按条目 ID 查找，未命中再查同名组。均未找到时退出 5。 |
+| `nexcab service list --group nas:tools` | 直接查远端组，即使节点上存在同名条目。 |
+| `nexcab services nas:web` | 显示节点、所属组和单个 HTTP 或 TCP 条目。只按第一个冒号分隔，显示名含冒号时用别名或节点 ID。 |
+
+HTTP 地址来自实际网关监听，通配监听显示同地址族的回环地址。远端 URL 优先用能唯一定位目标的别名，其次用显示名，再尝试从八位起的短 ID。若仍有歧义或路径过长，也会尝试四至七位的唯一短 ID。使用短 ID 时在节点行加括号注明。网关按原文匹配服务路径，已转义字符保持不变。需要重新编码才能形成有效 URI、被网关保留或无法唯一定位的 HTTP 地址显示 `- (unavailable)`。网关需要认证时仍须另行提供凭据。
+
+离线或当前会话未确认的授权目录标为 `(cached)`。缓存地址、禁用组及未就绪的 TCP 映射标为 `(unavailable)`。节点行仅在有原因时列出 `offline_reason`。健康状态只显示明确的 `healthy` 或 `unhealthy`，只供参考。总览省略上游、认证和可见性配置。
+
+目录查询需要管理协议 1.1。旧守护进程不支持时会提示升级。完整响应超过 64 KiB 时不输出部分目录，可缩小到单个节点、组或条目。列表供人阅读，脚本如依赖原 `mapping:` 行或远端单条六字段输出，需相应调整。
 
 ```sh
 nexcab service add ./web.toml
@@ -134,8 +161,7 @@ nexcab service reload
 - **`service add <FILE>` 按文件名确定组 ID。** 例如 `web.toml` 对应 `web`。组不存在就新建，已有同名组就用文件中的定义整组替换。未列出的条目会移除，省略的可选字段回到默认值。请在受管的 `services/` 目录之外准备输入文件。输入需为 UTF-8 TOML，文件名须能用 UTF-8 表示且以 `.toml` 结尾。
 - CLI 只发送一次登记请求。守护进程串行提交并校验完整快照。无效文件、路由冲突、查询响应超限或持久化失败会保留旧快照。成功后输出 `snapshot_version` 和 `notification`。远程目录发布是后续步骤，若返回 `publication_failed`，本机修改已经提交。
 - `service enable` 和 `service disable` 改变整个组的启用状态。`service remove` 移除该组及受管文件。直接在磁盘编辑了服务目录时，先检查内容再运行 `service reload` 加载整个目录。任何一组无效都会保留原快照。尚未加载的同名文件、外部修改或删除受到保护。
-- `service list <GROUP>` 或 `services <GROUP>` 查询本机组。`service list <NODE:ENTRY>` 或 `services <NODE:ENTRY>` 查看远端 TCP 映射。按第一个冒号分割，节点部分使用上述节点引用规则，条目 ID 是远端原始值。显示名含冒号时，请使用节点 ID 或别名。
-- `service tcp <NODE:ENTRY> <PORT>` 指定本机回环端口，取值 1–65535。末尾用小写 `auto` 恢复端口池自动分配。映射详情包含来源节点、条目 ID、分配端口、模式、状态和最近错误。本机 TCP 服务直接使用上游端口。
+- `service tcp <NODE:ENTRY> <PORT>` 指定本机回环端口，取值 1–65535。末尾用小写 `auto` 恢复端口池自动分配。变更结果包含来源节点、条目 ID、分配端口、模式、状态和最近错误。本机 TCP 服务直接使用上游端口。
 
 ## 检查新版本和下载
 
@@ -177,7 +203,7 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 | 0 | 成功 |
 | 2 | 用法错误（未知命令/子命令、缺少/多余参数、服务文件名不是 `.toml`、非法别名/节点引用语法等） |
 | 3 | 守护进程未启动（管理端点无人监听） |
-| 4 | 管理协议版本不兼容（major 不符或服务端返回 `incompatible_version`） |
+| 4 | 管理协议版本不兼容（major 不符、版本低于操作要求或服务端返回 `incompatible_version`） |
 | 5 | 管理请求失败（端点解析失败、连接被拒、服务端错误响应、文件读取失败、帧/编解码错误、响应类型不符）、节点引用解析失败（未找到/歧义）、别名已占用或清除时无别名 |
 
 `nexcab update` 单独约定退出码。0 表示成功，1 表示用法或内部错误，2 表示预检拒绝，3 表示切换前受阻，4 表示需要手动恢复。
@@ -192,6 +218,7 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 
 | 文件 | 职责 |
 | --- | --- |
+| [catalog.rs](src/catalog.rs) | 按节点展示服务目录、访问地址和可用性 |
 | [main.rs](src/main.rs) | 解析参数、调用管理客户端、组合和输出结果 |
 | [update.rs](src/update.rs) | 检查解包布局、配套程序摘要，启动离线维护进程 |
 | [Cargo.toml](Cargo.toml) | 二进制与依赖。管理通信由 [nexcab-client](../client/README.md)、[nexcab-protocol](../protocol/README.md) 和 [nexcab-platform](../platform/README.md) 提供 |

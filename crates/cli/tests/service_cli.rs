@@ -71,16 +71,7 @@ fn run_cli(runtime_dir: &Path, args: &[&str]) -> CliRun {
 }
 
 fn run_cli_with_server(server: &AdminServer, runtime: &Path, args: &[&str]) -> CliRun {
-    // `service list` queries the local snapshot (service_list) and then the
-    // remote TCP mapping list (tcp_mapping_list), i.e. two management requests;
-    // each detail or mutation sends exactly one. With no mapping handle the real
-    // admin server answers the mapping query with an empty list, so the local
-    // group output stays byte-identical.
-    let expected_requests = if args == ["service", "list"] || args == ["services"] {
-        2
-    } else {
-        1
-    };
+    let expected_requests = 1;
     thread::scope(|scope| {
         let handle = scope.spawn(|| server.serve_one().expect("serve cli connection"));
         let run = run_cli(runtime, args);
@@ -103,7 +94,8 @@ fn service_commands_work_end_to_end_against_admin_server() {
         ServiceRegistry::open(&services_dir, 16).expect("open service registry");
     let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
     let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::new(registry))
-        .expect("bind admin server");
+        .expect("bind admin server")
+        .with_gateway("[::1]:9876".parse().unwrap());
 
     let work = tempfile::tempdir().expect("work temp dir");
     let web_path = work.path().join("web.toml");
@@ -129,9 +121,7 @@ fn service_commands_work_end_to_end_against_admin_server() {
     assert_eq!(listed.status.code(), Some(0), "stderr: {}", listed.stderr);
     assert_eq!(
         listed.stdout,
-        "snapshot_version: 1\n\
-group: web (Web) visibility=shared enabled=true\n  \
-entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.0.0.1:8080/v1/ visibility=shared auth=false\n"
+        "snapshot_version: 1\n\nlocal:\n  group: web (Web) enabled=true\n    entry: http://[::1]:9876/api/web/ id=api (Web API) endpoint_type=http_path\n"
     );
     assert_eq!(listed.stderr, "");
     let shortcut = run_cli_with_server(&server, runtime.path(), &["services"]);
@@ -147,7 +137,10 @@ entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.
             "args {args:?}: {}",
             detail.stderr
         );
-        assert_eq!(detail.stdout, listed.stdout);
+        assert_eq!(
+            detail.stdout,
+            "snapshot_version: 1\ngroup: web (Web) visibility=shared enabled=true\n  entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.0.0.1:8080/v1/ visibility=shared auth=false\n"
+        );
         assert!(detail.stderr.is_empty());
     }
 
@@ -192,7 +185,7 @@ entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.
     assert_eq!(listed.status.code(), Some(0));
     assert!(listed.stdout.starts_with("snapshot_version: 2\n"));
     assert!(listed.stdout.contains("group: web (Web 2)"));
-    assert!(listed.stdout.contains("endpoint=/web2/"));
+    assert!(listed.stdout.contains("http://[::1]:9876/api/web2/"));
 
     let disabled = run_cli_with_server(&server, runtime.path(), &["service", "disable", "web"]);
     assert_eq!(disabled.status.code(), Some(0));
@@ -201,12 +194,9 @@ entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.
         "snapshot_version: 3\nnotification: enqueued\n"
     );
     let listed = run_cli_with_server(&server, runtime.path(), &["service", "list"]);
-    assert!(
-        listed
-            .stdout
-            .contains("group: web (Web 2) visibility=shared enabled=false")
-    );
+    assert!(listed.stdout.contains("group: web (Web 2) enabled=false"));
 
+    assert!(listed.stdout.contains("/api/web2/ (unavailable)"));
     let enabled = run_cli_with_server(&server, runtime.path(), &["service", "enable", "web"]);
     assert_eq!(enabled.status.code(), Some(0));
     assert_eq!(
@@ -214,11 +204,7 @@ entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.
         "snapshot_version: 4\nnotification: enqueued\n"
     );
     let listed = run_cli_with_server(&server, runtime.path(), &["service", "list"]);
-    assert!(
-        listed
-            .stdout
-            .contains("group: web (Web 2) visibility=shared enabled=true")
-    );
+    assert!(listed.stdout.contains("group: web (Web 2) enabled=true"));
 
     let removed = run_cli_with_server(&server, runtime.path(), &["service", "remove", "web"]);
     assert_eq!(removed.status.code(), Some(0));
@@ -227,7 +213,7 @@ entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.
         "snapshot_version: 5\nnotification: enqueued\n"
     );
     let listed = run_cli_with_server(&server, runtime.path(), &["service", "list"]);
-    assert_eq!(listed.stdout, "snapshot_version: 5\n");
+    assert_eq!(listed.stdout, "snapshot_version: 5\n\nlocal:\n");
 
     fs::write(services_dir.join("extra.toml"), WEB).expect("write external service file");
     let reloaded = run_cli_with_server(&server, runtime.path(), &["service", "reload"]);
@@ -280,7 +266,10 @@ fn service_usage_errors_exit_two_without_connecting() {
             "service group id must not be empty",
         ),
         (&["services", ""][..], "service group id must not be empty"),
-        (&["service", "show"][..], "unknown service subcommand"),
+        (
+            &["service", "list", "--group", "abc"][..],
+            "requires NODE:GROUP",
+        ),
         (
             &["service", "show", "web"][..],
             "unknown service subcommand",
@@ -294,7 +283,10 @@ fn service_usage_errors_exit_two_without_connecting() {
             "unexpected extra arguments",
         ),
         (&["reload"][..], "unknown command or option"),
-        (&["service", "bogus"][..], "unknown service subcommand"),
+        (
+            &["service", "list", "--node"][..],
+            "requires a node reference",
+        ),
         (&["service", "add", "not_toml.txt"][..], ".toml extension"),
         (
             &["service", "add", "--update"][..],
@@ -323,7 +315,8 @@ fn cli_reports_response_too_large_and_reload_required() {
         ServiceRegistry::open(&services_dir, 8).expect("open service registry");
     let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
     let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::new(registry))
-        .expect("bind admin server");
+        .expect("bind admin server")
+        .with_gateway("[::1]:9876".parse().unwrap());
 
     let work = tempfile::tempdir().expect("work temp dir");
     let oversized_path = work.path().join("g.toml");
@@ -420,7 +413,8 @@ fn cli_surfaces_oversized_error_fallback_and_recovers_without_side_effects() {
     let before_file = fs::read_to_string(services_dir.join("g1.toml")).expect("read g1");
     let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab").join("admin.sock"));
     let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::clone(&registry))
-        .expect("bind admin server");
+        .expect("bind admin server")
+        .with_gateway("[::1]:9876".parse().unwrap());
 
     let work = tempfile::tempdir().expect("work temp dir");
     let bad_path = work.path().join("bad.toml");

@@ -1,9 +1,24 @@
 //! Syntax shared by user-facing node selectors and local storage.
 //! Membership, name lookup and ambiguity are daemon decisions.
 
+use std::fmt::Write;
 use std::net::IpAddr;
 
 use crate::validate_hostname;
+
+/// Encodes the selector only. Append the service's original, unmodified endpoint.
+pub fn remote_http_prefix(reference: &str) -> String {
+    let mut prefix = String::from("/node:");
+    for byte in reference.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            prefix.push(char::from(byte));
+        } else {
+            write!(prefix, "%{byte:02X}").unwrap();
+        }
+    }
+    prefix.push_str("/api");
+    prefix
+}
 
 fn lower_hex(value: &str) -> bool {
     value

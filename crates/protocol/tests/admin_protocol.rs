@@ -1,4 +1,4 @@
-//! Management protocol 1.0 wire-format tests: explicit outer envelope, the
+//! Management protocol wire-format tests: explicit outer envelope, the
 //! complete request/response/error set, version negotiation, and rejection
 //! boundaries.
 
@@ -384,16 +384,62 @@ fn raw_error_payload(code: &str) -> Vec<u8> {
 }
 
 #[test]
-fn admin_protocol_is_1_0_and_negotiates_same_major() {
-    assert_eq!(ADMIN_PROTOCOL_VERSION, V10);
+fn admin_protocol_is_1_1_and_negotiates_same_major() {
+    assert_eq!(ADMIN_PROTOCOL_VERSION, V11);
     assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(V10), Ok(V10));
-    assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(V11), Ok(V10));
+    assert_eq!(ADMIN_PROTOCOL_VERSION.negotiate(V11), Ok(V11));
     assert!(ADMIN_PROTOCOL_VERSION.negotiate(V20).is_err());
     assert!(AdminProtocolVersion::new(0, 0).negotiate(V10).is_err());
 }
 
 #[test]
-fn all_25_requests_roundtrip_with_outer_envelope_and_exact_tags() {
+fn service_catalog_is_gated_and_uses_named_request_and_response_maps() {
+    use nexcab_protocol::admin::{CatalogQuery, ServiceCatalog};
+    for (query, scope) in [
+        (CatalogQuery::All, "all"),
+        (CatalogQuery::Node { peer: "nas".into() }, "node"),
+        (
+            CatalogQuery::Target {
+                peer: "nas".into(),
+                target: "web".into(),
+                group_only: true,
+            },
+            "target",
+        ),
+    ] {
+        let body = AdminRequestBody::ServiceCatalog { query };
+        assert_eq!(body.minimum_minor(), 1);
+        let request = AdminRequest {
+            protocol: V11,
+            body,
+        };
+        let payload = encode_request(&request).unwrap();
+        assert_eq!(message_str(&payload, &["body", "type"]), "service_catalog");
+        assert_eq!(message_str(&payload, &["body", "query", "scope"]), scope);
+        assert_eq!(decode_request(&payload), Ok(request));
+    }
+    let response = AdminResponse {
+        protocol: V11,
+        body: AdminResponseBody::ServiceCatalog {
+            catalog: ServiceCatalog {
+                snapshot_version: 1,
+                gateway: "127.0.0.1:6123".into(),
+                local: vec![],
+                remote: vec![],
+            },
+        },
+    };
+    let payload = encode_response(&response).unwrap();
+    assert_eq!(message_str(&payload, &["body", "type"]), "service_catalog");
+    assert_eq!(
+        message_keys(&payload, &["body", "catalog"]),
+        keys(&["snapshot_version", "gateway", "local", "remote"])
+    );
+    assert_eq!(decode_response(&payload), Ok(response));
+}
+
+#[test]
+fn all_25_baseline_requests_roundtrip_with_outer_envelope_and_exact_tags() {
     let cases = [
         (AdminRequestBody::Ping, "ping", vec!["type"]),
         (AdminRequestBody::Status, "status", vec!["type"]),
@@ -553,6 +599,7 @@ fn all_25_requests_roundtrip_with_outer_envelope_and_exact_tags() {
     ];
     assert_eq!(cases.len(), 25);
     for (body, tag, body_keys) in cases {
+        assert_eq!(body.minimum_minor(), 0);
         let req = request(body);
         let payload = encode_request(&req).expect("encode request");
         assert_eq!(
@@ -582,7 +629,7 @@ fn all_25_requests_roundtrip_with_outer_envelope_and_exact_tags() {
 }
 
 #[test]
-fn all_18_typed_responses_and_error_roundtrip() {
+fn all_18_baseline_typed_responses_and_error_roundtrip() {
     let responses: Vec<(AdminResponseBody, &str)> = vec![
         (AdminResponseBody::Pong, "pong"),
         (

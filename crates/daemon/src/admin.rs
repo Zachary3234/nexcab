@@ -8,10 +8,12 @@
 //! daemon keeps serving subsequent connections. The interface supports service
 //! registration requests backed by the shared [`ServiceRegistry`] snapshot.
 
+mod catalog;
 pub mod stream;
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -180,9 +182,16 @@ pub struct AdminServer {
     health: Option<Arc<HealthCoordinator>>,
     tcp_mappings: Option<DebugTcpMappingHandle>,
     measurement_override: Option<AdminMeasurementOverride>,
+    gateway: Option<SocketAddr>,
 }
 
 impl AdminServer {
+    /// Supplies the actual HTTP listener address after gateway startup.
+    pub fn with_gateway(mut self, gateway: SocketAddr) -> Self {
+        self.gateway = Some(gateway);
+        self
+    }
+
     /// Binds the local administration endpoint without a service registry.
     ///
     /// `status` is the daemon status snapshot returned to successful `status`
@@ -199,6 +208,7 @@ impl AdminServer {
             health: None,
             tcp_mappings: None,
             measurement_override: None,
+            gateway: None,
         })
     }
 
@@ -218,6 +228,7 @@ impl AdminServer {
             health: None,
             tcp_mappings: None,
             measurement_override: None,
+            gateway: None,
         })
     }
 
@@ -343,6 +354,7 @@ impl AdminServer {
                         self.health.as_deref(),
                         self.tcp_mappings.as_ref().map(|wrapper| &wrapper.0),
                         self.measurement_override,
+                        self.gateway,
                         &payload,
                     );
                     let encoded = encode_bounded_response(&response)?;
@@ -364,7 +376,10 @@ fn respond_to(
     services: Option<&ServiceRegistry>,
     payload: &[u8],
 ) -> AdminResponse {
-    respond_to_with_nodes(status, services, None, None, None, None, None, payload).0
+    respond_to_with_nodes(
+        status, services, None, None, None, None, None, None, payload,
+    )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,6 +391,7 @@ fn respond_to_with_nodes(
     health: Option<&HealthCoordinator>,
     tcp_mappings: Option<&TcpMappingHandle>,
     measurement: Option<AdminMeasurementOverride>,
+    gateway: Option<SocketAddr>,
     payload: &[u8],
 ) -> (AdminResponse, bool) {
     let server_version = ADMIN_PROTOCOL_VERSION;
@@ -428,6 +444,16 @@ fn respond_to_with_nodes(
             );
         }
     };
+    if negotiated.minor < request.body.minimum_minor() {
+        return (
+            AdminResponse::error(
+                negotiated,
+                AdminErrorCode::UnsupportedRequest,
+                "request requires a newer management protocol",
+            ),
+            false,
+        );
+    }
     let response = dispatch_request(
         status,
         services,
@@ -436,6 +462,7 @@ fn respond_to_with_nodes(
         health,
         tcp_mappings,
         measurement,
+        gateway,
         negotiated,
         request.body,
     );
@@ -451,6 +478,7 @@ fn dispatch_request(
     health: Option<&HealthCoordinator>,
     tcp_mappings: Option<&TcpMappingHandle>,
     measurement: Option<AdminMeasurementOverride>,
+    gateway: Option<SocketAddr>,
     negotiated: nexcab_protocol::admin::AdminProtocolVersion,
     mut body: AdminRequestBody,
 ) -> AdminResponse {
@@ -502,6 +530,15 @@ fn dispatch_request(
             with_services(negotiated, services, directory_sync, |registry| {
                 registry.set_enabled(&group_id, false)
             })
+        }
+        AdminRequestBody::ServiceCatalog { query } => {
+            let context = catalog::Context {
+                nodes,
+                directory_sync,
+                health,
+                tcp_mappings,
+            };
+            context.response(negotiated, services, gateway, query)
         }
         AdminRequestBody::ServiceList => match services {
             Some(registry) => {
@@ -768,7 +805,12 @@ fn resolve_target(
         TCP_MAPPING_REQUEST_INVALID,
     );
     let (reference, tcp) = match body {
-        AdminRequestBody::Unlink { peer, .. }
+        AdminRequestBody::ServiceCatalog {
+            query:
+                nexcab_protocol::admin::CatalogQuery::Node { peer }
+                | nexcab_protocol::admin::CatalogQuery::Target { peer, .. },
+        }
+        | AdminRequestBody::Unlink { peer, .. }
         | AdminRequestBody::NodeShow { peer }
         | AdminRequestBody::NodeAddressList { peer }
         | AdminRequestBody::NodeAddressSet { peer, .. }
@@ -789,7 +831,7 @@ fn resolve_target(
             source_node_ref,
             entry_id,
         } => {
-            if !valid_tcp_entry_id(entry_id) {
+            if !valid_service_target(entry_id) {
                 return Err(invalid_tcp);
             }
             (source_node_ref, true)
@@ -816,9 +858,9 @@ fn resolve_target(
     Ok(())
 }
 
-/// Returns whether `value` is a valid remote entry id for mapping commands:
+/// Returns whether `value` is a valid remote service identifier:
 /// non-empty, at most 256 bytes and free of control characters.
-fn valid_tcp_entry_id(value: &str) -> bool {
+fn valid_service_target(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
@@ -1394,6 +1436,13 @@ fn encode_bounded_response(response: &AdminResponse) -> Result<Vec<u8>, ServeErr
     if encoded.len() <= MAX_ADMIN_FRAME_BYTES {
         return Ok(encoded);
     }
+    if matches!(response.body, AdminResponseBody::ServiceCatalog { .. }) {
+        return encode_bounded_response(&AdminResponse::error(
+            response.protocol,
+            AdminErrorCode::ResponseTooLarge,
+            catalog::TOO_LARGE,
+        ));
+    }
     if let AdminResponseBody::Error { code, .. } = &response.body {
         let fallback =
             AdminResponse::error(response.protocol, *code, OVERSIZED_ERROR_FALLBACK_MESSAGE);
@@ -1549,21 +1598,31 @@ mod tests {
     }
 
     #[test]
-    fn baseline_client_has_no_per_request_minor_gates() {
-        let payload = encode_request(&AdminRequest {
-            protocol: ADMIN_PROTOCOL_VERSION,
-            body: AdminRequestBody::ServiceList,
-        })
-        .expect("encode service list");
-        let response = respond_to(&sample_status(), None, &payload);
-        assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
-        match response.body {
-            AdminResponseBody::Error { code, message } => {
-                assert_eq!(code, AdminErrorCode::Internal);
-                assert!(message.contains("service registry is unavailable"));
+    fn protocol_1_0_keeps_old_requests_and_rejects_catalog_before_dispatch() {
+        let protocol = AdminProtocolVersion::new(1, 0);
+        let send = |body| {
+            let payload = encode_request(&AdminRequest { protocol, body }).unwrap();
+            let response = respond_to(&sample_status(), None, &payload);
+            assert_eq!(response.protocol, protocol);
+            response.body
+        };
+        assert_eq!(send(AdminRequestBody::Ping), AdminResponseBody::Pong);
+        assert!(matches!(
+            send(AdminRequestBody::ServiceList),
+            AdminResponseBody::Error {
+                code: AdminErrorCode::Internal,
+                ..
             }
-            other => panic!("unexpected response body: {other:?}"),
-        }
+        ));
+        assert!(matches!(
+            send(AdminRequestBody::ServiceCatalog {
+                query: nexcab_protocol::admin::CatalogQuery::All,
+            }),
+            AdminResponseBody::Error {
+                code: AdminErrorCode::UnsupportedRequest,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2057,6 +2116,7 @@ mod tests {
             None,
             Some(&fixture.handle),
             None,
+            None,
             payload,
         )
         .0
@@ -2498,6 +2558,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &payload,
         );
         assert!(close, "outer envelope failure must close the connection");
@@ -2537,6 +2598,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &unknown_bytes,
         );
         assert!(!close);
@@ -2555,6 +2617,7 @@ mod tests {
         .expect("encode wrong major");
         let (response, close) = super::respond_to_with_nodes(
             &sample_status(),
+            None,
             None,
             None,
             None,

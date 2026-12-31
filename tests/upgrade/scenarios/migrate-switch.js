@@ -559,10 +559,19 @@ test("business state survives upgrade, successor failure keeps it, and the real 
     const alias = runInstalledCli(scene.installDir, runtime2, ["node", "alias", "edge.lan"]);
     assert.equal(alias.status, 0, alias.stderr);
     assert.equal(alias.stdout.trim(), "alias: Edge.Lan node_id: " + scene.peer);
-    const mapping = runInstalledCli(scene.installDir, runtime2, ["service", "list", "edge.lan:" + scene.entry]);
+    const mapping = run(
+      path.join(scene.installDir, "bin", "nexcab"),
+      ["service", "list", "edge.lan:" + scene.entry],
+      { env: { ...process.env, XDG_RUNTIME_DIR: runtime2, NO_COLOR: "1" } },
+    );
     assert.equal(mapping.status, 0, `service list mapping failed: ${mapping.stderr}`);
-    assert.match(mapping.stdout, new RegExp(`assigned_port: ${scene.fixedPort}`));
-    assert.match(mapping.stdout, /mode: manual/);
+    assert.match(mapping.stdout, /^remote: .* \(cached\)$/m);
+    const expectedMapping = [
+      `    entry: 127.0.0.1:${scene.fixedPort} (unavailable)`,
+      `id=${scene.entry} (Fixed TCP)`,
+      "endpoint_type=tcp_port mode=manual state=active",
+    ].join(" ");
+    assert.ok(mapping.stdout.split("\n").includes(expectedMapping), mapping.stdout);
     const newInvite = runInstalledCli(scene.installDir, runtime2, ["node", "invite", "--mode", "mutual", "--ttl", "600"]);
     assert.equal(newInvite.status, 0, `post-upgrade enrollment invite failed: ${newInvite.stderr}`);
     const response = await fetch(`http://127.0.0.1:${scene.gatewayPort}/api/web/hello`, { signal: AbortSignal.timeout(10000) });

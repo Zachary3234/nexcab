@@ -11,9 +11,9 @@ use nexcab_platform::{AdminEndpoint, IpcError, IpcStream};
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminDecodeError, AdminEncodeError, AdminErrorCode,
     AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponse, AdminResponseBody,
-    DaemonStatus, NodeAddressView, NodeDetailView, NodeInviteResult, NodeOperationView,
-    NodeRelationView, NodeSummaryView, ServiceChange, ServiceListResult, ServiceShowResult,
-    TcpMappingView, decode_response, encode_request,
+    CatalogQuery, DaemonStatus, NodeAddressView, NodeDetailView, NodeInviteResult,
+    NodeOperationView, NodeRelationView, NodeSummaryView, ServiceCatalog, ServiceChange,
+    ServiceListResult, ServiceShowResult, TcpMappingView, decode_response, encode_request,
 };
 use nexcab_protocol::frame::{FrameError, read_frame, write_frame};
 
@@ -137,20 +137,22 @@ impl AdminClient {
             }
             Err(error) => return Err(AdminError::Decode(error)),
         };
-        self.interpret(response)
+        self.interpret(response, request.body.minimum_minor())
     }
 
-    fn interpret(&self, response: AdminResponse) -> Result<AdminResponseBody, AdminError> {
+    fn interpret(
+        &self,
+        response: AdminResponse,
+        minimum_minor: u16,
+    ) -> Result<AdminResponseBody, AdminError> {
         let client = ADMIN_PROTOCOL_VERSION;
-        if response.protocol.major != client.major {
+        if response.protocol.major != client.major || response.protocol.minor < minimum_minor {
             return Err(AdminError::IncompatibleVersion {
                 client,
                 daemon: response.protocol,
             });
         }
-        // This 1.0 client requires the exact 1.0 response minor; a future
-        // same-major minor is an offline protocol/decode error, never inferred.
-        if response.protocol.minor != client.minor {
+        if response.protocol.minor > client.minor {
             return Err(AdminError::Decode(AdminDecodeError::InvalidMessage));
         }
         match response.body {
@@ -165,6 +167,14 @@ impl AdminClient {
                 Err(AdminError::ServerError { code, message })
             }
             body => Ok(body),
+        }
+    }
+
+    /// Requests visible local and remote services without changing routing state.
+    pub fn service_catalog(&mut self, query: CatalogQuery) -> Result<ServiceCatalog, AdminError> {
+        match self.request(AdminRequestBody::ServiceCatalog { query })? {
+            AdminResponseBody::ServiceCatalog { catalog } => Ok(catalog),
+            _ => Err(AdminError::UnexpectedResponse),
         }
     }
 

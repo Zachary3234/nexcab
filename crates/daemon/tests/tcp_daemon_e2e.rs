@@ -19,7 +19,8 @@ use nexcab_platform::paths::InstanceLock;
 use nexcab_platform::{AdminEndpoint, IpcStream};
 use nexcab_protocol::admin::{
     AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody, AdminResponseBody,
-    MappingMode, MappingState, TcpMappingView, decode_response, encode_request,
+    CatalogAccess, CatalogQuery, MappingMode, MappingState, TcpMappingView, decode_response,
+    encode_request,
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
 use nexcab_transport::public_key_fingerprint;
@@ -1238,7 +1239,7 @@ fn admin_1_5_tcp_mapping_management_commands() {
     nodes.ready(outside);
     nodes.ready(pool_port);
 
-    // A future-minor same-major request is clamped to the 1.0 baseline and
+    // A future-minor same-major request is clamped to the server version and
     // keeps the same connection usable for subsequent requests.
     let mut stream = IpcStream::connect(&nodes.consumer.endpoint).expect("raw admin connection");
     let future_minor = AdminProtocolVersion::new(1, 4);
@@ -1252,7 +1253,10 @@ fn admin_1_5_tcp_mapping_management_commands() {
         .expect("read future-minor response")
         .expect("response frame");
     let response = decode_response(&frame).expect("decode future-minor response");
-    assert_eq!(response.protocol, AdminProtocolVersion::new(1, 0));
+    assert_eq!(
+        response.protocol,
+        nexcab_protocol::admin::ADMIN_PROTOCOL_VERSION
+    );
     assert!(matches!(
         response.body,
         AdminResponseBody::TcpMappingList { .. }
@@ -1837,6 +1841,70 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
         Some(format!("http://127.0.0.1:{restored}/").as_str())
     );
 
+    // The same query exposes both protocols, including a live HTTP route.
+    service_change("publish shared HTTP entry", || {
+        nodes.owner.client().service_add(
+            "docs",
+            &format!(
+                r#"
+visibility = "shared"
+[[entries]]
+id = "index"
+endpoint_type = "http_path"
+endpoint = "/docs"
+upstream = "http://{owner_gateway}/api/directory"
+"#
+            ),
+        )
+    });
+    let catalog = || {
+        nodes
+            .consumer
+            .client()
+            .service_catalog(CatalogQuery::All)
+            .unwrap()
+    };
+    wait_until("shared HTTP directory not confirmed", || {
+        catalog()
+            .remote
+            .first()
+            .is_some_and(|node| !node.cached && node.groups.len() == 2)
+    });
+    let online = catalog();
+    assert_eq!(online.gateway, consumer_gateway.to_string());
+    assert_eq!(online.remote.len(), 1);
+    let peer = &online.remote[0];
+    assert_eq!(peer.reference.as_deref(), Some("Tcp-Owner"));
+    assert_eq!(peer.groups[0].group_id, "docs");
+    assert_eq!(peer.groups[1].group_id, "tcp");
+    let CatalogAccess::HttpPath { endpoint } = &peer.groups[0].entries[0].access else {
+        panic!("missing HTTP access");
+    };
+    let path = format!("/node:{}/api{endpoint}", peer.reference.as_ref().unwrap());
+    assert_eq!(get(consumer_gateway, &path).status, 200);
+    assert!(
+        matches!(&peer.groups[1].entries[0].access, CatalogAccess::TcpPort { mapping: Some(mapping), ready: true } if mapping.assigned_port == Some(restored))
+    );
+    let detail = nodes
+        .consumer
+        .client()
+        .service_catalog(CatalogQuery::Target {
+            peer: "tcp-owner".into(),
+            target: "echo".into(),
+            group_only: false,
+        })
+        .unwrap();
+    assert_eq!(detail.remote[0].groups, [peer.groups[1].clone()]);
+    let local = nodes
+        .owner
+        .client()
+        .service_catalog(CatalogQuery::All)
+        .unwrap();
+    assert!(local.remote.is_empty());
+    assert!(
+        matches!(&local.local[1].entries[0].access, CatalogAccess::Direct {address} if *address == upstream.to_string())
+    );
+
     // Offline: the owner daemon stops; the entry gate refuses the redirect
     // with 503 while the mapping record and listener survive.
     nodes.owner.stop();
@@ -1849,6 +1917,13 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
             == 503
     });
 
+    let offline = catalog();
+    assert!(offline.remote[0].cached);
+    assert_eq!(offline.remote[0].groups[0].group_id, "docs");
+    assert!(
+        matches!(&offline.remote[0].groups[1].entries[0].access, CatalogAccess::TcpPort { mapping: Some(mapping), ready: false } if mapping.assigned_port == Some(restored))
+    );
+
     // Revoked: the consumer unlinks the owner; the mapping is removed and the
     // redirect becomes 404.
     nodes
@@ -1856,6 +1931,7 @@ fn gateway_tcp_redirect_local_and_remote_entries() {
         .client()
         .unlink(&nodes.owner_id, Some("outbound"))
         .expect("unlink owner");
+    assert!(catalog().remote.is_empty());
     wait_until("revoked mapping not removed", || {
         nodes
             .mapping_row_opt(&nodes.consumer_home, "echo")

@@ -360,8 +360,8 @@ fn baseline_protocol_service_request_succeeds_and_connection_recovers() {
 }
 
 #[test]
-fn current_protocol_version_is_baseline() {
-    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 0));
+fn current_protocol_version_includes_the_catalog() {
+    assert_eq!(ADMIN_PROTOCOL_VERSION, AdminProtocolVersion::new(1, 1));
 }
 
 #[test]

@@ -104,7 +104,7 @@ fn node_queries_have_no_minor_gate_and_future_minor_clamps_to_baseline() {
         let handle = scope.spawn(|| server.serve_one().expect("serve one connection"));
         let mut stream = IpcStream::connect(&endpoint).expect("connect raw stream");
 
-        // A same-major future minor is clamped: responses always carry 1.0.
+        // A same-major future minor is clamped: responses carry the server version.
         let (response, _) = raw_request(&mut stream, v12, AdminRequestBody::Status);
         assert_eq!(response.protocol, ADMIN_PROTOCOL_VERSION);
         assert!(matches!(response.body, AdminResponseBody::Status { .. }));
@@ -916,5 +916,174 @@ fn active_peers_match_exact_names_and_lowercase_id_prefixes_by_identity() {
         }
         drop(client);
         handle.join().unwrap();
+    });
+}
+
+#[test]
+fn service_catalog_filters_by_grant_resolves_collisions_and_bounds_the_aggregate() {
+    use nexcab_daemon::{
+        directory_sync::DirectorySyncCoordinator, services::ServiceRegistry,
+        storage::encode_snapshot,
+    };
+    use nexcab_protocol::{
+        admin::CatalogQuery,
+        message::{DirectoryEntry, DirectoryUpdate, EndpointType, ServiceStatus, ServiceSummary},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, db) = new_nodes(&temp);
+    let sync = DirectorySyncCoordinator::open(&db, nodes.node_id()).unwrap();
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let services = temp.path().join("services");
+    std::fs::create_dir(&services).unwrap();
+    let (registry, _changes) = ServiceRegistry::open(&services, 1).unwrap();
+    let endpoint = AdminEndpoint::from_path(temp.path().join("nexcab/admin.sock"));
+    let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::new(registry))
+        .unwrap()
+        .with_gateway("127.0.0.1:9001".parse().unwrap())
+        .with_nodes(nodes)
+        .with_directory_sync(Arc::new(sync));
+    let entry = |group: &str, id: &str| DirectoryEntry {
+        service: ServiceSummary {
+            entry_id: id.into(),
+            group_id: group.into(),
+            group_name: group.into(),
+            name: id.into(),
+            endpoint_type: EndpointType::HttpPath,
+            endpoint: Some(format!("/{id}")),
+        },
+        status: ServiceStatus::Unknown,
+        last_updated: 0,
+    };
+    let publish = |id: &str, entries| {
+        let snapshot = encode_snapshot(&DirectoryUpdate {
+            node_id: id.into(),
+            node_name: "Shared".into(),
+            version: 1,
+            grant_id: None,
+            entries,
+        })
+        .unwrap();
+        connection.execute(
+            "INSERT OR REPLACE INTO remote_directory_projections (source_node_id,node_name,version,grant_id,snapshot)
+             SELECT peer,'Shared',1,grant_id,?2 FROM relations WHERE peer = ?1",
+            rusqlite::params![id, snapshot],
+        ).unwrap();
+    };
+    for id in [ACTIVE_A, ACTIVE_B] {
+        seed(&connection, id, "Stored", SECRET_KEY, SECRET_ADDRESS);
+        relation(&connection, id, "outbound", "active");
+        publish(
+            id,
+            vec![
+                entry("tools", "web"),
+                entry("other", "tools"),
+                entry("tools", "api"),
+            ],
+        );
+    }
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve_one().unwrap());
+        let mut client = AdminClient::connect(&endpoint).unwrap();
+        client.node_alias_set(UNKNOWN, "11111111").unwrap();
+        client.node_alias_set(ACTIVE_B, "Box").unwrap();
+        let all = client.service_catalog(CatalogQuery::All).unwrap();
+        assert_eq!(all.remote.len(), 2);
+        let [first, second] = &all.remote[..] else {
+            unreachable!()
+        };
+        assert_eq!(first.reference.as_deref(), Some("Box"));
+        assert_eq!(second.reference.as_deref(), Some("111111111"));
+        assert!(first.cached && second.cached);
+        assert_eq!(second.groups[0].group_id, "other");
+        assert_eq!(second.groups[1].entries[0].entry_id, "api");
+        let target = |name: &str, group_only| CatalogQuery::Target {
+            peer: "box".into(),
+            target: name.into(),
+            group_only,
+        };
+        let one = client.service_catalog(target("tools", false)).unwrap();
+        assert_eq!(one.remote[0].groups, [first.groups[0].clone()]);
+        let group = client.service_catalog(target("tools", true)).unwrap();
+        assert_eq!(group.remote[0].groups, [first.groups[1].clone()]);
+        expect_failure(
+            client.service_catalog(target("missing", false)),
+            AdminErrorCode::ServiceNotFound,
+        );
+        expect_failure(
+            client.service_catalog(CatalogQuery::Node {
+                peer: "Shared".into(),
+            }),
+            AdminErrorCode::AmbiguousNodeReference,
+        );
+
+        // A longer alias or display name must not hide a routable endpoint.
+        let mut long = entry("tools", "long");
+        long.service.endpoint = Some(format!("/{}", "a".repeat(4081)));
+        publish(ACTIVE_B, vec![long]);
+        client.node_alias_set(ACTIVE_B, "long-name").unwrap();
+        let near_limit = client
+            .service_catalog(CatalogQuery::Node {
+                peer: ACTIVE_B.into(),
+            })
+            .unwrap();
+        assert_eq!(
+            near_limit.remote[0].reference.as_deref(),
+            Some(&ACTIVE_B[..4])
+        );
+        client.node_alias_set(ACTIVE_B, "Box").unwrap();
+
+        // Each directory fits by itself. Their complete response exceeds 64 KiB.
+        for id in [ACTIVE_A, ACTIVE_B] {
+            publish(
+                id,
+                (0..160)
+                    .map(|i| {
+                        let mut item = entry("tools", &format!("e{i:03}"));
+                        item.service.name = "x".repeat(160);
+                        item
+                    })
+                    .collect(),
+            );
+            assert!(
+                client
+                    .service_catalog(CatalogQuery::Node { peer: id.into() })
+                    .is_ok()
+            );
+        }
+        expect_failure(
+            client.service_catalog(CatalogQuery::All),
+            AdminErrorCode::ResponseTooLarge,
+        );
+        client.ping().unwrap();
+        assert_eq!(
+            client
+                .service_catalog(target("e010", false))
+                .unwrap()
+                .remote[0]
+                .groups[0]
+                .entries
+                .len(),
+            1
+        );
+
+        // A new grant must not inherit even an otherwise valid old projection.
+        connection
+            .execute("UPDATE relations SET grant_id='new-grant'", [])
+            .unwrap();
+        assert!(
+            client
+                .service_catalog(CatalogQuery::All)
+                .unwrap()
+                .remote
+                .is_empty()
+        );
+        let empty = client
+            .service_catalog(CatalogQuery::Node { peer: "Box".into() })
+            .unwrap();
+        assert!(empty.remote[0].groups.is_empty());
+        assert!(!empty.remote[0].cached);
+        drop(client);
+        worker.join().unwrap();
     });
 }

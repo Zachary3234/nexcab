@@ -457,17 +457,17 @@ fn server_errors_use_fixed_safe_messages_without_echoing_server_text() {
 }
 
 #[test]
-fn address_commands_send_baseline_protocol_version() {
+fn address_commands_accept_negotiated_baseline_response() {
     let id = node_id('a');
     let run = run_cli_against_home(
         |stream| {
             let request = read_request(stream);
             assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
-            assert_eq!(request.protocol.minor, 0);
+            assert_eq!(request.body.minimum_minor(), 0);
             respond(
                 stream,
                 &AdminResponse {
-                    protocol: ADMIN_PROTOCOL_VERSION,
+                    protocol: nexcab_protocol::admin::AdminProtocolVersion::new(1, 0),
                     body: AdminResponseBody::NodeAddressClear {
                         node: address_view(NodeAddressSource::Default, &[]),
                     },

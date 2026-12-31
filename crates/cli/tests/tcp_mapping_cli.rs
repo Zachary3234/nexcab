@@ -1,8 +1,6 @@
 #![cfg(unix)]
 
-//! CLI tests for remote TCP mapping management: the `service list` mapping
-//! lines, `service list <NODE:ENTRY>` and `service tcp <NODE:ENTRY>
-//! <PORT|auto>`. The harness spawns the real `nexcab` binary against a fake
+//! CLI tests for service discovery and mapping management. The harness spawns the real `nexcab` binary against a fake
 //! Unix-socket management server so request encoding, peer references, output
 //! formatting and exit codes are observed end to end.
 
@@ -13,11 +11,13 @@ use std::thread;
 
 use nexcab_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminErrorCode, AdminProtocolVersion, AdminRequest, AdminRequestBody,
-    AdminResponse, AdminResponseBody, MappingMode, MappingState, ServiceEndpointType,
-    ServiceEntryView, ServiceGroupView, ServiceVisibility, TcpMappingView, decode_request,
-    encode_response,
+    AdminResponse, AdminResponseBody, CatalogAccess, CatalogEntry, CatalogGroup, CatalogNode,
+    CatalogQuery, MappingMode, MappingState, NodeConnectionState, NodeOfflineReason,
+    NodeSummaryView, ServiceCatalog, ServiceEndpointType, ServiceEntryView, ServiceGroupView,
+    ServiceVisibility, TcpMappingView, decode_request, encode_response,
 };
 use nexcab_protocol::frame::{read_frame, write_frame};
+use nexcab_protocol::message::ServiceStatus;
 
 struct CliRun {
     status: ExitStatus,
@@ -156,30 +156,52 @@ fn web_group() -> ServiceGroupView {
     }
 }
 
-fn service_list_response(
-    protocol: AdminProtocolVersion,
-    groups: Vec<ServiceGroupView>,
-) -> AdminResponse {
+fn catalog_response(entries: Vec<CatalogEntry>, cached: bool) -> AdminResponse {
+    let groups = if entries.is_empty() {
+        vec![]
+    } else {
+        vec![CatalogGroup {
+            group_id: "tools".into(),
+            name: "Tools".into(),
+            enabled: true,
+            entries,
+        }]
+    };
     AdminResponse {
-        protocol,
-        body: AdminResponseBody::ServiceList {
-            snapshot_version: 1,
-            groups,
+        protocol: ADMIN_PROTOCOL_VERSION,
+        body: AdminResponseBody::ServiceCatalog {
+            catalog: ServiceCatalog {
+                snapshot_version: 7,
+                gateway: "[::]:6543".into(),
+                local: vec![],
+                remote: vec![CatalogNode {
+                    node: NodeSummaryView {
+                        node_id: node_id('a'),
+                        name: "Main / 北京".into(),
+                        alias: None,
+                        state: if cached {
+                            NodeConnectionState::Offline
+                        } else {
+                            NodeConnectionState::Online
+                        },
+                        offline_reason: cached.then_some(NodeOfflineReason::DialFailed),
+                    },
+                    cached,
+                    reference: Some("Main / 北京".into()),
+                    groups,
+                }],
+            },
         },
     }
 }
 
-fn mapping_list_response(mappings: Vec<TcpMappingView>) -> AdminResponse {
-    AdminResponse {
-        protocol: ADMIN_PROTOCOL_VERSION,
-        body: AdminResponseBody::TcpMappingList { mappings },
-    }
-}
-
-fn mapping_show_response(mapping: TcpMappingView) -> AdminResponse {
-    AdminResponse {
-        protocol: ADMIN_PROTOCOL_VERSION,
-        body: AdminResponseBody::TcpMappingShow { mapping },
+fn target_query(peer: &str, target: &str, group_only: bool) -> AdminRequestBody {
+    AdminRequestBody::ServiceCatalog {
+        query: CatalogQuery::Target {
+            peer: peer.into(),
+            target: target.into(),
+            group_only,
+        },
     }
 }
 
@@ -197,7 +219,7 @@ fn set_auto_response(mapping: TcpMappingView) -> AdminResponse {
     }
 }
 
-/// The local group block printed by `service list` before any mapping lines.
+/// The detailed local group output, including the original configuration.
 const WEB_GROUP_BLOCK: &str = "snapshot_version: 1\n\
 group: web (Web) visibility=shared enabled=true\n  \
 entry: api (Web API) endpoint_type=http_path endpoint=/web/ upstream=http://127.0.0.1:8080/v1/ visibility=shared auth=false\n";
@@ -341,121 +363,159 @@ fn service_tcp_boundary_ports_parse_and_reach_connection() {
 }
 
 // ---------------------------------------------------------------------------
-// service list: local groups unchanged, mapping lines appended and sorted.
+// Service catalog queries and local group details.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn service_list_prints_remote_mappings_sorted_after_local_groups() {
-    let id_a = node_id('a');
-    let id_b = node_id('b');
-    // Deliberately unsorted input; the CLI must emit (source_node_id, entry_id)
-    // ascending order.
-    let run = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
-            assert_eq!(request.body, AdminRequestBody::ServiceList);
-            respond(
-                stream,
-                &service_list_response(ADMIN_PROTOCOL_VERSION, vec![web_group()]),
-            );
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::TcpMappingList);
-            respond(
-                stream,
-                &mapping_list_response(vec![
-                    mapping(
-                        &id_b,
-                        "webui",
-                        Some(50001),
-                        MappingMode::Manual,
-                        MappingState::Active,
-                        None,
-                    ),
-                    mapping(
-                        &id_a,
-                        "shell",
-                        None,
-                        MappingMode::Auto,
-                        MappingState::Unallocated,
-                        Some("bind_failed"),
-                    ),
-                ]),
-            );
-        },
-        &["service", "list"],
-    );
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-    assert_eq!(
-        run.stdout,
-        format!(
-            "{WEB_GROUP_BLOCK}\
-mapping: source_node_id={id_a} entry_id=shell assigned_port=- mode=auto state=unallocated last_error=bind_failed\n\
-mapping: source_node_id={id_b} entry_id=webui assigned_port=50001 mode=manual state=active last_error=-\n"
-        )
-    );
-    assert_eq!(run.stderr, "");
-}
-
-#[test]
-fn service_list_without_mappings_is_byte_identical_to_local_only_output() {
-    let run = run_cli_against(
-        |stream| {
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::ServiceList);
-            respond(
-                stream,
-                &service_list_response(ADMIN_PROTOCOL_VERSION, vec![web_group()]),
-            );
-            let request = read_request(stream);
-            assert_eq!(request.body, AdminRequestBody::TcpMappingList);
-            respond(stream, &mapping_list_response(Vec::new()));
-        },
-        &["service", "list"],
-    );
-    assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-    // No mapping handle/list => the output carries no mapping lines at all.
-    assert_eq!(run.stdout, WEB_GROUP_BLOCK);
-    assert_eq!(run.stderr, "");
-}
-
-#[test]
-fn service_list_reports_an_unsupported_mapping_query_without_partial_output() {
-    for args in [&["service", "list"][..], &["services"][..]] {
+fn catalog_combines_remote_http_tcp_and_marks_cached_addresses_unavailable() {
+    for cached in [false, true] {
         let run = run_cli_against(
             |stream| {
                 let request = read_request(stream);
-                assert_eq!(request.body, AdminRequestBody::ServiceList);
-                respond(
-                    stream,
-                    &service_list_response(ADMIN_PROTOCOL_VERSION, vec![web_group()]),
+                assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
+                assert_eq!(
+                    request.body,
+                    AdminRequestBody::ServiceCatalog {
+                        query: CatalogQuery::All
+                    }
                 );
-                let request = read_request(stream);
-                assert_eq!(request.body, AdminRequestBody::TcpMappingList);
-                respond(
-                    stream,
-                    &AdminResponse::error(
-                        ADMIN_PROTOCOL_VERSION,
-                        AdminErrorCode::UnsupportedRequest,
-                        "private diagnostic",
-                    ),
-                );
+                let entries = vec![
+                    CatalogEntry {
+                        entry_id: "api".into(),
+                        name: "Web\nAPI".into(),
+                        status: ServiceStatus::Healthy,
+                        access: CatalogAccess::HttpPath {
+                            endpoint: "/web/%2f/".into(),
+                        },
+                    },
+                    CatalogEntry {
+                        entry_id: "shell".into(),
+                        name: "SSH".into(),
+                        status: ServiceStatus::Unknown,
+                        access: CatalogAccess::TcpPort {
+                            ready: false,
+                            mapping: Some(mapping(
+                                &node_id('a'),
+                                "shell",
+                                None,
+                                MappingMode::Auto,
+                                MappingState::Unallocated,
+                                Some("bind_failed"),
+                            )),
+                        },
+                    },
+                ];
+                respond(stream, &catalog_response(entries, cached));
                 expect_no_more_requests(stream);
             },
-            args,
+            &["services"],
         );
-        assert_eq!(run.status.code(), Some(5), "stderr: {}", run.stderr);
-        assert_eq!(run.stdout, "");
+        assert_eq!(run.status.code(), Some(0), "{}", run.stderr);
+        let state = if cached {
+            "offline offline_reason=dial_failed (cached)"
+        } else {
+            "online"
+        };
+        let suffix = if cached { " (unavailable)" } else { "" };
         assert_eq!(
-            run.stderr,
-            "nexcab: tcp port management is not supported by the daemon (unsupported_request)\n"
+            run.stdout,
+            format!(
+                "snapshot_version: 7\n\nlocal:\n\nremote: Main / 北京 alias=- state={state}\n  group: tools (Tools)\n    entry: http://[::1]:6543/node:Main%20%2F%20%E5%8C%97%E4%BA%AC/api/web/%2f/{suffix} id=api (Web API) endpoint_type=http_path status=healthy\n    entry: - (unavailable) id=shell (SSH) endpoint_type=tcp_port mode=auto state=unallocated last_error=bind_failed\n"
+            )
         );
     }
 }
 
-// ---------------------------------------------------------------------------
-// Service details use a single group or mapping request.
-// ---------------------------------------------------------------------------
+#[test]
+fn catalog_reports_old_daemon_and_frame_errors_without_partial_output() {
+    for (protocol, code, exit, label) in [
+        (
+            AdminProtocolVersion::new(1, 0),
+            AdminErrorCode::UnsupportedRequest,
+            4,
+            "Upgrade nexcabd",
+        ),
+        (
+            ADMIN_PROTOCOL_VERSION,
+            AdminErrorCode::UnsupportedRequest,
+            5,
+            "Upgrade nexcabd",
+        ),
+        (
+            ADMIN_PROTOCOL_VERSION,
+            AdminErrorCode::ResponseTooLarge,
+            5,
+            "exceeds management frame limit",
+        ),
+        (
+            ADMIN_PROTOCOL_VERSION,
+            AdminErrorCode::ServiceNotFound,
+            5,
+            "service not found",
+        ),
+    ] {
+        let run = run_cli_against(
+            |stream| {
+                assert_eq!(read_request(stream).body, target_query("nas", "web", false));
+                respond(
+                    stream,
+                    &AdminResponse::error(protocol, code, "private diagnostic"),
+                );
+                expect_no_more_requests(stream);
+            },
+            &["service", "list", "nas:web"],
+        );
+        assert_eq!(run.status.code(), Some(exit));
+        assert!(run.stdout.is_empty());
+        assert!(run.stderr.contains(label), "{}", run.stderr);
+        assert!(!run.stderr.contains("private diagnostic"));
+    }
+}
+
+#[test]
+fn bare_target_prefers_local_group_and_explicit_node_skips_local_lookup() {
+    for args in [
+        &["service", "list", "--node", "nas"][..],
+        &["services", "--node", "nas"][..],
+        &["services", "nas"],
+        &["service", "list", "nas"],
+    ] {
+        let run = run_cli_against(
+            |stream| {
+                if !args.contains(&"--node") {
+                    assert_eq!(
+                        read_request(stream).body,
+                        AdminRequestBody::ServiceShow {
+                            group_id: "nas".into()
+                        }
+                    );
+                    respond(
+                        stream,
+                        &AdminResponse::error(
+                            ADMIN_PROTOCOL_VERSION,
+                            AdminErrorCode::ServiceNotFound,
+                            "hidden diagnostic",
+                        ),
+                    );
+                }
+                assert_eq!(
+                    read_request(stream).body,
+                    AdminRequestBody::ServiceCatalog {
+                        query: CatalogQuery::Node { peer: "nas".into() }
+                    }
+                );
+                respond(stream, &catalog_response(vec![], false));
+                expect_no_more_requests(stream);
+            },
+            args,
+        );
+        assert_eq!(run.status.code(), Some(0));
+        assert_eq!(
+            run.stdout,
+            "remote: Main / 北京 alias=- state=online\n  (no shared services)\n"
+        );
+    }
+}
 
 #[test]
 fn service_detail_requests_only_the_target_group() {
@@ -482,7 +542,7 @@ fn service_detail_requests_only_the_target_group() {
                 respond(
                     stream,
                     &AdminResponse {
-                        protocol: ADMIN_PROTOCOL_VERSION,
+                        protocol: AdminProtocolVersion::new(1, 0),
                         body: AdminResponseBody::ServiceShow {
                             snapshot_version: 3,
                             group,
@@ -503,105 +563,52 @@ fn service_detail_requests_only_the_target_group() {
 }
 
 #[test]
-fn service_detail_mapping_form_sends_full_node_id_and_prints_six_fields() {
-    let id_a = node_id('a');
-    let home = tempfile::tempdir().expect("home temp dir");
-    let plain = format!("{id_a}:webui");
-    let with_colon = format!("{id_a}:webui:admin");
-    let cases: &[(&[&str], &str)] = &[
-        (&["service", "list", &plain], "webui"),
-        (&["services", &with_colon], "webui:admin"),
-    ];
-    for &(args, entry_id) in cases {
-        let mapping = mapping(
-            &id_a,
-            entry_id,
-            Some(50001),
-            MappingMode::Manual,
-            MappingState::Active,
-            None,
-        );
-        let run = run_cli_against_home(
-            |stream| {
-                let request = read_request(stream);
-                assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
-                assert_eq!(
-                    request.body,
-                    AdminRequestBody::TcpMappingShow {
-                        source_node_ref: id_a.clone(),
-                        entry_id: entry_id.to_owned(),
-                    }
-                );
-                respond(stream, &mapping_show_response(mapping));
-                expect_no_more_requests(stream);
-            },
-            Some(home.path()),
-            args,
-        );
-        assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
-        assert_eq!(
-            run.stdout,
-            format!(
-                "source_node_id: {id_a}\n\
-entry_id: {entry_id}\n\
-assigned_port: 50001\n\
-mode: manual\n\
-state: active\n\
-last_error: -\n"
-            )
-        );
-        assert_eq!(run.stderr, "");
-    }
-}
-
-#[test]
-fn service_detail_sends_display_name_short_id_and_alias_directly() {
-    let id_a = node_id('a');
-    for reference in ["Main Office", "aaaa", "NAS.Home"] {
+fn service_target_preserves_original_reference_and_colons_and_prints_context() {
+    let full = node_id('a');
+    for (peer, option, prefix) in [
+        ("Main Office", None, &["service", "list"][..]),
+        ("aaaa", None, &["service", "list"]),
+        ("NAS.Home", Some("--group"), &["service", "list"]),
+        ("NAS.Home", Some("--group"), &["services"]),
+        (full.as_str(), None, &["service", "list"]),
+    ] {
+        let target = format!("{peer}:webui:admin");
+        let mut args = prefix.to_vec();
+        args.extend(option);
+        args.push(&target);
+        let group_only = option.is_some();
         let run = run_cli_against(
             |stream| {
-                let request = read_request(stream);
-                assert_eq!(request.protocol, ADMIN_PROTOCOL_VERSION);
                 assert_eq!(
-                    request.body,
-                    AdminRequestBody::TcpMappingShow {
-                        source_node_ref: reference.to_owned(),
-                        entry_id: "webui".to_owned(),
+                    read_request(stream).body,
+                    target_query(peer, "webui:admin", group_only)
+                );
+                let entries = vec![CatalogEntry {
+                    entry_id: "webui:admin".into(),
+                    name: "Admin".into(),
+                    status: ServiceStatus::Unknown,
+                    access: CatalogAccess::TcpPort {
+                        ready: true,
+                        mapping: Some(mapping(
+                            &full,
+                            "webui:admin",
+                            Some(50001),
+                            MappingMode::Manual,
+                            MappingState::Active,
+                            None,
+                        )),
                     },
-                );
-                respond(
-                    stream,
-                    &mapping_show_response(mapping(
-                        &id_a,
-                        "webui",
-                        Some(50002),
-                        MappingMode::Auto,
-                        MappingState::Active,
-                        None,
-                    )),
-                );
+                }];
+                respond(stream, &catalog_response(entries, false));
                 expect_no_more_requests(stream);
             },
-            &["service", "list", &format!("{reference}:webui")],
+            &args,
         );
-        assert_eq!(
-            run.status.code(),
-            Some(0),
-            "ref {reference}: {}",
-            run.stderr
-        );
+        assert_eq!(run.status.code(), Some(0), "{}", run.stderr);
         assert_eq!(
             run.stdout,
-            format!(
-                "source_node_id: {id_a}\n\
-entry_id: webui\n\
-assigned_port: 50002\n\
-mode: auto\n\
-state: active\n\
-last_error: -\n"
-            ),
+            "remote: Main / 北京 alias=- state=online\n  group: tools (Tools)\n    entry: 127.0.0.1:50001 id=webui:admin (Admin) endpoint_type=tcp_port mode=manual state=active\n"
         );
-        assert!(run.stderr.is_empty());
     }
 }
 
@@ -610,19 +617,13 @@ fn mapping_reference_errors_use_fixed_text_and_do_not_retry() {
     let cases: &[(&[&str], AdminRequestBody, AdminErrorCode, &str)] = &[
         (
             &["service", "list", "abcd:webui"],
-            AdminRequestBody::TcpMappingShow {
-                source_node_ref: "abcd".to_owned(),
-                entry_id: "webui".to_owned(),
-            },
+            target_query("abcd", "webui", false),
             AdminErrorCode::AmbiguousNodeReference,
             "ambiguous node reference. Use the full node id",
         ),
         (
             &["service", "list", "ghost:webui"],
-            AdminRequestBody::TcpMappingShow {
-                source_node_ref: "ghost".to_owned(),
-                entry_id: "webui".to_owned(),
-            },
+            target_query("ghost", "webui", false),
             AdminErrorCode::NodeNotFound,
             "node not found",
         ),
@@ -809,7 +810,7 @@ fn tcp_mapping_errors_print_fixed_labels_and_discard_server_messages() {
                 let request = read_request(stream);
                 assert!(matches!(
                     request.body,
-                    AdminRequestBody::TcpMappingShow { .. }
+                    AdminRequestBody::TcpMappingSetAuto { .. }
                 ));
                 respond(
                     stream,
@@ -820,7 +821,7 @@ fn tcp_mapping_errors_print_fixed_labels_and_discard_server_messages() {
                     ),
                 );
             },
-            &["service", "list", &format!("{id_a}:webui")],
+            &["service", "tcp", &format!("{id_a}:webui"), "auto"],
         );
         assert_eq!(run.status.code(), Some(5), "code {code}: {}", run.stderr);
         assert!(run.stdout.is_empty(), "code {code}");
@@ -843,7 +844,7 @@ fn tcp_mapping_daemon_not_running_exits_three() {
     // No listener at the endpoint: the mapping request fails as not running.
     let run = run_cli(
         runtime.path(),
-        &["service", "list", &format!("{id_a}:webui")],
+        &["service", "tcp", &format!("{id_a}:webui"), "auto"],
     );
     assert_eq!(run.status.code(), Some(3), "stderr: {}", run.stderr);
     assert_eq!(run.stderr, "nexcab: daemon is not running\n");
@@ -857,7 +858,7 @@ fn tcp_mapping_incompatible_version_exits_four() {
             let request = read_request(stream);
             assert!(matches!(
                 request.body,
-                AdminRequestBody::TcpMappingShow { .. }
+                AdminRequestBody::TcpMappingSetAuto { .. }
             ));
             respond(
                 stream,
@@ -868,7 +869,7 @@ fn tcp_mapping_incompatible_version_exits_four() {
                 ),
             );
         },
-        &["service", "list", &format!("{id_a}:webui")],
+        &["service", "tcp", &format!("{id_a}:webui"), "auto"],
     );
     assert_eq!(run.status.code(), Some(4), "stderr: {}", run.stderr);
     assert!(run.stdout.is_empty());

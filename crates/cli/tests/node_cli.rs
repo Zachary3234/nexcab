@@ -589,8 +589,8 @@ fn node_detail_reports_not_found_and_old_daemon_rejection_with_exit_five() {
     assert!(!missing.stderr.contains(&node_id('b')));
     assert!(!missing.stderr.contains("no active relation"));
 
-    // A same-major response with a non-zero minor is a protocol/decode
-    // failure for this 1.0 client; it is never inferred as a supported feature.
+    // A same-major response with a future minor is a protocol/decode
+    // failure for this client; it is never inferred as a supported feature.
     let old_daemon = run_cli_against(
         |stream| {
             let request = read_request(stream);

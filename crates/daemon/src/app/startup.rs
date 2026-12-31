@@ -499,6 +499,7 @@ pub fn run_daemon(home: Option<PathBuf>) -> ExitCode {
         );
     }
 
+    let server = server.with_gateway(actual_addr);
     serve_loop(&mut runtime, &server, &gateway, &coordinator);
     finalize_daemon(
         coordinator,

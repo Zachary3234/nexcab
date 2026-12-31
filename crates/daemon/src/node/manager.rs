@@ -151,6 +151,14 @@ impl NodeManager {
         Ok(())
     }
 
+    pub(crate) fn tcp_coordinator(&self) -> Option<Arc<crate::tcp::forward::TcpCoordinator>> {
+        self.tcp
+            .lock()
+            .expect("node tcp coordinator")
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
     fn invoke_coordinator(&self) -> Option<Arc<InvocationCoordinator>> {
         self.invoke.lock().expect("node invoke coordinator").clone()
     }
@@ -288,12 +296,7 @@ impl NodeManager {
             let mut local_revocation = local_revocation_signal
                 .as_ref()
                 .map(|signal| signal.lock_local_revocation());
-            let tcp = self
-                .tcp
-                .lock()
-                .expect("node tcp coordinator")
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade);
+            let tcp = self.tcp_coordinator();
             let tcp_guard = tcp.as_ref().map(|tcp| tcp.lock_admission());
             let coordinator = self.invoke_coordinator();
             let outbound_grace_period = coordinator

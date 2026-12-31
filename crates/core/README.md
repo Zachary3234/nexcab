@@ -47,6 +47,7 @@ assert!(snapshot.match_http("/api").is_none());
 | `EndpointType` | `http_path` / `tcp_port` 端点类型 |
 | `HealthCheck` | `Http { path }`、`Tcp { port, payload }` 声明；`validate` 仅校验声明，不执行探测 |
 | `Upstream` | `parse(raw, endpoint_type, entry_id)`、`display()`、`host()`、`port()`、`path()`、`is_https()`；HTTP 保留无路径与显式 `/` 的区别，`https://` 声明标记 TLS 上游，TCP 仅接受回环裸 `host:port` |
+| `remote_http_prefix` | 远端 HTTP 选择器的 URI 编码，用于计算网关路径长度和显示访问地址。服务路径保留原值。 |
 | `is_node_id` / `is_short_node_id` | 64 位与 4 至 63 位小写十六进制 ID 语法。实际匹配与歧义判断由守护进程处理。 |
 | `validate_node_reference` / `validate_alias` / `default_node_name` | 用户输入、别名主机名规则和默认显示名 `node-<前八位>`。 |
 | `validate_hostname` | ASCII 主机名用点分隔，每段 1–63 个字母、数字或内部连字符，全名上限 253 字节。IP 字面量由调用方另行判断。 |

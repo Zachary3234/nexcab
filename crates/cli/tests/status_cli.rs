@@ -314,8 +314,8 @@ fn version_help_and_usage_outputs_and_exit_codes() {
     for usage in [
         "nexcab nodes [PEER]",
         "nexcab node list [PEER]",
-        "nexcab services [GROUP|NODE:ENTRY]",
-        "nexcab service list [GROUP|NODE:ENTRY]",
+        "nexcab services [TARGET]",
+        "nexcab service list [TARGET]",
     ] {
         assert!(help.stdout.contains(usage), "missing usage: {usage}");
     }
@@ -461,7 +461,7 @@ fn status_reports_request_failure_for_future_minor_response() {
         |stream| {
             let _request = read_request_payload(stream);
             let response = AdminResponse {
-                protocol: AdminProtocolVersion::new(1, 1),
+                protocol: AdminProtocolVersion::new(1, 2),
                 body: AdminResponseBody::Status {
                     status: sample_status(),
                 },

@@ -15,7 +15,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 mod reference;
 
 pub use reference::{
-    default_node_name, is_node_id, is_short_node_id, validate_alias, validate_node_reference,
+    default_node_name, is_node_id, is_short_node_id, remote_http_prefix, validate_alias,
+    validate_node_reference,
 };
 
 /// Maximum length in bytes for service entry ids.

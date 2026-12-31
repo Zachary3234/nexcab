@@ -12,6 +12,7 @@
 //! Peer references are sent to the local daemon. Only that daemon knows
 //! the active relationships, published display names and private aliases.
 
+mod catalog;
 mod update;
 
 use std::ffi::OsString;
@@ -21,9 +22,9 @@ use std::process::ExitCode;
 use nexcab_client::{AdminClient, AdminError};
 use nexcab_platform::{AdminEndpoint, IpcError};
 use nexcab_protocol::admin::{
-    AdminErrorCode, DaemonStatus, NodeAddressView, NodeDetailView, NodeInviteResult,
+    AdminErrorCode, CatalogQuery, DaemonStatus, NodeAddressView, NodeDetailView, NodeInviteResult,
     NodeOperationView, NodeRelationView, NodeSummaryView, ServiceChange, ServiceGroupView,
-    ServiceHealthCheck, ServiceListResult, TcpMappingView,
+    ServiceHealthCheck, TcpMappingView,
 };
 
 use nexcab_core::{validate_alias, validate_node_reference};
@@ -37,14 +38,14 @@ const EXIT_REQUEST_FAILED: u8 = 5;
 const HELP: &str = "\
 Usage: nexcab status                      Show daemon status
        nexcab nodes [PEER]                List nodes or inspect one
-       nexcab services [GROUP|NODE:ENTRY] List services or inspect one
+       nexcab services [TARGET]           List services or inspect one
        nexcab node <COMMAND>              Manage nodes and local aliases
        nexcab service <COMMAND>           Manage groups and TCP mappings
        nexcab update <OPERATION>          Check releases, download or run an offline upgrade
 
 Shortcuts:
   nexcab nodes [PEER]                 = nexcab node list [PEER]
-  nexcab services [GROUP|NODE:ENTRY]  = nexcab service list [GROUP|NODE:ENTRY]
+  nexcab services [TARGET]            = nexcab service list [TARGET]
 
 Command help:
   nexcab node --help      Invite, join, revoke, list, alias and address
@@ -102,8 +103,10 @@ Peer references:
 ";
 
 const SERVICE_HELP: &str = "\
-Usage: nexcab service list [GROUP|NODE:ENTRY]
-       nexcab services [GROUP|NODE:ENTRY]
+Usage: nexcab service list [TARGET]
+       nexcab services [TARGET]
+       nexcab service list --node <NODE>
+       nexcab service list --group <NODE:GROUP>
        nexcab service add <FILE>
        nexcab service remove <GROUP>
        nexcab service enable <GROUP>
@@ -112,7 +115,8 @@ Usage: nexcab service list [GROUP|NODE:ENTRY]
        nexcab service tcp <NODE:ENTRY> <PORT|auto>
 
 Commands:
-  list       List local groups and remote TCP mappings, or inspect one target
+  list       List local and remote HTTP and TCP services by node.
+             The 'services' shortcut accepts the same options.
   add        Create or fully replace a group from a TOML file.
              The file stem is the group ID.
   remove     Remove a local service group
@@ -123,11 +127,13 @@ Commands:
              to allocate one from the configured pool
 
 Service references:
-  For 'services' and 'service list', a target without ':' is a local group ID.
-  Use NODE:ENTRY for remote TCP mappings. 'service tcp' requires that form.
+  TARGET is GROUP, NODE, NODE:ENTRY or NODE:GROUP.
+  Local groups take precedence over nodes. Use --node to select a node.
+  After the first ':', entries take precedence over groups. Use --group
+  to select a remote group. 'service tcp' always requires NODE:ENTRY.
+  For a target named like a command, use 'services' or 'service list'.
   NODE can be a full node ID, a lowercase hex prefix (4..63 characters),
   a display name or a local alias. See 'nexcab node --help'.
-  Everything after the first ':' is the original remote entry ID.
   If a display name contains ':', use a node ID or local alias.
 ";
 
@@ -155,12 +161,8 @@ enum Command {
     ServiceRemove(String),
     ServiceEnable(String),
     ServiceDisable(String),
-    ServiceList,
+    ServiceCatalog(CatalogQuery),
     ServiceGroup(String),
-    ServiceMapping {
-        node_ref: String,
-        entry_id: String,
-    },
     ServiceTcp {
         node_ref: String,
         entry_id: String,
@@ -536,17 +538,34 @@ fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
 }
 
 fn parse_service_list(args: &[OsString]) -> Result<Command, String> {
+    if let [option, rest @ ..] = args {
+        if option == "--node" {
+            let peer = list_target(rest)?.ok_or("--node requires a node reference")?;
+            validate_node_reference(&peer)?;
+            return Ok(Command::ServiceCatalog(CatalogQuery::Node { peer }));
+        }
+        if option == "--group" {
+            let value = list_target(rest)?.ok_or("--group requires NODE:GROUP")?;
+            let (peer, target) = mapping_reference(&value)?.ok_or("--group requires NODE:GROUP")?;
+            return Ok(Command::ServiceCatalog(CatalogQuery::Target {
+                peer: peer.to_owned(),
+                target: target.to_owned(),
+                group_only: true,
+            }));
+        }
+    }
     let Some(target) = list_target(args)? else {
-        return Ok(Command::ServiceList);
+        return Ok(Command::ServiceCatalog(CatalogQuery::All));
     };
     if target.is_empty() {
         return Err("service group id must not be empty".to_owned());
     }
     match mapping_reference(&target)? {
-        Some((node_ref, entry_id)) => Ok(Command::ServiceMapping {
-            node_ref: node_ref.to_owned(),
-            entry_id: entry_id.to_owned(),
-        }),
+        Some((peer, target)) => Ok(Command::ServiceCatalog(CatalogQuery::Target {
+            peer: peer.to_owned(),
+            target: target.to_owned(),
+            group_only: false,
+        })),
         None => Ok(Command::ServiceGroup(target)),
     }
 }
@@ -719,21 +738,15 @@ fn run_command(command: Command) -> ExitCode {
                 print_group(&result.group);
                 ExitCode::from(EXIT_OK)
             }
+            Err(AdminError::ServerError {
+                code: AdminErrorCode::ServiceNotFound,
+                ..
+            }) if validate_node_reference(&group_id).is_ok() => {
+                catalog::run(&mut client, CatalogQuery::Node { peer: group_id })
+            }
             Err(error) => report_error(error),
         },
-        Command::ServiceList => {
-            let result = match client.service_list() {
-                Ok(result) => result,
-                Err(error) => return report_error(error),
-            };
-            let mappings = match client.tcp_mapping_list() {
-                Ok(mappings) => mappings,
-                Err(error) => return report_tcp_mapping_error(error),
-            };
-            print_list(&result);
-            print_tcp_mapping_lines(&mappings);
-            ExitCode::from(EXIT_OK)
-        }
+        Command::ServiceCatalog(query) => catalog::run(&mut client, query),
         Command::ServiceReload => print_change_result(client.reload()),
         Command::NodeInvite { mode, ttl_secs } => match client.invite(&mode, ttl_secs) {
             Ok(invite) => {
@@ -775,9 +788,6 @@ fn run_command(command: Command) -> ExitCode {
         }
         Command::NodeAddress { peer, addresses } => {
             run_node_address(&mut client, &peer, &addresses)
-        }
-        Command::ServiceMapping { node_ref, entry_id } => {
-            print_mapping_result(client.tcp_mapping_show(&node_ref, &entry_id))
         }
         Command::ServiceTcp {
             node_ref,
@@ -872,13 +882,6 @@ fn print_change_result(result: Result<ServiceChange, AdminError>) -> ExitCode {
     }
 }
 
-fn print_list(result: &ServiceListResult) {
-    println!("snapshot_version: {}", result.snapshot_version);
-    for group in &result.groups {
-        print_group(group);
-    }
-}
-
 fn print_group(group: &ServiceGroupView) {
     print!(
         "group: {} ({}) visibility={} enabled={}",
@@ -927,7 +930,7 @@ fn print_mapping_result(result: Result<TcpMappingView, AdminError>) -> ExitCode 
     }
 }
 
-/// Single-mapping queries and port changes print the same six fields.
+/// A port change reports the full assigned mapping.
 /// An absent port and an absent error code render as `-`.
 fn print_tcp_mapping(mapping: &TcpMappingView) {
     println!("source_node_id: {}", mapping.source_node_id);
@@ -947,37 +950,7 @@ fn print_tcp_mapping(mapping: &TcpMappingView) {
     );
 }
 
-/// Prints one `service list` remote mapping line in the frozen form.
-fn print_tcp_mapping_line(mapping: &TcpMappingView) {
-    println!(
-        "mapping: source_node_id={} entry_id={} assigned_port={} mode={} state={} last_error={}",
-        mapping.source_node_id,
-        mapping.entry_id,
-        mapping
-            .assigned_port
-            .map(|port| port.to_string())
-            .unwrap_or_else(|| "-".to_owned()),
-        mapping.mode,
-        mapping.state,
-        mapping.last_error.as_deref().unwrap_or("-"),
-    );
-}
-
-/// Prints the `service list` remote mapping lines sorted by
-/// `(source_node_id, entry_id)`. An empty list prints nothing, keeping the
-/// local group output byte-identical.
-fn print_tcp_mapping_lines(mappings: &[TcpMappingView]) {
-    let mut sorted: Vec<&TcpMappingView> = mappings.iter().collect();
-    sorted.sort_by(|left, right| {
-        (&left.source_node_id, &left.entry_id).cmp(&(&right.source_node_id, &right.entry_id))
-    });
-    for mapping in sorted {
-        print_tcp_mapping_line(mapping);
-    }
-}
-
-/// Only display local labels: a remote diagnostic could contain a token,
-/// private node details or a raw storage error.
+/// Only display local labels. A remote diagnostic could contain private details.
 fn report_peer_error(error: AdminError, describe: fn(AdminErrorCode) -> &'static str) -> ExitCode {
     let AdminError::ServerError { code, .. } = error else {
         return report_error(error);

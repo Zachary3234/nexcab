@@ -7,7 +7,7 @@ NexCab 让你在一台电脑上访问可信局域网内设备共享的服务。�
 ### 已支持的功能
 
 - HTTP 网关按路径访问本机和远端 Web 服务，支持 WebSocket 和 HTTPS 上游。
-- 用邀请连接节点并选择要共享的服务。用 `nexcab nodes` 查看节点，用 `nexcab services` 查看服务与本机 TCP 映射。
+- 用邀请连接节点并选择要共享的服务。用 `nexcab nodes` 查看节点，用 `nexcab services` 按节点查看 HTTP 和 TCP 访问地址。
 - Linux 和 Windows x86_64 支持离线安装。可主动检查新版本、下载并核验发行包，也可完全离线预检、升级和恢复。卸载保留数据。
 
 ### 规划中的功能
@@ -54,8 +54,11 @@ NexCab 让你在一台电脑上访问可信局域网内设备共享的服务。�
 ```sh
 nexcab node alias a3f8c fe9
 nexcab nodes fe9
+nexcab service list --node fe9
 nexcab services fe9:mysql
 ```
+
+总览先列本机，再列有共享服务的远端。离线缓存标有 `(cached)`，不可用地址标有 `(unavailable)`。[服务查询](crates/cli/README.md#服务管理)支持指定节点、组或条目。
 
 在本机网关访问 `/node:fe9/api/demo/`。数据库客户端连接 `nexcab services fe9:mysql` 显示的本机映射端口，使用 HTTP 的 TCP 服务可在浏览器访问 `/node:fe9/tcp/mysql` 跳转。发生节点引用歧义时使用完整 ID。[网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约)
 
