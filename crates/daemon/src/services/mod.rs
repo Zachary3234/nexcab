@@ -14,6 +14,8 @@ pub mod health;
 pub mod invoke;
 
 pub mod config;
+mod files;
+mod files_platform;
 pub mod registry;
 pub(crate) mod view;
 
@@ -26,12 +28,33 @@ pub use registry::{
     RouteChangeNotification, ServiceRegistry,
 };
 
-use nexcab_core::ValidationError;
+use nexcab_core::{ValidationError, validate_group_id};
+
+/// Layout for discovering authoritative local service files.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ServiceLayout {
+    /// Load root-level service files, preserving existing entry IDs.
+    #[default]
+    Flat,
+    /// Discover nested service files and require URL-safe entry IDs.
+    Tree,
+}
+
+impl ServiceLayout {
+    fn validate_group(self, group_id: &str) -> Result<(), ServiceError> {
+        if (self == Self::Flat && group_id.contains('/')) || validate_group_id(group_id).is_err() {
+            return Err(ServiceError::InvalidGroupId {
+                group_id: group_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Failures while loading, validating, or committing service configuration.
 #[derive(Debug)]
 pub enum ServiceError {
-    /// Group id is not a safe service file stem.
+    /// Group ID is not a safe service file path for the configured layout.
     InvalidGroupId { group_id: String },
     /// TOML syntax or document parsing failed.
     Parse { group_id: String, message: String },

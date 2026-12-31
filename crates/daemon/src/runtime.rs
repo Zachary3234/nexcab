@@ -38,7 +38,9 @@ use crate::identity::{Identity, IdentityError};
 use crate::invoke::InvocationCoordinator;
 use crate::logging::{LogError, Logger};
 use crate::node::{EnrollmentService, NodeError, NodeManager};
-use crate::services::{ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceRegistry};
+use crate::services::{
+    ROUTE_NOTIFICATION_QUEUE_CAPACITY, ServiceError, ServiceLayout, ServiceRegistry,
+};
 use crate::storage::scheduler::{Database, Role, Scheduler};
 use crate::storage::{self, DatabasePreflight, DatabaseRegistration, StorageError, TargetState};
 
@@ -942,14 +944,14 @@ fn initialize_existing(
             current: identity.node_id().to_owned(),
         });
     }
-    validate_config_read_only(&home)?;
-    validate_read_only_layout(&home)?;
+    let layout = validate_config_read_only(&home)?;
+    validate_read_only_layout(&home, layout)?;
     preflight.recheck()?;
 
     // First visible write stage: create missing layout directories/config and
     // open the log.
     home.prepare()?;
-    ensure_config_file(&home.config_path())?;
+    ensure_config_file(&home.config_path(), ServiceLayout::Flat)?;
     let config = load_config(&home.config_path())?;
     let mut logger = Logger::open(&home.log_path())?;
     write_startup_header(&mut logger, &home, &config, &identity)?;
@@ -960,10 +962,19 @@ fn initialize_new(
     home: HomeLayout,
     owner: StartupOwner<'_>,
 ) -> Result<DaemonRuntime, RuntimeError> {
-    validate_config_read_only(&home)?;
+    let configured = validate_config_read_only(&home)?;
+    if configured == ServiceLayout::Tree {
+        validate_services_read_only(&home, configured)?;
+    }
+    // Opt in automatically only for a new service directory. Recreating a
+    // missing config for an existing layout cannot activate ignored files.
+    let layout = match fs::symlink_metadata(home.services_dir()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ServiceLayout::Tree,
+        _ => ServiceLayout::Flat,
+    };
     // Full private layout, config, identity, staging database, hard-link commit.
     home.prepare()?;
-    ensure_config_file(&home.config_path())?;
+    ensure_config_file(&home.config_path(), layout)?;
     let config = load_config(&home.config_path())?;
     let identity = Identity::load_or_create(&home.identity_dir())?;
 
@@ -1076,11 +1087,11 @@ fn finish_already_exists(
                 current: identity.node_id().to_owned(),
             });
         }
-        validate_config_read_only(&home)?;
-        validate_read_only_layout(&home)?;
+        let layout = validate_config_read_only(&home)?;
+        validate_read_only_layout(&home, layout)?;
         preflight.recheck()?;
         home.prepare()?;
-        ensure_config_file(&home.config_path())?;
+        ensure_config_file(&home.config_path(), ServiceLayout::Flat)?;
         let config = load_config(&home.config_path())?;
         let mut logger = Logger::open(&home.log_path())?;
         write_startup_header(&mut logger, &home, &config, &identity)?;
@@ -1161,8 +1172,11 @@ fn complete_runtime(
     let enrollment_store = Arc::new(std::sync::Mutex::new(EnrollmentStore::attached(scheduler)));
     let nodes = Arc::new(NodeManager::new(enrollment_store, &identity)?);
 
-    let (services, route_changes) =
-        ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
+    let (services, route_changes) = ServiceRegistry::open_with_layout(
+        home.services_dir(),
+        ROUTE_NOTIFICATION_QUEUE_CAPACITY,
+        config.service_layout,
+    )?;
     let snapshot = services.current_snapshot();
     logger.info(&format!(
         "services ready: groups={} snapshot_version={}",
@@ -1277,22 +1291,25 @@ fn cleanup_temp(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn validate_config_read_only(home: &HomeLayout) -> Result<(), RuntimeError> {
+fn validate_config_read_only(home: &HomeLayout) -> Result<ServiceLayout, RuntimeError> {
     let path = home.config_path();
     match fs::symlink_metadata(&path) {
         Ok(metadata) if !metadata.file_type().is_file() => {
             return Err(RuntimeError::ConfigNotAFile(path));
         }
         Ok(_) => {
-            let _ = load_config(&path)?;
+            return Ok(load_config(&path)?.service_layout);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(RuntimeError::Io(error)),
     }
-    Ok(())
+    Ok(ServiceLayout::Flat)
 }
 
-fn validate_read_only_layout(home: &HomeLayout) -> Result<(), RuntimeError> {
+fn validate_services_read_only(
+    home: &HomeLayout,
+    layout: ServiceLayout,
+) -> Result<(), RuntimeError> {
     if inspect_directory(
         &home.services_dir(),
         DirectoryPolicy::NotGroupOrWorldWritable,
@@ -1300,8 +1317,17 @@ fn validate_read_only_layout(home: &HomeLayout) -> Result<(), RuntimeError> {
     {
         // Strict service-file validation is read-only and must pass before
         // the first visible write.
-        let _ = ServiceRegistry::open(home.services_dir(), ROUTE_NOTIFICATION_QUEUE_CAPACITY)?;
+        let _ = ServiceRegistry::open_with_layout(
+            home.services_dir(),
+            ROUTE_NOTIFICATION_QUEUE_CAPACITY,
+            layout,
+        )?;
     }
+    Ok(())
+}
+
+fn validate_read_only_layout(home: &HomeLayout, layout: ServiceLayout) -> Result<(), RuntimeError> {
+    validate_services_read_only(home, layout)?;
     if inspect_directory(&home.logs_dir(), DirectoryPolicy::NotGroupOrWorldWritable)?
         == DirectoryState::Present
     {
@@ -1318,7 +1344,7 @@ fn validate_read_only_layout(home: &HomeLayout) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-fn ensure_config_file(path: &Path) -> Result<(), RuntimeError> {
+fn ensure_config_file(path: &Path, layout: ServiceLayout) -> Result<(), RuntimeError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.file_type().is_file() => {
             return Err(RuntimeError::ConfigNotAFile(path.to_path_buf()));
@@ -1328,7 +1354,13 @@ fn ensure_config_file(path: &Path) -> Result<(), RuntimeError> {
         Err(error) => return Err(RuntimeError::Io(error)),
     }
     write_new_file::<RuntimeError>(path, 0o600, |file| {
-        std::io::Write::write_all(file, INITIAL_CONFIG_CONTENT.as_bytes())?;
+        use std::io::Write as _;
+        file.write_all(INITIAL_CONFIG_CONTENT.as_bytes())?;
+        if layout == ServiceLayout::Tree {
+            file.write_all(
+                b"\n# Discover service definitions in subdirectories.\nservice_layout = \"tree\"\n",
+            )?;
+        }
         Ok(())
     })?;
     Ok(())
@@ -1461,13 +1493,13 @@ mod tests {
         let home = temp.path().join("home");
         fs::create_dir_all(&home).expect("home");
         let config = home.join("config.toml");
-        ensure_config_file(&config).expect("create template");
+        ensure_config_file(&config, ServiceLayout::Flat).expect("create template");
         assert_eq!(
             fs::read_to_string(&config).expect("config"),
             INITIAL_CONFIG_CONTENT
         );
         fs::write(&config, "[daemon]\nport = 5023\n").expect("custom config");
-        ensure_config_file(&config).expect("existing config accepted");
+        ensure_config_file(&config, ServiceLayout::Flat).expect("existing config accepted");
         assert_eq!(
             fs::read_to_string(&config).expect("config"),
             "[daemon]\nport = 5023\n"
@@ -1476,7 +1508,7 @@ mod tests {
         fs::remove_file(&config).expect("remove");
         fs::create_dir(&config).expect("bad config path");
         assert!(matches!(
-            ensure_config_file(&config),
+            ensure_config_file(&config, ServiceLayout::Flat),
             Err(RuntimeError::ConfigNotAFile(_))
         ));
     }

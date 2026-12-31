@@ -3,18 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, RwLock};
 
-use nexcab_core::{RouteSnapshot, ServiceGroup, ValidationError, validate_group_id};
+use nexcab_core::{RouteSnapshot, ServiceGroup, ValidationError};
 use nexcab_gateway::WsEntrySessions;
 
-use crate::atomic::{write_new_file, write_replace_file};
-use crate::services::config::{parse_service_group, render_enabled_update};
-use crate::services::{ServiceError, map_validation_error};
+use super::config::{parse_group, rewrite_enabled};
+use super::files::{ServiceFile, ServiceFileStore, TomlFileStore};
+use super::{ServiceError, ServiceLayout, map_validation_error};
 
 /// Default capacity of the bounded route-change notification queue.
 pub const DEFAULT_NOTIFICATION_QUEUE_CAPACITY: usize = 32;
@@ -147,123 +145,10 @@ pub struct CommitOutcome {
     pub notification: NotificationOutcome,
 }
 
-pub(crate) trait ServiceFileStore: Send + Sync {
-    fn load_all(&self) -> Result<Vec<(String, String)>, ServiceError>;
-    fn read(&self, group_id: &str) -> Result<Option<String>, ServiceError>;
-    fn create(&self, group_id: &str, content: &str) -> Result<bool, ServiceError>;
-    fn replace(&self, group_id: &str, content: &str) -> Result<(), ServiceError>;
-    fn remove(&self, group_id: &str) -> Result<bool, ServiceError>;
-}
-
-#[derive(Debug)]
-struct TomlFileStore {
-    directory: PathBuf,
-}
-
-impl TomlFileStore {
-    fn path_for(&self, group_id: &str) -> Result<PathBuf, ServiceError> {
-        validate_group_id(group_id).map_err(|_| ServiceError::InvalidGroupId {
-            group_id: group_id.to_owned(),
-        })?;
-        Ok(self.directory.join(format!("{group_id}.toml")))
-    }
-
-    fn io_error(group_id: &str, operation: &str, error: io::Error) -> ServiceError {
-        ServiceError::CommitFailed {
-            group_id: group_id.to_owned(),
-            message: format!("{operation} failed: {error}"),
-        }
-    }
-}
-
-impl ServiceFileStore for TomlFileStore {
-    fn load_all(&self) -> Result<Vec<(String, String)>, ServiceError> {
-        let entries = fs::read_dir(&self.directory)
-            .map_err(|error| Self::io_error("", "read service directory", error))?;
-        let mut groups = Vec::new();
-        for entry in entries {
-            let entry =
-                entry.map_err(|error| Self::io_error("", "read service directory", error))?;
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                return Err(ServiceError::CommitFailed {
-                    group_id: String::new(),
-                    message: "service file name is not valid UTF-8".to_owned(),
-                });
-            };
-            let Some(group_id) = file_name.strip_suffix(".toml") else {
-                continue;
-            };
-            validate_group_id(group_id).map_err(|_| ServiceError::InvalidGroupId {
-                group_id: group_id.to_owned(),
-            })?;
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)
-                .map_err(|error| Self::io_error(group_id, "inspect service file", error))?;
-            if !metadata.file_type().is_file() {
-                return Err(ServiceError::CommitFailed {
-                    group_id: group_id.to_owned(),
-                    message: "service path is not a regular file".to_owned(),
-                });
-            }
-            let content = fs::read_to_string(&path)
-                .map_err(|error| Self::io_error(group_id, "read service file", error))?;
-            groups.push((group_id.to_owned(), content));
-        }
-        groups.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(groups)
-    }
-
-    fn read(&self, group_id: &str) -> Result<Option<String>, ServiceError> {
-        let path = self.path_for(group_id)?;
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                if !metadata.file_type().is_file() {
-                    return Err(ServiceError::CommitFailed {
-                        group_id: group_id.to_owned(),
-                        message: "service path is not a regular file".to_owned(),
-                    });
-                }
-                fs::read_to_string(&path)
-                    .map(Some)
-                    .map_err(|error| Self::io_error(group_id, "read service file", error))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(Self::io_error(group_id, "inspect service file", error)),
-        }
-    }
-
-    fn create(&self, group_id: &str, content: &str) -> Result<bool, ServiceError> {
-        let path = self.path_for(group_id)?;
-        write_new_file::<io::Error>(&path, 0o600, |file| file.write_all(content.as_bytes()))
-            .map_err(|error| Self::io_error(group_id, "create service file", error))
-    }
-
-    fn replace(&self, group_id: &str, content: &str) -> Result<(), ServiceError> {
-        let path = self.path_for(group_id)?;
-        write_replace_file::<io::Error>(&path, 0o600, |file| file.write_all(content.as_bytes()))
-            .map_err(|error| Self::io_error(group_id, "replace service file", error))
-    }
-
-    fn remove(&self, group_id: &str) -> Result<bool, ServiceError> {
-        let path = self.path_for(group_id)?;
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                if let Some(parent) = path.parent() {
-                    crate::atomic::sync_directory(parent);
-                }
-                Ok(true)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(Self::io_error(group_id, "remove service file", error)),
-        }
-    }
-}
-
 struct RegistryState {
     version: u64,
     sender: SyncSender<RouteChangeNotification>,
-    loaded_contents: BTreeMap<String, String>,
+    loaded_contents: BTreeMap<String, ServiceFile>,
 }
 
 /// Thread-safe local service registry with serialized commits.
@@ -275,6 +160,7 @@ struct RegistryState {
 /// then enqueue a bounded notification.
 pub struct ServiceRegistry {
     services_dir: PathBuf,
+    layout: ServiceLayout,
     store: Box<dyn ServiceFileStore>,
     state: Mutex<RegistryState>,
     snapshot: RwLock<Arc<RouteSnapshot>>,
@@ -304,15 +190,23 @@ impl ServiceRegistry {
         services_dir: impl Into<PathBuf>,
         queue_capacity: usize,
     ) -> Result<(Self, RouteChangeConsumer), ServiceError> {
+        Self::open_with_layout(services_dir, queue_capacity, ServiceLayout::Flat)
+    }
+
+    /// Loads the authoritative service files using the configured discovery layout.
+    pub fn open_with_layout(
+        services_dir: impl Into<PathBuf>,
+        queue_capacity: usize,
+        layout: ServiceLayout,
+    ) -> Result<(Self, RouteChangeConsumer), ServiceError> {
         let directory = services_dir.into();
-        let store = Box::new(TomlFileStore {
-            directory: directory.clone(),
-        });
-        Self::open_with_store(directory, store, queue_capacity)
+        let store = Box::new(TomlFileStore::new(directory.clone(), layout)?);
+        Self::open_with_store(directory, layout, store, queue_capacity)
     }
 
     fn open_with_store(
         services_dir: PathBuf,
+        layout: ServiceLayout,
         store: Box<dyn ServiceFileStore>,
         queue_capacity: usize,
     ) -> Result<(Self, RouteChangeConsumer), ServiceError> {
@@ -326,7 +220,7 @@ impl ServiceRegistry {
         let mut groups = Vec::with_capacity(files.len());
         let mut loaded_contents = BTreeMap::new();
         for (group_id, content) in files {
-            groups.push(parse_service_group(&group_id, &content)?);
+            groups.push(parse_group(&group_id, &content.text, layout)?);
             loaded_contents.insert(group_id, content);
         }
         let snapshot = build_snapshot(0, groups)?;
@@ -335,6 +229,7 @@ impl ServiceRegistry {
         Ok((
             Self {
                 services_dir,
+                layout,
                 store,
                 state: Mutex::new(RegistryState {
                     version: 0,
@@ -403,12 +298,11 @@ impl ServiceRegistry {
         content: &str,
         allow_create: bool,
     ) -> Result<CommitOutcome, ServiceError> {
-        let group = parse_service_group(group_id, content)?;
+        let group = parse_group(group_id, content, self.layout)?;
         self.commit_with(|state, current| {
             // Decide under the same lock that persists and publishes the group.
             let mut groups = current.groups().to_vec();
             let kind = if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group_id) {
-                self.require_loaded_content(state, group_id)?;
                 *existing = group;
                 RouteChangeKind::Update
             } else if allow_create {
@@ -421,20 +315,23 @@ impl ServiceRegistry {
             };
             let candidate = build_snapshot(next_version(state.version)?, groups)?;
             super::view::validate_snapshot_commit_responses(&candidate)?;
-            if kind == RouteChangeKind::Update {
-                self.store.replace(group_id, content)?;
-            } else if !self.store.create(group_id, content)? {
-                return Err(ServiceError::GroupExists {
-                    group_id: group_id.to_owned(),
-                });
-            }
+            let content = if kind == RouteChangeKind::Update {
+                self.store
+                    .replace(group_id, loaded_content(state, group_id)?, content)?
+            } else {
+                self.store
+                    .create(group_id, content)?
+                    .ok_or_else(|| ServiceError::GroupExists {
+                        group_id: group_id.to_owned(),
+                    })?
+            };
             Ok(PreparedCommit {
                 kind,
                 group_id: Some(group_id.to_owned()),
                 snapshot: candidate,
                 loaded_change: LoadedChange::Upsert {
                     group_id: group_id.to_owned(),
-                    content: content.to_owned(),
+                    content,
                 },
             })
         })
@@ -442,16 +339,13 @@ impl ServiceRegistry {
 
     /// Removes an existing service group and its authoritative TOML file.
     pub fn remove_group(&self, group_id: &str) -> Result<CommitOutcome, ServiceError> {
-        validate_group_id(group_id).map_err(|_| ServiceError::InvalidGroupId {
-            group_id: group_id.to_owned(),
-        })?;
+        self.layout.validate_group(group_id)?;
         self.commit_with(|state, current| {
             if current.group(group_id).is_none() {
                 return Err(ServiceError::NotFound {
                     group_id: group_id.to_owned(),
                 });
             }
-            self.require_loaded_content(state, group_id)?;
             let groups: Vec<ServiceGroup> = current
                 .groups()
                 .iter()
@@ -461,11 +355,8 @@ impl ServiceRegistry {
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
             super::view::validate_snapshot_commit_responses(&candidate)?;
-            if !self.store.remove(group_id)? {
-                return Err(ServiceError::ReloadRequired {
-                    group_id: group_id.to_owned(),
-                });
-            }
+            self.store
+                .remove(group_id, loaded_content(state, group_id)?)?;
             Ok(PreparedCommit {
                 kind: RouteChangeKind::Remove,
                 group_id: Some(group_id.to_owned()),
@@ -483,18 +374,16 @@ impl ServiceRegistry {
         group_id: &str,
         enabled: bool,
     ) -> Result<CommitOutcome, ServiceError> {
-        validate_group_id(group_id).map_err(|_| ServiceError::InvalidGroupId {
-            group_id: group_id.to_owned(),
-        })?;
+        self.layout.validate_group(group_id)?;
         self.commit_with(|state, current| {
             if current.group(group_id).is_none() {
                 return Err(ServiceError::NotFound {
                     group_id: group_id.to_owned(),
                 });
             }
-            let content = self.require_loaded_content(state, group_id)?;
-            let updated = render_enabled_update(group_id, &content, enabled)?;
-            let group = parse_service_group(group_id, &updated)?;
+            let content = loaded_content(state, group_id)?;
+            let updated = rewrite_enabled(group_id, &content.text, enabled)?;
+            let group = parse_group(group_id, &updated, self.layout)?;
             let groups: Vec<ServiceGroup> = current
                 .groups()
                 .iter()
@@ -509,7 +398,7 @@ impl ServiceRegistry {
             let next_version = next_version(state.version)?;
             let candidate = build_snapshot(next_version, groups)?;
             super::view::validate_snapshot_commit_responses(&candidate)?;
-            self.store.replace(group_id, &updated)?;
+            let updated = self.store.replace(group_id, content, &updated)?;
             Ok(PreparedCommit {
                 kind: if enabled {
                     RouteChangeKind::Enable
@@ -536,7 +425,7 @@ impl ServiceRegistry {
             let mut groups = Vec::with_capacity(files.len());
             let mut loaded_contents = BTreeMap::new();
             for (group_id, content) in files {
-                groups.push(parse_service_group(&group_id, &content)?);
+                groups.push(parse_group(&group_id, &content.text, self.layout)?);
                 loaded_contents.insert(group_id, content);
             }
             let next_version = next_version(state.version)?;
@@ -549,27 +438,6 @@ impl ServiceRegistry {
                 loaded_change: LoadedChange::ReplaceAll(loaded_contents),
             })
         })
-    }
-
-    fn require_loaded_content(
-        &self,
-        state: &RegistryState,
-        group_id: &str,
-    ) -> Result<String, ServiceError> {
-        let expected =
-            state
-                .loaded_contents
-                .get(group_id)
-                .ok_or_else(|| ServiceError::CommitFailed {
-                    group_id: group_id.to_owned(),
-                    message: "loaded service content is unavailable".to_owned(),
-                })?;
-        match self.store.read(group_id)? {
-            Some(actual) if actual == *expected => Ok(actual),
-            Some(_) | None => Err(ServiceError::ReloadRequired {
-                group_id: group_id.to_owned(),
-            }),
-        }
     }
 
     fn commit_with(
@@ -689,9 +557,27 @@ struct PreparedCommit {
 }
 
 enum LoadedChange {
-    Upsert { group_id: String, content: String },
-    Remove { group_id: String },
-    ReplaceAll(BTreeMap<String, String>),
+    Upsert {
+        group_id: String,
+        content: ServiceFile,
+    },
+    Remove {
+        group_id: String,
+    },
+    ReplaceAll(BTreeMap<String, ServiceFile>),
+}
+
+fn loaded_content<'a>(
+    state: &'a RegistryState,
+    group: &str,
+) -> Result<&'a ServiceFile, ServiceError> {
+    state
+        .loaded_contents
+        .get(group)
+        .ok_or_else(|| ServiceError::CommitFailed {
+            group_id: group.to_owned(),
+            message: "loaded service content is unavailable".to_owned(),
+        })
 }
 
 fn next_version(version: u64) -> Result<u64, ServiceError> {
@@ -723,7 +609,9 @@ fn snapshot_error(error: ValidationError) -> ServiceError {
 mod tests {
     use std::sync::Mutex as StdMutex;
 
-    use super::{NotificationOutcome, ServiceFileStore, ServiceRegistry};
+    use super::{
+        NotificationOutcome, ServiceFile, ServiceFileStore, ServiceLayout, ServiceRegistry,
+    };
     use crate::services::ServiceError;
 
     const WEB: &str = r#"
@@ -776,14 +664,10 @@ upstream = "127.0.0.1:9090"
                 .expect("lock")
                 .insert(group_id.to_owned(), content.to_owned());
         }
-
-        fn get(&self, group_id: &str) -> Option<String> {
-            self.files.lock().expect("lock").get(group_id).cloned()
-        }
     }
 
     impl ServiceFileStore for FakeStore {
-        fn load_all(&self) -> Result<Vec<(String, String)>, ServiceError> {
+        fn load_all(&self) -> Result<Vec<(String, ServiceFile)>, ServiceError> {
             if let Some(message) = self.fail_load.lock().expect("lock").clone() {
                 return Err(ServiceError::CommitFailed {
                     group_id: String::new(),
@@ -795,15 +679,15 @@ upstream = "127.0.0.1:9090"
                 .lock()
                 .expect("lock")
                 .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
+                .map(|(key, value)| (key.clone(), ServiceFile::fixture(value.clone())))
                 .collect())
         }
 
-        fn read(&self, group_id: &str) -> Result<Option<String>, ServiceError> {
-            Ok(self.get(group_id))
-        }
-
-        fn create(&self, group_id: &str, content: &str) -> Result<bool, ServiceError> {
+        fn create(
+            &self,
+            group_id: &str,
+            content: &str,
+        ) -> Result<Option<ServiceFile>, ServiceError> {
             if self.fail_create.lock().expect("lock").as_deref() == Some(group_id) {
                 return Err(ServiceError::CommitFailed {
                     group_id: group_id.to_owned(),
@@ -812,13 +696,18 @@ upstream = "127.0.0.1:9090"
             }
             let mut files = self.files.lock().expect("lock");
             if files.contains_key(group_id) {
-                return Ok(false);
+                return Ok(None);
             }
             files.insert(group_id.to_owned(), content.to_owned());
-            Ok(true)
+            Ok(Some(ServiceFile::fixture(content.to_owned())))
         }
 
-        fn replace(&self, group_id: &str, content: &str) -> Result<(), ServiceError> {
+        fn replace(
+            &self,
+            group_id: &str,
+            _expected: &ServiceFile,
+            content: &str,
+        ) -> Result<ServiceFile, ServiceError> {
             if self.fail_replace.lock().expect("lock").as_deref() == Some(group_id) {
                 return Err(ServiceError::CommitFailed {
                     group_id: group_id.to_owned(),
@@ -827,23 +716,25 @@ upstream = "127.0.0.1:9090"
             }
             let mut files = self.files.lock().expect("lock");
             files.insert(group_id.to_owned(), content.to_owned());
-            Ok(())
+            Ok(ServiceFile::fixture(content.to_owned()))
         }
 
-        fn remove(&self, group_id: &str) -> Result<bool, ServiceError> {
+        fn remove(&self, group_id: &str, _expected: &ServiceFile) -> Result<(), ServiceError> {
             if self.fail_remove.lock().expect("lock").as_deref() == Some(group_id) {
                 return Err(ServiceError::CommitFailed {
                     group_id: group_id.to_owned(),
                     message: "injected remove failure".to_owned(),
                 });
             }
-            Ok(self.files.lock().expect("lock").remove(group_id).is_some())
+            self.files.lock().expect("lock").remove(group_id);
+            Ok(())
         }
     }
 
     fn registry_with_store(store: FakeStore) -> (ServiceRegistry, super::RouteChangeConsumer) {
         ServiceRegistry::open_with_store(
             std::path::PathBuf::from("/virtual/services"),
+            ServiceLayout::Flat,
             Box::new(store),
             4,
         )
@@ -909,6 +800,7 @@ upstream = "127.0.0.1:9090"
         failing_store.fail_load();
         let error = ServiceRegistry::open_with_store(
             std::path::PathBuf::from("/virtual/services"),
+            ServiceLayout::Flat,
             Box::new(failing_store),
             1,
         )
@@ -922,6 +814,7 @@ upstream = "127.0.0.1:9090"
         let store = FakeStore::default();
         let (registry, consumer) = ServiceRegistry::open_with_store(
             std::path::PathBuf::from("/virtual/services"),
+            ServiceLayout::Flat,
             Box::new(store),
             1,
         )

@@ -33,7 +33,7 @@ NexCab 让你在一台电脑上访问可信局域网内设备共享的服务。�
 
 打开 `http://127.0.0.1:5080/api/directory`，全新实例的服务列表为空。网关默认只在回环地址提供明文 HTTP，节点默认在所有网络接口监听 TCP 5022。请在可信网络中运行。
 
-保持守护进程运行。在同一用户的另一个终端进入同一解压目录，按[服务文件示例](crates/daemon/README.md#服务文件示例)准备 `web.toml`，运行对应平台的命令再刷新目录。同名文件会整组替换已有服务组。
+保持守护进程运行。在同一用户的另一个终端进入同一解压目录，按[服务文件示例](crates/daemon/README.md#服务文件示例)准备 `web.toml`，运行对应平台的命令再刷新目录。同名组会整组替换。启用[分层服务目录](crates/daemon/README.md#服务文件示例)后，可用 `--group office/web` 指定组路径。
 
 ```sh
 ./bin/nexcab service add web.toml

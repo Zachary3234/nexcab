@@ -6,7 +6,7 @@
 
 `nexcab-daemon` 生成唯一常驻进程 `nexcabd`，并暴露 daemon 库供进程测试与嵌入调用使用。它负责组装并管理：
 
-- **本机运行时**：home 目录解析与私有目录布局、`config.toml` 模板创建与解析（`[daemon]` 六项 `name`/`port`/`listen`/`mode`/`gateway`/`tcp_pool`）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与识别（完整 v1 单步建库，`SCHEMA_VERSION = 1`、`APPLICATION_ID` 识别，13 表：`local_identity` + `local_aliases` + `directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones` + `local_directory_publications/remote_directory_watermarks/remote_directory_projections` + `peer_dial_addresses` + `tcp_mappings`）、服务配置加载与通知队列、受限 SSH 入网监听（默认端口 `5022`，`listen = []` 监听全 IPv4/IPv6 独立双栈套接字，IPv6 套接字仅接收 IPv6）与节点邀请/入网/有向关系管理；
+- **本机运行时**：home 目录解析与私有目录布局、`config.toml` 模板创建与解析（`[daemon]` 配置）、append-only 日志与 PEM 脱敏、本机身份（Ed25519 `identity/node_key`）加载/首次创建、SQLite 打开与识别（完整 v1 单步建库，`SCHEMA_VERSION = 1`、`APPLICATION_ID` 识别，13 表：`local_identity` + `local_aliases` + `directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones` + `local_directory_publications/remote_directory_watermarks/remote_directory_projections` + `peer_dial_addresses` + `tcp_mappings`）、服务配置加载与通知队列、受限 SSH 入网监听（默认端口 `5022`，`listen = []` 监听全 IPv4/IPv6 独立双栈套接字，IPv6 套接字仅接收 IPv6）与节点邀请/入网/有向关系管理；
 - **节点会话协商**：在节点 SSH 监听（`[daemon]` 的 `port`/`listen`）上把认证成功的 Ready 会话交给会话 dispatcher：控制流 `hello` 双向交换并校验 `hello.node_id` 等于认证 key 指纹、Major/Minor 与能力协商（主版本协商；`session.ready` 主版本必须为 1，否则按 `UnsupportedProtocolVersion` 关闭会话，1.0 基线接受）、双方 `session.ready` 一致才 Ready、`hello`+`session.ready` 总限时 10 秒、本地 generation 递增、`session.heartbeat` 正例校验并按代际过滤重复/乱序后分发、业务流按首个 `service.invoke` 或 `tcp.open` 帧分类（准入与调用应答见 `invoke` 模块）；双端（`accept`/`dial`）均按 SSH 包序只关闭对端 `session.ready` 之前打开的违规流，Ready 后立即打开的合法流保留在队列照常分类；
 - **对端连接状态机**：节点监听运行时的 `peer::PeerManager` 按 peer 维护单一 worker 与单一重试任务：`[daemon].mode` 默认 `active`，主动拨号并在断线时恢复。`passive` 只接受入站会话，`startup` 仅在本次启动时拨号一次，详见[节点对端连接](#节点对端连接)。拨号用绑定公钥或 `SHA256:` 指纹校验对端；拨号地址每轮重读：存在本地覆盖记录（`peer_dial_addresses`，经管理面协议 1.0 全集的 `node_address_set` 写入）时仅使用覆盖列表；读取覆盖失败（存储临时不可用）时暂停拨号（空地址列表，离线 `missing_address`），不退回默认地址；存储恢复后仍只使用已提交覆盖，确认无覆盖行才使用默认地址；默认地址来自入网持久记录（issuer 的 `peers` 行及 applicant 已提交的入网结果元数据）。拨号要求活跃关系和绑定凭据，缺地址、凭据或关系时显示相应的离线原因。发布 `ready` 后每 30 秒发送 `session.heartbeat`，重复/乱序/旧代际心跳不刷新 90 秒 TTL，过期关闭失活会话并置 offline；`active` 的重连退避为 1/2/4/8/16/30 秒（+0～20% 抖动，截断 30 秒，逐次轮换地址），并发请求合并为单一重试任务；双方拨号竞争时以 node_id 字典序较小端发起的会话为准，同向重复保留已 Ready 会话，旧代际事件与已退役驱动事件不生效；每个 Ready 代际记录建立时的有效拨号地址列表（本端拨号取该次拨号启动时的列表快照，入站会话取当前评估列表，不会把新列表记到旧连接上），有效地址因本地覆盖变化（如 `node_address_set`/`node_address_clear`）时关闭旧会话，`active` 立即按新列表重新拨号，换址前的旧会话不再可用；在途拨号/握手含对端入站已 Ready 后仍在进行的本端拨号：目标地址已移出列表的在途拨号在每次评估时先退役，`active` 的新拨号尝试取代仍在途的旧拨号（不再因旧驱动存在而跳过），被取代/退役驱动的迟到 Ready、失败与会话关闭事件一律忽略且不影响退避或重试；停止与撤销最后一条边取消拨号/退避/握手并在预算内 join，停止后迟到会话一律关闭；
 - **远程服务目录同步**：`directory_sync::DirectorySyncCoordinator` 与 v1 数据库中的目录表。owner 只发布启用且 effective visibility 为 `shared` 的本机服务（不含私有服务与上游地址），为共享内容维护持久单调版本 `1..=i64::MAX` 与规范化内容摘要（版本与 content 相同不递增，健康/状态不参与输入，空目录保留版本），先持久化后发布；启动时在管理端点/网关绑定成功后从当前 TOML 重建发布并总是分配并先持久化比上次更高的版本（关闭文件已提交但未发布窗口）；对 SQLite 锁竞争（`SQLITE_BUSY`/`SQLITE_LOCKED`）在 `STARTUP_PUBLICATION_TIMEOUT`（5s，约 5ms 间隔）内有界重试，每次尝试独立获取并释放协调器状态锁、等待期间不持锁，并发读取保持响应，首次锁竞争经日志 sink 写入一行诊断 `startup directory publication contended, bounded retry engaged: ...`（每次启动至多一行），成功恰好持久化一次更高版本（重试不多次推进版本）；非竞争错误（版本耗尽、触发器 ABORT 等）立即失败不重试；竞争超时或非竞争失败使启动失败并清理管理端点/网关/节点监听/映射监听，持久版本不倒退；等待中观察到停止走既有启动取消路径；首发布成功前远端目录拉取返回发布不可用；运行期无变化/健康变化不递增；consumer 按来源分别保存水位（最高版本 + 摘要）与可见投影，断线仅置 offline 并保留水位与投影用于离线展示但不可路由，当前代际全量响应即使等版同内容也确认 synced 解除 offline；`apply_snapshot` 在同一 coordinator 锁与同一 SQLite 事务中校验 Ready 代际、认证来源 node_id、有效 outbound grant 与版本水位后更新投影，旧代际或撤销后的迟到响应不触盘，等版异内容为协议错误，推送旧版忽略，重连全量响应低于持久水位判 owner 版本倒退并阻断路由，空快照删除投影但保留水位；`revoke_outbound` 删除可见投影保留水位，重新授权后同版同内容需通过新 grant 与当前代际原子检查才可重建；`serve_directory_sync` 仅对本机有活跃 inbound 且 grant 匹配的 peer 返回本机发布快照并绑定同一 `grant_id`；服务变更/重载由管理面在提交后重发（运行期同内容不重复版本），若发布失败则管理面返回 `publication_failed` 而非 `service_changed`：本机文件/快照已提交，但远端目录发布不可用（拒绝 `directory.sync` 与推送旧发布），直到后续重试发布成功才恢复，且版本不倒退；`unlink` 撤销 outbound 时同步清投影；PeerManager 在每个 Ready 代际拉取全量快照并在同一流上响应授权的 `directory.sync`。重连全量响应版本低于持久水位时判定 owner 版本倒退（数据恢复）：保留水位与投影、标记 `RollbackBlocked` 不可路由、不自动清水位，并经 peer 日志 sink 写入脱敏诊断 `peer <id> directory_version_rollback local_watermark=<n> received=<n> action=manual_recovery_required cached_projection=offline_unroutable`（无 grant/token/上游/服务详情），恢复步骤见[远程目录版本倒退诊断与恢复](../../docs/guides/2026-12-17-远程目录版本倒退诊断与恢复.md)；同代乱序旧推送按 `Stale` 忽略且不产生该诊断。仅本机 shared 发布、不转发远端投影，同名服务按来源 node_id 隔离；远端目录 HTTP 路径 `/node:<引用>/api/directory` 保留，GET 返回 404，其他方法返回 405；
@@ -36,7 +36,7 @@ Options:
 - `--version` 输出 `nexcabd <软件版本>`，版本字符串与 `status.software_version` 同源于 `nexcab_platform::version_line`（构建渠道派生，见[版本策略](../../docs/protocols/2026-12-24-版本策略.md)）；参数错误退出码 2。
 - 无参数启动常驻守护进程：初始化运行时 → 绑定本机管理端点 → 启动网关线程并绑定回环监听 → 写并刷新启动日志 → 服务管理连接；Unix 上收到 SIGINT/SIGTERM、Windows 控制台模式下收到 `CTRL_BREAK_EVENT` 或 `CTRL_C_EVENT` 后执行分阶段关闭。
 - **Windows 使用与运行条件**：`nexcabd.exe` 必须附加到控制台后启动并监听控制台事件（SSH 等无控制台会话需先创建控制台，例如 `AllocConsole` 或由控制台驱动程序启动）。**没有控制台时启动会输出明确诊断并以非零退出码（1）退出**。收到 `CTRL_BREAK_EVENT`（可由 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 子进程PID)` 定向下发）或 `CTRL_C_EVENT` 后，进程执行与 Unix 相同的停止协调、预算和资源回收，正常收尾退出 0；启动就绪分界前观察到停止属于启动取消，会清理已取得资源并退出 1；重复事件保持单 T0、单次收尾，收尾中的后续事件仍由控制台处理器确认且不会强制终止进程。
-- `nexcab service add <FILE>` 按文件名确定组 ID，新建或整组替换。直接编辑 `services/` 内的文件后，执行 `nexcab service reload` 重新加载整个目录。`config.toml` 的网关监听等设置在启动时读取。
+- `nexcab service add <FILE> [--group <GROUP>]` 新建或整组替换。省略 `--group` 时使用文件名确定根组 ID。直接编辑 `services/` 内的文件后，执行 `nexcab service reload`。`config.toml` 的网关监听等设置在启动时读取。
 
 ### 升级工具内部接口
 
@@ -54,7 +54,7 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 
 | 路径 | 用途 |
 |---|---|
-| `config.toml` | 静态配置；不存在时创建带英文注释的 `[daemon]` 模板（表头生效、六字段全部注释），永不覆盖既有文件 |
+| `config.toml` | 静态配置；不存在时创建带英文注释的 `[daemon]` 模板（全新环境显式启用树布局），永不覆盖既有文件 |
 | `identity/node_key` | Ed25519 节点私钥（OpenSSH PEM，Unix 权限 `0600`，目录 `0700`；Windows 身份目录以受保护仅属主 DACL 创建，密钥临时文件显式指定用户属主和 DACL，提交后不撤销，复用由同一文件句柄检查并读取） |
 | `services/<group_id>.toml` | 本机服务组定义（唯一权威来源） |
 | `data/nexcab.sqlite` | SQLite 动态状态库（完整 v1、WAL + FULL，`SCHEMA_VERSION = 1`、`APPLICATION_ID` 识别：`local_identity` + `local_aliases` + `directory_snapshots` + `peers/relations/invites/enrollment_operations/grant_tombstones` + `local_directory_publications/remote_directory_watermarks/remote_directory_projections` + `peer_dial_addresses` + `tcp_mappings`） |
@@ -64,7 +64,7 @@ home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默�
 
 ### 配置示例
 
-`[daemon]` 的六个字段均可省略，省略时采用默认值。
+`[daemon]` 的各字段均可省略，省略时采用默认值。
 
 ```toml
 [daemon]
@@ -81,9 +81,11 @@ mode = "active"
 gateway = "127.0.0.1:5080"
 # Inclusive port range for automatic TCP mapping allocation.
 tcp_pool = [50000, 50999]
+# Discover service definitions in a directory tree. Omit this for flat discovery.
+service_layout = "tree"
 ```
 
-`[daemon]` 表（或内联 `daemon = { ... }`）仅允许上述六个字段，未知字段拒绝。`name` 非空且 ≤255 字符、无控制字符；`port` 为 1–65535 整数，所有监听地址共用此端口；`listen` 仅接受不带端口的数值 IP 字符串且不重复；`mode` 仅 `active`、`passive` 或 `startup`；`gateway` 为数值 `IP:port`（端口 1–65535，允许非回环，拒绝域名）；`tcp_pool` 恰为两个 1–65535 整数且 `start <= end`。缺失的 `config.toml` 在首次启动时写入带英文注释的 `[daemon]` 模板（`[daemon]` 表头生效、六字段全部注释出默认值），既有文件永不覆盖。
+`[daemon]` 表（或内联 `daemon = { ... }`）仅允许上述字段，未知字段拒绝。`name` 非空且 ≤255 字符、无控制字符；`port` 为 1–65535 整数，所有监听地址共用此端口；`listen` 仅接受不带端口的数值 IP 字符串且不重复；`mode` 仅 `active`、`passive` 或 `startup`；`gateway` 为数值 `IP:port`（端口 1–65535，允许非回环，拒绝域名）；`tcp_pool` 恰为两个 1–65535 整数且 `start <= end`。既有配置省略 `service_layout` 时使用 `flat`，只加载 `services/` 根层。全新初始化且原来没有 `services/` 时，缺失的 `config.toml` 模板显式写入 `service_layout = "tree"`。已有数据库或服务目录时，补建配置的模板使用平面模式。修改服务布局后需重启。
 
 网关入站凭据校验为可选的根级 `[gateway_auth]` 表（或内联 `gateway_auth = { ... }`），与 `[daemon]` 同时使用。
 
@@ -105,7 +107,7 @@ SSH 节点监听：`[daemon]` 的 `listen = []` 展开为独立 IPv4 `0.0.0.0:po
 
 ### 服务文件示例
 
-`services/web.toml`（组 ID 取文件名去掉 `.toml`）：
+`tree` 模式下，`services/office/web.toml` 的组 ID 为 `office/web`。`services/web.toml` 在两种布局下都对应根组 `web`。
 
 ```toml
 name = "Web"
@@ -122,10 +124,11 @@ upstream = "http://127.0.0.1:8080/v1"
 
 字段与校验规则：
 
+- 组路径从 `services/` 开始计算，去掉末尾的 `.toml`，分隔符统一用 `/`。每段均以 ASCII 字母或数字开头，后续可用字母、数字、点、下划线及连字符。完整 ID 最多 250 字节，目录段不能以 `.toml` 结尾。拒绝尾点、Windows 保留设备名、同级名称大小写碰撞、符号链接和重解析点。
 - 组字段：可选 `name`（默认 `group_id`）、`visibility`（`local`/`shared`，默认 `local`）、`enabled`（默认 `true`）、可选 `health_check`、必需 `entries`（至少一项）。
-- 条目字段：必需 `id`（节点内全局唯一）、`endpoint_type`（`http_path`/`tcp_port`）、`upstream`；`http_path` 必需 `endpoint`；`tcp_port` 禁止 `endpoint` 与 `auth`；可选 `name`、`visibility`、`auth`、`health_check`。
+- 条目字段：必需 `id`（节点内全局唯一且区分大小写。`tree` 模式要求 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`，`flat` 模式保留旧规则）、`endpoint_type`（`http_path`/`tcp_port`）、`upstream`；`http_path` 必需 `endpoint`；`tcp_port` 禁止 `endpoint` 与 `auth`；可选 `name`、`visibility`、`auth`、`health_check`。
+- 启用树模式前检查原来被忽略的子目录文件，以及全部服务的条目 ID。无效文件或冲突会使全量加载失败并保留原件。升级沿用现用布局。旧版 `0.1.0` 会拒绝含 `service_layout` 的配置。
 - 未知字段、重复字段、类型错误、非法组 ID、路径/上游错误拒绝为 `invalid_service`；条目 ID 重复、HTTP 端点重叠（跨组、含禁用组）、组 ID 大小写碰撞拒绝为 `service_conflict`。
-- 每个服务组一个文件；`.tmp` 等非 `.toml` 文件加载时忽略；`<group_id>.toml` 文件名必须满足跨平台规则（≤255 字节总名、ASCII 字母数字开头、仅字母数字 `-_.`、不以 `.` 结尾、非 Windows 保留设备名首段）。
 
 ### 管理命令示例
 
@@ -177,7 +180,7 @@ shutdown: closing storage and log
 
 | 接口/模块 | 说明 |
 |---|---|
-| `services::ServiceRegistry` | `open(services_dir, queue_capacity)` 加载初始快照（版本 0）；`add_group` 新建或整组替换，`update_group` 只替换已有组，`remove_group`、`set_enabled`、`reload`；`current_snapshot()`、`snapshot_version()`、`services_dir()` |
+| `services::ServiceRegistry` | `open(services_dir, queue_capacity)` 加载平面配置，`open_with_layout(services_dir, queue_capacity, layout)` 选定布局（初始快照版本 0）；`add_group` 新建或整组替换，`update_group` 只替换已有组，`remove_group`、`set_enabled`、`reload`；`current_snapshot()`、`snapshot_version()`、`services_dir()` |
 | `services::RouteChangeConsumer` | `try_recv()`、`sync_latest(&registry)`；消费提示并比较版本、忽略旧版本，溢出或首次读取后调用 `sync_latest` 恢复最新快照 |
 | `services` 导出 | `CommitOutcome { snapshot_version, notification }`、`NotificationOutcome`（`enqueued`/`queue_full`/`receiver_closed`）、`RouteChangeKind`、`RouteChangeNotification`、`ServiceError`、`DEFAULT_NOTIFICATION_QUEUE_CAPACITY = 32` |
 | `services::config` | `parse_service_group(group_id, content)`、`render_enabled_update(group_id, content, enabled)`（保留 TOML 注释/格式） |
@@ -190,7 +193,7 @@ shutdown: closing storage and log
 | `gateway::RegistryRouteSource` | 实现 `nexcab_gateway::SnapshotProvider`；`new(registry, consumer)`、`registry()`、`has_consumer()`、`cached_snapshot()`、`refresh()`；首次读取 `sync_latest`，后续消费提示恢复 `queue_full`，接收端缺失/关闭时直读 `registry.current_snapshot()` |
 | `gateway::GatewayService` | `spawn(listen_addr, routes, router, tcp_resolver, gateway_auth, coordinator, ws_sessions)` 启动专用 `nexcab-gateway` tokio 线程并绑定监听（`router` 为可选跨节点入口路由器，存在时经 `with_remote_router` 注册 `/node:<引用>/api/...` 路由；`tcp_resolver` 为可选 `/node:<引用>/tcp/...` 跳转解析器，缺省时有效远端跳转返回 501；`gateway_auth` 为可选入站凭据校验器，缺省时不做入站校验；`ws_sessions` 为与服务登记共享的本地 WebSocket 会话表，登记提交按裁决 D 关闭对应会话）、`wait_ready(timeout)` 返回实际 `SocketAddr`、`join_thread()` 返回 `GatewayThreadResult { outcome, startup_error, panicked, runtime_dropped_at }`、`coordinator()`、`is_finished()`、Startup 超时 `GATEWAY_STARTUP_TIMEOUT = 10s` |
 | `services::gateway_auth::GatewayTokenStore` | `from_config(&GatewayAuthConfig)`、`token_count`；实现 `nexcab_gateway::CredentialValidator`，每请求重验使配置变更在下一请求生效（含 keep-alive 复用连接）；无进程内运行期撤销集（撤销为改配置并重启）；`Debug` 仅计数不泄露凭据值 |
-| `config` | `DaemonConfig { name, gateway_listen, node_mode, node_listener, tcp_pool, gateway_auth }`、`NodeMode::{Passive, Active, Startup}`、`NodeListener { port, listen }`、`NodeBindPlan { addresses, allow_family_fallback }`、`TcpPool { start, end }`、`GatewayAuthConfig { enabled, tokens }`、`load_config(path)`、`parse_config(content)`、`ConfigError`（含 `MissingDaemon`/`UnsupportedPrototype`/`InvalidDaemon`/`InvalidGatewayAuth`） |
+| `config` | `DaemonConfig { name, gateway_listen, node_mode, node_listener, tcp_pool, gateway_auth, service_layout }`、`NodeMode::{Passive, Active, Startup}`、`NodeListener { port, listen }`、`NodeBindPlan { addresses, allow_family_fallback }`、`TcpPool { start, end }`、`GatewayAuthConfig { enabled, tokens }`、`load_config(path)`、`parse_config(content)`、`ConfigError`（含 `MissingDaemon`/`UnsupportedPrototype`/`InvalidDaemon`/`InvalidGatewayAuth`） |
 | `runtime::DaemonRuntime` | `initialize(explicit_home)`、`initialize_in(home)`、`home()`、`identity()`、`node_id()`、`schema_version()`、`config()`、`gateway_listen()`、`node_service_addr()`、`node_service_addrs()`、`status()`、`log_info`/`log_warn`/`log_error`/`*_flush`、`store`/`store_mut`、`services()`、`gateway_routes()`、`is_shutdown()`、`shutdown()`；Drop 兜底清理 |
 | `identity::Identity` | `load_or_create(identity_dir)`、`node_id()`、`created()`、`keypair()`；首次写入采用不覆盖的原子创建（并发初始化时后到者加载已有身份）；损坏/不安全/非普通文件拒绝而非重新生成 |
 | `logging::Logger` | `open`、`info`/`warn`/`error`/`log`、`flush`、`close`；`redact_secrets`、`sanitize_log_message`；`REDACTED_PLACEHOLDER` |

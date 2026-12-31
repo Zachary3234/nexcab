@@ -30,7 +30,7 @@ use nexcab_protocol::admin::{
 };
 use nexcab_protocol::cidr::InviteSourceCidrs;
 
-use nexcab_core::{validate_alias, validate_node_reference};
+use nexcab_core::{validate_alias, validate_group_id, validate_node_reference};
 
 const EXIT_OK: u8 = 0;
 const EXIT_USAGE: u8 = 2;
@@ -118,7 +118,7 @@ Usage: nexcab service list [TARGET]
        nexcab services [TARGET]
        nexcab service list --node <NODE>
        nexcab service list --group <NODE:GROUP>
-       nexcab service add <FILE>
+       nexcab service add <FILE> [--group <GROUP>]
        nexcab service remove <GROUP>
        nexcab service enable <GROUP>
        nexcab service disable <GROUP>
@@ -129,7 +129,8 @@ Commands:
   list       List local and remote HTTP and TCP services by node.
              The 'services' shortcut accepts the same options.
   add        Create or fully replace a group from a TOML file.
-             The file stem is the group ID.
+             Without --group, use the file stem as a root group ID.
+             With --group, use the exact ID, e.g. llm/ollama.
   remove     Remove a local service group
   enable     Enable a local service group
   disable    Disable a local service group
@@ -668,14 +669,28 @@ fn parse_tcp_port(arg: &str) -> Result<TcpPort, String> {
 }
 
 fn parse_service_add_args(args: &[OsString]) -> Result<Command, String> {
-    let [file] = args else {
-        return Err("service add requires a TOML file path".to_owned());
+    let (file, target) = match args {
+        [file] => (file, None),
+        [file, option, group] if option == "--group" => (file, Some(group)),
+        [option, group, file] if option == "--group" => (file, Some(group)),
+        [_, option] if option == "--group" => {
+            return Err("--group requires a service group id".to_owned());
+        }
+        _ => return Err("service add requires a TOML file path".to_owned()),
     };
     if file.to_string_lossy().starts_with("--") {
         return Err("unknown service add option".to_owned());
     }
     let path = PathBuf::from(file);
-    let group_id = group_id_from_path(&path)?;
+    let file_group = group_id_from_path(&path)?;
+    let group_id = match target {
+        None => file_group,
+        Some(group) => {
+            let group = group.to_str().ok_or("service group id must be UTF-8")?;
+            validate_group_id(group).map_err(|error| error.to_string())?;
+            group.to_owned()
+        }
+    };
     Ok(Command::ServiceAdd { path, group_id })
 }
 

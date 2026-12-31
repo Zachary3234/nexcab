@@ -451,6 +451,7 @@ pub(super) fn check(
         "unfinished upgrade guard",
     )?;
     let config = parse_config(&ctx.config_path)?;
+    config.check_services(&ctx.home)?;
     let target_listeners =
         validate_transform(&pkg.manifest["upgrade"]["config"], &config.listeners)?;
     let service = service::inspect(ctx)?;
@@ -554,9 +555,11 @@ pub(super) fn recheck(ctx: &Context, p: &Preflight, pkg: &Package, ledger: &Valu
         ));
     }
     let (db, id, database_bytes) = source_database(ctx, &mut Vec::new(), false)?;
+    let current_config = parse_config(&ctx.config_path)?;
+    current_config.check_services(&ctx.home)?;
     if db["user_version"] != p.db_info["user_version"]
         || id != p.node_id
-        || parse_config(&ctx.config_path)? != p.config
+        || current_config != p.config
     {
         return Err(rejected(
             "source identity, schema or configuration changed while taking the instance lease",

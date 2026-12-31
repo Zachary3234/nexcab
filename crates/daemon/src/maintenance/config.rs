@@ -4,8 +4,9 @@ use std::path::Path;
 
 use nexcab_daemon::config::{
     DEFAULT_DAEMON_PORT, DEFAULT_GATEWAY_ADDRESS, NodeListener, parse_daemon_listen,
-    parse_gateway_address, parse_listener_port, parse_tcp_pool_bounds,
+    parse_gateway_address, parse_listener_port, parse_service_layout, parse_tcp_pool_bounds,
 };
+use nexcab_daemon::services::{ServiceLayout, ServiceRegistry};
 use serde_json::{Map, Number, Value, json};
 use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 
@@ -16,6 +17,7 @@ use super::{Result, rejected};
 pub(super) struct Config {
     pub(super) snapshot: Value,
     pub(super) listeners: Listeners,
+    service_layout: ServiceLayout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,10 +70,16 @@ pub(super) fn parse_text(text: &str) -> Result<Config> {
     if let Some(pool) = daemon.get("tcp_pool") {
         validate_tcp_pool(&item_value(pool).unwrap_or(Value::Null))?;
     }
+    let service_layout = match daemon.get("service_layout") {
+        Some(item) => parse_service_layout(item.as_str())
+            .map_err(|_| rejected("invalid daemon.service_layout"))?,
+        None => ServiceLayout::Flat,
+    };
     let daemon = table_value(daemon).ok_or_else(failed)?;
     let mut keys: Vec<_> = document.iter().map(|(key, _)| key).collect();
     keys.sort_unstable();
     Ok(Config {
+        service_layout,
         snapshot: json!({"parsed": true, "root_keys": keys, "daemon": daemon}),
         listeners: Listeners {
             node: NodeListener {
@@ -81,6 +89,17 @@ pub(super) fn parse_text(text: &str) -> Result<Config> {
             gateway,
         },
     })
+}
+
+impl Config {
+    pub(super) fn check_services(&self, home: &Path) -> Result<()> {
+        let services = home.join("services");
+        if self.service_layout == ServiceLayout::Tree && super::exists(&services) {
+            ServiceRegistry::open_with_layout(&services, 1, self.service_layout)
+                .map_err(|_| rejected("the configured service tree does not pass validation"))?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn listener_addresses(raw: Option<&TomlValue>) -> Result<Vec<IpAddr>> {

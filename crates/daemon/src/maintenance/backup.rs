@@ -112,6 +112,7 @@ pub(super) fn take(ctx: &Context, ledger: &mut Value, p: &Preflight) -> Result<S
     }
     let config = dir.join(BACKUP_CONFIG);
     copy_file(&ctx.config_path, &config)?;
+    parse_config(&config)?.check_services(&dir.join("home"))?;
     let config_mode = private_mode(&config)?;
     files.push(file_record(dir, BACKUP_CONFIG)?);
 

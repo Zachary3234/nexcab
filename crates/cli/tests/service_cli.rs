@@ -560,3 +560,80 @@ fn write_response_loss_exits_five_without_retrying_or_second_request() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn service_add_group_imports_to_exact_path_and_defaults_to_root() {
+    use nexcab_daemon::services::ServiceLayout;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let services = home.path().join("services");
+    nexcab_platform::paths::ensure_directory(
+        &services,
+        nexcab_platform::paths::DirectoryPolicy::NotGroupOrWorldWritable,
+    )
+    .unwrap();
+    let registry = Arc::new(
+        ServiceRegistry::open_with_layout(&services, 16, ServiceLayout::Tree)
+            .unwrap()
+            .0,
+    );
+    let endpoint = AdminEndpoint::from_path(runtime.path().join("nexcab/admin.sock"));
+    let server =
+        AdminServer::bind_with_services(&endpoint, sample_status(), Arc::clone(&registry)).unwrap();
+    let source_dir = work.path().join("local");
+    fs::create_dir(&source_dir).unwrap();
+    let source = source_dir.join("original.toml");
+    fs::write(&source, WEB).unwrap();
+
+    let invalid = run_cli(
+        runtime.path(),
+        &[
+            "service",
+            "add",
+            source.to_str().unwrap(),
+            "--group",
+            "one/../two",
+        ],
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    let added = run_cli_with_server(
+        &server,
+        runtime.path(),
+        &[
+            "service",
+            "add",
+            source.to_str().unwrap(),
+            "--group",
+            "llm/deep/web",
+        ],
+    );
+    assert_eq!(added.status.code(), Some(0), "{}", added.stderr);
+    assert_eq!(
+        fs::read_to_string(services.join("llm/deep/web.toml")).unwrap(),
+        WEB
+    );
+    let group = run_cli_with_server(&server, runtime.path(), &["services", "llm/deep/web"]);
+    assert_eq!(group.status.code(), Some(0), "{}", group.stderr);
+    assert!(group.stdout.contains("llm/deep/web"));
+    assert!(registry.current_snapshot().group("original").is_none());
+
+    let removed = run_cli_with_server(
+        &server,
+        runtime.path(),
+        &["service", "remove", "llm/deep/web"],
+    );
+    assert_eq!(removed.status.code(), Some(0), "{}", removed.stderr);
+    let default = run_cli_with_server(
+        &server,
+        runtime.path(),
+        &["service", "add", source.to_str().unwrap()],
+    );
+    assert_eq!(default.status.code(), Some(0), "{}", default.stderr);
+    assert_eq!(
+        fs::read_to_string(services.join("original.toml")).unwrap(),
+        WEB
+    );
+    assert!(!services.join("local").exists());
+}

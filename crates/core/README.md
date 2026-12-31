@@ -52,7 +52,8 @@ assert!(snapshot.match_http("/api").is_none());
 | `validate_node_reference` / `validate_alias` / `default_node_name` | 用户输入、别名主机名规则和默认显示名 `node-<前八位>`。 |
 | `validate_hostname` | ASCII 主机名用点分隔，每段 1–63 个字母、数字或内部连字符，全名上限 253 字节。IP 字面量由调用方另行判断。 |
 | `validate_http_path` | 共享路径语法：以 `/` 开头、长度 ≤4096 字节、无空白/控制字符/`?`/`#`/反斜杠/点段，`%` 后必须有两个 ASCII 十六进制数字 |
-| `validate_group_id` | 服务组 ID：1..=250 字节 ASCII 字母数字及 `-_.`，首字节字母数字，不以 `.` 结尾，拒绝 Windows 保留设备名首段 |
+| `validate_group_id` | 服务组 ID 总长 1–250 字节，以 `/` 分段。各段以 ASCII 字母数字开头，后续允许 ASCII 字母数字及 `-_.`，拒绝尾点及 Windows 保留设备名。目录段不能以 `.toml` 结尾。 |
+| `is_service_entry_path_segment` | 分层服务文件使用的条目 ID，匹配 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`。 |
 | `ServiceEntry` / `ServiceGroup` | 字段结构、`validate()`、`effective_visibility()`、`effective_health_check()` |
 | `http_endpoints_overlap` | 精确/前缀 URL 匹配集合是否相交 |
 | `ValidationError` | 组 ID、条目 ID、字段、可见性、端点类型、上游、健康检查、重复与端点冲突等校验错误 |

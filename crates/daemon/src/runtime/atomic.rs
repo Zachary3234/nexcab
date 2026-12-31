@@ -2,11 +2,11 @@
 //!
 //! The contents are written to a short, unique temporary file in the same
 //! directory, flushed and synced to disk, then installed with a hard link
-//! (create-only) or renamed over the destination (replace). The temporary name
+//! without replacing the destination. The temporary name
 //! is independent of the final file name so the full 255-byte component limit
 //! remains available to callers with long service group names.
 //!
-//! The install operation (hard link, rename, or remove) is the commit point:
+//! Linking the destination is the commit point:
 //! before it, failures remove the temporary file and leave the destination
 //! untouched; after it, the change is effective on disk even if the process
 //! exits before returning a response to the caller. Post-install cleanup of a
@@ -63,10 +63,7 @@ where
     let _ = mode;
 
     let mut file = options.open(&temp_path).map_err(E::from)?;
-    let write_result = write(&mut file).and_then(|()| {
-        file.flush().map_err(E::from)?;
-        file.sync_all().map_err(E::from)
-    });
+    let write_result = write_synced(&mut file, write);
     drop(file);
     if let Err(error) = write_result {
         let _ = fs::remove_file(&temp_path);
@@ -90,62 +87,13 @@ where
     }
 }
 
-/// Writes or replaces a file at `path` atomically.
-///
-/// The contents are written to a unique temporary file in the same directory,
-/// flushed to disk, and then renamed over the destination. On failure the
-/// temporary file is removed and the destination is left unchanged.
-pub(crate) fn write_replace_file<E>(
-    path: &Path,
-    mode: u32,
+pub(crate) fn write_synced<E: From<io::Error>>(
+    file: &mut File,
     write: impl FnOnce(&mut File) -> Result<(), E>,
-) -> Result<(), E>
-where
-    E: From<io::Error>,
-{
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let parent = match parent {
-        Some(parent) => parent,
-        None => {
-            return Err(E::from(invalid_input(
-                "file path must include a parent directory",
-            )));
-        }
-    };
-    if path.file_name().is_none() {
-        return Err(E::from(invalid_input("file path must include a file name")));
-    }
-    let temp_path = next_temp_path(parent);
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-
-    let mut file = options.open(&temp_path).map_err(E::from)?;
-    let write_result = write(&mut file).and_then(|()| {
-        file.flush().map_err(E::from)?;
-        file.sync_all().map_err(E::from)
-    });
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error);
-    }
-
-    if let Err(error) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(E::from(error));
-    }
-    sync_directory(parent);
-    Ok(())
+) -> Result<(), E> {
+    write(file)?;
+    file.flush().map_err(E::from)?;
+    file.sync_all().map_err(E::from)
 }
 
 fn invalid_input(message: &'static str) -> io::Error {
@@ -158,17 +106,21 @@ fn invalid_input(message: &'static str) -> io::Error {
 /// component short avoids exceeding platform filename limits when the final
 /// `<group_id>.toml` name is near its 255-byte boundary.
 pub(crate) fn next_temp_path(parent: &Path) -> PathBuf {
+    parent.join(next_temp_name())
+}
+
+pub(crate) fn next_temp_name() -> String {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!(
+    format!(
         ".nexcab-tmp-{}-{}-{}.tmp",
         std::process::id(),
         nonce,
         counter
-    ))
+    )
 }
 
 /// Best-effort durability aid after a successful file install.

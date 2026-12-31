@@ -143,6 +143,7 @@ impl Roots {
         if !expected.is_empty() {
             return Err(rejected("isolated restore is missing files"));
         }
+        parse_config(&self.home.join("config.toml"))?.check_services(&self.home)?;
         let record = program.join(stage::RECORD);
         let text = record_text(
             &target.prefix,
@@ -404,4 +405,105 @@ pub(super) fn restore(opts: &Options, report: &mut Value) -> Result<u8> {
         string(&metadata, "node_id")?
     ));
     Ok(0)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use nexcab_daemon::services::{ServiceLayout, ServiceRegistry};
+
+    #[test]
+    fn backup_and_isolated_restore_preserve_nested_service_groups() {
+        let scene = tempfile::tempdir().unwrap();
+        let prefix = scene.path().join("prefix");
+        let home = scene.path().join("home");
+        let program = program_root(&prefix);
+        let state = prefix.join("lib/nexcab-upgrade-state");
+        let ctx = Context {
+            prefix: prefix.clone(),
+            program_dir: program.clone(),
+            home: home.clone(),
+            state_dir: state.clone(),
+            state_file: state.join(".upgrade-state.json"),
+            data_dir: home.join("data"),
+            db_path: home.join("data/nexcab.sqlite"),
+            config_path: home.join("config.toml"),
+            ..Context::default()
+        };
+        for dir in [
+            program.join("bin"),
+            home.join("identity"),
+            home.join("services"),
+            ctx.data_dir.clone(),
+            state,
+        ] {
+            ensure_parents(&dir).unwrap();
+        }
+        for file in [
+            program.join("bin/nexcab"),
+            program.join("bin/nexcabd"),
+            home.join("identity/node_key"),
+        ] {
+            fs::write(file, b"fixture").unwrap();
+        }
+        fs::write(&ctx.config_path, "[daemon]\nservice_layout = \"tree\"\n").unwrap();
+        let node_id = "c".repeat(64);
+        nexcab_daemon::storage::create_database(&ctx.db_path, &node_id).unwrap();
+        set_mode(&ctx.db_path, 0o600).unwrap();
+        let registry =
+            ServiceRegistry::open_with_layout(home.join("services"), 8, ServiceLayout::Tree)
+                .unwrap()
+                .0;
+        let content = "[[entries]]\nid = \"web\"\nendpoint_type = \"tcp_port\"\nupstream = \"127.0.0.1:8000\"\n";
+        registry.add_group("llm/lab/web", content).unwrap();
+        drop(registry);
+
+        let p = Preflight {
+            source_version: "0.1.0".into(),
+            target_version: "0.1.1".into(),
+            node_id: node_id.clone(),
+            db_info: db_info(&ctx.db_path).unwrap(),
+            backup_dir: prefix.join("backups/ned"),
+            ..Preflight::default()
+        };
+        let mut ledger = json!({
+            "opid": "fixture-tree",
+            "backup_dir": p.backup_dir,
+            "source": {"version": p.source_version, "node_id": node_id, "db_user_version": 1},
+            "target": {"version": p.target_version}
+        });
+        backup::take(&ctx, &mut ledger, &p).unwrap();
+        let metadata = backup::validate(&p.backup_dir).unwrap();
+        assert!(
+            metadata["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|record| { record["path"] == "home/services/llm/lab/web.toml" })
+        );
+        assert_eq!(
+            fs::read_to_string(p.backup_dir.join("home/services/llm/lab/web.toml")).unwrap(),
+            content
+        );
+
+        let target = Roots {
+            prefix: scene.path().join("restored-program"),
+            home: scene.path().join("restored-home"),
+        };
+        let scratch = target.temporary();
+        scratch.build(&metadata, &p.backup_dir, &target).unwrap();
+        let registry = ServiceRegistry::open_with_layout(
+            scratch.home.join("services"),
+            8,
+            ServiceLayout::Tree,
+        )
+        .unwrap()
+        .0;
+        assert!(registry.current_snapshot().group("llm/lab/web").is_some());
+        assert_eq!(
+            fs::read_to_string(scratch.home.join("services/llm/lab/web.toml")).unwrap(),
+            content
+        );
+        assert!(!target.home.exists());
+    }
 }

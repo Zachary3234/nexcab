@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use nexcab_core::{
     EndpointType, HealthCheck, ServiceEntry, ServiceGroup, ValidationError, Visibility,
-    WebSocketPolicy, validate_group_id,
+    WebSocketPolicy, is_service_entry_path_segment,
 };
 use toml_edit::{DocumentMut, Item, Table, Value};
 
@@ -34,9 +34,15 @@ const HEALTH_KEYS_TCP: [&str; 3] = ["type", "port", "payload"];
 /// validation failures are rejected. Cross-group conflicts are checked when a
 /// full route snapshot is built.
 pub fn parse_service_group(group_id: &str, content: &str) -> Result<ServiceGroup, ServiceError> {
-    validate_group_id(group_id).map_err(|_| ServiceError::InvalidGroupId {
-        group_id: group_id.to_owned(),
-    })?;
+    parse_group(group_id, content, super::ServiceLayout::Flat)
+}
+
+pub(crate) fn parse_group(
+    group_id: &str,
+    content: &str,
+    layout: super::ServiceLayout,
+) -> Result<ServiceGroup, ServiceError> {
+    layout.validate_group(group_id)?;
     let document = content
         .parse::<DocumentMut>()
         .map_err(|error| ServiceError::Parse {
@@ -75,7 +81,7 @@ pub fn parse_service_group(group_id: &str, content: &str) -> Result<ServiceGroup
                 health_check = Some(parse_health_check_item(item, group_id)?);
             }
             "entries" => {
-                entries = Some(parse_entries(item, group_id)?);
+                entries = Some(parse_entries(item, group_id, layout)?);
             }
             _ => unreachable!("unknown root keys were rejected"),
         }
@@ -106,6 +112,16 @@ pub fn render_enabled_update(
     content: &str,
     enabled: bool,
 ) -> Result<String, ServiceError> {
+    let updated = rewrite_enabled(group_id, content, enabled)?;
+    parse_service_group(group_id, &updated)?;
+    Ok(updated)
+}
+
+pub(crate) fn rewrite_enabled(
+    group_id: &str,
+    content: &str,
+    enabled: bool,
+) -> Result<String, ServiceError> {
     let mut document = content
         .parse::<DocumentMut>()
         .map_err(|error| ServiceError::Parse {
@@ -115,9 +131,7 @@ pub fn render_enabled_update(
     let table = document.as_table_mut();
     drop(table.remove("enabled"));
     table.insert("enabled", toml_edit::value(enabled));
-    let updated = document.to_string();
-    parse_service_group(group_id, &updated)?;
-    Ok(updated)
+    Ok(document.to_string())
 }
 
 fn reject_unknown_keys<'a>(
@@ -195,25 +209,34 @@ fn parse_visibility(value: &str, group_id: &str) -> Result<Visibility, ServiceEr
     })
 }
 
-fn parse_entries(item: &Item, group_id: &str) -> Result<Vec<ServiceEntry>, ServiceError> {
+fn parse_entries(
+    item: &Item,
+    group_id: &str,
+    layout: super::ServiceLayout,
+) -> Result<Vec<ServiceEntry>, ServiceError> {
+    let strict_index = |index| (layout == super::ServiceLayout::Tree).then_some(index + 1);
     match item {
         Item::ArrayOfTables(tables) => {
             let mut entries = Vec::new();
-            for table in tables.iter() {
-                entries.push(parse_entry_table(table, group_id)?);
+            for (index, table) in tables.iter().enumerate() {
+                entries.push(parse_entry_table(table, group_id, strict_index(index))?);
             }
             Ok(entries)
         }
         Item::Value(Value::Array(values)) => {
             let mut entries = Vec::new();
-            for value in values.iter() {
+            for (index, value) in values.iter().enumerate() {
                 let Value::InlineTable(table) = value else {
                     return Err(invalid(
                         group_id,
                         "entries array elements must be inline tables",
                     ));
                 };
-                entries.push(parse_entry_inline(table, group_id)?);
+                entries.push(parse_entry_pairs(
+                    table.iter(),
+                    group_id,
+                    strict_index(index),
+                )?);
             }
             Ok(entries)
         }
@@ -224,7 +247,11 @@ fn parse_entries(item: &Item, group_id: &str) -> Result<Vec<ServiceEntry>, Servi
     }
 }
 
-fn parse_entry_table(table: &Table, group_id: &str) -> Result<ServiceEntry, ServiceError> {
+fn parse_entry_table(
+    table: &Table,
+    group_id: &str,
+    strict_index: Option<usize>,
+) -> Result<ServiceEntry, ServiceError> {
     let mut pairs = Vec::new();
     for (key, item) in table.iter() {
         let Some(value) = item.as_value() else {
@@ -235,19 +262,13 @@ fn parse_entry_table(table: &Table, group_id: &str) -> Result<ServiceEntry, Serv
         };
         pairs.push((key, value));
     }
-    parse_entry_pairs(pairs.into_iter(), group_id)
-}
-
-fn parse_entry_inline(
-    table: &toml_edit::InlineTable,
-    group_id: &str,
-) -> Result<ServiceEntry, ServiceError> {
-    parse_entry_pairs(table.iter(), group_id)
+    parse_entry_pairs(pairs.into_iter(), group_id, strict_index)
 }
 
 fn parse_entry_pairs<'a>(
     pairs: impl Iterator<Item = (&'a str, &'a Value)>,
     group_id: &str,
+    strict_index: Option<usize>,
 ) -> Result<ServiceEntry, ServiceError> {
     let mut seen = BTreeSet::new();
     let mut id: Option<String> = None;
@@ -317,6 +338,16 @@ fn parse_entry_pairs<'a>(
     }
 
     let entry_id = id.ok_or_else(|| invalid(group_id, "missing required entry field \"id\""))?;
+    if let Some(index) = strict_index
+        && !is_service_entry_path_segment(&entry_id)
+    {
+        return Err(invalid(
+            group_id,
+            format!(
+                "entry {index} id {entry_id:?} must be 1..=128 ASCII letters, digits, dot, underscore or hyphen and start with a letter or digit"
+            ),
+        ));
+    }
     let endpoint_type_text = endpoint_type_text
         .ok_or_else(|| invalid(group_id, "missing required entry field \"endpoint_type\""))?;
     let endpoint_type =

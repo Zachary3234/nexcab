@@ -19,6 +19,7 @@ const groups = [
   `${daemon} --test health_reports -- directory_version_change_and_revocation_hide_stale_views regrant_hides_old_health_before_first_new_report_and_rebinds_same_version regrant_after_read_does_not_resurrect_old_grant_view projection_read_error_hides_reads_and_preserves_replay_watermark authorization_read_error_hides_reads_and_preserves_replay_watermark --test-threads=1`,
   `${daemon} --test gateway_service --test directory_sync_session --test tcp_mapping_allocation -- --test-threads=1`,
   `${daemon} --lib admin:: -- --test-threads=1`,
+  `${daemon} --test service_group_tree -- --test-threads=1`,
   `${daemon} --test admin_node_status --test admin_peer_addresses --test unlink_contention --test admin_ipc --test admin_ipc_local -- --test-threads=1`,
   `${daemon} --test storage_migrations --test storage_durability --test maintenance_cli --test directory_store --test directory_sync -- --test-threads=1`,
   `${daemon} --bin nexcabd maintenance:: -- --test-threads=1`,

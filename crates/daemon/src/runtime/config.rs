@@ -21,6 +21,8 @@ use std::path::Path;
 
 use toml_edit::{DocumentMut, Item, Value};
 
+use crate::services::ServiceLayout;
+
 /// Default HTTP gateway listener address for `[daemon]` configurations.
 pub const DEFAULT_GATEWAY_ADDRESS: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 5080));
@@ -267,6 +269,8 @@ pub struct DaemonConfig {
     pub node_listener: NodeListener,
     /// Automatic TCP port pool.
     pub tcp_pool: TcpPool,
+    /// Service directory discovery layout.
+    pub service_layout: ServiceLayout,
     /// Optional gateway inbound credential validation (`[gateway_auth]`).
     pub gateway_auth: GatewayAuthConfig,
 }
@@ -282,6 +286,7 @@ impl Default for DaemonConfig {
                 listen: Vec::new(),
             },
             tcp_pool: TcpPool::default(),
+            service_layout: ServiceLayout::Flat,
             gateway_auth: GatewayAuthConfig::default(),
         }
     }
@@ -336,7 +341,7 @@ pub fn parse_config(content: &str) -> Result<DaemonConfig, ConfigError> {
             parse_daemon_entries(table.iter().map(|(k, v)| (k, Some(v))))
         }
         Some(_) => Err(ConfigError::InvalidDaemon(
-            "daemon must be a table with fields name, port, listen, mode, gateway and tcp_pool"
+            "daemon must be a table with fields name, port, listen, mode, gateway, tcp_pool and service_layout"
                 .to_owned(),
         )),
         None => Err(ConfigError::MissingDaemon),
@@ -484,6 +489,10 @@ fn parse_daemon_entries<'a>(
                 })?;
                 config.gateway_listen = parse_gateway_address(address)?;
             }
+            "service_layout" => {
+                config.service_layout =
+                    parse_service_layout(daemon_value("service_layout", value)?.as_str())?;
+            }
             "tcp_pool" => {
                 let value = daemon_value("tcp_pool", value)?;
                 config.tcp_pool = parse_daemon_tcp_pool(value)?;
@@ -496,6 +505,17 @@ fn parse_daemon_entries<'a>(
         }
     }
     Ok(config)
+}
+
+/// Parses an explicit service layout selection from `[daemon]`.
+pub fn parse_service_layout(value: Option<&str>) -> Result<ServiceLayout, ConfigError> {
+    match value {
+        Some("tree") => Ok(ServiceLayout::Tree),
+        Some("flat") => Ok(ServiceLayout::Flat),
+        _ => Err(ConfigError::InvalidDaemon(
+            "daemon.service_layout must be \"flat\" or \"tree\"".to_owned(),
+        )),
+    }
 }
 
 fn daemon_value<'a>(key: &str, value: Option<&'a Value>) -> Result<&'a Value, ConfigError> {

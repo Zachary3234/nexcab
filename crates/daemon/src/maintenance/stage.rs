@@ -158,7 +158,7 @@ pub(super) fn prepare(
     if wants_transform(p) {
         prepare_config(ctx, ledger, p, &paths.config)?;
     } else {
-        validate_config(&ctx.config_path)?;
+        validate_config(&ctx.config_path)?.check_services(&ctx.home)?;
     }
     save(ctx, ledger)
 }
@@ -187,7 +187,10 @@ fn prepare_config(ctx: &Context, ledger: &mut Value, p: &Preflight, path: &Path)
         ))
     })?;
     fs::write(path, edited)?;
-    let parsed = validate_config(path).map_err(|error| {
+    let parsed = validate_config(path).and_then(|parsed| {
+        parsed.check_services(&ctx.home)?;
+        Ok(parsed)
+    }).map_err(|error| {
         blocked(format!(
             "{error}; the original config is untouched and the staged copy is preserved for inspection"
         ))

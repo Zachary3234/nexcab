@@ -53,6 +53,7 @@ fn check_inputs(
     } else {
         stage::validate_config(&ctx.config_path)?
     };
+    target.check_services(&ctx.home)?;
     if target.listeners != p.target_listeners {
         return Err(manual(
             "the verified listener plan differs from the upgrade declaration",

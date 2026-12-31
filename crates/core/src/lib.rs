@@ -461,15 +461,32 @@ const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Validates a service group id derived from a service file name.
+/// Validates a service group ID derived from the relative service file path.
 ///
-/// The rules are platform-neutral so the same home directory behaves the same
-/// on Linux and Windows: ASCII letters/digits plus `-_.`, starting with an
-/// alphanumeric byte, at most 250 bytes (`<group_id>.toml` at most 255),
-/// no trailing `.`, and not a Windows reserved device name as its first
-/// dot-separated segment (for example `CON`, `nul.v1`, or `COM1.backup`).
+/// Each slash-separated component uses the same portable file name rules.
+/// The complete ID is at most 250 bytes. Directory components cannot end in
+/// `.toml` (case-insensitive).
 pub fn validate_group_id(group_id: &str) -> Result<(), ValidationError> {
-    let bytes = group_id.as_bytes();
+    let mut components = group_id.rsplit('/');
+    if group_id.len() <= MAX_GROUP_ID_BYTES
+        && components.next().is_some_and(valid_group_component)
+        && components.all(|part| valid_group_component(part) && !has_toml_suffix(part))
+    {
+        Ok(())
+    } else {
+        Err(ValidationError::InvalidGroupId {
+            group_id: group_id.to_owned(),
+        })
+    }
+}
+
+fn has_toml_suffix(name: &str) -> bool {
+    name.get(name.len().saturating_sub(5)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".toml"))
+}
+
+fn valid_group_component(component: &str) -> bool {
+    let bytes = component.as_bytes();
     let valid = !bytes.is_empty()
         && bytes.len() <= MAX_GROUP_ID_BYTES
         && bytes[0].is_ascii_alphanumeric()
@@ -477,21 +494,21 @@ pub fn validate_group_id(group_id: &str) -> Result<(), ValidationError> {
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         && bytes.last() != Some(&b'.');
-    if !valid {
-        return Err(ValidationError::InvalidGroupId {
-            group_id: group_id.to_owned(),
-        });
-    }
-    let first_segment = group_id.split('.').next().unwrap_or(group_id);
-    if WINDOWS_RESERVED_NAMES
-        .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(first_segment))
-    {
-        return Err(ValidationError::InvalidGroupId {
-            group_id: group_id.to_owned(),
-        });
-    }
-    Ok(())
+    let first_segment = component.split('.').next().unwrap_or(component);
+    valid
+        && !WINDOWS_RESERVED_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(first_segment))
+}
+
+/// Checks the portable URL path segment syntax for IDs of newly configured entries.
+pub fn is_service_entry_path_segment(entry_id: &str) -> bool {
+    let bytes = entry_id.as_bytes();
+    bytes.len() <= 128
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn validate_name(field: &'static str, value: &str) -> Result<(), ValidationError> {
@@ -899,7 +916,7 @@ impl fmt::Display for ValidationError {
         match self {
             Self::InvalidGroupId { group_id } => write!(
                 formatter,
-                "group id {group_id:?} must be 1..={MAX_GROUP_ID_BYTES} ASCII letters, digits, '-', '_' or '.', start alphanumeric, not end with '.', and not use a Windows reserved device name"
+                "group id {group_id:?} must be 1..={MAX_GROUP_ID_BYTES} bytes with '/' separated ASCII file name components; each must start alphanumeric, use only letters, digits, '-', '_' or '.', and avoid trailing dots, Windows device names and '.toml' directory suffixes"
             ),
             Self::InvalidEntryId { entry_id } => {
                 write!(formatter, "entry id {entry_id:?} is invalid")
@@ -1045,7 +1062,7 @@ impl RouteSnapshot {
     pub fn build(version: u64, mut groups: Vec<ServiceGroup>) -> Result<Self, ValidationError> {
         groups.sort_by(|left, right| left.group_id.cmp(&right.group_id));
         let mut seen_groups = BTreeSet::new();
-        let mut seen_group_names: std::collections::BTreeMap<String, String> =
+        let mut seen_group_names: std::collections::BTreeMap<String, (String, String)> =
             std::collections::BTreeMap::new();
         let mut seen_entries = BTreeSet::new();
         let mut http_endpoints: Vec<(String, String)> = Vec::new();
@@ -1056,16 +1073,25 @@ impl RouteSnapshot {
                     group_id: group.group_id.clone(),
                 });
             }
-            let normalized = group.group_id.to_ascii_lowercase();
-            if let Some(existing) = seen_group_names.get(&normalized) {
-                if existing != &group.group_id {
-                    return Err(ValidationError::CaseInsensitiveGroupCollision {
-                        first: existing.clone(),
-                        second: group.group_id.clone(),
-                    });
+            // Directories and files are separate namespaces: "a.toml" and
+            // "a/b.toml" can share a parent, including with different casing.
+            let file = format!("{}.toml", group.group_id);
+            let directories = group
+                .group_id
+                .match_indices('/')
+                .map(|(at, _)| &group.group_id[..at]);
+            for path in directories.chain(std::iter::once(file.as_str())) {
+                let normalized = path.to_ascii_lowercase();
+                if let Some((existing, group_id)) = seen_group_names.get(&normalized) {
+                    if existing != path {
+                        return Err(ValidationError::CaseInsensitiveGroupCollision {
+                            first: group_id.clone(),
+                            second: group.group_id.clone(),
+                        });
+                    }
+                } else {
+                    seen_group_names.insert(normalized, (path.to_owned(), group.group_id.clone()));
                 }
-            } else {
-                seen_group_names.insert(normalized, group.group_id.clone());
             }
             group
                 .entries
@@ -1323,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn group_ids_accept_safe_file_stems_only() {
+    fn group_ids_accept_safe_relative_paths_only() {
         for valid in [
             "ollama",
             "gpu-01",
@@ -1332,6 +1358,8 @@ mod tests {
             "A1",
             "console",
             "conx",
+            "llm/ollama",
+            "a/b/c",
         ] {
             assert!(validate_group_id(valid).is_ok(), "expected {valid} valid");
         }
@@ -1343,7 +1371,14 @@ mod tests {
             ".hidden",
             "-dash",
             "_under",
-            "a/b",
+            "a//b",
+            "a/../b",
+            "a.toml/b",
+            "a.TOML/b",
+            "a/COM1/b",
+            "a/",
+            "/a",
+            "a\\b",
             "a b",
             "a:b",
             "组",
