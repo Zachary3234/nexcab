@@ -17,7 +17,7 @@ mod style;
 mod update;
 use style::{OUT, label};
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -143,7 +143,8 @@ Service references:
   Local groups take precedence over nodes. Use --node to select a node.
   After the first ':', entries take precedence over groups. Use --group
   to select a remote group. 'service tcp' always requires NODE:ENTRY.
-  For a target named like a command, use 'services' or 'service list'.
+  Use 'services' or 'service list' before a positional target.
+  Import a file named --name.toml with 'nexcab service add ./--name.toml --group name'.
   NODE can be a full node ID, a lowercase hex prefix (4..63 characters),
   a display name or a local alias. See 'nexcab node --help'.
   If a display name contains ':', use a node ID or local alias.
@@ -236,6 +237,14 @@ fn parse_help(args: &[OsString], text: &'static str) -> Result<Command, String> 
     Ok(Command::Help(text))
 }
 
+fn is_help(argument: &OsStr) -> bool {
+    argument == "--help" || argument == "-h"
+}
+
+fn is_option(argument: &OsStr) -> bool {
+    argument.as_encoded_bytes().starts_with(b"--") || argument == "-h"
+}
+
 fn reject_extra(args: &[OsString]) -> Result<(), String> {
     if args.len() > 1 {
         Err("unexpected extra arguments".to_owned())
@@ -262,7 +271,7 @@ fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
                 if mode.is_some() {
                     return Err("node invite --mode may be given only once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = args.get(index + 1).filter(|value| !is_option(value)) else {
                     return Err("node invite --mode requires a value".to_owned());
                 };
                 mode = Some(value.to_string_lossy().into_owned());
@@ -272,7 +281,7 @@ fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
                 if ttl_secs.is_some() {
                     return Err("node invite --ttl may be given only once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = args.get(index + 1).filter(|value| !is_option(value)) else {
                     return Err("node invite --ttl requires a value".to_owned());
                 };
                 let parsed = value
@@ -288,6 +297,7 @@ fn parse_invite_args(args: &[OsString]) -> Result<Command, String> {
             "--allow-cidr" => {
                 let value = args
                     .get(index + 1)
+                    .filter(|value| !is_option(value))
                     .and_then(|value| value.to_str())
                     .ok_or_else(|| {
                         "node invite --allow-cidr requires an IPv4 or IPv6 CIDR".to_owned()
@@ -368,7 +378,7 @@ fn parse_join_args(args: &[OsString]) -> Result<Command, String> {
                 if token.is_some() {
                     return Err("node join --token may be given only once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = args.get(index + 1).filter(|value| !is_option(value)) else {
                     return Err("node join --token requires a value".to_owned());
                 };
                 token = Some(value.to_string_lossy().into_owned());
@@ -378,13 +388,13 @@ fn parse_join_args(args: &[OsString]) -> Result<Command, String> {
                 if pin.is_some() {
                     return Err("node join --pin may be given only once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = args.get(index + 1).filter(|value| !is_option(value)) else {
                     return Err("node join --pin requires a value".to_owned());
                 };
                 pin = Some(value.to_string_lossy().into_owned());
                 index += 2;
             }
-            _ if arg.starts_with("--") => {
+            _ if is_option(&args[index]) => {
                 return Err("unknown node join argument".to_owned());
             }
             _ => {
@@ -422,7 +432,7 @@ fn parse_revoke_args(args: &[OsString]) -> Result<Command, String> {
                 if direction.is_some() {
                     return Err("node revoke --direction may be given only once".to_owned());
                 }
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = args.get(index + 1).filter(|value| !is_option(value)) else {
                     return Err("node revoke --direction requires a value".to_owned());
                 };
                 let value = value.to_string_lossy().into_owned();
@@ -432,7 +442,7 @@ fn parse_revoke_args(args: &[OsString]) -> Result<Command, String> {
                 direction = Some(value);
                 index += 2;
             }
-            _ if arg.starts_with("--") => {
+            _ if is_option(&args[index]) => {
                 return Err("unknown node revoke argument".to_owned());
             }
             _ => {
@@ -460,6 +470,9 @@ fn list_target(args: &[OsString]) -> Result<Option<String>, String> {
 }
 
 fn parse_node_list(args: &[OsString]) -> Result<Command, String> {
+    if args.first().is_some_and(|arg| is_help(arg)) {
+        return parse_help(args, NODE_HELP);
+    }
     let Some(peer) = list_target(args)? else {
         return Ok(Command::NodeList);
     };
@@ -517,19 +530,19 @@ fn parse_setting<T>(
     let Some((peer, values)) = args.split_first() else {
         return Err(format!("node {field} requires a peer reference"));
     };
-    let peer = peer.to_string_lossy().into_owned();
-    if peer.starts_with("--") {
+    if is_option(peer) {
         return Err(format!(
             "node {field} requires a peer reference before options"
         ));
     }
+    let peer = peer.to_string_lossy().into_owned();
     validate_node_reference(&peer)?;
     let setting = match values {
         [] => Setting::Show,
         [value] if value.is_empty() || value == "--clear" => Setting::Clear,
         _ if values
             .iter()
-            .any(|value| value.is_empty() || value.to_string_lossy().starts_with("--")) =>
+            .any(|value| value.is_empty() || is_option(value)) =>
         {
             return Err(format!(
                 "invalid node {field} arguments. Use --clear by itself after the peer"
@@ -572,8 +585,18 @@ fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
 
 fn parse_service_list(args: &[OsString]) -> Result<Command, String> {
     if let [option, rest @ ..] = args {
+        if is_help(option) {
+            return parse_help(args, SERVICE_HELP);
+        }
         if option == "--node" {
-            let peer = list_target(rest)?.ok_or("--node requires a node reference")?;
+            let peer = list_target(rest)?
+                .filter(|peer| {
+                    !matches!(
+                        peer.as_str(),
+                        "--node" | "--group" | "--version" | "--help" | "-h"
+                    )
+                })
+                .ok_or("--node requires a node reference")?;
             validate_node_reference(&peer)?;
             return Ok(Command::ServiceCatalog(CatalogQuery::Node { peer }));
         }
@@ -670,15 +693,15 @@ fn parse_tcp_port(arg: &str) -> Result<TcpPort, String> {
 
 fn parse_service_add_args(args: &[OsString]) -> Result<Command, String> {
     let (file, target) = match args {
+        [option] | [_, option] if option == "--group" => {
+            return Err("--group requires a service group id".to_owned());
+        }
         [file] => (file, None),
         [file, option, group] if option == "--group" => (file, Some(group)),
         [option, group, file] if option == "--group" => (file, Some(group)),
-        [_, option] if option == "--group" => {
-            return Err("--group requires a service group id".to_owned());
-        }
         _ => return Err("service add requires a TOML file path".to_owned()),
     };
-    if file.to_string_lossy().starts_with("--") {
+    if is_option(file) {
         return Err("unknown service add option".to_owned());
     }
     let path = PathBuf::from(file);
@@ -686,6 +709,9 @@ fn parse_service_add_args(args: &[OsString]) -> Result<Command, String> {
     let group_id = match target {
         None => file_group,
         Some(group) => {
+            if is_option(group) {
+                return Err("--group requires a service group id".to_owned());
+            }
             let group = group.to_str().ok_or("service group id must be UTF-8")?;
             validate_group_id(group).map_err(|error| error.to_string())?;
             group.to_owned()
@@ -696,8 +722,8 @@ fn parse_service_add_args(args: &[OsString]) -> Result<Command, String> {
 
 fn parse_group_arg(args: &[OsString], command: &str) -> Result<String, String> {
     match args {
-        [group] => Ok(group.to_string_lossy().into_owned()),
-        [] => Err(format!("{command} requires a service group id")),
+        [group] if !is_option(group) => Ok(group.to_string_lossy().into_owned()),
+        [] | [_] => Err(format!("{command} requires a service group id")),
         _ => Err("unexpected extra arguments".to_owned()),
     }
 }

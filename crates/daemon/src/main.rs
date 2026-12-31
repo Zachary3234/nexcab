@@ -21,6 +21,7 @@ Usage: nexcabd [--home <path>]
 
 Options:
   --home <path>  Override the runtime home directory (NEXCAB_HOME also applies)
+                 Use ./--name or --home=--name for a path beginning with --
   --version      Print the software version and exit
   --help         Print this help and exit
 ";
@@ -41,7 +42,11 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             "--help" | "-h" => return Ok(Command::Help),
             "--home" => {
                 index += 1;
-                let Some(value) = args.get(index) else {
+                let Some(value) = args.get(index).filter(|value| {
+                    !value.is_empty()
+                        && !value.as_encoded_bytes().starts_with(b"--")
+                        && *value != "-h"
+                }) else {
                     return Err("option --home requires a path value".to_owned());
                 };
                 if home.is_some() {
@@ -90,6 +95,26 @@ fn main() -> ExitCode {
             eprintln!("nexcabd: {message}");
             eprint!("{USAGE}");
             ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_home_paths_with_leading_hyphens() {
+        for (args, expected) in [
+            (&["--home", "./--name"][..], "./--name"),
+            (&["--home=--name"][..], "--name"),
+            (&["--home=-h"][..], "-h"),
+        ] {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let Ok(Command::Run { home: Some(home) }) = parse_args(&args) else {
+                panic!("expected explicit home path for {args:?}");
+            };
+            assert_eq!(home, PathBuf::from(expected));
         }
     }
 }

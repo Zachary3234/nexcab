@@ -45,7 +45,7 @@ impl Options {
             }
             let mut value = || {
                 inline
-                    .or_else(|| iter.next().and_then(|s| s.to_str()))
+                    .or_else(|| iter.next().and_then(|s| s.to_str()).filter(|s| *s != "-h"))
                     .filter(|s| !s.is_empty() && !s.starts_with("--"))
                     .ok_or_else(|| rejected(format!("{name} requires a non-empty value")))
             };
@@ -120,6 +120,8 @@ mod tests {
             "--restore-prefix x",
             "--status --prefix --home test",
             "--status --home=",
+            "--status --home --help",
+            "--status --home -h",
             "--recover --archive=test",
             "--archive a --expected-sha256 123",
             "--status --service --no-service",

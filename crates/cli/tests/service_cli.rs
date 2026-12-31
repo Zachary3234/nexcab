@@ -585,7 +585,9 @@ fn service_add_group_imports_to_exact_path_and_defaults_to_root() {
     let source_dir = work.path().join("local");
     fs::create_dir(&source_dir).unwrap();
     let source = source_dir.join("original.toml");
+    let explicit_source = source_dir.join("--name.toml");
     fs::write(&source, WEB).unwrap();
+    fs::write(&explicit_source, WEB).unwrap();
 
     let invalid = run_cli(
         runtime.path(),
@@ -604,7 +606,7 @@ fn service_add_group_imports_to_exact_path_and_defaults_to_root() {
         &[
             "service",
             "add",
-            source.to_str().unwrap(),
+            explicit_source.to_str().unwrap(),
             "--group",
             "llm/deep/web",
         ],
@@ -618,6 +620,7 @@ fn service_add_group_imports_to_exact_path_and_defaults_to_root() {
     assert_eq!(group.status.code(), Some(0), "{}", group.stderr);
     assert!(group.stdout.contains("llm/deep/web"));
     assert!(registry.current_snapshot().group("original").is_none());
+    assert!(registry.current_snapshot().group("--name").is_none());
 
     let removed = run_cli_with_server(
         &server,

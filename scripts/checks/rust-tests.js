@@ -22,7 +22,7 @@ const groups = [
   `${daemon} --test service_group_tree -- --test-threads=1`,
   `${daemon} --test admin_node_status --test admin_peer_addresses --test unlink_contention --test admin_ipc --test admin_ipc_local -- --test-threads=1`,
   `${daemon} --test storage_migrations --test storage_durability --test maintenance_cli --test directory_store --test directory_sync -- --test-threads=1`,
-  `${daemon} --bin nexcabd maintenance:: -- --test-threads=1`,
+  `${daemon} --bin nexcabd -- maintenance:: tests::explicit_home_paths_with_leading_hyphens --test-threads=1`,
   "-p nexcab-gateway --lib --test gateway_auth --test http_gateway --test tcp_entry --test ws_remote_handshake --test ws_local_data_plane --test https_upstream -- --test-threads=2",
   `${daemon} --test invoke_gateway --test invoke_websocket -- --test-threads=1`,
   `${daemon} --test tcp_daemon_e2e gateway_tcp_redirect_local_and_remote_entries -- --exact`,

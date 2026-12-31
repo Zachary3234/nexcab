@@ -191,6 +191,14 @@ fn download_cannot_trigger_an_offline_operation() {
     )))
     .unwrap()
     .unwrap();
+    for option in ["--help", "-h"] {
+        let error = parse(&args(&format!(
+            "--download 1.2.3 --expected-sha256 {digest} --output-dir {option}"
+        )))
+        .unwrap_err();
+        assert_eq!(error.code, 1);
+        assert!(error.show_usage);
+    }
     assert_eq!(download.expected, digest.to_lowercase());
     assert_eq!(download.version, "1.2.3");
 }

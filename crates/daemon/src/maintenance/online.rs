@@ -62,7 +62,7 @@ fn parse(args: &[OsString]) -> Result<Option<Download>> {
         let value = args
             .next()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && !s.starts_with("--"))
+            .filter(|s| !s.is_empty() && !s.starts_with("--") && *s != "-h")
             .ok_or_else(usage)?;
         match arg.to_str() {
             Some("--expected-sha256")

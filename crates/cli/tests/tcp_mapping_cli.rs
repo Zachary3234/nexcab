@@ -253,6 +253,10 @@ fn service_mapping_usage_errors_exit_two_without_connecting() {
             "service tcp requires a <NODE_REF>:<ENTRY_ID> reference",
         ),
         (
+            &["service", "tcp", "--help", "1"][..],
+            "service tcp requires a <NODE_REF>:<ENTRY_ID> reference",
+        ),
+        (
             &["service", "tcp", ":entry", "1"][..],
             "peer reference must not be empty",
         ),
@@ -351,8 +355,13 @@ fn service_tcp_boundary_ports_parse_and_reach_connection() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let id_a = node_id('a');
     let reference = format!("{id_a}:entry");
-    for port in ["1", "65535", "auto"] {
-        let run = run_cli(runtime.path(), &["service", "tcp", &reference, port]);
+    for (target, port) in [
+        (reference.as_str(), "1"),
+        (reference.as_str(), "65535"),
+        (reference.as_str(), "auto"),
+        ("--nas:web", "5200"),
+    ] {
+        let run = run_cli(runtime.path(), &["service", "tcp", target, port]);
         assert_eq!(
             run.status.code(),
             Some(3),
@@ -477,6 +486,7 @@ fn bare_target_prefers_local_group_and_explicit_node_skips_local_lookup() {
     for args in [
         &["service", "list", "--node", "nas"][..],
         &["services", "--node", "nas"][..],
+        &["services", "--node", "--nas"],
         &["services", "nas"],
         &["service", "list", "nas"],
     ] {
@@ -501,7 +511,9 @@ fn bare_target_prefers_local_group_and_explicit_node_skips_local_lookup() {
                 assert_eq!(
                     read_request(stream).body,
                     AdminRequestBody::ServiceCatalog {
-                        query: CatalogQuery::Node { peer: "nas".into() }
+                        query: CatalogQuery::Node {
+                            peer: args.last().unwrap().to_string(),
+                        }
                     }
                 );
                 respond(stream, &catalog_response(vec![], false));
@@ -570,6 +582,8 @@ fn service_target_preserves_original_reference_and_colons_and_prints_context() {
         ("aaaa", None, &["service", "list"]),
         ("NAS.Home", Some("--group"), &["service", "list"]),
         ("NAS.Home", Some("--group"), &["services"]),
+        ("--nas", Some("--group"), &["service", "list"]),
+        ("--nas", None, &["services"]),
         (full.as_str(), None, &["service", "list"]),
     ] {
         let target = format!("{peer}:webui:admin");

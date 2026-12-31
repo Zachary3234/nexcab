@@ -365,6 +365,24 @@ fn group_help_is_local_and_specific_to_the_group() {
             assert!(!run.stdout.contains(unrelated));
         }
         assert_eq!(long.stdout, short.stdout);
+        let alias = if group == "node" { "nodes" } else { "services" };
+        for switch in ["--help", "-h"] {
+            for args in [&[alias, switch][..], &[group, "list", switch][..]] {
+                let run = run_cli(runtime.path(), args);
+                assert_eq!(run.status.code(), Some(0), "{args:?}");
+                assert_eq!(run.stdout, long.stdout, "{args:?}");
+                assert!(run.stderr.is_empty(), "{args:?}");
+            }
+        }
+        if group == "service" {
+            for usage in ["service <TARGET>", "service --node", "service --group"] {
+                assert!(!long.stdout.contains(usage), "obsolete usage: {usage}");
+            }
+            assert!(
+                long.stdout
+                    .contains("service add ./--name.toml --group name")
+            );
+        }
     }
 }
 
@@ -417,6 +435,86 @@ fn usage_errors_show_only_the_reason_and_the_relevant_help_command() {
             "{args:?}"
         );
     }
+}
+
+#[test]
+fn command_groups_and_missing_option_values_fail_before_connecting() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    for (args, reason) in [
+        (&["service", "web"][..], "unknown service subcommand: web"),
+        (
+            &["service", "nas:web"],
+            "unknown service subcommand: nas:web",
+        ),
+        (
+            &["service", "--node", "nas"],
+            "unknown service subcommand: --node",
+        ),
+        (
+            &["service", "--group", "nas:tools"],
+            "unknown service subcommand: --group",
+        ),
+        (
+            &["service", "list", "--node", "--help"],
+            "--node requires a node reference",
+        ),
+        (
+            &["services", "--group", "-h"],
+            "--group requires NODE:GROUP",
+        ),
+        (
+            &["service", "add", "--group"],
+            "--group requires a service group id",
+        ),
+        (
+            &["service", "add", "web.toml", "--group", "--help"],
+            "--group requires a service group id",
+        ),
+        (
+            &["service", "remove", "--help"],
+            "service remove requires a service group id",
+        ),
+        (
+            &["node", "invite", "--mode", "--help"],
+            "node invite --mode requires a value",
+        ),
+        (
+            &[
+                "node",
+                "join",
+                "127.0.0.1:12345",
+                "--pin",
+                "SHA256:fixture",
+                "--token",
+                "-h",
+            ],
+            "node join --token requires a value",
+        ),
+        (
+            &["node", "revoke", "nas", "--direction", "--help"],
+            "node revoke --direction requires a value",
+        ),
+        (
+            &["node", "address", "nas", "-h"],
+            "invalid node address arguments",
+        ),
+    ] {
+        let run = run_cli(runtime.path(), args);
+        assert_eq!(run.status.code(), Some(2), "{args:?}: {}", run.stderr);
+        assert!(run.stdout.is_empty(), "{args:?}");
+        assert!(run.stderr.contains(reason), "{args:?}: {}", run.stderr);
+    }
+}
+
+#[test]
+fn service_add_accepts_prefixed_filename_with_explicit_group() {
+    let runtime = tempfile::tempdir().expect("runtime temp dir");
+    let run = run_cli(
+        runtime.path(),
+        &["service", "add", "./--name.toml", "--group", "name"],
+    );
+    assert_eq!(run.status.code(), Some(3), "{}", run.stderr);
+    assert!(run.stdout.is_empty());
 }
 
 fn flat_pong_response() -> Vec<u8> {

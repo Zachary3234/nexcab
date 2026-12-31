@@ -48,6 +48,31 @@ fn assert_exit(output: &Output, expected: i32) {
 }
 
 #[test]
+fn missing_home_value_does_not_start_daemon() {
+    let temp = tempdir().unwrap();
+    for value in [
+        None,
+        Some(""),
+        Some("--help"),
+        Some("-h"),
+        Some("--version"),
+        Some("--home=other"),
+    ] {
+        let mut command = daemon(temp.path());
+        command.current_dir(temp.path()).arg("--home");
+        command.args(value);
+        let output = command.output().unwrap();
+        assert_exit(&output, 2);
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("option --home requires a path value"),
+            "{output:?}"
+        );
+        assert!(temp.path().read_dir().unwrap().next().is_none());
+    }
+}
+
+#[test]
 fn maintenance_flags_are_private_and_malformed_requests_leave_no_home() {
     let temp = tempdir().unwrap();
     let root = temp.path();

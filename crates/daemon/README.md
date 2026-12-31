@@ -29,6 +29,7 @@ Usage: nexcabd [--home <path>]
 
 Options:
   --home <path>  Override the runtime home directory (NEXCAB_HOME also applies)
+                 Use ./--name or --home=--name for a path beginning with --
   --version      Print the software version and exit
   --help         Print this help and exit
 ```
@@ -49,6 +50,8 @@ Options:
 升级预检以现用配置为基础，在内存中应用清单的监听字段。节点与启动共用 `NodeListener::bind_plan` 和传输层的绑定逻辑，网关使用系统的 IPv6 套接字默认设置。试绑会立即释放套接字。已确认持锁的托管服务把占用检查推迟到停服后，监听地址重叠仍在预检时拒绝。升级与续做在切换前再次按已校验的实际配置核对监听计划并试绑，续做不会重写已有暂存配置。
 
 ### 运行目录布局
+
+若 `--home` 后紧接 `--help`、`-h` 或其他 `--` 选项，程序会报告缺少路径并退出。可用 `--home ./--name` 或 `--home=--name` 指定实际以 `--` 开头的目录。
 
 home 解析优先级：`--home <path>` > 环境变量 `NEXCAB_HOME` > 平台默认（Unix `$HOME/.nexcab`，Windows `%USERPROFILE%\.nexcab`）。布局（由 `nexcab-platform::HomeLayout` 定义并在 `DaemonRuntime::initialize_in` 中准备）：
 

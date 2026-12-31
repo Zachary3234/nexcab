@@ -11,7 +11,7 @@
 | 本机与远端服务、组管理和 TCP 映射 | `nexcab service --help` |
 | 检查新版本、下载、离线升级、状态、恢复和升级退出码 | `nexcab update --help` |
 
-四处 `--help` 都可写成 `-h`。查看帮助无需启动守护进程或指定数据目录，帮助写入标准输出，退出码为 0。
+四处 `--help` 都可写成 `-h`。`nodes`、`services`、`node list` 和 `service list` 后使用帮助选项时，显示对应的命令组帮助。查看帮助无需启动守护进程或指定数据目录，帮助写入标准输出，退出码为 0。
 
 参数错误时，第一行说明原因，第二行提示应查看哪一组帮助。两行都写入标准错误。例如，运行 `nexcab service add` 时漏掉文件名会看到以下提示。
 
@@ -67,7 +67,7 @@ nexcab
     └── --restore <BACKUP_DIR> --restore-prefix <NEW_DIR> --restore-home <NEW_DIR>
 ```
 
-方括号表示可选项，尖括号表示要替换的参数，竖线表示任选一项。`update` 的四种离线操作都接受 `[--prefix <DIR>] [--home <DIR>] [--json]`。
+方括号表示可选项，尖括号表示要替换的参数，竖线表示任选一项。有子命令的一层只接受表中的命令和具名选项。自由文本由具名选项引入，也可作为叶子命令的位置参数。例如，使用 `services web`、`service list web` 或 `service list --node nas`。需值选项后接另一独立选项时会拒绝执行。`update` 的四种离线操作都接受 `[--prefix <DIR>] [--home <DIR>] [--json]`。
 
 `--version` 显示本地客户端的软件版本，无需连接。`status` 查询当前用户的守护进程，依次输出 `daemon`、`software_version`、`node_id`、`schema_version`。两个程序可以位于不同目录，排查版本时请分别核对。版本来源见[版本策略](../../docs/protocols/2026-12-24-版本策略.md)。
 
@@ -110,7 +110,7 @@ node: <id> name=<name> alias=<alias|-> state=<state> offline_reason=<reason|->
 
 - 本地别名按 ASCII 主机名校验。各段用点分隔，每段 1–63 个字符，首尾为英文字母或数字，段内还允许连字符，全名最多 253 个字符。可以用 `nas`、`3d-box`、`NAS.home`。不允许下划线、空段、首尾点、IP 字面量或完整节点 ID。
 - 别名忽略 ASCII 大小写查找和判重，并保留设置时的拼写。一个节点最多一个别名，一个别名最多指向一个节点。别名只在本机当前用户的这份数据目录内生效，不参与 DNS 解析。
-- 设备显示名仍按原文匹配。如果它以 `--` 开头，请在 `node alias`、`node address` 和 `node revoke` 中改用节点 ID 或已设置的别名。这三条命令将 `--` 开头的实参视作选项。
+- 设备显示名仍按原文匹配。如果它以 `--` 开头，请在 `node alias`、`node address` 和 `node revoke` 中改用节点 ID 或已设置的别名。这三条命令将 `--` 开头的实参和 `-h` 视作选项。
 - `node alias` 和 `node address` 后的第一个位置始终指定节点。`list`、`set`、`clear`、`remove` 都可以是设备名或别名，放在这个位置时按节点引用解析。
 
 ### 查看、设置和清除
@@ -169,7 +169,7 @@ nexcab service enable web
 nexcab service reload
 ```
 
-- `service add <FILE> [--group <GROUP>]` 支持指定完整组 ID。例如指定 `--group office/portal` 写入 `services/office/portal.toml`，[分层布局](../daemon/README.md#配置示例)必须已启用。省略选项时，即使源文件位于子目录，也只按文件名导入根组。已有同名组时整组替换，省略的条目会移除，省略的可选字段恢复默认值。请在受管目录之外准备 UTF-8 TOML 文件。
+- `service add <FILE> [--group <GROUP>]` 支持指定完整组 ID。例如指定 `--group office/portal` 写入 `services/office/portal.toml`，[分层布局](../daemon/README.md#配置示例)必须已启用。省略选项时，即使源文件位于子目录，也只按文件名导入根组。已有同名组时整组替换，省略的条目会移除，省略的可选字段恢复默认值。请在受管目录之外准备 UTF-8 TOML 文件。若源文件名以 `--` 开头，可用 `nexcab service add ./--name.toml --group name` 指定路径和组 ID。
 - CLI 只发送一次登记请求。守护进程串行提交并校验完整快照。无效文件、路由冲突、查询响应超限或持久化失败会保留旧快照。成功后输出 `snapshot_version` 和 `notification`。远程目录发布是后续步骤，若返回 `publication_failed`，本机修改已经提交。
 - `service enable`、`service disable`、`service remove` 使用完整组 ID。删除移除目标文件并保留父目录。直接在磁盘编辑了服务目录时，先检查内容再运行 `service reload` 加载整个目录。任何一组无效都会保留原快照。尚未加载的同名文件、外部修改或删除受到保护。
 - `service tcp <NODE:ENTRY> <PORT>` 指定本机回环端口，取值 1–65535。末尾用小写 `auto` 恢复端口池自动分配。变更结果包含来源节点、条目 ID、分配端口、模式、状态和最近错误。本机 TCP 服务直接使用上游端口。
