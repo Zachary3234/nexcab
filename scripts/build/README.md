@@ -131,6 +131,12 @@ node scripts/build/package.js --help
 
 将归档和旁车放在同一目录，运行 `node scripts/build/package.js --verify <archive> --platform <linux|windows> --arch x86_64` 校验摘要、文件清单和权限。验包本身不执行归档程序。
 
+### 工作流与受控制品
+
+日常出包在本机或 Docker 中完成，归档留作内部试用和验收。普通 [CI](../../.github/workflows/ci.yml)检查源码和开发运行路径。首发由负责人从公开、受保护的 `main` 按[发布说明](../release/README.md)推出 `v0.1.0` 轻量标签，[Release 工作流](../../.github/workflows/release.yml)再调用原生打包、比对复构和验包。通过后在 GitHub Releases 发布原包、旁车和两份汇总文件。
+
+`NEXCAB_RELEASE_CHANNEL` 是构建器的渠道输入。受控渠道要求干净完整检出、原生 Linux 静态 musl 和原生 Windows MSVC 静态 CRT，两个程序均需实读版本。Windows 受控工具链固定 MSVC 14.44.35207 和 SDK 10.0.26100.0。可选 RC 用 `X.Y.Z-rc.N`，首发用 `0.1.0`，由标签工作流在每平台做两轮独立正式构建，比较原始归档。GNU 目标、动态 CRT、Windows 交叉和预编译导入均为开发用途。
+
 ## 手工 Cargo 与定向回归
 
 直接调用 Cargo 前先完成 russh 准备。常规 Cargo 构建从仓库根目录生成 `target/debug/` 下的程序。离线时两个命令均可加 `--offline`。

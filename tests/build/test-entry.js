@@ -540,7 +540,7 @@ for (const shell of shells) {
       const withoutDocker = fixture(t, shell, { node: false, docker: false });
       const missing = withoutDocker.invoke(["check"]);
       assertStatus(missing, 3);
-      assert.match(missing.stderr, /Docker is unavailable/);
+      assert.match(missing.stderr, /Install Docker with Compose or use a native toolchain for your target/);
       assert.deepEqual(missing.calls, []);
 
       const { invoke } = fixture(t, shell);

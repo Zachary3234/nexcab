@@ -1,379 +1,506 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { test } = require("node:test");
 const fs = require("node:fs");
-const path = require("node:path");
 const os = require("node:os");
-const { context, client, draftBundle, perform, main } = require("../../scripts/release/github.js");
-const { verifyCustody } = require("../../scripts/release/custody.js");
-const { fixture, sha } = require("./custody-fixture.js");
+const path = require("node:path");
+const { createHash } = require("node:crypto");
+const { spawnSync } = require("node:child_process");
+const { test } = require("node:test");
+const { context, client, main } = require("../../scripts/release/github.js");
+const { ArchiveFixture } = require("./fixtures.js");
 
 const tag = "v0.1.0";
 const ref = `refs/tags/${tag}`;
-const head = "e".repeat(40);
-const packagePath = ".github/workflows/package.yml";
-const workflowRoute = "/actions/workflows/package.yml";
-const runsRoute = "/actions/workflows/2/runs?per_page=100";
-const runRoute = "/actions/runs/456";
-const attemptRoute = `${runRoute}/attempts/1`;
+const head = "c".repeat(40);
+const tree = "a".repeat(40);
+const repo = "owner/name";
+const prefix = `/repos/${repo}`;
+const now = Date.parse("2026-12-31T08:00:00.000Z");
+const tagRoute = `/git/matching-refs/tags/${tag}`;
+const runRoute = "/actions/runs/456/attempts/1";
+const ciRoute = `/actions/workflows/2/runs?branch=main&event=push&head_sha=${head}&per_page=100`;
+const rulesRoute = "/rules/branches/main?per_page=100";
+const releaseRoute = "/releases/999";
+const assetsRoute = `${releaseRoute}/assets?per_page=100`;
+const releaseList = "/releases?per_page=100";
+const publicRoute = `/releases/tags/${tag}`;
+const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const stamp = "2026-12-29T07:00:00Z";
 
-function example(t, phase, resume = false) {
-  const { packet, request, assets, binding } = fixture(phase);
-  const { source_commit: commit, source_tree: tree } = binding;
-  if (resume) {
-    packet.draft_release_id = "999";
-    packet.ledger = JSON.stringify({ ...JSON.parse(packet.ledger), state: "partial" });
-  }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "release-test-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const folder = path.join(dir, "bundle");
-  fs.mkdirSync(folder);
-  for (const [name, bytes] of assets) fs.writeFileSync(path.join(folder, name), bytes);
-  const raw = JSON.stringify(packet);
-  const checked = verifyCustody(raw, sha(raw), request, folder);
+function scenario(t, hasDraft = false) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexcab-release-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = (name) => path.join(directory, name);
+  const repository = { id: 123, full_name: repo, private: false, fork: false, visibility: "public", default_branch: "main" };
+  const event = { repository, ref, before: "0".repeat(40), after: head, created: true, deleted: false, forced: false,
+    sender: { id: 42 } };
+  const rules = [
+    { id: "11", updated_at: stamp, types: ["creation"] },
+    { id: "12", updated_at: stamp, types: ["deletion", "update"] },
+  ];
   const env = {
-    GITHUB_ACTIONS: "true", GITHUB_SERVER_URL: "https://github.com", GITHUB_EVENT_NAME: "workflow_dispatch",
-    GITHUB_REF: "refs/heads/main", GITHUB_REF_PROTECTED: "true", GITHUB_WORKFLOW_SHA: head, GITHUB_SHA: head,
-    GITHUB_WORKFLOW_REF: "owner/name/.github/workflows/release.yml@refs/heads/main",
-    TRUSTED_WORKFLOW_COMMIT: head, GITHUB_REPOSITORY: "owner/name", GITHUB_REPOSITORY_ID: "123",
-    TRUSTED_REPOSITORY: "owner/name", TRUSTED_REPOSITORY_ID: "123", CONTROL_COMMIT: packet.control_commit,
-    REPOSITORY_VISIBILITY: phase === "activate" ? "public" : "private",
-    PHASE: phase, PACKAGE_RUN: "456", MANIFEST_SHA256: request.manifest_sha256, CUSTODY: raw, CUSTODY_SHA256: sha(raw),
-    RUNNER_TEMP: dir, GITHUB_OUTPUT: path.join(dir, "out"),
+    GITHUB_ACTIONS: "true", GITHUB_SERVER_URL: "https://github.com", GITHUB_EVENT_NAME: "push", GITHUB_REF: ref,
+    GITHUB_REF_PROTECTED: "true", GITHUB_WORKFLOW_REF: `${repo}/.github/workflows/release.yml@${ref}`,
+    GITHUB_WORKFLOW_SHA: head, GITHUB_SHA: head, FROZEN_COMMIT: head,
+    GITHUB_REPOSITORY: repo, TRUSTED_REPOSITORY: repo, GITHUB_REPOSITORY_ID: "123", TRUSTED_REPOSITORY_ID: "123",
+    GITHUB_ACTOR_ID: "42", TRUSTED_OWNER_ID: "42", GITHUB_ACTOR: "owner", GITHUB_TRIGGERING_ACTOR: "owner",
+    GITHUB_RUN_ID: "456", GITHUB_RUN_ATTEMPT: "1", TRUSTED_TAG_RULES: JSON.stringify(rules),
+    GITHUB_EVENT_PATH: file("event.json"), GITHUB_OUTPUT: file("out"), RELEASE_TOKEN: "workflow-token",
+    RELEASE_DRAFT: "999", RELEASE_TREE: tree, RELEASE_ATTEMPT: "1", BUNDLE_DIR: file("bundle"),
   };
-  const tagged = { ref, object: { type: "commit", sha: commit } };
-  const active = phase === "activate";
-  const draft = { id: 999, tag_name: tag, target_commitish: commit, name: tag, body: "", draft: true, prerelease: false };
-  const fileList = [];
-  const rules = (id, ...types) => ({ id, updated_at: "2026-12-20T00:00:00Z", target: "tag", enforcement: "active",
-    conditions: { ref_name: { include: ["refs/tags/v*"], exclude: [] } }, rules: types.map((type) => ({ type })) });
-  const accepted = { id: 456, run_attempt: 1, workflow_id: 2, path: `${packagePath}@main`,
-    event: "workflow_dispatch", status: "completed", conclusion: "success", repository: { id: 123 },
-    head_repository: { id: 123 }, head_branch: "main", head_sha: commit };
-  const latest = { ...accepted, run_attempt: 2, conclusion: "failure" };
+  fs.writeFileSync(env.GITHUB_EVENT_PATH, JSON.stringify(event));
+  const exact = (rule) => ({
+    id: Number(rule.id), updated_at: rule.updated_at, target: "tag", enforcement: "active",
+    conditions: { ref_name: { include: ["refs/tags/v*"], exclude: [] } },
+    rules: rule.types.map((type) => ({ type })),
+  });
+  const release = { id: 999, tag_name: tag, name: tag, target_commitish: "main", draft: true, prerelease: false,
+    body: `NexCab draft 123/456/${head}/${tree}` };
+  const ci = { id: 777, workflow_id: 2, event: "push", head_branch: "main", head_sha: head,
+    status: "completed", conclusion: "success", repository, head_repository: repository };
+  const run = { id: 456, run_attempt: 1, workflow_id: 1, event: "push", head_sha: head, status: "in_progress",
+    actor: { id: 42 }, triggering_actor: { id: 42 }, repository, head_repository: repository,
+    run_started_at: "2026-12-31T07:50:00Z" };
   const data = {
-    "": { id: 123, full_name: "owner/name", fork: false, default_branch: "main", private: !active,
-      visibility: active ? "public" : "private" },
-    "/branches/main": { commit: { sha: head }, protected: true },
-    "/rules/branches/main?per_page=100": [{ type: "deletion" }, { type: "non_fast_forward" }],
-    "/rulesets/11": rules(11, "creation"), "/rulesets/12": rules(12, "update", "deletion"),
-    [attemptRoute]: accepted,
-    [runRoute]: latest,
-    [workflowRoute]: { id: 2, path: packagePath, state: active ? "disabled_manually" : "active" },
-    [runsRoute]: { total_count: 2, workflow_runs: [
-      latest, { ...accepted, id: 123, conclusion: "cancelled" },
-    ] },
-    [`/git/commits/${commit}`]: { sha: commit, tree: { sha: tree } },
-    [`/compare/${commit}...${head}`]: { status: "ahead", merge_base_commit: { sha: commit } },
-    [`/contents/Cargo.lock?ref=${commit}`]: {
-      type: "file", path: "Cargo.lock", encoding: "base64", content: Buffer.from("synthetic Cargo.lock").toString("base64"),
-      size: Buffer.byteLength("synthetic Cargo.lock"),
-    },
-    "/actions/artifacts?per_page=100": { total_count: 0, artifacts: [] },
-    "/actions/runs/456/artifacts?per_page=100": { total_count: 2, artifacts: [
-      { id: 789, name: "nexcab-release-456-1", expired: false, digest: packet.artifact_digest },
-      { id: 790, name: "nexcab-release-456-2", expired: false, digest: "sha256:" + sha("other attempt") },
-    ] },
-    [`/git/matching-refs/tags/${tag}`]: phase === "tag" ? [] : [tagged],
-    "/releases?per_page=100": active || resume ? [draft] : [],
-    "/releases/999": draft, "/releases/999/assets?per_page=100": fileList,
-    [`/releases/tags/${tag}`]: draft,
+    "": repository, "/branches/main": { protected: true, commit: { sha: head } },
+    [rulesRoute]: [{ type: "deletion" }, { type: "non_fast_forward" }],
+    "/rulesets/11": exact(rules[0]), "/rulesets/12": exact(rules[1]),
+    [tagRoute]: [{ ref, object: { type: "commit", sha: head } }],
+    [`/git/commits/${head}`]: { sha: head, tree: { sha: tree } },
+    "/actions/workflows/release.yml": { id: 1, path: ".github/workflows/release.yml" },
+    "/actions/workflows/ci.yml": { id: 2, path: ".github/workflows/ci.yml" },
+    [runRoute]: run, [ciRoute]: { total_count: 1, workflow_runs: [ci] },
+    [releaseList]: hasDraft ? [release] : [], [releaseRoute]: release, [publicRoute]: release,
+    [assetsRoute]: [],
   };
+  const parts = new Map();
+  const all = new Map();
+  const manifest = {
+    channel: "release", version: "0.1.0", source_commit: head, source_tree: tree, release_authorized: false,
+    dirty: false, packages: [],
+  };
+  for (const [platform, extension] of [["linux", "tar.gz"], ["windows", "zip"]]) {
+    const name = `nexcab-0.1.0-${platform}-x86_64.${extension}`;
+    const bytes = Buffer.from(`completely synthetic ${platform} archive\0`);
+    const digest = hash(bytes);
+    const sidecar = Buffer.from(`${digest}  ${name}\n`);
+    const files = new Map([[name, bytes], [name + ".sha256", sidecar]]);
+    const dir = file(platform);
+    const rebuild = file(platform + "-rebuild");
+    for (const folder of [dir, rebuild]) {
+      fs.mkdirSync(folder);
+      for (const [filename, content] of files) fs.writeFileSync(path.join(folder, filename), content);
+    }
+    parts.set(platform, { dir, rebuild, files, name });
+    for (const [filename, content] of files) all.set(filename, content);
+    env[`${platform.toUpperCase()}_SHA256`] = digest;
+    env[`${platform.toUpperCase()}_BYTES`] = String(bytes.length);
+    manifest.packages.push({
+      version: "0.1.0", arch: "x86_64", path: name, platform, sha256: digest, bytes: bytes.length,
+      sidecar: { path: name + ".sha256", bytes: sidecar.length, sha256: hash(sidecar) },
+      rebuild: { bytes: bytes.length, sha256: digest, identical: true, workflow_run_id: "456", workflow_run_attempt: "1" },
+    });
+  }
+  fs.mkdirSync(env.BUNDLE_DIR);
+  all.set("SHA256SUMS", Buffer.concat(manifest.packages.map(({ path: name }) => all.get(name + ".sha256"))));
+  all.set("summary.json", Buffer.from(JSON.stringify(manifest)));
+  for (const [name, bytes] of all) fs.writeFileSync(path.join(env.BUNDLE_DIR, name), bytes);
+
+  const writes = [], reads = [];
   function add(name, bytes) {
-    const id = fileList.length + 1;
-    fileList.push({ name, id, state: "uploaded", size: bytes.length, digest: "sha256:" + sha(bytes) });
+    const id = data[assetsRoute].length + 1;
+    data[assetsRoute].push({ name, id, state: "uploaded", size: bytes.length, digest: "sha256:" + hash(bytes) });
     data[`/releases/assets/${id}`] = Buffer.from(bytes);
   }
-  if (active) for (const [name, bytes] of assets) add(name, bytes);
-  if (resume) add(...assets.entries().next().value);
-  const changes = [], reads = [];
-  async function api(route, options = {}) {
-    const { method = "GET", json, privileged, upload } = options;
-    if (method === "GET") {
-      reads.push({ route, ...options });
-      assert.ok(Object.hasOwn(data, route), route);
-      return data[route];
-    }
-    assert.equal(privileged, true);
-    changes.push([method, route]);
-    if (route === "/git/refs") {
-      assert.deepEqual(json, { ref, sha: commit });
-      data[`/git/matching-refs/tags/${tag}`].push(tagged);
-    } else if (route === "/releases") {
-      assert.equal(json.draft, true);
-      assert.equal(json.target_commitish, commit);
-      return draft;
-    } else if (route.startsWith("/releases/999/assets?name=")) {
-      const name = route.split("=")[1];
-      assert.deepEqual(upload, assets.get(name));
-      assert.ok(!fileList.some((item) => item.name === name));
-      add(name, upload);
-    } else {
-      assert.deepEqual([method, route, json], ["PATCH", "/releases/999", { draft: false }]);
-      draft.draft = false;
-      return draft;
+  function addPackages() {
+    for (const { files } of parts.values()) {
+      for (const [name, bytes] of files) add(name, bytes);
     }
   }
-  const run = (write = true, service = api) => perform(service, checked, head, write, () => {}, env.REPOSITORY_VISIBILITY);
-  return { run, data, fileList, draft, changes, reads, env, api, checked };
+  async function fetchImpl(url, options) {
+    const { pathname, search, hostname } = new URL(url);
+    const authenticated = options.headers.Authorization !== undefined;
+    const direct = pathname.startsWith(`/${repo}/releases/download/`);
+    const route = pathname.slice(prefix.length) + search;
+    if (options.method === "GET") {
+      reads.push({ route, authenticated, hostname });
+      if (direct) {
+        assert.equal(hostname, "github.com");
+        assert.equal(authenticated, false);
+        const name = route.split("/").at(-1);
+        const asset = data[assetsRoute].find((entry) => entry.name === name);
+        return asset ? new Response(data[`/releases/assets/${asset.id}`]) : new Response(null, { status: 404 });
+      }
+      assert.ok(Object.hasOwn(data, route), route);
+      const value = data[route];
+      return Buffer.isBuffer(value) ? new Response(value) : Response.json(value);
+    }
+    assert.equal(options.headers.Authorization, "Bearer workflow-token");
+    writes.push([options.method, route]);
+    if (route === "/releases") {
+      const json = JSON.parse(options.body);
+      assert.equal(json.body, release.body);
+      assert.equal(json.target_commitish, head);
+      assert.equal(json.draft, true);
+      data[releaseList].push(release);
+      return Response.json(release, { status: 201 });
+    }
+    if (route.startsWith(releaseRoute + "/assets?name=")) {
+      assert.equal(hostname, "uploads.github.com");
+      const name = new URL(url).searchParams.get("name");
+      assert.ok(!data[assetsRoute].some((asset) => asset.name === name));
+      add(name, options.body);
+      return Response.json({}, { status: 201 });
+    }
+    assert.deepEqual([options.method, route, JSON.parse(options.body)], ["PATCH", releaseRoute, { draft: false, body: "" }]);
+    assert.equal(data[assetsRoute].length, 6);
+    release.draft = false;
+    release.body = "";
+    return Response.json(release);
+  }
+  const exec = (mode, patch = {}, fetcher = fetchImpl, clock = () => now) =>
+    main(mode, { ...env, ...patch }, fetcher, clock);
+  return { data, release, exec, env, event, file, parts, all, manifest, writes, reads, add, addPackages, fetchImpl };
 }
 
-test("read-only precheck never uses draft privileges or publishes", async (t) => {
-  for (const phase of ["tag", "stage", "activate"]) {
-    const { run, changes, reads } = example(t, phase);
-    await run(false);
-    assert.deepEqual(changes, []);
-    assert.ok(reads.every(({ privileged }) => !privileged));
+test("tag gate admits only the new protected lightweight release tag and obtains one bound draft", async (t) => {
+  const s = scenario(t);
+  await s.exec("gate");
+  await s.exec("gate");
+  assert.deepEqual(s.writes, [["POST", "/releases"]]);
+  assert.equal(fs.readFileSync(s.env.GITHUB_OUTPUT, "utf8"),
+    `draft=999\ntree=${tree}\nattempt=1\ndraft=999\ntree=${tree}\nattempt=1\n`);
+  for (const patch of [
+    { GITHUB_EVENT_NAME: "workflow_dispatch" }, { GITHUB_REF: "refs/heads/main" },
+    { GITHUB_REF_PROTECTED: "false" }, { GITHUB_ACTOR_ID: "43" }, { GITHUB_TRIGGERING_ACTOR: "other" },
+    { GITHUB_REPOSITORY_ID: "124" }, { GITHUB_WORKFLOW_SHA: tree }, { FROZEN_COMMIT: tree },
+    { GITHUB_WORKFLOW_REF: `${repo}/.github/workflows/package.yml@${ref}` }, { TRUSTED_TAG_RULES: "[]" },
+  ]) assert.throws(() => context({ ...s.env, ...patch }, s.event), /untrusted|tag rules/);
+  for (const patch of [
+    { sender: { id: 43 } }, { created: false }, { deleted: true }, { forced: true },
+    { before: head }, { after: tree }, { ref: "refs/tags/v0.1.1" },
+  ]) assert.throws(() => context(s.env, { ...s.event, ...patch }), /untrusted tag push/);
+});
+
+test("gate rejects mutable tags, stale protection, changing sources and a newer unsuccessful CI run", async (t) => {
+  for (const mutate of [
+    (d) => { d[""].private = true; }, (d) => { d[""].fork = true; }, (d) => { d[""].id = 124; },
+    (d) => { d[""].visibility = "internal"; }, (d) => { d["/branches/main"].commit.sha = tree; },
+    (d) => { d[rulesRoute].pop(); }, (d) => { d["/rulesets/12"].updated_at = "2026-12-28T07:00:00Z"; },
+    (d) => { d["/rulesets/12"].bypass_actors = [{ actor_id: 42 }]; },
+    (d) => { d["/rulesets/12"].conditions.ref_name.exclude.push(ref); },
+    (d) => { d["/rulesets/12"].rules.pop(); }, (d) => { d["/rulesets/12"].enforcement = "evaluate"; },
+    (d) => { d[tagRoute][0].object.type = "tag"; }, (d) => { d[tagRoute][0].object.sha = tree; },
+    (d) => { d[runRoute].triggering_actor.id++; }, (d) => { delete d[runRoute].triggering_actor; },
+    (d) => { d[runRoute].run_attempt++; }, (d) => { d[runRoute].run_started_at = "2026-12-29T07:00:00Z"; },
+    (d) => { d[ciRoute].workflow_runs[0].head_sha = tree; },
+    (d) => { d[ciRoute].workflow_runs.unshift({ ...d[ciRoute].workflow_runs[0], status: "in_progress" }); d[ciRoute].total_count++; },
+  ]) {
+    const s = scenario(t);
+    mutate(s.data);
+    await assert.rejects(s.exec("gate"), undefined, String(mutate));
+    assert.deepEqual(s.writes, []);
   }
 });
 
-test("each phase accepts the approved attempt and protected main path after a later attempt", async (t) => {
-  for (const phase of ["tag", "stage", "activate"]) {
-    const { data, run, reads, changes } = example(t, phase);
-    assert.equal(data[runRoute].run_attempt, 2);
-    for (const ref of [packagePath, `${packagePath}@main`, `${packagePath}@refs/heads/main`]) {
-      data[attemptRoute].path = ref;
-      await run(false);
-    }
-    assert.equal(reads.filter(({ route }) => route === attemptRoute).length, 3);
-    assert.ok(reads.every(({ route }) => route !== runRoute));
-    assert.deepEqual(changes, []);
+test("rule pins contain only public revision metadata and visible immutability rules deny bypasses", async (t) => {
+  const s = scenario(t);
+  const [creation, immutable] = JSON.parse(s.env.TRUSTED_TAG_RULES);
+  for (const invalid of [
+    [{ ...creation, bypass_actors: [] }, immutable],
+    [creation, { ...immutable, description: "extra" }],
+    [{ ...creation, types: ["creation", "update"] }, immutable],
+  ]) {
+    await assert.rejects(s.exec("gate", { TRUSTED_TAG_RULES: JSON.stringify(invalid) }), /incomplete trusted tag rules/);
+  }
+  for (const bypasses of [[{ actor_id: 1234 }], null]) {
+    s.data["/rulesets/12"].bypass_actors = bypasses;
+    await assert.rejects(s.exec("gate"), /tag ruleset changed/);
+  }
+  assert.deepEqual(s.writes, []);
+  s.data["/rulesets/11"].bypass_actors = [{ actor_id: 1234, actor_type: "User", bypass_mode: "always" }];
+  s.data["/rulesets/12"].bypass_actors = [];
+  await s.exec("gate");
+  assert.equal(fs.readFileSync(s.env.GITHUB_OUTPUT, "utf8"), `draft=999\ntree=${tree}\nattempt=1\n`);
+});
+
+test("gate refuses drafts belonging to another source or run and already-public releases", async (t) => {
+  for (const patch of [
+    { body: `NexCab draft 123/456/${tree}/${tree}` },
+    { body: `NexCab draft 123/457/${head}/${tree}` },
+    { draft: false, body: "" }, { target_commitish: "unprotected" },
+  ]) {
+    const s = scenario(t, true);
+    Object.assign(s.release, patch);
+    await assert.rejects(s.exec("gate"), /release identity/);
+    assert.deepEqual(s.writes, []);
   }
 });
 
-test("one protected tag, no overwrite on retry or after a competing writer", async (t) => {
-  const { run, changes } = example(t, "tag");
-  await run();
-  await assert.rejects(run(), /tag state/);
-  assert.deepEqual(changes, [["POST", "/git/refs"]]);
-  const other = example(t, "tag");
-  let queries = 0;
-  await assert.rejects(other.run(true, (route, opts) =>
-    route.includes("matching-refs") && ++queries > 1 ? [{ ref }] : other.api(route, opts)), /tag state/);
-  assert.deepEqual(other.changes, []);
+test("a full rerun rechecks the same run's partial draft and rejects outputs from an earlier attempt", async (t) => {
+  const s = scenario(t, true);
+  const linux = s.parts.get("linux");
+  const attempt = { GITHUB_RUN_ATTEMPT: "2" };
+  s.data["/actions/runs/456/attempts/2"] = { ...s.data[runRoute], run_attempt: 2 };
+  s.add(linux.name, linux.files.get(linux.name));
+  await s.exec("gate", attempt);
+  assert.equal(fs.readFileSync(s.env.GITHUB_OUTPUT, "utf8"), `draft=999\ntree=${tree}\nattempt=2\n`);
+  const restore = { ...attempt, PACKAGE_PLATFORM: "linux", PACKAGE_DIR: linux.dir };
+  await assert.rejects(s.exec("stage", restore), /gate result/);
+  assert.deepEqual(s.writes, []);
+  await s.exec("stage", { ...restore, RELEASE_ATTEMPT: "2" });
+  await s.exec("compare", { ...restore, RELEASE_ATTEMPT: "2", PACKAGE_DIR: linux.rebuild });
+  assert.equal(s.writes.length, 1);
+  assert.match(s.writes[0][1], /\.sha256$/);
+
+  s.data[assetsRoute][0].state = "starter";
+  await assert.rejects(s.exec("gate", attempt), /incomplete release asset/);
+  s.data[assetsRoute][0].state = "uploaded";
+  s.add("SHA256SUMS", s.all.get("SHA256SUMS"));
+  await assert.rejects(s.exec("gate", attempt), /summary files; reconcile manually/);
+  assert.equal(s.writes.length, 1);
 });
 
-test("stage creates a private draft or resumes only the absent, verified files", async (t) => {
-  for (const resume of [false, true]) {
-    const { run, draft, changes, fileList } = example(t, "stage", resume);
-    await run();
-    assert.equal(changes.length, resume ? 5 : 7);
-    assert.equal(fileList.length, 6);
-    assert.equal(draft.draft, true);
-    assert.ok(changes.every(([method]) => method === "POST"));
+test("staging, independent byte comparison, fetch and publication use only the six original files", async (t) => {
+  const s = scenario(t);
+  await s.exec("gate");
+  for (const [platform, { dir, rebuild }] of s.parts) {
+    await s.exec("stage", { PACKAGE_PLATFORM: platform, PACKAGE_DIR: dir });
+    const before = s.writes.length;
+    await s.exec("compare", { PACKAGE_PLATFORM: platform, PACKAGE_DIR: rebuild });
+    assert.equal(s.writes.length, before);
+    assert.match(fs.readFileSync(s.env.GITHUB_OUTPUT, "utf8"),
+      new RegExp(`digest=${s.env[platform.toUpperCase() + "_SHA256"]}\\nbytes=${s.env[platform.toUpperCase() + "_BYTES"]}\\n`));
   }
+  const fetched = s.file("fetched");
+  await s.exec("fetch", { BUNDLE_DIR: fetched });
+  for (const [platform, { files }] of s.parts) {
+    for (const [name, bytes] of files) assert.deepEqual(fs.readFileSync(path.join(fetched, platform, name)), bytes);
+  }
+  await s.exec("publish");
+  assert.deepEqual(s.writes.map(([method]) => method), [...Array(7).fill("POST"), "PATCH"]);
+  assert.equal(s.reads.filter(({ hostname, authenticated }) => hostname === "github.com" && !authenticated).length, 6);
+  await assert.rejects(s.exec("publish"), /release identity/);
+  assert.equal(s.writes.length, 8);
 });
 
-test("a lost response preserves partial state without replay", async (t) => {
-  const { api, changes, run, fileList } = example(t, "stage");
-  await assert.rejects(run(true, async (route, options) => {
-    const result = await api(route, options);
-    if (options?.upload) throw new Error("lost");
-    return result;
+test("an uncertain upload keeps the original bytes and a same-attempt retry only fills the missing file", async (t) => {
+  const s = scenario(t, true);
+  const options = { PACKAGE_PLATFORM: "linux", PACKAGE_DIR: s.parts.get("linux").dir };
+  await assert.rejects(s.exec("stage", options, async (url, args) => {
+    const response = await s.fetchImpl(url, args);
+    if (args.method === "POST") throw new Error("lost");
+    return response;
   }), /lost/);
-  assert.equal(changes.length, 2);
-  assert.equal(fileList.length, 1);
+  assert.equal(s.data[assetsRoute].length, 1);
+  await s.exec("stage", options);
+  await s.exec("stage", options);
+  assert.equal(s.data[assetsRoute].length, 2);
+  assert.equal(s.writes.length, 2);
 });
 
-test("activation verifies the draft, patches once, then reads all files anonymously", async (t) => {
-  const { run, changes, reads } = example(t, "activate");
-  await run();
-  await run();
-  assert.deepEqual(changes, [["PATCH", "/releases/999"]]);
-  assert.equal(reads.filter(({ asset, publicRead, privileged }) => asset && publicRead && !privileged).length, 12);
+test("parallel platform uploads may see only the other platform's expected files in progress", async (t) => {
+  const s = scenario(t, true);
+  const linux = s.parts.get("linux");
+  const windows = s.parts.get("windows");
+  const starter = { id: 99, name: windows.name, state: "starter", size: 0 };
+  s.data[assetsRoute].push(starter);
+  await s.exec("stage", { PACKAGE_PLATFORM: "linux", PACKAGE_DIR: linux.dir });
+  await s.exec("compare", { PACKAGE_PLATFORM: "linux", PACKAGE_DIR: linux.rebuild });
+  await assert.rejects(s.exec("stage", { PACKAGE_PLATFORM: "windows", PACKAGE_DIR: windows.dir }), /incomplete release asset/);
+  await assert.rejects(s.exec("fetch", { BUNDLE_DIR: s.file("fetched") }), /incomplete release asset/);
+  await assert.rejects(s.exec("publish"), /incomplete release asset/);
+  starter.name = "unexpected";
+  await assert.rejects(s.exec("compare", { PACKAGE_PLATFORM: "linux", PACKAGE_DIR: linux.rebuild }), /extra, duplicate/);
+  assert.equal(s.writes.length, 2);
 });
 
-test("remote protection, identity, provenance, version, ledger and byte conflicts stop before mutation", async (t) => {
+test("comparison and staging reject changed originals, wrong gate state and extra files without writing", async (t) => {
+  const s = scenario(t, true);
+  s.addPackages();
+  const { rebuild, name } = s.parts.get("linux");
+  const opts = { PACKAGE_PLATFORM: "linux", PACKAGE_DIR: rebuild };
+  await assert.rejects(s.exec("compare", { ...opts, RELEASE_TREE: head }), /gate result/);
+  const changed = Buffer.from("other supposed build");
+  fs.writeFileSync(path.join(rebuild, name), changed);
+  fs.writeFileSync(path.join(rebuild, name + ".sha256"), `${hash(changed)}  ${name}\n`);
+  await assert.rejects(s.exec("compare", opts), /rebuild or staged bytes differ/);
+  await assert.rejects(s.exec("stage", opts), /existing asset differs/);
+  fs.writeFileSync(path.join(rebuild, "extra"), "unapproved");
+  await assert.rejects(s.exec("stage", opts), /directory contents/);
+  assert.deepEqual(s.writes, []);
+});
+
+test("publication refuses missing, extra or changed assets and forged summary evidence", async (t) => {
   for (const mutate of [
-    (d) => { d[""].id++; }, (d) => { d[""].fork = true; }, (d) => { d[""].private = true; },
-    (d) => { d["/branches/main"].commit.sha = "f".repeat(40); },
-    (d) => { d["/rules/branches/main?per_page=100"].pop(); },
-    (d) => { d["/rulesets/11"].conditions.ref_name.exclude.push(ref); },
-    (d) => { d["/rulesets/12"].enforcement = "evaluate"; }, (d) => { d["/rulesets/12"].bypass_actors = [{}]; },
-    (d) => { d["/rulesets/12"].rules.pop(); }, (d) => { d["/rulesets/12"].rules.push({ type: "creation" }); },
-    (d) => { d[attemptRoute].head_repository.id++; }, (d) => { d[attemptRoute].run_attempt++; },
-    (d) => { d[attemptRoute].workflow_id++; }, (d) => { d[attemptRoute].status = "in_progress"; },
-    (d) => { d[attemptRoute].event = "push"; }, (d) => { d[attemptRoute].conclusion = "failure"; },
-    (d) => { d[attemptRoute].path = `${packagePath}@topic`; },
-    (d) => { d[attemptRoute].path = ".github/workflows/other.yml@main"; },
-    (d) => { d[attemptRoute].head_branch = "topic"; }, (d) => { d[attemptRoute].head_sha = head; },
-    (d) => { d[workflowRoute].path = ".github/workflows/other.yml"; },
-    (d) => { d[`/git/commits/${"c".repeat(40)}`].tree.sha = head; },
-    (d) => { d[`/compare/${"c".repeat(40)}...${head}`].status = "diverged"; },
-    (d) => { d["/actions/artifacts?per_page=100"].total_count++; },
-    (d) => { d["/rulesets/11"].updated_at = "2026-12-22T00:00:00Z"; },
-    (d) => { d["/rulesets/11"].bypass_actors = []; },
-    (d) => { d["/rulesets/11"].rules.push({ type: "update" }); },
-    (d) => { d[`/contents/Cargo.lock?ref=${"c".repeat(40)}`].size++; },
-    (d) => { d[`/contents/Cargo.lock?ref=${"c".repeat(40)}`].content = "Zm9v"; },
-    (d) => { d[`/git/matching-refs/tags/${tag}`][0].object.sha = head; },
-    (d) => { d["/releases?per_page=100"].pop(); }, (d) => { d["/releases/999"].body = "unapproved"; },
-    (d) => { d["/releases/999/assets?per_page=100"].pop(); },
-    (d) => { d["/releases/999/assets?per_page=100"][0].name = "extra"; },
-    (d) => { d["/releases/999/assets?per_page=100"].push(d["/releases/999/assets?per_page=100"][0]); },
-    (d) => { d["/releases/assets/1"][0] ^= 1; },
+    (s) => s.data[assetsRoute].pop(),
+    (s) => s.add("unknown", Buffer.from("extra")),
+    (s) => { s.data["/releases/assets/1"][0] ^= 1; },
+    (s) => { s.env.LINUX_BYTES = "1"; },
+    (s) => {
+      s.manifest.packages[0].rebuild.workflow_run_attempt = "3";
+      fs.writeFileSync(path.join(s.env.BUNDLE_DIR, "summary.json"), JSON.stringify(s.manifest));
+    },
+    (s) => {
+      fs.writeFileSync(path.join(s.env.BUNDLE_DIR, "SHA256SUMS"), "unexpected checksums");
+    },
   ]) {
-    const { data, run, changes } = example(t, "activate");
-    mutate(data);
-    await assert.rejects(run(), undefined, String(mutate));
-    assert.deepEqual(changes, []);
-  }
-  const partial = example(t, "stage", true);
-  partial.fileList[0].size++;
-  await assert.rejects(partial.run(), /conflicting/);
-  assert.deepEqual(partial.changes, []);
-  const unknown = example(t, "tag");
-  await assert.rejects(unknown.run(true, (route, opts) =>
-    route.includes("matching-refs") ? Promise.reject(new Error("not authorized")) : unknown.api(route, opts)));
-  assert.deepEqual(unknown.changes, []);
-});
-
-test("tag and stage still require the accepted private artifact", async (t) => {
-  for (const phase of ["tag", "stage"]) {
-    for (const mutate of [
-      (group) => { group.artifacts[0].expired = true; },
-      (group) => { group.artifacts[0].digest = sha("other"); },
-      (group) => { group.total_count++; },
-    ]) {
-      const { data, run, changes } = example(t, phase);
-      mutate(data["/actions/runs/456/artifacts?per_page=100"]);
-      await assert.rejects(run(), /release artifact/);
-      assert.deepEqual(changes, []);
-    }
+    const s = scenario(t, true);
+    s.addPackages();
+    mutate(s);
+    await assert.rejects(s.exec("publish"));
+    assert.deepEqual(s.writes, []);
   }
 });
 
-test("private activation verifies the exact draft without an Actions bundle or a writer", async (t) => {
-  const { env, data, checked, api, run, reads, changes } = example(t, "activate");
-  env.REPOSITORY_VISIBILITY = "private";
-  Object.assign(data[""], { visibility: "private", private: true });
-  delete data["/actions/runs/456/artifacts?per_page=100"];
-  await main("select", env);
-  assert.equal(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), `pin=${env.CUSTODY_SHA256}\n`);
-  const folder = path.join(env.RUNNER_TEMP, "draft");
-  await draftBundle(api, checked, folder, "private");
-  const copied = verifyCustody(env.CUSTODY, env.CUSTODY_SHA256, context(env), folder);
-  assert.deepEqual(copied.assets, checked.assets);
-  await run(false);
-  await assert.rejects(run(), /read-only/);
-  assert.deepEqual(changes, []);
-  assert.equal(reads.filter(({ asset }) => asset).length, 6);
-  assert.ok(reads.every(({ privileged }) => !privileged));
-});
-
-test("activation refuses remaining controlled rounds, unknown artifacts and unbound draft assets", async (t) => {
-  for (const name of ["nexcab-release-456-1", "nexcab-candidate-111-1-windows-1",
-    "nexcab-release-987-2-linux-2", "unknown"]) {
-    const { data, run, changes } = example(t, "activate");
-    data["/actions/artifacts?per_page=100"] = { total_count: 1, artifacts: [{ expired: false, name }] };
-    await assert.rejects(run(), /artifact visibility/);
-    assert.deepEqual(changes, []);
-  }
+test("fresh state checks stop a draft from publishing after its assets or frozen source drift", async (t) => {
   for (const mutate of [
-    (scene) => { scene.fileList[0].name = "../untrusted"; },
-    (scene) => { scene.fileList[1].id = scene.fileList[0].id; },
-    (scene) => { scene.fileList.pop(); },
-    (scene) => { scene.draft.id++; },
-    (scene) => { scene.data["/releases/assets/1"][0] ^= 1; },
+    (s) => s.data[assetsRoute].pop(),
+    (s) => { s.data["/branches/main"].commit.sha = tree; },
+    (s) => { s.data[ciRoute].workflow_runs[0].conclusion = "failure"; },
   ]) {
-    const scene = example(t, "activate");
-    mutate(scene);
-    await assert.rejects(draftBundle(scene.api, scene.checked, path.join(scene.env.RUNNER_TEMP, "draft"), "public"));
-    assert.deepEqual(scene.changes, []);
-    assert.equal(fs.existsSync(path.join(scene.env.RUNNER_TEMP, "untrusted")), false);
+    const s = scenario(t, true);
+    s.addPackages();
+    await assert.rejects(s.exec("publish", {}, async (url, args) => {
+      const response = await s.fetchImpl(url, args);
+      if (args.method === "POST" && url.endsWith("?name=summary.json")) mutate(s);
+      return response;
+    }));
+    assert.ok(s.writes.every(([method]) => method === "POST"));
   }
 });
 
-test("private precheck stops before reading draft assets until package runs and historical reruns finish", async (t) => {
-  for (const status of ["queued", "in_progress", "waiting", "unknown"]) {
-    const { data, api, checked, env, changes, reads } = example(t, "activate");
-    Object.assign(data[""], { visibility: "private", private: true });
-    const run = data[runsRoute].workflow_runs[1];
-    Object.assign(run, { status, run_attempt: 2, conclusion: null });
-    await assert.rejects(draftBundle(api, checked, path.join(env.RUNNER_TEMP, "draft"), "private"), /not drained/);
-    assert.ok(reads.every(({ route }) => !route.startsWith("/releases/")));
-    assert.deepEqual(changes, []);
+test("a run that expires during the final gate check leaves no draft", async (t) => {
+  const s = scenario(t);
+  let searches = 0;
+  let time = now;
+  await assert.rejects(s.exec("gate", {}, async (url, args) => {
+    if (url.endsWith(releaseList) && ++searches === 2) time = Date.parse("2026-12-31T13:50:00Z");
+    return s.fetchImpl(url, args);
+  }, () => time), /expired before mutation/);
+  assert.deepEqual(s.writes, []);
+});
+
+test("an uncertain publication or failed public verification never triggers another write", async (t) => {
+  for (const outcome of ["lost", "unreadable"]) {
+    const s = scenario(t, true);
+    s.addPackages();
+    await assert.rejects(s.exec("publish", {}, async (url, args) => {
+      if (outcome === "unreadable" && url.startsWith("https://github.com/")) {
+        return new Response(null, { status: 404 });
+      }
+      const response = await s.fetchImpl(url, args);
+      if (outcome === "lost" && args.method === "PATCH") throw new Error("lost response");
+      return response;
+    }), outcome === "lost" ? /outcome is uncertain.*Inspect the actual Release/ : /acknowledged but public verification failed/);
+    assert.equal(s.release.draft, false);
+    assert.deepEqual(s.writes.map(([method]) => method), ["POST", "POST", "PATCH"]);
+    await assert.rejects(s.exec("publish"), /release identity/);
+    assert.deepEqual(s.writes.map(([method]) => method), ["POST", "POST", "PATCH"]);
   }
 });
 
-test("public activation requires the manually disabled workflow and a complete run inventory", async (t) => {
-  for (const mutate of [
-    (d) => { d[workflowRoute].state = "active"; },
-    (d) => { delete d[workflowRoute].state; },
-    (d) => { d[runsRoute].total_count++; },
-    (d) => { d[runsRoute].workflow_runs[1].id = 456; },
-    (d) => { d[runsRoute] = { total_count: 0, workflow_runs: [] }; },
-    (d) => { d[runsRoute].workflow_runs[0].conclusion = null; },
-  ]) {
-    const { data, run, changes, reads } = example(t, "activate");
-    mutate(data);
-    await assert.rejects(run(), /disabled|not drained/);
-    assert.ok(reads.every(({ route }) => route !== "/actions/artifacts?per_page=100"));
-    assert.deepEqual(changes, []);
-  }
-});
-
-test("public activation stops if packaging resumes after the first inventory check", async (t) => {
-  const scene = example(t, "activate");
-  await assert.rejects(scene.run(true, (route, options) => {
-    if (route === "/releases/999" && options?.privileged) {
-      scene.data[workflowRoute].state = "active";
-    }
-    return scene.api(route, options);
-  }), /must remain disabled/);
-  assert.deepEqual(scene.changes, []);
-});
-
-test("activation rechecks the global artifact boundary immediately before exposure", async (t) => {
-  const scene = example(t, "activate");
-  let calls = 0;
-  await assert.rejects(scene.run(true, (route, options) => {
-    if (route === "/actions/artifacts?per_page=100" && ++calls === 2) {
-      return { total_count: 1, artifacts: [{ name: "nexcab-release-123-1", expired: false }] };
-    }
-    return scene.api(route, options);
-  }), /artifact visibility/);
-  assert.deepEqual(scene.changes, []);
-});
-
-test("a scoped dispatch selects the exact artifact and requires an identical second approval", async (t) => {
-  const { env } = example(t, "tag");
-  await main("select", env);
-  assert.equal(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), `artifact=789\npin=${env.CUSTODY_SHA256}\n`);
-  for (const change of [
-    { GITHUB_ACTIONS: "false" }, { GITHUB_EVENT_NAME: "push" }, { GITHUB_REF_PROTECTED: "false" },
-    { GITHUB_WORKFLOW_REF: "" }, { GITHUB_REPOSITORY_ID: "12" }, { TRUSTED_WORKFLOW_COMMIT: "" },
-    { PHASE: "latest" }, { PACKAGE_RUN: "1\nother=x" }, { PACKAGE_RUN: "0" }, { MANIFEST_SHA256: "" },
-    { CONTROL_COMMIT: "main" }, { CUSTODY_SHA256: sha("different") }, { CUSTODY: env.CUSTODY + "\n" },
-  ]) assert.throws(() => context({ ...env, ...change }));
-  await assert.rejects(main("write", { ...env, PRECHECK_PIN: sha("old") }), /verification/);
-  await assert.rejects(main("write", { ...env, PRECHECK_PIN: env.CUSTODY_SHA256 }), /permission/);
-  await assert.rejects(main("verify", { ...env, PUBLISH_TOKEN: "unexpected" }), /permission/);
-});
-
-test("API client separates read, upload and anonymous credentials and drops auth on redirects", async () => {
+test("anonymous downloads and storage redirects never carry a credential", async () => {
   const calls = [];
-  const send = client("owner/name", "read", "write", async (url, options) => {
+  const api = client(repo, "token", async (url, options) => {
     calls.push({ url, ...options });
     if (url.includes("assets/1")) return new Response(null, { status: 302, headers: {
-      location: "https://release-assets.githubusercontent.com/temporary",
+      location: "https://release-assets.githubusercontent.com/redacted",
     } });
-    return new Response("{}", { status: options.method === "POST" ? 201 : 200 });
+    return new Response("ok");
   });
-  await send("/git/commits/1");
-  await send("/releases/999/assets?name=a", { privileged: true, upload: Buffer.from("x"), method: "POST" });
-  await send("/releases/assets/1", { privileged: true, asset: "a" });
-  await send("", { publicRead: true, asset: "a" });
-  assert.deepEqual(calls.map(({ headers }) => headers?.Authorization),
-    ["Bearer read", "Bearer write", "Bearer write", undefined, undefined]);
-  assert.equal(calls[1].url, "https://uploads.github.com/repos/owner/name/releases/999/assets?name=a");
-  assert.equal(calls[4].url, "https://github.com/owner/name/releases/download/v0.1.0/a");
-  await assert.rejects(send("/git/refs", { method: "POST" }), /permission/);
-  for (const response of [new Response(null, { status: 403 }),
-    new Response(null, { status: 302, headers: { location: "http://example.invalid" } }),
-    new Response(null, { headers: { link: '<more>; rel="next"' } })]) {
-    const reject = client("owner/name", "read", "", async () => response);
-    await assert.rejects(reject("/example", { asset: "a" }), /failed|redirect|incomplete/);
+  await api("/releases/assets/1", { asset: "a" });
+  await api("", { asset: "a", anonymous: true });
+  assert.deepEqual(calls.map(({ headers }) => headers?.Authorization), ["Bearer token", undefined, undefined]);
+  assert.equal(calls[2].url, `https://github.com/${repo}/releases/download/${tag}/a`);
+});
+
+test("a full retry publishes both original archives through the offline summary CLI", async (t) => {
+  const s = scenario(t);
+  const inputs = hash("frozen build input fixture");
+  async function buildPackage(platform) {
+    const fixture = new ArchiveFixture(t);
+    fixture.release.channel = "release";
+    fixture.release.source_commit = head;
+    const binary = Buffer.from("nexcab-summary-fixture:" + platform + ":valid");
+    await fixture.package(platform, { binary, daemonBinary: binary, editProvenance(source) {
+      source.inputs_sha256 = inputs;
+    } });
+    const [pkg] = fixture.release.packages;
+    fs.writeFileSync(path.join(fixture.root, pkg.path + ".sha256"), pkg.sha256 + "  " + pkg.path + "\n");
+    return { directory: fixture.root, name: pkg.path };
   }
+
+  async function outputs(mode, options, keys) {
+    const output = s.file(mode + "-output");
+    fs.writeFileSync(output, "");
+    await s.exec(mode, { ...options, GITHUB_OUTPUT: output });
+    const lines = fs.readFileSync(output, "utf8").trim().split("\n");
+    assert.equal(lines.length, keys.length);
+    const values = Object.fromEntries(lines.map(line => line.split("=")));
+    assert.deepEqual(Object.keys(values).sort(), keys);
+    return values;
+  }
+
+  const initial = await outputs("gate", {}, ["attempt", "draft", "tree"]);
+  const linux = await buildPackage("linux");
+  await assert.rejects(s.exec("stage", {
+    RELEASE_DRAFT: initial.draft, RELEASE_TREE: initial.tree, RELEASE_ATTEMPT: initial.attempt,
+    PACKAGE_PLATFORM: "linux", PACKAGE_DIR: linux.directory,
+  }, async (url, options) => {
+    const response = await s.fetchImpl(url, options);
+    if (options.method === "POST") throw new Error("simulated lost upload response");
+    return response;
+  }), /simulated lost upload response/);
+  assert.deepEqual(s.data[assetsRoute].map(({ name }) => name), [linux.name]);
+  const firstAsset = { ...s.data[assetsRoute][0] };
+
+  const GITHUB_RUN_ATTEMPT = "2";
+  s.data["/actions/runs/456/attempts/2"] = { ...s.data[runRoute], run_attempt: 2 };
+  const gate = await outputs("gate", { GITHUB_RUN_ATTEMPT }, ["attempt", "draft", "tree"]);
+  assert.deepEqual(gate, { ...initial, attempt: GITHUB_RUN_ATTEMPT });
+  const attempt = {
+    GITHUB_RUN_ATTEMPT, RELEASE_ATTEMPT: gate.attempt, RELEASE_DRAFT: gate.draft, RELEASE_TREE: gate.tree,
+  };
+
+  const proofs = {};
+  for (const platform of ["linux", "windows"]) {
+    const original = await buildPackage(platform);
+    const rebuilt = await buildPackage(platform);
+    const platformOptions = { ...attempt, PACKAGE_PLATFORM: platform };
+    await s.exec("stage", { ...platformOptions, PACKAGE_DIR: original.directory });
+    const writeCount = s.writes.length;
+    const comparison = await outputs("compare", { ...platformOptions, PACKAGE_DIR: rebuilt.directory }, ["bytes", "digest"]);
+    assert.equal(s.writes.length, writeCount);
+    proofs[platform.toUpperCase() + "_SHA256"] = comparison.digest;
+    proofs[platform.toUpperCase() + "_BYTES"] = comparison.bytes;
+  }
+  assert.deepEqual(s.data[assetsRoute][0], firstAsset);
+  assert.equal(s.writes.length, 5, "create the draft and upload four platform files exactly once");
+
+  const fetched = s.file("fetched");
+  await s.exec("fetch", { ...attempt, ...proofs, BUNDLE_DIR: fetched });
+  const bundle = s.file("verified");
+  const result = spawnSync(process.execPath, [
+    "--require", path.join(__dirname, "fixtures/summary-inspection.cjs"),
+    path.join(__dirname, "../../scripts/release/summary.js"),
+    "--channel", "release", "--version", tag.slice(1), "--commit", head, "--tree", gate.tree,
+    "--linux", path.join(fetched, "linux"), "--windows", path.join(fetched, "windows"),
+    "--linux-rebuild-proof", proofs.LINUX_SHA256 + ":" + proofs.LINUX_BYTES,
+    "--windows-rebuild-proof", proofs.WINDOWS_SHA256 + ":" + proofs.WINDOWS_BYTES,
+    "--rebuild-run", s.env.GITHUB_RUN_ID + ":" + gate.attempt, "--inputs-sha256", inputs, "--out", bundle,
+  ], { encoding: "utf8", timeout: 15_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+
+  await s.exec("publish", { ...attempt, ...proofs, BUNDLE_DIR: bundle });
+  assert.equal(s.release.draft, false);
+  const published = s.data[assetsRoute];
+  assert.equal(published.length, 6);
+  assert.equal(s.writes.length, 8, "upload two summaries and publish once after the original uploads");
+  for (const asset of published) {
+    assert.deepEqual(s.data["/releases/assets/" + asset.id], fs.readFileSync(path.join(bundle, asset.name)));
+  }
+  assert.equal(s.reads.filter(({ hostname, authenticated }) => hostname === "github.com" && !authenticated).length, 6);
 });

@@ -12,7 +12,7 @@
 | 构建、打包与归档 | `npm run test-prepare` 检查 russh 准备，`npm run test-build` 覆盖原生与容器入口、二进制检查和输出，`npm run test-packaging` 检查打包，`npm run test-archives` 检查归档及 Windows 原生解包。Windows 专项需要[当前静态 CRT 调试程序](../scripts/build/README.md#手工-cargo-与定向回归)，在其他平台跳过。 |
 | 安装、升级与恢复 | Linux 用 `npm run test-upgrade`，准备 Node.js 22.14 或更新版本，见[升级测试](upgrade/README.md)。Windows 用 `npm run test-archives` 测原生解包。[Windows 原生工具](windows-validation/README.md)验证包装器与隔离进程，真实原生包的安装、维护与 SCM 注册另按[用户路径验收](#用户路径验收)和[故障场景与恢复](#故障场景与恢复)核对。 |
 | 文档与提交消息 | `node scripts/checks/docs.js` 从 Git 暂存区校验文档，核对索引中包含本次被测修改。检查器改动用 `npm run test-docs`，提交消息检查改动用 `./tests/checks/test-commit-messages.sh`。 |
-| 版本、工作流及发布工具 | 按改动用 `npm run test-versions`、`npm run test-workflows`、`npm run test-release`。版本与离线验包回归、工作流夹具及实际托管核对分别记录。 |
+| 版本、工作流及发布工具 | 按改动用 `npm run test-versions`、`npm run test-workflows`、`npm run test-release`。版本与离线验包回归、工作流夹具及实际托管核对分别记录。正式标签触发、规则生效、原生复构与匿名回读见[发布说明](../scripts/release/README.md)。 |
 | 资源观测与适配验证 | [Linux 双节点稳定性探针](stability/README.md)覆盖回环负载和部分故障。[Hyper 独立适配原型](hyper-adapter/README.md)覆盖原型及前置适配校验。 |
 
 所有 npm 入口见 [package.json](../package.json)。修改管理与节点协议时，核对[协议样本](../docs/protocols/samples/README.md)及实际到达的拒绝或协商层。样本框架与自动回归共同覆盖形状和错误出口。

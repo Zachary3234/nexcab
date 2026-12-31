@@ -6,7 +6,8 @@ const path = require("node:path");
 const { writeTarGz, writeZip } = require("../../scripts/lib/archive.js");
 
 const {
-  ROOT, PLATFORMS, digest, expectedDependencies, packageInventory, rehearse, readRootLock,
+  ROOT, PLATFORMS, digest, expectedDependencies, inspect, packageInventory, pinned, readRootLock,
+  snapshot, withTemporaryDirectory,
 } = require("../../scripts/release/rehearse.js");
 
 function encoded(value) {
@@ -23,22 +24,7 @@ class ArchiveFixture {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "nexcab-release-fixture-"));
     t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
     this.root = temporary;
-    this.manifest = path.join(temporary, "release.json");
-    this.trust = path.join(temporary, "receipt.json");
-    this.release = {
-      version: "0.1.0", tag: "v0.1.0", channel: "dev", source_commit: null,
-      source_tree: "a".repeat(40), packages: [],
-      approvals: { review: "test-review", qa: "test-qa", owner: "test-owner" },
-    };
-    this.receipt = {
-      source_tree: "a".repeat(40), baseline_commit: "b".repeat(40), used_tags: [], accepted: {},
-      version_check: { mode: "pr", ok: true, checks: [
-        { object: "workspace-version", actual: "0.1.0", ok: true },
-        { object: "sample-and-contract-drift", baseline: "baseline " + "b".repeat(40), ok: true },
-        ...["change-declaration", "member-version-inheritance", "nexcab-version", "nexcabd-version"]
-          .map((object) => ({ object, ok: true })),
-      ] },
-    };
+    this.release = { version: "0.1.0", channel: "dev", source_commit: null, packages: [] };
   }
 
   async build() {
@@ -48,8 +34,8 @@ class ArchiveFixture {
 
   async package(platform, {
     licenseCase = "valid", sentinel = false, executable, extra, omit,
-    changeSource, binarySource = "build", binary, readme, upgrade,
-    notices, omitToolchain = false,
+    changeSource, binarySource = "build", binary, daemonBinary, readme, upgrade,
+    notices, omitToolchain = false, editProvenance = () => {}, encodeManifest = encoded,
   } = {}) {
     const formal = this.release.channel === "release";
     const display = formal ? "0.1.0" : "0.1.0+dev.unknown";
@@ -58,17 +44,31 @@ class ArchiveFixture {
       lock_sha256: digest(readRootLock()),
       build: { binary_source: binarySource },
       git: formal
-        ? { head: this.release.source_commit, tree: this.release.source_tree, dirty: false }
+        ? { head: this.release.source_commit, tree: "a".repeat(40), dirty: false }
         : { head: "unknown", tree: "unknown", dirty: null },
       binaries: versions,
       toolchain: { cargo: "fixture", rustc: "fixture" },
     };
+    if (formal) {
+      const windows = platform === "windows";
+      const target = windows ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-musl";
+      const rust = windows ? "1.100.0" : "1.100.1";
+      source.inputs_sha256 = digest("fixture build inputs");
+      source.toolchain = { rustc: `rustc ${rust} (fixture)`, cargo: `cargo ${rust} (fixture)` };
+      Object.assign(source.build, {
+        target, cross: false,
+        args: `cargo build --locked --bins --target ${target} --release --message-format=json-render-diagnostics`,
+      });
+    }
+    editProvenance(source);
     const { modes, sources } = packageInventory(platform);
     if (omitToolchain) delete source.toolchain;
     const files = Object.fromEntries(Object.keys(modes).map((name) => (
       [name, sources[name] ? fs.readFileSync(path.join(ROOT, sources[name])) : Buffer.from("fixture")]
     )));
-    if (binary !== undefined) files["bin/nexcab" + (platform === "windows" ? ".exe" : "")] = binary;
+    const suffix = platform === "windows" ? ".exe" : "";
+    if (binary !== undefined) files["bin/nexcab" + suffix] = binary;
+    if (daemonBinary !== undefined) files["bin/nexcabd" + suffix] = daemonBinary;
     files["DEPENDENCIES.md"] = notices ?? expectedDependencies(platform);
     if (readme !== undefined) files["README.md"] = readme;
     if (extra) {
@@ -88,7 +88,7 @@ class ArchiveFixture {
     const records = Object.entries(files).map(([name, data]) => ({
       path: name, mode: modes[name], size: data.length, sha256: digest(data),
     }));
-    files["manifest.json"] = encoded({
+    files["manifest.json"] = encodeManifest({
       product: "nexcab", platform, arch: "x86_64", version: "0.1.0",
       channel: this.release.channel, source, license, files: records, ...(upgrade && { upgrade }),
     });
@@ -103,18 +103,18 @@ class ArchiveFixture {
     await writeArchive(archive, platform, entries);
     const data = fs.readFileSync(archive);
     const sha256 = digest(data);
-    this.receipt.accepted[platform] = { sha256, rebuild_sha256: sha256, native_versions: versions };
     this.release.packages = this.release.packages.filter((pkg) => pkg.platform !== platform);
     this.release.packages.push({ path: name, sha256, platform, arch: "x86_64", version: "0.1.0", size: data.length });
   }
 
-  check(tag = "v0.1.0", pin) {
-    const manifest = encoded(this.release);
-    fs.writeFileSync(this.manifest, manifest);
-    this.receipt.manifest_sha256 = digest(manifest);
-    const receipt = encoded(this.receipt);
-    fs.writeFileSync(this.trust, receipt);
-    return rehearse(this.manifest, this.trust, pin ?? digest(receipt), tag);
+  async check() {
+    const lock = digest(readRootLock());
+    return withTemporaryDirectory("nexcab-rehearsal-test-", async (directory) => {
+      for (const { path: name, platform, sha256 } of this.release.packages) {
+        const archive = snapshot(directory, name, pinned(path.join(this.root, name), sha256), sha256);
+        await inspect(archive, platform, this.release, sha256, lock);
+      }
+    });
   }
 }
 

@@ -242,6 +242,53 @@ test("release requires two distinct byte-identical builds of both platforms", as
   fixture.reject(/reused input file/, { rebuild: true, out: "aliased" });
 });
 
+test("workflow summary binds both native comparisons and preserves the four original files", async (t) => {
+  const fixture = new SummaryFixture(t, "release");
+  await fixture.package("linux");
+  await fixture.package("windows");
+  const originals = Object.fromEntries(["linux", "windows"].map((platform) =>
+    [platform, fs.readFileSync(fixture.archive(platform))]));
+  const proof = (linux = originals.linux, windows = originals.windows, run = "12345:1") => [
+    "--linux-rebuild-proof", digest(linux) + ":" + linux.length,
+    "--windows-rebuild-proof", digest(windows) + ":" + windows.length,
+    "--rebuild-run", run, "--inputs-sha256", INPUTS,
+  ];
+  const result = fixture.run({ extra: proof() });
+  assert.equal(result.status, 0, result.stderr);
+  const summary = fixture.summary();
+  for (const record of summary.packages) {
+    const archive = originals[record.platform];
+    assert.deepEqual(record.rebuild, {
+      bytes: archive.length, sha256: digest(archive), identical: true, workflow_run_id: "12345", workflow_run_attempt: "1",
+    });
+    assert.deepEqual(fs.readFileSync(path.join(fixture.input("output"), record.path)), archive);
+    assert.deepEqual(
+      fs.readFileSync(path.join(fixture.input("output"), record.sidecar.path)),
+      fs.readFileSync(fixture.archive(record.platform) + ".sha256"),
+    );
+  }
+  assert.equal(fs.readdirSync(fixture.input("output")).length, 6);
+
+  fixture.reject(/both workflow rebuild proofs and their run/, { out: "missing-proof", extra: proof().slice(2) }, 2);
+  fixture.reject(/both workflow rebuild proofs and their run/, { out: "missing-run", extra: proof().slice(0, 4) }, 2);
+  fixture.reject(/missing or invalid frozen input digest/, { out: "missing-inputs", extra: proof().slice(0, 6) }, 2);
+  fixture.reject(/linux frozen checkout input digest mismatch/, {
+    out: "wrong-inputs", extra: [...proof().slice(0, 7), "d".repeat(64)],
+  });
+  fixture.reject(/invalid rebuild workflow run/, { out: "invalid-run", extra: proof(undefined, undefined, "12345:01") }, 2);
+  fixture.reject(/require a release with no local rebuild directories/, { out: "mixed", rebuild: true, extra: proof() }, 2);
+  fixture.reject(/linux workflow rebuild proof does not match original bytes/, {
+    out: "mismatch", extra: proof(Buffer.alloc(originals.linux.length)),
+  });
+  const wrongSize = proof();
+  wrongSize[3] = digest(originals.windows) + ":" + (originals.windows.length + 1);
+  fixture.reject(/windows workflow rebuild proof does not match original bytes/, { out: "wrong-size", extra: wrongSize });
+  wrongSize[3] = digest(originals.windows) + ":9007199254740992";
+  fixture.reject(/windows invalid workflow rebuild proof/, { out: "unsafe-size", extra: wrongSize }, 2);
+  const dev = new SummaryFixture(t);
+  dev.reject(/workflow rebuild proofs require a release/, { extra: proof() }, 2);
+});
+
 test("rejects inconsistent source and build evidence", async (t) => {
   const fixture = new SummaryFixture(t);
   await fixture.package("linux");

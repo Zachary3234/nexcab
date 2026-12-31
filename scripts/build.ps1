@@ -137,7 +137,7 @@ try {
 
     $Docker = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue
     if (-not $Docker) {
-        Exit-Unavailable 'Docker is unavailable. Install Docker with Compose or use the GitHub Actions package workflow.'
+        Exit-Unavailable 'Docker is unavailable. Install Docker with Compose or use a native toolchain for your target.'
     }
     & $Docker.Source compose version | Out-Null
     if ($LASTEXITCODE -ne 0) {

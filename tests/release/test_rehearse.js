@@ -1,6 +1,6 @@
 "use strict";
 
-// Synthetic package tests. No native binaries, approvals, or Git writes.
+// Synthetic archive checks for the shared verifier and Linux preflight.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -13,13 +13,6 @@ const { ArchiveFixture, writeArchive } = require("./fixtures.js");
 
 const platforms = Object.keys(PLATFORMS);
 
-test("snapshot never authorizes", async (t) => {
-  const fixture = await new ArchiveFixture(t).build();
-  const result = await fixture.check();
-  assert.equal(result.offline_checks, true);
-  assert.equal(result.release_authorized, false);
-});
-
 test("Linux preflight checks one archive without native acceptance", async (t) => {
   const fixture = await new ArchiveFixture(t).build();
   const record = fixture.release.packages[0];
@@ -29,28 +22,16 @@ test("Linux preflight checks one archive without native acceptance", async (t) =
   assert.equal(result.offline_checks, false);
   assert.equal(result.release_authorized, false);
   await assert.rejects(() => preflight(archive, "f".repeat(64)), /untrusted/);
-  fixture.receipt.accepted.linux.native_versions = null;
-  await assert.rejects(() => fixture.check(), /missing native/);
 });
 
-test("reject invalid rehearsal inputs", async (t) => {
+test("strictly require integer byte counts in the archive member manifest", async (t) => {
   const fixture = await new ArchiveFixture(t).build();
-  await assert.rejects(() => fixture.check("v0.1.1"), /simulated tag/);
-  await assert.rejects(() => fixture.check("v0.1.0", "f".repeat(64)), /untrusted/);
-  fixture.release.channel = "candidate";
-  await assert.rejects(() => fixture.check(), /candidate/);
-  fixture.release.channel = "dev";
-  fixture.receipt.used_tags = ["v0.1.0"];
-  await assert.rejects(() => fixture.check(), /duplicate/);
-  fixture.receipt.used_tags = [];
-  fixture.receipt.baseline_commit = "";
-  await assert.rejects(() => fixture.check(), /baseline/);
-  fixture.receipt.baseline_commit = "b".repeat(40);
-  fixture.release.approvals.qa = "";
-  await assert.rejects(() => fixture.check(), /approvals/);
-  fixture.release.approvals.qa = "test-qa";
-  fixture.release.packages.pop();
-  await assert.rejects(() => fixture.check(), /platform/);
+  await fixture.package("linux", {
+    encodeManifest(manifest) {
+      return Buffer.from(JSON.stringify(manifest).replace(/"size":(\d+)/, '"size":$1.0'));
+    },
+  });
+  await assert.rejects(() => fixture.check(), /integer member size/);
 });
 
 test("reject artifact substitution", async (t) => {
@@ -58,20 +39,18 @@ test("reject artifact substitution", async (t) => {
   const record = fixture.release.packages[0];
   fs.writeFileSync(path.join(fixture.root, record.path), "older artifact");
   await assert.rejects(() => fixture.check(), /untrusted/);
-  record.sha256 = "0".repeat(64);
-  await assert.rejects(() => fixture.check(), /acceptance/);
 });
 
-test("bind rebuild, version and source evidence", async (t) => {
+test("require isolated snapshot provenance and matching version output", async (t) => {
   const fixture = await new ArchiveFixture(t).build();
-  const evidence = fixture.receipt.accepted.linux;
-  evidence.rebuild_sha256 = "0".repeat(64);
-  await assert.rejects(() => fixture.check(), /rebuild/);
-  evidence.rebuild_sha256 = evidence.sha256;
-  evidence.native_versions.nexcab = "nexcab 0.0.1";
-  await assert.rejects(() => fixture.check(), /native versions/);
-  fixture.receipt.source_tree = "0".repeat(40);
-  await assert.rejects(() => fixture.check(), /source tree/);
+  await fixture.package("linux", {
+    editProvenance(source) { source.git.head = "a".repeat(40); },
+  });
+  await assert.rejects(() => fixture.check(), /snapshot must come from an isolated archive/);
+  await fixture.package("linux", {
+    editProvenance(source) { source.binaries.nexcabd = "nexcabd 0.1.1+dev.unknown"; },
+  });
+  await assert.rejects(() => fixture.check(), /manifest versions/);
 });
 
 test("reject binary bytes changed without updating internal digests", async (t) => {
@@ -84,7 +63,6 @@ test("reject binary bytes changed without updating internal digests", async (t) 
   const data = fs.readFileSync(archive);
   const sha256 = digest(data);
   Object.assign(record, { size: data.length, sha256 });
-  Object.assign(fixture.receipt.accepted.windows, { sha256, rebuild_sha256: sha256 });
   await assert.rejects(() => fixture.check(), /package\.js/);
 });
 
@@ -99,7 +77,6 @@ test("reject a changed ZIP descriptor even with updated external digests", async
   fs.writeFileSync(archive, data);
   const sha256 = digest(data);
   record.sha256 = sha256;
-  Object.assign(fixture.receipt.accepted.windows, { sha256, rebuild_sha256: sha256 });
   await assert.rejects(() => fixture.check(), /^Error: package\.js verification failed$/);
 });
 
@@ -137,7 +114,7 @@ test("reject upgrade declarations in the default release packages", async (t) =>
   }
 });
 
-test("require toolchain evidence even with updated archive and receipt digests", async (t) => {
+test("require toolchain evidence even with updated archive digests", async (t) => {
   const fixture = await new ArchiveFixture(t).build();
   await fixture.package("linux", { omitToolchain: true });
   await assert.rejects(() => fixture.check(), /missing build toolchain/);

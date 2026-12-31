@@ -6,7 +6,7 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 
 - 保留他人未提交的改动。授权范围和现行契约内的实现细节自行决定。缺少必要协议或需要用户裁决时，说明影响与建议，继续不依赖该决定的工作。开发协作和验证按[开发技能](.agents/skills/nexcab-develop/SKILL.md)中的行为风险分级，遵守明确指定的验收要求。
 - 修改模块前阅读对应 `crates/*/README.md`；涉及接口或协议时，先核对[本机 HTTP](docs/api/2026-12-14-本机HTTP网关协议.md)、[本机管理](docs/api/2026-12-14-本机管理协议.md)、[节点协议帧](docs/protocols/2026-12-14-NexCab节点协议帧规范.md)或[协议兼容表](docs/protocols/2026-12-14-协议版本兼容表.md)中的相关契约。
-- 修改产品、协议、能力、格式版本或发布相关清单前，先读[版本与发布规则](docs/development/2026-12-24-版本与发布规则.md)与[持久化与离线维护契约](docs/architecture/2026-12-24-持久化与离线维护契约.md)；普通变更默认不动版本，版本仅在发布准备时由发布负责人变更。
+- 修改产品、协议、能力、格式版本或发布相关工具前，先读[版本策略](docs/protocols/2026-12-24-版本策略.md)与[持久化与离线维护契约](docs/architecture/2026-12-24-持久化与离线维护契约.md)。普通改动沿用工作区产品号。触及受保护契约或样本时按版本策略说明影响、兼容性和验证。首发准备、仓库保护及标签放行见[受控发布流程](scripts/release/README.md)。
 - 工程文档入口为 [docs/README.md](docs/README.md)，长期记录入口为 [.agents/notes/README.md](.agents/notes/README.md)。维护提案、决策、知识和归档时按 [nexcab-notes](.agents/skills/nexcab-notes/SKILL.md) 执行。
 - 续接已有工作时，若 `.agents/work/` 下已有看板，先读对应条目和指定任务书，核对实际状态。新任务可直接使用会话说明，跨会话或需要留证时再落盘。需要创建或维护本机计划、任务、实施、评审与交接记录时，先读 [nexcab-work 技能](.agents/skills/nexcab-work/SKILL.md)，按需初始化并遵循其目录、忽略与记录规则；计划放 `plans/`，新会话交接放 `handoffs/`，均位于 `.agents/work/` 下。
 

@@ -1,6 +1,6 @@
 "use strict";
 
-// Read-only first-release rehearsal. Never run programs from the archives.
+// Read-only checks shared by local package preflight and release summary.
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
@@ -23,10 +23,31 @@ function digest(data) {
 }
 
 function pinned(file, expected) {
-  requireCheck(fs.lstatSync(file, { throwIfNoEntry: false })?.isFile(), "missing regular input");
-  const data = fs.readFileSync(file);
+  requireCheck(isDigest(expected), "untrusted digest");
+  const expectedStat = fs.lstatSync(file, { throwIfNoEntry: false });
+  requireCheck(expectedStat?.isFile(), "missing regular input");
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  let data;
+  try {
+    const opened = fs.fstatSync(fd);
+    requireCheck(opened.isFile() && opened.dev === expectedStat.dev && opened.ino === expectedStat.ino
+      && opened.size === expectedStat.size, "input changed");
+    data = fs.readFileSync(fd);
+    requireCheck(data.length === opened.size, "input size changed");
+  } finally {
+    fs.closeSync(fd);
+  }
   requireCheck(digest(data) === expected, "untrusted digest");
   return data;
+}
+
+function isDigest(value) {
+  return typeof value === "string" && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
+}
+
+function decimalSize(number) {
+  return /^(?:0|[1-9][0-9]*)$/.test(number) && Number.isSafeInteger(Number(number));
 }
 
 async function withTemporaryDirectory(prefix, run) {
@@ -59,8 +80,10 @@ function parseCli(args, { options = {}, positionals = 0 } = {}) {
   const parsed = parseArgs({
     args,
     options: { ...definitions, help: { type: "boolean", short: "h" } },
-    allowPositionals: positionals > 0,
+    allowPositionals: positionals > 0, tokens: true,
   });
+  const names = parsed.tokens.filter(({ kind }) => kind === "option").map(({ name }) => name);
+  requireCheck(new Set(names).size === names.length, "duplicate option");
   if (parsed.values.help) return parsed;
   requireCheck(parsed.positionals.length === positionals, `expected ${positionals} positional arguments`);
   for (const [key, required] of Object.entries(options)) {
@@ -141,7 +164,11 @@ async function verifyInventory(archive, platform, inspectBuild) {
   requireCheck(result.status === 0, "package.js verification failed");
   const files = await contents(archive, platform);
   const { modes, sources } = packageInventory(platform);
-  const manifest = parseStrictJson(files.get("manifest.json"));
+  const manifest = parseStrictJson(files.get("manifest.json"), (parts, number) => {
+    if (parts.length === 3 && parts[0] === "files" && Number.isInteger(parts[1]) && parts[2] === "size") {
+      requireCheck(decimalSize(number), "integer member size");
+    }
+  });
   requireCheck(
     equal(manifest.license, { file: "LICENSE", spdx: "MIT" })
     && equal(files.get("LICENSE"), fs.readFileSync(path.join(ROOT, "LICENSE"))),
@@ -166,7 +193,7 @@ async function verifyInventory(archive, platform, inspectBuild) {
   return manifest;
 }
 
-async function inspect(archive, platform, release, sha256, lock, nativeVersions) {
+async function inspect(archive, platform, release, sha256, lock) {
   const manifest = await verifyInventory(archive, platform);
   for (const field of ["version", "channel"]) {
     requireCheck(manifest[field] === release[field], `package ${field}`);
@@ -175,16 +202,10 @@ async function inspect(archive, platform, release, sha256, lock, nativeVersions)
   requireCheck(["rustc", "cargo"].every((key) => typeof source?.toolchain?.[key] === "string" &&
     source.toolchain[key].trim().length > 0), "missing build toolchain");
   requireCheck(source.lock_sha256 === lock && source.build.binary_source === "build", "lockfile or build source");
-  let display = release.version;
-  if (release.channel === "release") {
-    requireCheck(equal(source.git, { head: release.source_commit, tree: release.source_tree, dirty: false }), "source mismatch");
-  } else {
-    requireCheck(equal(source.git, { head: "unknown", tree: "unknown", dirty: null }), "snapshot must come from an isolated archive");
-    display += "+dev.unknown";
-  }
+  requireCheck(equal(source.git, { head: "unknown", tree: "unknown", dirty: null }), "snapshot must come from an isolated archive");
+  const display = `${release.version}+dev.unknown`;
   const expected = { nexcab: `nexcab ${display}`, nexcabd: `nexcabd ${display}` };
   requireCheck(equal(source.binaries, expected), "manifest versions");
-  if (nativeVersions !== null) requireCheck(equal(nativeVersions, expected), "native versions");
   return { platform, sha256, versions: expected, toolchain: source.toolchain, files: manifest.files.length };
 }
 
@@ -195,93 +216,11 @@ function snapshot(directory, name, data, sha256) {
   return archive;
 }
 
-async function rehearse(manifest, trust, pin, tag) {
-  const receipt = JSON.parse(pinned(trust, pin));
-  const release = JSON.parse(pinned(manifest, receipt.manifest_sha256));
-  const version = cargoVersion();
-  const lock = digest(readRootLock());
-  requireCheck(/^\d+\.\d+\.\d+$/.test(version) && release.version === version
-    && tag === release.tag && tag === `v${version}`, "formal version or simulated tag");
-  requireCheck(["dev", "release"].includes(release.channel), "candidate is not formal");
-  requireCheck(objectId(release.source_tree) && receipt.source_tree === release.source_tree, "source tree");
-  if (release.channel === "dev") {
-    requireCheck(release.source_commit === null, "snapshot cannot claim a commit");
-  } else {
-    requireCheck(objectId(release.source_commit), "source commit");
-  }
-  requireCheck(objectId(receipt.baseline_commit), "trusted baseline");
-  requireCheck(Array.isArray(receipt.used_tags) && !receipt.used_tags.includes(tag), "duplicate tag or missing ledger");
-  const approvals = ["review", "qa", "owner"].map((role) => release.approvals[role]);
-  requireCheck(approvals.every((value) => typeof value === "string" && value.trim()) && new Set(approvals).size === 3,
-    "independent approvals");
-  const packages = release.packages;
-  requireCheck(packages.length === 2 && sameKeys(packages.map((entry) => entry.platform), Object.keys(PLATFORMS)),
-    "platform coverage");
-  const report = receipt.version_check;
-  requireCheck(report.mode === "pr" && report.ok === true && report.checks.every((check) => check.ok === true),
-    "S2 PR checks");
-  const checks = new Map(report.checks.map((check) => [check.object, check]));
-  const required = ["change-declaration", "member-version-inheritance", "nexcab-version",
-    "nexcabd-version", "sample-and-contract-drift", "workspace-version"];
-  requireCheck(required.every((key) => checks.has(key)), "incomplete S2 report");
-  requireCheck(checks.get("workspace-version").actual === version
-    && checks.get("sample-and-contract-drift").baseline === `baseline ${receipt.baseline_commit}`,
-    "S2 baseline or workspace version");
-  const summaries = await withTemporaryDirectory("nexcab-rehearsal-", async (directory) => {
-    const checked = [];
-    for (const record of packages) {
-      const platform = record.platform;
-      const evidence = receipt.accepted[platform];
-      const name = `nexcab-${version}-${platform}-x86_64.${PLATFORMS[platform]}`;
-      requireCheck(record.path === name && record.arch === "x86_64" && record.version === version, "package identity");
-      requireCheck(record.sha256 === evidence.sha256 && record.sha256 === evidence.rebuild_sha256, "acceptance or rebuild mismatch");
-      const archive = pinned(path.join(path.dirname(manifest), name), record.sha256);
-      requireCheck(archive.length === record.size, "package size");
-      const file = snapshot(directory, name, archive, record.sha256);
-      requireCheck(evidence.native_versions !== null && typeof evidence.native_versions === "object"
-        && !Array.isArray(evidence.native_versions), "missing native versions");
-      checked.push(await inspect(file, platform, release, record.sha256, lock, evidence.native_versions));
-    }
-    return checked;
-  });
-  return {
-    offline_checks: true, release_authorized: false, tag, source_tree: release.source_tree, packages: summaries,
-    pending: ["final commit and tag verification", "external authority and publication approval"],
-  };
-}
-
 function objectId(value) {
   return typeof value === "string" && /^[0-9a-f]{40}$/.test(value) && value.length === 40;
 }
 
-async function main() {
-  let values;
-  try {
-    ({ values } = parseCli(process.argv.slice(2), {
-      options: { manifest: true, trust: true, "trust-sha256": true, tag: true },
-    }));
-    if (values.help) {
-      console.log("Usage: node scripts/release/rehearse.js --manifest PATH --trust PATH --trust-sha256 DIGEST --tag TAG");
-      return;
-    }
-  } catch (error) {
-    console.error(error.message);
-    process.exitCode = 2;
-    return;
-  }
-  try {
-    console.log(JSON.stringify(await rehearse(values.manifest, values.trust, values["trust-sha256"], values.tag)));
-    console.error("离线核对通过，仍禁止发布。待核实正式提交、标签及发布授权。");
-  } catch (error) {
-    console.log(JSON.stringify({ offline_checks: false, release_authorized: false, error: error.message }));
-    process.exitCode = 1;
-  }
-}
-
-if (require.main === module) main();
-
 module.exports = {
-  ROOT, PLATFORMS, cargoVersion, digest, expectedDependencies, inspect, objectId,
-  packageInventory, parseCli, pinned, readRootLock, rehearse, requireCheck, sameKeys,
-  snapshot, verifyInventory, withTemporaryDirectory,
+  ROOT, PLATFORMS, cargoVersion, digest, expectedDependencies, inspect, objectId, packageInventory, parseCli, pinned,
+  readRootLock, requireCheck, sameKeys, snapshot, verifyInventory, withTemporaryDirectory,
 };

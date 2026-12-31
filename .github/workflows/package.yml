@@ -1,136 +1,96 @@
-name: Package
+name: Native release packages
 
 on:
-  workflow_dispatch:
-    inputs:
-      channel:
-        type: choice
-        options: [dev, candidate, release]
-        default: dev
-      commit:
-        description: Full lowercase SHA of the selected ref
-        required: true
-        type: string
-      version:
-        description: Workspace version from Cargo.toml
-        required: true
-        type: string
   workflow_call:
     inputs:
-      channel: { type: string, default: dev }
-      commit: { type: string, required: true }
-      version: { type: string, required: true }
+      platform: { type: string, required: true }
+      draft: { type: string, required: true }
+      tree: { type: string, required: true }
+      attempt: { type: string, required: true }
+    outputs:
+      digest:
+        description: SHA-256 from the byte-identical native rebuild
+        value: ${{ jobs.compare.outputs.digest }}
+      bytes:
+        description: Archive size from the byte-identical native rebuild
+        value: ${{ jobs.compare.outputs.bytes }}
+      attempt:
+        description: Run attempt that produced both native rounds
+        value: ${{ jobs.compare.outputs.attempt }}
 
 permissions:
-  contents: read
+  actions: read
+  contents: write
 
 env:
   GIT_CONFIG_COUNT: '1'
   GIT_CONFIG_KEY_0: core.autocrlf
   GIT_CONFIG_VALUE_0: 'false'
-  NEXCAB_RELEASE_CHANNEL: ${{ inputs.channel }}
-  PACKAGE_VERSION: ${{ inputs.version }}
-  BUNDLE: nexcab-${{ inputs.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
+  GIT_TERMINAL_PROMPT: '0'
+  NEXCAB_RELEASE_CHANNEL: release
+  TRUSTED_REPOSITORY: ${{ vars.NEXCAB_RELEASE_REPOSITORY }}
+  TRUSTED_REPOSITORY_ID: ${{ vars.NEXCAB_RELEASE_REPOSITORY_ID }}
+  TRUSTED_OWNER_ID: ${{ vars.NEXCAB_RELEASE_OWNER_ID }}
+  TRUSTED_TAG_RULES: ${{ vars.NEXCAB_RELEASE_TAG_RULES }}
+  FROZEN_COMMIT: ${{ vars.NEXCAB_RELEASE_WORKFLOW_COMMIT }}
+  RELEASE_DRAFT: ${{ inputs.draft }}
+  RELEASE_TREE: ${{ inputs.tree }}
+  RELEASE_ATTEMPT: ${{ inputs.attempt }}
+  PACKAGE_PLATFORM: ${{ inputs.platform }}
+  PACKAGE_DIR: ${{ github.workspace }}/dist/release/${{ inputs.platform == 'linux' && 'x86_64-unknown-linux-musl' || 'x86_64-pc-windows-msvc' }}
 
 jobs:
-  validate:
-    runs-on: ubuntu-24.04
+  stage:
+    outputs:
+      attempt: ${{ steps.stage.outputs.attempt }}
+    runs-on: ${{ inputs.platform == 'linux' && 'ubuntu-24.04' || 'windows-2022' }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - &checkout
+        name: Check the release context and fetch the frozen public tag without a token
+        shell: bash
+        run: |
+          [[ $GITHUB_ACTIONS == true && $GITHUB_SERVER_URL == https://github.com &&
+             $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/tags/v0.1.0 &&
+             $GITHUB_REF_PROTECTED == true && $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ &&
+             $GITHUB_TRIGGERING_ACTOR == "$GITHUB_ACTOR" &&
+             $GITHUB_REPOSITORY =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ &&
+             $GITHUB_REPOSITORY == "$TRUSTED_REPOSITORY" &&
+             $GITHUB_REPOSITORY_ID =~ ^[1-9][0-9]*$ && $GITHUB_REPOSITORY_ID == "$TRUSTED_REPOSITORY_ID" &&
+             $GITHUB_ACTOR_ID =~ ^[1-9][0-9]*$ && $GITHUB_ACTOR_ID == "$TRUSTED_OWNER_ID" &&
+             $GITHUB_SHA =~ ^[a-f0-9]{40}$ && $GITHUB_SHA == "$FROZEN_COMMIT" &&
+             $GITHUB_WORKFLOW_SHA == "$GITHUB_SHA" &&
+             $GITHUB_WORKFLOW_REF == "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/v0.1.0" &&
+             $RELEASE_DRAFT =~ ^[1-9][0-9]*$ && $RELEASE_TREE =~ ^[a-f0-9]{40}$ &&
+             $RELEASE_ATTEMPT == "$GITHUB_RUN_ATTEMPT" &&
+             ( $PACKAGE_PLATFORM == linux || $PACKAGE_PLATFORM == windows ) ]]
+          git init --quiet
+          git -c credential.helper= -c http.followRedirects=false fetch --no-tags \
+            "https://github.com/$GITHUB_REPOSITORY.git" refs/tags/v0.1.0:refs/tags/v0.1.0
+          test "$(git cat-file -t refs/tags/v0.1.0)" = commit
+          test "$(git rev-parse refs/tags/v0.1.0)" = "$GITHUB_SHA"
+          git checkout --quiet --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$RELEASE_TREE"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          status=$(git status --porcelain)
+          test -z "$status"
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.21.0'
           package-manager-cache: false
-      - name: Validate the event before running repository code
-        env:
-          EXPECTED_COMMIT: ${{ inputs.commit }}
-          TRUSTED_NAME: ${{ vars.NEXCAB_RELEASE_REPOSITORY }}
-          TRUSTED_ID: ${{ vars.NEXCAB_RELEASE_REPOSITORY_ID }}
-        shell: bash
-        run: |
-          node <<'NODE'
-          const e = process.env;
-          const channel = e.NEXCAB_RELEASE_CHANNEL;
-          if (!["workflow_dispatch", "push"].includes(e.GITHUB_EVENT_NAME) ||
-              !["dev", "candidate", "release"].includes(channel) ||
-              !/^[0-9a-f]{40}$/.test(e.EXPECTED_COMMIT) || e.EXPECTED_COMMIT !== e.GITHUB_SHA) {
-            throw new Error("Invalid event, channel or commit");
-          }
-          if (channel !== "dev") {
-            const { repository } = JSON.parse(require("node:fs").readFileSync(e.GITHUB_EVENT_PATH, "utf8"));
-            if (!e.TRUSTED_NAME || e.GITHUB_REPOSITORY !== e.TRUSTED_NAME ||
-                !e.TRUSTED_ID || e.GITHUB_REPOSITORY_ID !== e.TRUSTED_ID ||
-                e.GITHUB_SERVER_URL !== "https://github.com" ||
-                e.GITHUB_EVENT_NAME !== "workflow_dispatch" || e.GITHUB_WORKFLOW_SHA !== e.GITHUB_SHA ||
-                e.GITHUB_WORKFLOW_REF !== `${e.GITHUB_REPOSITORY}/.github/workflows/package.yml@refs/heads/main` ||
-                e.GITHUB_REF !== "refs/heads/main" || e.GITHUB_REF_PROTECTED !== "true" ||
-                repository?.fork !== false || repository.visibility !== "private") {
-              throw new Error("Controlled packages require a trusted private dispatch on protected main");
-            }
-          }
-          NODE
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check the workspace version and proposed tag
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse --is-shallow-repository)" = false
-          npm ci --ignore-scripts --no-audit --no-fund
-          node <<'NODE'
-          const { cargoVersion } = require("./scripts/release/rehearse.js");
-          const version = process.env.PACKAGE_VERSION;
-          const channel = process.env.NEXCAB_RELEASE_CHANNEL;
-          if (version !== cargoVersion() || !/^\d+\.\d+\.\d+(-rc\.[1-9]\d*)?$/.test(version) ||
-              (channel !== "dev" && (channel === "candidate") !== version.includes("-rc."))) {
-            throw new Error("Unexpected product version for this channel");
-          }
-          const { execFileSync } = require("node:child_process");
-          if (channel !== "dev" && execFileSync("git", ["tag", "--list", "v" + version]).length) {
-            throw new Error("Proposed tag already exists");
-          }
-          NODE
-
-  build:
-    needs: validate
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [linux, windows]
-        round: ${{ fromJSON(inputs.channel == 'release' && '[1,2]' || '[1]') }}
-        include:
-          - platform: linux
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            extension: tar.gz
-          - platform: windows
-            runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            extension: zip
-    runs-on: ${{ matrix.runner }}
-    env:
-      FILE: dist/${{ inputs.channel }}/${{ matrix.target }}/nexcab-${{ inputs.version }}-${{ matrix.platform }}-x86_64.${{ matrix.extension }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Package native Linux musl
-        if: matrix.platform == 'linux'
+          token: ''
+      - &linux
+        name: Package native Linux musl
+        if: inputs.platform == 'linux'
         shell: bash
         run: |
           docker compose -f scripts/build/compose.yaml build linux-musl
           bash scripts/build.sh --docker --package --target linux-musl
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: matrix.platform == 'windows'
-        with:
-          node-version: '24.21.0'
-          package-manager-cache: false
-      - name: Package native Windows MSVC
-        if: matrix.platform == 'windows'
+      - &windows
+        name: Package native Windows MSVC
+        if: inputs.platform == 'windows'
         shell: pwsh
         env:
           RUSTUP_TOOLCHAIN: 1.100.0-x86_64-pc-windows-msvc
@@ -144,74 +104,38 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund --cache "$env:RUNNER_TEMP\npm"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/build/build.js --package --target x86_64-pc-windows-msvc --crt static
-      - &check-private
-        name: Recheck live repository visibility before controlled upload
-        if: inputs.channel != 'dev'
+      - name: Put the original package and sidecar in the draft
+        id: stage
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
+          RELEASE_TOKEN: ${{ github.token }}
         run: |
-          repository=$(gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY" \
-            --jq 'select(.fork == false and .private == true and .visibility == "private") | "\(.full_name):\(.id)"')
-          if [[ $repository != "$GITHUB_REPOSITORY:$GITHUB_REPOSITORY_ID" ]]; then
-            echo "Controlled uploads require the same private repository" >&2
-            exit 1
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ env.BUNDLE }}-${{ matrix.platform }}-${{ matrix.round }}
-          path: |
-            ${{ env.FILE }}
-            ${{ env.FILE }}.sha256
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+          env -u NODE_OPTIONS -u NODE_PATH node scripts/release/github.js stage
+          printf 'attempt=%s\n' "$RELEASE_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-  summary:
-    needs: build
-    runs-on: ubuntu-24.04
+  compare:
+    needs: stage
+    runs-on: ${{ inputs.platform == 'linux' && 'ubuntu-24.04' || 'windows-2022' }}
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.compare.outputs.digest }}
+      bytes: ${{ steps.compare.outputs.bytes }}
+      attempt: ${{ steps.compare.outputs.attempt }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24.21.0'
-          package-manager-cache: false
-      - name: Prepare the isolated package verifier
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          docker compose -f scripts/build/compose.yaml build verify
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: ${{ env.BUNDLE }}-{linux,windows}-${{ inputs.channel == 'release' && '[12]' || '1' }}
-          path: ${{ runner.temp }}/packages
-          merge-multiple: false
-          digest-mismatch: error
-      - name: Verify original bytes in an offline container
+      - name: Require the first native round from this run attempt
         shell: bash
+        env:
+          FIRST_ROUND_ATTEMPT: ${{ needs.stage.outputs.attempt }}
+        run: test "$FIRST_ROUND_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+      - *checkout
+      - *node
+      - *linux
+      - *windows
+      - name: Compare the independently rebuilt package and sidecar against the draft
+        id: compare
+        shell: bash
+        env:
+          RELEASE_TOKEN: ${{ github.token }}
         run: |
-          tree=$(git rev-parse HEAD^{tree})
-          rebuild=()
-          if [[ $NEXCAB_RELEASE_CHANNEL == release ]]; then
-            rebuild=(--linux-rebuild "/in/$BUNDLE-linux-2" --windows-rebuild "/in/$BUNDLE-windows-2")
-          fi
-          mkdir "$RUNNER_TEMP/results"
-          docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --env HOME=/tmp \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/packages:/in:ro" -v "$RUNNER_TEMP/results:/out" -w /src \
-            nexcab-verify:1 scripts/release/summary.js \
-            --channel "$NEXCAB_RELEASE_CHANNEL" --version "$PACKAGE_VERSION" \
-            --commit "$GITHUB_SHA" --tree "$tree" \
-            --linux "/in/$BUNDLE-linux-1" --windows "/in/$BUNDLE-windows-1" "${rebuild[@]}" --out /out/bundle
-          sha256sum "$RUNNER_TEMP/results/bundle/summary.json"
-      - *check-private
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ env.BUNDLE }}
-          path: ${{ runner.temp }}/results/bundle/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+          env -u NODE_OPTIONS -u NODE_PATH node scripts/release/github.js compare
+          printf 'attempt=%s\n' "$RELEASE_ATTEMPT" >> "$GITHUB_OUTPUT"

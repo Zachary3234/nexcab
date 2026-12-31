@@ -118,7 +118,7 @@ if (( !docker_only )); then
 fi
 
 command -v docker >/dev/null ||
-    unavailable 'Docker is unavailable. Install Docker with Compose or use the GitHub Actions package workflow.'
+    unavailable 'Docker is unavailable. Install Docker with Compose or use a native toolchain for your target.'
 docker compose version >/dev/null ||
     unavailable 'Docker Compose is unavailable. Check that the Docker Compose plugin is installed.'
 engine=$(docker info --format '{{.OSType}}') ||

@@ -1,48 +1,93 @@
 "use strict";
 
-// Standalone controller for the first release. Only a separately pinned
-// custody.js is loaded. Never import anything from the downloaded artifact.
-const { createHash } = require("node:crypto");
+// Standalone first-release controller. Never execute anything from a release asset.
 const fs = require("node:fs");
 const path = require("node:path");
+const { createHash } = require("node:crypto");
 const { isDeepStrictEqual: equal } = require("node:util");
-const { verifyPacket, verifyCustody } = require("./custody.js");
 
-const TAG = "v0.1.0";
+const VERSION = "0.1.0";
+const TAG = `v${VERSION}`;
 const REF = `refs/tags/${TAG}`;
-const PACKAGE_PATH = ".github/workflows/package.yml";
+const WORKFLOW = ".github/workflows/release.yml";
+const CI = ".github/workflows/ci.yml";
 const SHA = /^[0-9a-f]{40}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
-const ID = /^[1-9][0-9]*$/;
+const PLATFORMS = ["linux", "windows"];
+const SUMMARY = ["SHA256SUMS", "summary.json"];
+const RULE_TYPES = ["creation", "deletion", "update"];
+const ZERO = "0".repeat(40);
+const MAX_RUN_AGE = 6 * 60 * 60 * 1000;
+
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const identifier = (value) => Number.isSafeInteger(value) && value > 0;
+const number = (value) => Number.isSafeInteger(value) && value > 0;
+const id = (value) => typeof value === "string" && number(Number(value)) && String(Number(value)) === value;
+const archive = (platform) => `nexcab-${VERSION}-${platform}-x86_64.${platform === "linux" ? "tar.gz" : "zip"}`;
+const names = (platform) => [archive(platform), archive(platform) + ".sha256"];
+const packages = PLATFORMS.flatMap(names);
+const allowed = new Set([...packages, ...SUMMARY]);
 
 class Rejected extends Error {}
-
 function check(ok, label) {
   if (!ok) throw new Rejected(label);
 }
 
-// Keep request parameters and credentials out of error messages and action logs.
-function client(repository, readToken, writeToken, fetchImpl = fetch) {
-  const url = (host, route) => `https://${host}/repos/${repository}${route}`;
-  return async (route, { method = "GET", json, upload, asset, publicRead = false, privileged = false } = {}) => {
-    check(method === "GET" || (privileged && !publicRead), "invalid permission");
-    const headers = { Accept: asset ? "application/octet-stream" : "application/vnd.github+json" };
-    if (!publicRead) {
-      const token = privileged ? writeToken : readToken;
-      check(token, "missing action credential");
-      headers.Authorization = `Bearer ${token}`;
-    }
+function context(env, event) {
+  const repository = env.GITHUB_REPOSITORY;
+  const repoId = env.GITHUB_REPOSITORY_ID;
+  const commit = env.GITHUB_SHA;
+  const owner = env.TRUSTED_OWNER_ID;
+  const run = env.GITHUB_RUN_ID;
+  const attempt = env.GITHUB_RUN_ATTEMPT;
+  check(env.GITHUB_ACTIONS === "true" && env.GITHUB_SERVER_URL === "https://github.com" &&
+    env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === REF && env.GITHUB_REF_PROTECTED === "true" &&
+    env.GITHUB_WORKFLOW_REF === `${repository}/${WORKFLOW}@${REF}` && env.GITHUB_WORKFLOW_SHA === commit &&
+    typeof commit === "string" && commit.length === 40 && SHA.test(commit) && commit === env.FROZEN_COMMIT &&
+    typeof repository === "string" && repository.trim() === repository &&
+    /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repository) && repository === env.TRUSTED_REPOSITORY &&
+    id(repoId) && repoId === env.TRUSTED_REPOSITORY_ID && id(owner) && env.GITHUB_ACTOR_ID === owner &&
+    typeof env.GITHUB_ACTOR === "string" && env.GITHUB_ACTOR === env.GITHUB_TRIGGERING_ACTOR &&
+    id(run) && id(attempt), "untrusted release context");
+  check(event?.ref === REF && event.created === true && event.deleted === false && event.forced === false &&
+    event.before === ZERO && event.after === commit && number(event.sender?.id) && String(event.sender.id) === owner &&
+    event.repository?.full_name === repository && number(event.repository.id) &&
+    String(event.repository.id) === repoId && event.repository.fork === false &&
+    event.repository.private === false, "untrusted tag push");
+
+  let rules;
+  try {
+    rules = JSON.parse(env.TRUSTED_TAG_RULES);
+  } catch {
+    throw new Rejected("invalid trusted tag rules");
+  }
+  check(Array.isArray(rules) && rules.length > 0 && rules.every((rule) => rule &&
+    equal(Object.keys(rule).sort(), ["id", "types", "updated_at"]) && id(rule.id) &&
+    typeof rule.updated_at === "string" && Number.isFinite(Date.parse(rule.updated_at)) &&
+    Array.isArray(rule.types) && rule.types.length > 0 && new Set(rule.types).size === rule.types.length &&
+    rule.types.every((type) => RULE_TYPES.includes(type)) &&
+    (!rule.types.includes("creation") || rule.types.length === 1)) &&
+    new Set(rules.map((rule) => rule.id)).size === rules.length &&
+    RULE_TYPES.every((type) => rules.some((rule) => rule.types.includes(type))), "incomplete trusted tag rules");
+  return { repository, repoId, commit, owner, run, attempt, rules };
+}
+
+function client(repository, token, fetchImpl) {
+  check(typeof token === "string" && token.length > 0, "missing release credential");
+  return async (route, { method = "GET", json, upload, asset, anonymous = false } = {}) => {
+    check(!anonymous || method === "GET", "invalid anonymous request");
+    const headers = {
+      Accept: asset ? "application/octet-stream" : "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
+    if (!anonymous) headers.Authorization = `Bearer ${token}`;
     if (json || upload) headers["Content-Type"] = upload ? "application/octet-stream" : "application/json";
-    const target = publicRead && asset ? `https://github.com/${repository}/releases/download/${TAG}/${asset}` :
-      url(upload ? "uploads.github.com" : "api.github.com", route);
+    const target = anonymous && asset ? `https://github.com/${repository}/releases/download/${TAG}/${asset}` :
+      `https://${upload ? "uploads.github.com" : "api.github.com"}/repos/${repository}${route}`;
     const signal = AbortSignal.timeout(90_000);
     let response = await fetchImpl(target, {
       method, headers, body: json ? JSON.stringify(json) : upload, redirect: "manual", signal,
     });
-    if (asset && response.status === 302) {
-      // GitHub can return a signed URL. Never forward the API token to storage.
+    if (asset && [302, 303, 307].includes(response.status)) {
       const signed = new URL(response.headers.get("location"));
       check(signed.protocol === "https:" && !signed.username && !signed.password && !signed.port &&
         [".githubusercontent.com", ".blob.core.windows.net"].some((suffix) => signed.hostname.endsWith(suffix)),
@@ -55,291 +100,321 @@ function client(repository, readToken, writeToken, fetchImpl = fetch) {
   };
 }
 
-function context(env) {
-  const repository = env.GITHUB_REPOSITORY;
-  const repository_id = env.GITHUB_REPOSITORY_ID;
-  check(env.GITHUB_ACTIONS === "true" && env.GITHUB_SERVER_URL === "https://github.com" &&
-    env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.GITHUB_REF === "refs/heads/main" &&
-    env.GITHUB_REF_PROTECTED === "true" && env.GITHUB_WORKFLOW_SHA === env.GITHUB_SHA &&
-    env.GITHUB_WORKFLOW_REF === `${repository}/.github/workflows/release.yml@refs/heads/main` &&
-    SHA.test(env.GITHUB_SHA) && env.GITHUB_SHA === env.TRUSTED_WORKFLOW_COMMIT &&
-    /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repository) && repository === env.TRUSTED_REPOSITORY &&
-    ID.test(repository_id) && repository_id === env.TRUSTED_REPOSITORY_ID, "untrusted dispatch");
-  const { PHASE: phase, PACKAGE_RUN: run_id, MANIFEST_SHA256: manifest_sha256, CONTROL_COMMIT: control_commit } = env;
-  check(["tag", "stage", "activate"].includes(phase) && ID.test(run_id) && DIGEST.test(manifest_sha256)
-    && SHA.test(control_commit), "invalid release request");
-  check(typeof env.CUSTODY === "string" && DIGEST.test(env.CUSTODY_SHA256) &&
-    hash(env.CUSTODY) === env.CUSTODY_SHA256, "missing or mismatched independent custody pin");
-  return { phase, repository, repository_id, run_id, manifest_sha256, control_commit, now: Date.now() };
-}
-
-async function protection(api, packet, head, visibility) {
+async function protection(api, request) {
   const repo = await api("");
-  check(visibility === "private" || (packet.phase === "activate" && visibility === "public"),
-    "unexpected release visibility");
-  const visible = visibility === "public";
-  check(repo.full_name === packet.repository && String(repo.id) === packet.repository_id && repo.fork === false &&
-    repo.default_branch === "main" && repo.private === !visible && repo.visibility === (visible ? "public" : "private"),
+  check(repo?.full_name === request.repository && number(repo.id) && String(repo.id) === request.repoId &&
+    repo.fork === false && repo.private === false && repo.visibility === "public" && repo.default_branch === "main",
   "repository identity or visibility changed");
   const main = await api("/branches/main");
-  check(main.protected === true && main.commit.sha === head, "protected main moved");
-  const rules = await api("/rules/branches/main?per_page=100");
-  check(["deletion", "non_fast_forward"].every((type) => rules.some((r) => r.type === type)),
-    "missing active main rules");
-  const enforced = new Set();
-  for (const id of packet.tag_ruleset_ids) {
-    const item = await api(`/rulesets/${id}`);
-    const scope = item.conditions?.ref_name;
-    check(String(item.id) === id && item.target === "tag" && item.enforcement === "active" &&
-      scope?.exclude?.length === 0 && scope.include.some((pattern) =>
-        [REF, "refs/tags/v*", "refs/tags/*", "~ALL"].includes(pattern)), "inactive or unrelated tag ruleset");
-    const types = item.rules.map(({ type }) => type);
-    // Read-only credentials may not see bypass_actors. The independent
-    // control packet must bind a privileged inspection of this exact revision.
-    const audit = packet.tag_rule_audit.find((rule) => rule.id === id);
-    check(audit && item.updated_at === audit.updated_at &&
-      (!Object.hasOwn(item, "bypass_actors") || equal(item.bypass_actors, audit.bypass_actors)),
-    "tag rule audit is missing or stale");
-    if (audit.bypass_actors.length) {
-      check(types.length === 1 && types[0] === "creation", "only isolated creation can have a bypass");
-    }
-    if (types.includes("update") || types.includes("deletion")) {
-      check(!types.includes("creation") && !audit.bypass_actors.length,
-        "tag immutability requires a separate ruleset without bypasses");
-    }
-    for (const type of types) enforced.add(type);
+  check(main.protected === true && main.commit?.sha === request.commit, "frozen protected main moved");
+  const branchRules = await api("/rules/branches/main?per_page=100");
+  check(Array.isArray(branchRules) && ["deletion", "non_fast_forward"].every((type) =>
+    branchRules.some((rule) => rule.type === type)), "missing active main rules");
+  for (const pin of request.rules) {
+    const rule = await api(`/rulesets/${pin.id}`);
+    const scope = rule.conditions?.ref_name;
+    // GitHub can hide bypass actors. Pin the administrator-reviewed revision and
+    // reject any visible bypass on rules that prevent changing or deleting the tag.
+    const visibleBypasses = Object.hasOwn(rule, "bypass_actors");
+    check(number(rule.id) && String(rule.id) === pin.id && rule.updated_at === pin.updated_at &&
+      rule.target === "tag" && rule.enforcement === "active" && Array.isArray(scope?.exclude) &&
+      scope.exclude.length === 0 && Array.isArray(scope.include) && scope.include.some((pattern) =>
+        [REF, "refs/tags/v*", "refs/tags/*", "~ALL"].includes(pattern)) &&
+      Array.isArray(rule.rules) && equal(rule.rules.map(({ type }) => type).sort(), [...pin.types].sort()) &&
+      (pin.types.includes("creation") || !visibleBypasses ||
+        (Array.isArray(rule.bypass_actors) && rule.bypass_actors.length === 0)),
+    "tag ruleset changed or does not protect the release");
   }
-  check(["creation", "deletion", "update"].every((type) => enforced.has(type)), "incomplete active tag protection");
 }
 
-async function packageWorkflow(api) {
-  const workflow = await api("/actions/workflows/package.yml");
-  check(identifier(workflow?.id) && workflow.path === PACKAGE_PATH, "unaccepted package workflow");
-  return workflow;
-}
-
-async function packageBoundary(api, packet) {
-  check(packet.controlled_artifacts_cleared === true, "artifact visibility was not approved");
-  const workflow = await packageWorkflow(api);
-  check(workflow.state === "disabled_manually", "package workflow must remain disabled");
-  const { total_count, workflow_runs } = await api(`/actions/workflows/${workflow.id}/runs?per_page=100`);
-  // Check current attempts for outstanding dispatches and historical reruns.
-  check(Array.isArray(workflow_runs) && total_count === workflow_runs.length &&
-    workflow_runs.every((run) => identifier(run?.id) && run.workflow_id === workflow.id &&
-      run.status === "completed" && typeof run.conclusion === "string" && run.conclusion) &&
-    new Set(workflow_runs.map(({ id }) => id)).size === total_count &&
-    workflow_runs.some(({ id }) => String(id) === packet.run_id),
-  "package workflow is not drained or run inventory is incomplete");
-  const group = await api("/actions/artifacts?per_page=100");
-  // Staging and both rebuild rounds have to be archived outside Actions
-  // before the owner authorizes public visibility. Unknown inventory blocks.
-  check(Array.isArray(group.artifacts) && group.total_count === group.artifacts.length &&
-    group.artifacts.every(({ expired, name }) => expired === true ||
-      (expired === false && typeof name === "string" &&
-        /^nexcab-dev-[1-9][0-9]*-[1-9][0-9]*(?:-(?:linux|windows)-1)?$/.test(name))),
-  "unresolved Actions artifact visibility");
-}
-
-async function source(api, packet, binding, head, lockDigest) {
-  const { source_commit: commit, source_tree: tree } = binding;
-  const { run_id: run, run_attempt: attempt, repository_id: id } = packet;
-  const workflow = await packageWorkflow(api);
-  const job = await api(`/actions/runs/${run}/attempts/${attempt}`);
-  check(String(job.id) === run && String(job.run_attempt) === attempt && job.workflow_id === workflow.id &&
-    [PACKAGE_PATH, `${PACKAGE_PATH}@main`, `${PACKAGE_PATH}@refs/heads/main`].includes(job.path) &&
-    job.event === "workflow_dispatch" && job.status === "completed" && job.conclusion === "success" &&
-    String(job.repository.id) === id && String(job.head_repository.id) === id &&
-    job.head_branch === "main" && job.head_sha === commit, "unaccepted package run");
-  const git = await api(`/git/commits/${commit}`);
-  check(git.sha === commit && git.tree.sha === tree, "source tree changed");
-  if (commit !== head) {
-    const compare = await api(`/compare/${commit}...${head}`);
-    check(compare.status === "ahead" && compare.merge_base_commit.sha === commit, "source is not on protected main");
-  }
-  const lock = await api(`/contents/Cargo.lock?ref=${commit}`);
-  check(lock.type === "file" && lock.path === "Cargo.lock" && lock.encoding === "base64" &&
-    typeof lock.content === "string" && identifier(lock.size), "missing source Cargo.lock");
-  const bytes = Buffer.from(lock.content, "base64");
-  check(bytes.toString("base64") === lock.content.replace(/\n/g, "") && bytes.length === lock.size &&
-    hash(bytes) === lockDigest, "source Cargo.lock changed");
-  if (packet.phase === "activate") return packageBoundary(api, packet);
-  const group = await api(`/actions/runs/${run}/artifacts?per_page=100`);
-  const name = `nexcab-release-${run}-${attempt}`;
-  const artifacts = group.artifacts.filter((item) => item.name === name);
-  check(group.total_count === group.artifacts.length && artifacts.length === 1 && artifacts[0].expired === false &&
-    String(artifacts[0].id) === packet.artifact_id && artifacts[0].digest === packet.artifact_digest,
-  "unavailable or mismatched release artifact");
-}
-
-async function tagState(api, binding, absent) {
+async function liveSource(api, request, now) {
+  await protection(api, request);
+  const workflow = await api("/actions/workflows/release.yml");
+  const run = await api(`/actions/runs/${request.run}/attempts/${request.attempt}`);
+  const started = Date.parse(run.run_started_at);
+  const age = now() - started;
+  check(number(workflow?.id) && workflow.path === WORKFLOW && run.workflow_id === workflow.id &&
+    number(run.id) && String(run.id) === request.run && number(run.run_attempt) &&
+    String(run.run_attempt) === request.attempt && run.event === "push" && run.status === "in_progress" &&
+    run.head_sha === request.commit && number(run.repository?.id) &&
+    String(run.repository.id) === request.repoId && number(run.head_repository?.id) &&
+    String(run.head_repository.id) === request.repoId && number(run.actor?.id) &&
+    String(run.actor.id) === request.owner && number(run.triggering_actor?.id) &&
+    String(run.triggering_actor.id) === request.owner && age >= -60_000 && age < MAX_RUN_AGE,
+  "untrusted, completed or expired release run");
   const refs = await api(`/git/matching-refs/tags/${TAG}`);
-  const found = refs.filter(({ ref }) => ref === REF);
-  check(absent ? !found.length : found.length === 1 && found[0].object.type === "commit" &&
-    found[0].object.sha === binding.source_commit, "tag state conflict");
+  const exact = refs.filter((ref) => ref.ref === REF);
+  check(exact.length === 1 && exact[0].object?.type === "commit" && exact[0].object.sha === request.commit,
+    "missing or mismatched lightweight release tag");
+  const source = await api(`/git/commits/${request.commit}`);
+  check(source.sha === request.commit && typeof source.tree?.sha === "string" &&
+    source.tree.sha.length === 40 && SHA.test(source.tree.sha),
+    "unknown release source tree");
+  return { tree: source.tree.sha, expires: started + MAX_RUN_AGE };
 }
 
-function checkRelease(release, binding, id, draft) {
-  check(identifier(release.id) && (!id || String(release.id) === id) &&
-    release.tag_name === TAG && release.name === TAG && [null, ""].includes(release.body) &&
-    release.target_commitish === binding.source_commit && release.prerelease === false &&
-    release.draft === draft, "release identity or publication state changed");
+async function latestCI(api, request) {
+  const workflow = await api("/actions/workflows/ci.yml");
+  check(number(workflow?.id) && workflow.path === CI, "untrusted CI workflow");
+  const result = await api(`/actions/workflows/${workflow.id}/runs?branch=main&event=push&head_sha=${request.commit}&per_page=100`);
+  check(Array.isArray(result.workflow_runs) && result.workflow_runs.length > 0 &&
+    result.total_count === result.workflow_runs.length, "incomplete or missing CI result");
+  const latest = result.workflow_runs[0];
+  check(latest.workflow_id === workflow.id && latest.event === "push" && latest.head_branch === "main" &&
+    latest.head_sha === request.commit && latest.status === "completed" && latest.conclusion === "success" &&
+    number(latest.repository?.id) && String(latest.repository.id) === request.repoId &&
+    number(latest.head_repository?.id) && String(latest.head_repository.id) === request.repoId,
+  "latest CI for frozen main must pass");
 }
 
-async function readAssets(api, release, assets, publicRead = false) {
-  const options = { privileged: !publicRead, publicRead };
-  const list = await api(`/releases/${release.id}/assets?per_page=100`, options);
-  const missing = new Map(assets);
-  for (const item of list) {
-    const bytes = missing.get(item.name);
-    check(bytes && identifier(item.id) && item.state === "uploaded" && item.size === bytes.length &&
-      item.digest === `sha256:${hash(bytes)}`, "unexpected, incomplete or conflicting asset");
-    const received = await api(`/releases/assets/${item.id}`, { ...options, asset: item.name });
-    check(bytes.equals(received), "downloaded bytes differ");
-    missing.delete(item.name);
-  }
-  return missing;
+function draftMarker(request, tree) {
+  return `NexCab draft ${request.repoId}/${request.run}/${request.commit}/${tree}`;
 }
 
-// Re-read the approved draft after its Actions artifact has been retired.
-// The read-only credential must see the draft. Never borrow a writer here.
-async function draftBundle(api, authorization, directory, visibility) {
-  const { packet, binding } = authorization;
-  const id = packet.draft_release_id;
-  check(packet.phase === "activate" && ID.test(id), "expected a staged release");
-  await packageBoundary(api, packet);
-  const release = await api(`/releases/${id}`);
-  checkRelease(release, binding, id, visibility === "private" ? true : release.draft);
-  check(typeof release.draft === "boolean", "unknown draft state");
-  const expected = new Map([["SHA256SUMS", 48 * 1024], ["summary.json", 48 * 1024]]);
-  const manifest = JSON.parse(packet.manifest);
-  for (const [platform, extension] of [["linux", "tar.gz"], ["windows", "zip"]]) {
-    const name = `nexcab-0.1.0-${platform}-x86_64.${extension}`;
-    const pkg = manifest.packages.find((item) => item.platform === platform);
-    check(pkg?.path === name && identifier(pkg.size), "unexpected package identity");
-    expected.set(name, pkg.size);
-    expected.set(name + ".sha256", 48 * 1024);
-  }
-  const assets = await api(`/releases/${id}/assets?per_page=100`);
-  check(Array.isArray(assets) && assets.length === expected.size, "wrong release inventory");
+function checkRelease(release, request, draft, expectedId) {
+  check(number(release?.id) && (!expectedId || String(release.id) === expectedId) &&
+    release.tag_name === TAG && release.name === TAG && [request.commit, "main"].includes(release.target_commitish) &&
+    release.prerelease === false && release.draft === Boolean(draft) &&
+    (draft ? release.body === draft : [null, ""].includes(release.body)), "release identity or state conflict");
+  return String(release.id);
+}
+
+async function findRelease(api) {
+  const releases = (await api("/releases?per_page=100")).filter((release) => release.tag_name === TAG);
+  check(releases.length <= 1, "duplicate release for the protected tag");
+  return releases[0];
+}
+
+async function inventory(api, draft, { anonymous = false, inProgress = [], originalsOnly = false } = {}) {
+  const list = await api(`/releases/${draft}/assets?per_page=100`, { anonymous });
+  check(Array.isArray(list), "unknown release inventory");
+  const found = new Map();
   const ids = new Set();
-  for (const item of assets) {
-    const limit = expected.get(item.name);
-    check(limit && !ids.has(item.id) && identifier(item.id) && item.state === "uploaded" &&
-      identifier(item.size) && item.size <= limit, "unknown or duplicate draft asset");
-    expected.delete(item.name);
-    ids.add(item.id);
+  for (const asset of list) {
+    const uploaded = asset.state === "uploaded" && number(asset.size) && typeof asset.digest === "string" &&
+      asset.digest.length === 71 && /^sha256:[0-9a-f]{64}$/.test(asset.digest);
+    check(!originalsOnly || !SUMMARY.includes(asset.name), "draft already contains summary files; reconcile manually");
+    check(allowed.has(asset.name) && !found.has(asset.name) && number(asset.id) && !ids.has(asset.id) &&
+      (uploaded || (asset.state === "starter" && inProgress.includes(asset.name))),
+    "extra, duplicate or incomplete release asset");
+    found.set(asset.name, asset);
+    ids.add(asset.id);
   }
+  return found;
+}
+
+function checkMetadata(asset, expected) {
+  check(asset && asset.size === expected.length && asset.digest === `sha256:${hash(expected)}`,
+    "release asset metadata differs from approved bytes");
+}
+
+async function readAsset(api, list, name, anonymous = false) {
+  const entry = list.get(name);
+  check(entry, "missing release asset");
+  const bytes = await api(`/releases/assets/${entry.id}`, { asset: name, anonymous });
+  checkMetadata(entry, bytes);
+  return bytes;
+}
+
+function local(dir, required) {
+  check(typeof dir === "string" && fs.lstatSync(dir).isDirectory(), "invalid local package directory");
+  check(equal(fs.readdirSync(dir).sort(), [...required].sort()), "unexpected local package directory contents");
+  return new Map([...required].map((name) => {
+    const file = path.join(dir, name);
+    const stat = fs.lstatSync(file);
+    check(stat.isFile() && stat.nlink === 1 && number(stat.size), "invalid local package file");
+    return [name, fs.readFileSync(file)];
+  }));
+}
+
+function pair(platform, assets) {
+  const [name, sidecar] = names(platform);
+  const bytes = assets.get(name);
+  const digest = hash(bytes);
+  check(bytes.length > 0 && assets.get(sidecar).equals(Buffer.from(`${digest}  ${name}\n`)),
+    "package SHA-256 sidecar differs from the original");
+  return { bytes: bytes.length, digest };
+}
+
+function proofs(env) {
+  return new Map(PLATFORMS.map((platform) => {
+    const key = platform.toUpperCase();
+    const digest = env[`${key}_SHA256`];
+    const bytes = env[`${key}_BYTES`];
+    check(typeof digest === "string" && DIGEST.test(digest) && digest.length === 64 && id(bytes),
+      "missing independent rebuild evidence");
+    return [platform, { digest, bytes: Number(bytes) }];
+  }));
+}
+
+function summary(bundle, request, tree, approved) {
+  const report = JSON.parse(bundle.get("summary.json").toString("utf8"));
+  check(report.channel === "release" && report.version === VERSION && report.source_commit === request.commit &&
+    report.source_tree === tree && report.dirty === false && report.release_authorized === false &&
+    Array.isArray(report.packages) && report.packages.length === PLATFORMS.length, "summary source mismatch");
+  let sums = "";
+  for (const [index, platform] of PLATFORMS.entries()) {
+    const [name, sidecar] = names(platform);
+    const proof = approved.get(platform);
+    check(equal(pair(platform, bundle), proof), "final package differs from independent rebuild");
+    const record = report.packages[index];
+    const side = bundle.get(sidecar);
+    check(record?.platform === platform && record.arch === "x86_64" && record.version === VERSION &&
+      record.path === name && record.sha256 === proof.digest && record.bytes === proof.bytes &&
+      equal(record.sidecar, { path: sidecar, bytes: side.length, sha256: hash(side) }) &&
+      equal(record.rebuild, { bytes: proof.bytes, sha256: proof.digest, identical: true,
+        workflow_run_id: request.run, workflow_run_attempt: request.attempt }), "summary rebuild record mismatch");
+    sums += `${proof.digest}  ${name}\n`;
+  }
+  check(bundle.get("SHA256SUMS").equals(Buffer.from(sums)), "final SHA256SUMS mismatch");
+}
+
+async function matches(api, draft, expected, anonymous = false) {
+  const list = await inventory(api, draft, { anonymous });
+  check(list.size === expected.size, "incomplete or extra release assets");
+  for (const [name, bytes] of expected) {
+    check(bytes.equals(await readAsset(api, list, name, anonymous)), "release asset differs from verified original");
+  }
+}
+
+function savePackages(directory, assets) {
   fs.mkdirSync(directory, { mode: 0o700 });
-  for (const item of assets) {
-    const bytes = await api(`/releases/assets/${item.id}`, { asset: item.name });
-    check(bytes.length === item.size && item.digest === "sha256:" + hash(bytes), "changed draft asset");
-    fs.writeFileSync(path.join(directory, item.name), bytes, { flag: "wx", mode: 0o600 });
-  }
-}
-
-// The caller supplies a protected, separately authorized token only in the writer.
-// In particular the read-only job cannot assume that a listing includes drafts.
-async function perform(api, evidence, head, write, note = console.log, visibility) {
-  const { packet, binding, assets } = evidence;
-  const { phase, draft_release_id: draft } = packet;
-  const current = () => check(Date.now() < Date.parse(packet.expires_at), "phase authorization expired");
-  check(!write || phase !== "activate" || visibility === "public", "private activation is read-only");
-  await protection(api, packet, head, visibility);
-  await source(api, packet, binding, head, evidence.lock_sha256);
-  await tagState(api, binding, phase === "tag");
-  current();
-  if (!write) return note("Verified original package bytes, source, protections and external custody.");
-  const privileged = { privileged: true };
-  const releases = (await api("/releases?per_page=100", privileged)).filter((r) => r.tag_name === TAG);
-  check(draft ? releases.length === 1 && String(releases[0].id) === draft : releases.length === 0,
-    "missing, duplicate or unexpected release");
-  let release = releases[0];
-  async function change(method, route, options, label) {
-    await protection(api, packet, head, visibility);
-    if (phase === "activate") await packageBoundary(api, packet);
-    await tagState(api, binding, phase === "tag");
-    current();
-    note(`Requesting ${label}. If interrupted, reconcile remotely before any further action.`);
-    return api(route, { ...privileged, method, ...options });
-  }
-  if (phase === "tag") {
-    await change("POST", "/git/refs", { json: { ref: REF, sha: binding.source_commit } }, "tag creation");
-    await tagState(api, binding, false);
-    return note("Tag target confirmed. Record tag-created externally before release-verify.");
-  }
-
-  if (!draft) {
-    const json = { tag_name: TAG, target_commitish: binding.source_commit, name: TAG, body: "",
-      draft: true, prerelease: false, generate_release_notes: false };
-    release = await change("POST", "/releases", { json }, "private draft");
-    checkRelease(release, binding, null, true);
-    note(`Created draft id ${release.id}.`);
-  }
-  const id = String(release.id);
-  const staged = phase === "stage";
-  checkRelease(release, binding, id, staged || release.draft);
-  if (release.draft) {
-    const missing = await readAssets(api, release, assets);
-    if (staged) {
-      for (const [name, upload] of missing) {
-        checkRelease(await api(`/releases/${id}`, privileged), binding, id, true);
-        await change("POST", `/releases/${id}/assets?name=${encodeURIComponent(name)}`, { upload }, `upload of ${name}`);
-        note(`Upload acknowledged for ${name}.`);
+  try {
+    for (const platform of PLATFORMS) {
+      const subdir = path.join(directory, platform);
+      fs.mkdirSync(subdir, { mode: 0o700 });
+      for (const name of names(platform)) {
+        fs.writeFileSync(path.join(subdir, name), assets.get(name), { flag: "wx", mode: 0o600 });
       }
-      checkRelease(await api(`/releases/${id}`, privileged), binding, id, true);
-      check(!(await readAssets(api, release, assets)).size, "incomplete draft");
-      await tagState(api, binding, false);
-      return note(`Draft ${id} verified. Custodian must atomically record published and reset-consumed.`);
     }
-    check(!missing.size, "activation requires all verified assets");
-    checkRelease(await api(`/releases/${id}`, privileged), binding, id, true);
-    const activated = await change("PATCH", `/releases/${id}`, { json: { draft: false } }, "public activation");
-    checkRelease(activated, binding, id, false);
+  } catch (error) {
+    fs.rmSync(directory, { recursive: true });
+    throw error;
   }
-  // Repeat activation after an uncertain response is read-only if already public.
-  const visible = await api(`/releases/tags/${TAG}`, { publicRead: true });
-  checkRelease(visible, binding, id, false);
-  check(!(await readAssets(api, visible, assets, true)).size, "incomplete public assets");
-  await tagState(api, binding, false);
-  note(`Public release ${id} and all six anonymous downloads confirmed.`);
 }
 
-async function main(mode, env) {
-  const request = context(env);
-  const { CUSTODY: raw, CUSTODY_SHA256: pin } = env;
-  const { REPOSITORY_VISIBILITY: visibility } = env;
-  check(visibility === "private" || (request.phase === "activate" && visibility === "public"),
-    "unexpected release visibility");
-  const authorization = verifyPacket(raw, pin, request);
-  if (mode === "select") {
-    const artifact = request.phase === "activate" ? "" : `artifact=${authorization.packet.artifact_id}\n`;
-    fs.appendFileSync(env.GITHUB_OUTPUT, `${artifact}pin=${pin}\n`);
+async function main(mode, env, fetchImpl = fetch, now = Date.now) {
+  check(["gate", "stage", "compare", "fetch", "publish"].includes(mode), "invalid release command");
+  const request = context(env, JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, "utf8")));
+  const api = client(request.repository, env.RELEASE_TOKEN, fetchImpl);
+  const { tree, expires } = await liveSource(api, request, now);
+  const marker = draftMarker(request, tree);
+  const output = (text) => fs.appendFileSync(env.GITHUB_OUTPUT, text);
+  const current = () => check(now() < expires, "release run expired before mutation");
+  async function refresh() {
+    check((await liveSource(api, request, now)).tree === tree, "release source tree changed");
+  }
+  if (mode === "gate") {
+    await latestCI(api, request);
+    let release = await findRelease(api);
+    if (!release) {
+      await refresh();
+      await latestCI(api, request);
+      release = await findRelease(api);
+      if (!release) {
+        current();
+        release = await api("/releases", { method: "POST", json: {
+          tag_name: TAG, name: TAG, target_commitish: request.commit, body: marker,
+          draft: true, prerelease: false, generate_release_notes: false,
+        } });
+      }
+    }
+    const verified = checkRelease(release, request, marker);
+    await inventory(api, verified, { originalsOnly: true });
+    output(`draft=${verified}\ntree=${tree}\nattempt=${request.attempt}\n`);
     return;
   }
-  const write = mode === "write";
-  check((write || mode === "verify") && (write ? env.PRECHECK_PIN === pin && env.PUBLISH_TOKEN : !env.PUBLISH_TOKEN),
-    "missing independent verification or permission mismatch");
-  const directory = path.join(env.RUNNER_TEMP, "bundle");
-  if (request.phase === "activate") {
-    check(!write || visibility === "public", "private activation is read-only");
-    check(env.DRAFT_READER && env.DRAFT_READER !== env.PUBLISH_TOKEN, "independent draft reader required");
-    // Source checks need actions:read. Asset reads use a separate reader.
-    const owner = client(request.repository, env.READ_TOKEN);
-    const reader = client(request.repository, env.DRAFT_READER);
-    const read = (route, options) => route.startsWith("/actions/") ? owner(route, options) : reader(route, options);
-    await draftBundle(read, authorization, directory, visibility);
+
+  const draft = env.RELEASE_DRAFT;
+  check(id(draft) && env.RELEASE_TREE === tree && env.RELEASE_ATTEMPT === request.attempt,
+    "missing or mismatched gate result");
+  const verifyDraft = async () => checkRelease(await api(`/releases/${draft}`), request, marker, draft);
+  await verifyDraft();
+
+  async function upload(assets, options) {
+    const prior = await inventory(api, draft, options);
+    for (const [name, bytes] of assets) {
+      if (prior.has(name)) {
+        check(bytes.equals(await readAsset(api, prior, name)), "existing asset differs from the original");
+      }
+    }
+    for (const [name, bytes] of assets) {
+      if (prior.has(name)) continue;
+      await refresh();
+      const latest = await inventory(api, draft, options);
+      await verifyDraft();
+      check(!latest.has(name), "missing asset appeared before upload");
+      // GitHub rejects a conflicting asset name. A lost response must never trigger an overwrite or deletion.
+      current();
+      await api(`/releases/${draft}/assets?name=${encodeURIComponent(name)}`, { method: "POST", upload: bytes });
+    }
   }
-  const evidence = verifyCustody(raw, pin, request, directory);
-  await perform(client(request.repository, env.READ_TOKEN, env.PUBLISH_TOKEN), evidence, env.GITHUB_SHA,
-    write, console.log, visibility);
+
+  if (mode === "stage" || mode === "compare") {
+    const platform = env.PACKAGE_PLATFORM;
+    check(PLATFORMS.includes(platform), "invalid package platform");
+    const assets = local(env.PACKAGE_DIR, names(platform));
+    const proof = pair(platform, assets);
+    const inProgress = names(PLATFORMS.find((other) => other !== platform));
+    const options = { inProgress, originalsOnly: true };
+    if (mode === "stage") await upload(assets, options);
+    const list = await inventory(api, draft, options);
+    for (const [name, bytes] of assets) {
+      check(bytes.equals(await readAsset(api, list, name)), "native rebuild or staged bytes differ");
+    }
+    await verifyDraft();
+    if (mode === "compare") output(`digest=${proof.digest}\nbytes=${proof.bytes}\n`);
+    return;
+  }
+
+  const approved = proofs(env);
+  const originals = new Map();
+  const list = await inventory(api, draft, { originalsOnly: true });
+  if (mode === "fetch") check(list.size === packages.length, "draft does not contain exactly the four platform files");
+  for (const name of packages) originals.set(name, await readAsset(api, list, name));
+  for (const platform of PLATFORMS) {
+    check(equal(pair(platform, originals), approved.get(platform)), "draft package differs from independent rebuild");
+  }
+  if (mode === "fetch") {
+    await verifyDraft();
+    savePackages(env.BUNDLE_DIR, originals);
+    return;
+  }
+
+  const bundle = local(env.BUNDLE_DIR, allowed);
+  summary(bundle, request, tree, approved);
+  for (const [name, bytes] of originals) check(bytes.equals(bundle.get(name)), "summary replaced an original file");
+  await latestCI(api, request);
+  await upload(new Map(SUMMARY.map((name) => [name, bundle.get(name)])));
+  await matches(api, draft, bundle);
+  await refresh();
+  await latestCI(api, request);
+  const finalAssets = await inventory(api, draft);
+  check(finalAssets.size === bundle.size, "complete release assets are required");
+  for (const [name, bytes] of bundle) checkMetadata(finalAssets.get(name), bytes);
+  await verifyDraft();
+  current();
+  let published;
+  try {
+    published = await api(`/releases/${draft}`, { method: "PATCH", json: { draft: false, body: "" } });
+  } catch {
+    throw new Rejected("Publication outcome is uncertain. Inspect the actual Release before acting.");
+  }
+  try {
+    checkRelease(published, request, null, draft);
+    checkRelease(await api(`/releases/tags/${TAG}`, { anonymous: true }), request, null, draft);
+    await matches(api, draft, bundle, true);
+  } catch {
+    throw new Rejected("Publication was acknowledged but public verification failed. Inspect the actual Release and downloads.");
+  }
 }
 
 if (require.main === module) {
   main(process.argv[2], process.env).catch((error) => {
-    console.error(error instanceof Rejected ? error.message : "Release input, evidence or transport check failed.");
-    console.error("Stop. Preserve partial results and reconcile the tag, draft, assets and external ledger.");
+    console.error(error instanceof Rejected ? error.message : "Release input or transport check failed.");
+    console.error("Stop and reconcile the protected tag, draft or public assets. Preserve all remote files.");
     process.exitCode = 1;
   });
 }
 
-module.exports = { context, client, draftBundle, perform, main };
+module.exports = { context, client, main };

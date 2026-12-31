@@ -1,24 +1,14 @@
 #!/usr/bin/env node
 'use strict';
 
-/**
- * Local version and release-input consistency checks for NexCab.
- *
- * Modes:
- *   dev       workspace version/source, channel display and actual binary output
- *   pr        dev checks plus trusted baseline/manifest drift and declaration
- *   candidate candidate version/tag/package manifest checks
- *   tag       formal tag version/source/package manifest checks
- *
- * The checker never creates tags, pushes, uploads, signs, or approves a
- * release. Protected branches, approval authority and release credentials are
- * external controls and are reported as external checks only.
- */
-
+// Read-only source, version and local tag checks.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { parseArgs: parseOptions } = require('node:util');
+const { parseStrictJson, parseToml } = require('../lib/metadata.js');
+const { inputDigest } = require('../build/package.js');
 
 const PROTECTED_SAMPLE_PREFIX = 'docs/protocols/samples/';
 const PROTECTED_FILES = new Set([
@@ -26,6 +16,9 @@ const PROTECTED_FILES = new Set([
   'crates/protocol/src/message.rs',
   'crates/protocol/src/enrollment.rs',
   'crates/protocol/src/admin.rs',
+  'crates/protocol/src/frame.rs',
+  'crates/protocol/src/framing.rs',
+  'crates/protocol/src/raw.rs',
   'crates/daemon/src/storage.rs',
   'crates/daemon/src/maintenance.rs',
   'crates/platform/src/paths.rs',
@@ -56,119 +49,100 @@ const PROTECTED_CHECKER_FILES = new Set([
   'tests/checks/test-release-workflow.js',
   'crates/platform/build.rs',
   '.dockerignore',
+  '.gitattributes',
+  'LICENSE',
+  'rust-toolchain.toml',
+  'Cargo.toml',
+  'Cargo.lock',
   'package.json',
   'package-lock.json',
 ]);
 
 // Cover both sides of layout changes, including tooling newly added below a protected root.
 function isProtectedTool(file) {
-  return PROTECTED_CHECKER_FILES.has(file) ||
-    ['.github/workflows/', 'packaging/', 'scripts/build/', 'scripts/lib/'].some((prefix) => file.startsWith(prefix)) ||
-    (['scripts/release/', 'tests/release/', 'tests/build/'].some((prefix) => file.startsWith(prefix)) &&
-      ['.js', '.mjs', '.cjs'].some((suffix) => file.endsWith(suffix)));
+  if (/\.md$/i.test(file) && /^(scripts|tests)\//.test(file) &&
+      !file.startsWith('scripts/build/packaging/')) {
+    return false;
+  }
+  return PROTECTED_CHECKER_FILES.has(file) || /^crates\/[^/]+\/Cargo\.toml$/.test(file) ||
+    ['.github/workflows/', '.github/actions/', '.cargo/', 'packaging/', 'scripts/build/',
+      'scripts/lib/', 'scripts/release/', 'tests/release/', 'tests/build/'].some((prefix) => file.startsWith(prefix));
 }
+
+function isProtected(file) {
+  return isProtectedContract(file) || isProtectedTool(file);
+}
+
 const DECLARATION_FIELDS = [
-  ['object', '对象与触发契约'],
-  ['values', '旧值/新值'],
-  ['compatibility', '兼容方向与支持窗口'],
-  ['rejection', '失效或拒绝方式'],
-  ['samples', '测试与固定样本'],
-  ['migration', '迁移与回退'],
-  ['approver', '审批人'],
+  ['impact', '影响'],
+  ['compatibility', '兼容性'],
+  ['verification', '验证'],
 ];
+const TAG_MODES = ['candidate', 'release', 'tag'];
+const SOURCE_MODES = [...TAG_MODES, 'freeze'];
+const STABLE_VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+const CANDIDATE_VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-rc\.[1-9][0-9]*$/;
 
 function usage() {
   return `Usage: node scripts/checks/versions.js [options]
 
-Options:
-  --mode <dev|pr|candidate|tag>   Check input class (default: dev)
-  --root <path>                   Cargo workspace root (default: repository root)
-  --baseline <git-rev>            Trusted baseline commit (required for pr unless --frozen)
-  --frozen <path>                 Trusted frozen baseline manifest outside candidate root
-  --declaration <path>            Compatibility impact declaration (JSON or Markdown)
-  --manifest <path>               Platform package manifest (required for candidate/tag)
-  --released <path>               Previously released package/tag ledger fixture (JSON)
-  --tag <name>                    Candidate/formal tag input (vX.Y.Z-rc.N or vX.Y.Z)
-  --bin-nexcab <path>             Use this executable instead of cargo run
-  --bin-nexcabd <path>            Use this executable instead of cargo run
-  --check-ci                      Also verify hard-coded CI version assertions
-  --json                          Print machine-readable JSON only
-  --help                          Show this help
+  --mode <dev|pr|candidate|release|tag|freeze>  Default: dev
+  --root <path>             Cargo workspace root
+  --tag <name>              Required in candidate, release and tag modes
+  --baseline <commit>       Full commit ID of the trusted comparison baseline
+  --frozen <path>           Compare with the unedited freeze output held outside the checkout
+  --declaration <path>      Compatibility impact (JSON or Markdown)
+  --bin-nexcab <path>       Read the development CLI version from this executable
+  --bin-nexcabd <path>      Read the development daemon version from this executable
+  --check-ci                Also verify hard-coded CI version assertions
+  --json                    Print machine-readable output
+  --help                    Show this help
 `;
 }
 
-function parseArgs(argv) {
-  const options = {
-    mode: 'dev',
-    root: path.resolve(__dirname, '../..'),
-    baseline: null,
-    frozen: null,
-    declaration: null,
-    manifest: null,
-    released: null,
-    tag: null,
-    binNexcab: null,
-    binNexcabd: null,
-    checkCi: false,
-    json: false,
+function parseArgs(args) {
+  const text = ['mode', 'root', 'baseline', 'frozen', 'declaration', 'tag', 'bin-nexcab', 'bin-nexcabd'];
+  const { values, tokens } = parseOptions({
+    args,
+    tokens: true,
+    options: {
+      ...Object.fromEntries(text.map((name) => [name, { type: 'string' }])),
+      'check-ci': { type: 'boolean' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  });
+  const names = tokens.map(({ name }) => name);
+  if (new Set(names).size !== names.length) throw new Error('duplicate option');
+  if (values.help) return { help: true };
+  const mode = values.mode ?? 'dev';
+  if (!['dev', 'pr', ...SOURCE_MODES].includes(mode)) throw new Error(`unsupported mode: ${mode}`);
+  if (text.some((name) => Object.hasOwn(values, name) && !values[name].trim())) {
+    throw new Error('options must have a nonempty value');
+  }
+  const tagMode = TAG_MODES.includes(mode);
+  if (tagMode !== Boolean(values.tag)) throw new Error('--tag is required in candidate, release and tag modes only');
+  const comparison = values.baseline || values.frozen || values.declaration;
+  if (comparison && mode === 'dev') throw new Error('use pr or release source modes for baseline comparison');
+  if (mode === 'freeze' && (values.declaration || values['check-ci'])) {
+    throw new Error('freeze accepts only --root, --baseline, --frozen and --json');
+  }
+  if (values.baseline && !isCommitHex(values.baseline)) throw new Error('--baseline requires a full Git commit ID');
+  if (mode !== 'dev' && (values['bin-nexcab'] || values['bin-nexcabd'])) {
+    throw new Error('--bin-nexcab and --bin-nexcabd are available in dev mode');
+  }
+  return {
+    mode,
+    root: path.resolve(values.root ?? path.resolve(__dirname, '../..')),
+    tag: values.tag,
+    baseline: values.baseline,
+    frozen: values.frozen && path.resolve(values.frozen),
+    declaration: values.declaration && path.resolve(values.declaration),
+    binNexcab: values['bin-nexcab'] && path.resolve(values['bin-nexcab']),
+    binNexcabd: values['bin-nexcabd'] && path.resolve(values['bin-nexcabd']),
+    checkCi: values['check-ci'],
+    json: values.json,
   };
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    const next = () => {
-      index += 1;
-      if (index >= argv.length) {
-        throw new Error(`missing value for ${arg}`);
-      }
-      return argv[index];
-    };
-    switch (arg) {
-      case '--mode':
-        options.mode = next();
-        break;
-      case '--root':
-        options.root = path.resolve(next());
-        break;
-      case '--baseline':
-        options.baseline = next();
-        break;
-      case '--frozen':
-        options.frozen = path.resolve(next());
-        break;
-      case '--declaration':
-        options.declaration = path.resolve(next());
-        break;
-      case '--manifest':
-        options.manifest = path.resolve(next());
-        break;
-      case '--released':
-        options.released = path.resolve(next());
-        break;
-      case '--tag':
-        options.tag = next();
-        break;
-      case '--bin-nexcab':
-        options.binNexcab = path.resolve(next());
-        break;
-      case '--bin-nexcabd':
-        options.binNexcabd = path.resolve(next());
-        break;
-      case '--check-ci':
-        options.checkCi = true;
-        break;
-      case '--json':
-        options.json = true;
-        break;
-      case '--help':
-      case '-h':
-        return { help: true };
-      default:
-        throw new Error(`unknown option: ${arg}`);
-    }
-  }
-  if (!['dev', 'pr', 'candidate', 'tag'].includes(options.mode)) {
-    throw new Error(`unsupported mode: ${options.mode}`);
-  }
-  return options;
 }
 
 function run(command, args, options = {}) {
@@ -177,6 +151,8 @@ function run(command, args, options = {}) {
     env: options.env || process.env,
     encoding: 'utf8',
     stdio: options.stdio || ['ignore', 'pipe', 'pipe'],
+    maxBuffer: options.maxBuffer,
+    timeout: options.timeout,
   });
   if (result.error) {
     return { ok: false, status: null, stdout: '', stderr: result.error.message };
@@ -189,8 +165,12 @@ function run(command, args, options = {}) {
   };
 }
 
+process.env.GIT_NO_LAZY_FETCH = '1';
+process.env.GIT_NO_REPLACE_OBJECTS = '1';
+const gitEnvironment = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+
 function git(root, args) {
-  return run('git', ['-C', root, ...args]);
+  return run('git', ['-C', root, ...args], { env: gitEnvironment, maxBuffer: 16 * 1024 * 1024, timeout: 30_000 });
 }
 
 function sha256File(file) {
@@ -217,7 +197,7 @@ function gitRefState(root, ref) {
 }
 
 function gitResolve(root, rev) {
-  const result = git(root, ['rev-parse', '--verify', rev]);
+  const result = git(root, ['rev-parse', '--verify', '--end-of-options', rev]);
   if (!result.ok) {
     return {
       ok: false,
@@ -228,10 +208,6 @@ function gitResolve(root, rev) {
   return { ok: true, value: result.stdout.trim(), error: null };
 }
 
-function normalizeSlashes(value) {
-  return value.split(path.sep).join('/');
-}
-
 function isInside(child, parent) {
   const relative = path.relative(parent, child);
   return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
@@ -239,132 +215,108 @@ function isInside(child, parent) {
 
 function readJson(file, object) {
   try {
-    return { ok: true, value: JSON.parse(fs.readFileSync(file, 'utf8')) };
+    return { ok: true, value: parseStrictJson(fs.readFileSync(file)) };
   } catch (error) {
     return { ok: false, error: `${object}: cannot parse ${file}: ${error.message}` };
   }
 }
 
-function nonEmpty(value) {
-  if (typeof value === 'string') {
-    return value.trim().length > 0;
-  }
-  if (Array.isArray(value)) {
-    return value.length > 0 && value.every((entry) => nonEmpty(entry));
-  }
-  if (value && typeof value === 'object') {
-    return Object.keys(value).length > 0 && Object.values(value).every((entry) => nonEmpty(entry));
-  }
-  return false;
+function isText(value) {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 function parseDeclaration(file) {
-  if (!file) {
-    return { ok: false, value: null, error: 'no declaration file supplied' };
-  }
-  if (!fs.existsSync(file)) {
-    return { ok: false, value: null, error: `declaration file not found: ${file}` };
-  }
-  const text = fs.readFileSync(file, 'utf8');
+  let value;
   if (file.endsWith('.json')) {
     const parsed = readJson(file, 'change-declaration');
-    if (!parsed.ok) {
-      return parsed;
+    if (!parsed.ok) return parsed;
+    value = parsed.value;
+  } else {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+      return { ok: false, error: error.message };
     }
-    const value = {};
-    const failures = [];
-    for (const [key, label] of DECLARATION_FIELDS) {
-      if (!nonEmpty(parsed.value[key])) {
-        failures.push(label);
-      }
-      value[key] = parsed.value[key];
-    }
-    if (failures.length > 0) {
-      return { ok: false, value, error: `missing or empty required fields: ${failures.join(', ')}` };
-    }
-    return { ok: true, value, error: null };
-  }
-  const sections = new Map();
-  let active = null;
-  for (const line of text.split(/\r?\n/)) {
-    const heading = line.match(/^\s*(?:#{1,6}\s+|(?:\d+\.\s+)?\*\*)(.+?)(?:\*\*)?\s*$/)
-      || line.match(/^\s*\d+\.\s+(.+?)\s*$/);
-    if (heading) {
-      let matched = null;
-      for (const [key, label] of DECLARATION_FIELDS) {
-        if (heading[1].includes(label) || (key === 'values' && heading[1].includes('新值')) || (key === 'approver' && heading[1].includes('审批'))) {
-          matched = key;
-          break;
-        }
-      }
-      active = matched;
-      if (active) {
+    const sections = new Map();
+    let active = null;
+    for (const line of text.split(/\r?\n/)) {
+      const heading = /^\s*#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+      if (heading) {
+        const label = heading[1].trim().toLowerCase();
+        active = DECLARATION_FIELDS.find(([key, name]) => label === key || label === name)?.[0];
+        if (!active) continue;
+        if (sections.has(active)) return { ok: false, error: `duplicate heading: ${active}` };
         sections.set(active, []);
+      } else if (active) {
+        sections.get(active).push(line);
       }
-      continue;
     }
-    if (active) {
-      sections.get(active).push(line);
-    }
+    value = Object.fromEntries([...sections].map(([key, lines]) => [key, lines.join('\n')]));
   }
-  const value = {};
-  const failures = [];
-  for (const [key, label] of DECLARATION_FIELDS) {
-    const content = (sections.get(key) || []).join('\n').trim();
-    value[key] = content;
-    if (content.length === 0) {
-      failures.push(label);
-    }
-  }
-  if (failures.length > 0) {
-    return { ok: false, value, error: `missing or empty required fields: ${failures.join(', ')}` };
-  }
-  return { ok: true, value, error: null };
+  const missing = DECLARATION_FIELDS.map(([key]) => key).filter((key) => !isText(value?.[key]));
+  return missing.length
+    ? { ok: false, error: `missing or empty required fields: ${missing.join(', ')}` }
+    : { ok: true };
 }
 
-function readCargoMetadata(root) {
-  const manifest = path.join(root, 'Cargo.toml');
-  const result = run('cargo', ['metadata', '--locked', '--no-deps', '--format-version', '1', '--manifest-path', manifest], { cwd: root });
-  if (!result.ok) {
-    return { ok: false, error: `cargo metadata failed: ${result.stderr.trim() || result.stdout.trim()}`, metadata: null };
-  }
+function checkWorkspace(add, root) {
+  let workspace;
+  let lock;
   try {
-    return { ok: true, error: null, metadata: JSON.parse(result.stdout) };
+    workspace = parseToml(fs.readFileSync(path.join(root, 'Cargo.toml'))).workspace;
+    lock = parseToml(fs.readFileSync(path.join(root, 'Cargo.lock')));
   } catch (error) {
-    return { ok: false, error: `cargo metadata returned invalid JSON: ${error.message}`, metadata: null };
+    add('workspace-source', 'Cargo.toml and Cargo.lock', error.message, 'readable workspace manifest and lockfile', false,
+      'repair the workspace manifest or lockfile');
+    return null;
   }
+
+  const version = workspace?.package?.version;
+  const versionOk = typeof version === 'string' && version === version.trim() &&
+    (STABLE_VERSION.test(version) || CANDIDATE_VERSION.test(version));
+  add('workspace-version', 'root Cargo [workspace.package]', String(version), 'X.Y.Z or X.Y.Z-rc.N', versionOk,
+    'set the workspace product version in the root manifest');
+
+  const entries = workspace?.members;
+  if (!Array.isArray(entries) || entries.length === 0 || new Set(entries).size !== entries.length ||
+      entries.some((member) => typeof member !== 'string' || !/^[\w-]+(?:\/[\w-]+)*$/.test(member))) {
+    add('workspace-members', 'root Cargo [workspace].members', 'invalid member list', 'unique explicit workspace member paths', false,
+      'list every member manifest explicitly in Cargo.toml');
+    return null;
+  }
+  const names = new Set();
+  const nonInheriting = [];
+  for (const member of entries) {
+    try {
+      const pkg = parseToml(fs.readFileSync(path.join(root, member, 'Cargo.toml'))).package;
+      if (!/^[\w-]+$/.test(pkg?.name ?? '') || names.has(pkg.name)) throw new Error('invalid or duplicate package name');
+      names.add(pkg.name);
+      if (pkg.version?.workspace !== true) nonInheriting.push(pkg.name);
+    } catch (error) {
+      add('workspace-members', member, error.message, 'readable and unique workspace member', false,
+        'repair the workspace member Cargo.toml');
+    }
+  }
+  add('member-version-inheritance', entries.length + ' workspace members',
+    nonInheriting.join(', ') || 'all members inherit the version', 'version.workspace = true in every member',
+    nonInheriting.length === 0 && names.size === entries.length,
+    'inherit the root product version in each member manifest');
+
+  const localEntries = Array.isArray(lock.package) ? lock.package.filter((entry) => !Object.hasOwn(entry, 'source')) : [];
+  const inconsistent = [...names].filter((name) => {
+    const matches = localEntries.filter((entry) => entry.name === name);
+    return matches.length !== 1 || matches[0].version !== version;
+  });
+  add('workspace-lock-versions', 'Cargo.lock', inconsistent.join(', ') || 'all members match the workspace version',
+    'one local lockfile entry at the workspace version per member', inconsistent.length === 0 && names.size === entries.length && versionOk,
+    'regenerate Cargo.lock for the current workspace version');
+  return versionOk ? version : null;
 }
 
-function memberInheritsVersion(manifestPath) {
-  const text = fs.readFileSync(manifestPath, 'utf8');
-  let inPackage = false;
-  let inherits = false;
-  let explicitVersion = false;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, '').trim();
-    if (line.startsWith('[') && line.endsWith(']')) {
-      inPackage = line === '[package]';
-      continue;
-    }
-    if (!inPackage || line.length === 0) {
-      continue;
-    }
-    const compact = line.replace(/\s+/g, '');
-    if (compact === 'version.workspace=true' || compact === 'package.version.workspace=true') {
-      inherits = true;
-    } else if (/^version\s*=/.test(line)) {
-      explicitVersion = true;
-    }
-  }
-  return inherits && !explicitVersion;
-}
-
-function detectChannelDisplay(version, mode, sha, dirty) {
-  if (mode === 'dev' || mode === 'pr') {
-    const suffix = dirty ? '.dirty' : '';
-    return `${version}+dev.${sha || 'unknown'}${suffix}`;
-  }
-  return version;
+function devDisplay(version, { shaFull, dirty }) {
+  const sha = shaFull?.slice(0, 12) ?? 'unknown';
+  return version + '+dev.' + sha + (dirty ? '.dirty' : '');
 }
 
 function checkBinaryOutput(add, object, binName, binPath, root, expectedDisplay) {
@@ -420,513 +372,246 @@ function checkCiAssertions(add, root, expectedDisplay) {
   );
 }
 
-function gitFileHash(root, commit, file) {
-  const listing = git(root, ['--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', file]);
-  if (!listing.ok) {
-    return { ok: false, hash: null, error: listing.error || listing.stderr.trim() || `git ls-tree exited ${listing.status}` };
+function gitInventory(root, commit) {
+  const listing = git(root, ['ls-tree', '-r', '-z', '--full-tree', commit]);
+  if (!listing.ok) throw new Error(`git ls-tree failed: ${listing.stderr.trim()}`);
+  const blobs = new Map();
+  for (const record of listing.stdout.split('\0').filter(Boolean)) {
+    const entry = /^(\d+) (\w+) ([0-9a-f]{40})\t([\s\S]+)$/.exec(record);
+    if (!entry) throw new Error('invalid Git tree record');
+    const [, mode, type, object, file] = entry;
+    if (!isProtected(file)) continue;
+    if (type !== 'blob' || !['100644', '100755'].includes(mode)) {
+      throw new Error(`expected regular Git file: ${file}`);
+    }
+    blobs.set(file, object);
   }
-  if (listing.stdout === '') {
-    return { ok: true, hash: null, error: null };
-  }
-  const record = /^100(?:644|755) blob [0-9a-f]{40}\t([^\0]+)\0$/.exec(listing.stdout);
-  if (!record || record[1] !== file || record[0] !== listing.stdout) {
-    return { ok: false, hash: null, error: 'expected one exact regular Git blob' };
-  }
-  const result = spawnSync('git', ['-C', root, 'show', `${commit}:${file}`], {
-    encoding: null,
-    stdio: ['ignore', 'pipe', 'pipe'],
+  return blobs;
+}
+
+function baselineHashes(root, inventory) {
+  const objects = [...new Set(inventory.values())];
+  if (objects.length === 0) return new Map();
+  const result = spawnSync('git', ['-C', root, 'cat-file', '--batch'], {
+    input: objects.join('\n') + '\n',
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 30_000,
+    env: gitEnvironment,
   });
-  if (!result.error && result.status === 0 && result.stdout) {
-    return { ok: true, hash: crypto.createHash('sha256').update(result.stdout).digest('hex'), error: null };
+  if (result.error || result.status !== 0) {
+    throw new Error(`git cat-file failed: ${result.error?.message || result.stderr.toString().trim()}`);
   }
-  return { ok: false, hash: null, error: result.error?.message
-    || result.stderr?.toString('utf8').trim() || `git show exited ${result.status}` };
+  const hashes = new Map();
+  let offset = 0;
+  for (const object of objects) {
+    const headerEnd = result.stdout.indexOf(10, offset);
+    const header = headerEnd === -1 ? '' : result.stdout.toString('ascii', offset, headerEnd);
+    const match = /^([0-9a-f]{40}) blob ([0-9]+)$/.exec(header);
+    if (!match || match[1] !== object) throw new Error('invalid Git blob header');
+    const end = headerEnd + 1 + Number(match[2]);
+    if (result.stdout[end] !== 10) throw new Error('invalid Git blob size');
+    hashes.set(object, crypto.createHash('sha256').update(result.stdout.subarray(headerEnd + 1, end)).digest('hex'));
+    offset = end + 1;
+  }
+  if (offset !== result.stdout.length) throw new Error('unexpected Git blob data');
+  return new Map([...inventory].map(([file, object]) => [file, hashes.get(object)]));
 }
 
 function currentFileHash(root, file) {
   const absolute = path.join(root, file);
-  let stat;
   try {
-    stat = fs.lstatSync(absolute);
+    const stat = fs.lstatSync(absolute);
+    if (!stat.isFile() || !isInside(fs.realpathSync(absolute), fs.realpathSync(root))) {
+      throw new Error(`expected a regular file inside the source root: ${file}`);
+    }
+    return sha256File(absolute);
   } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
-      return { ok: true, hash: 'absent' };
-    }
-    return { ok: false, error: error.message };
-  }
-  if (!stat.isFile()) {
-    return { ok: false, error: 'expected a regular file' };
-  }
-  try {
-    return { ok: true, hash: sha256File(absolute) };
-  } catch (error) {
-    return { ok: false, error: error.message };
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return 'absent';
+    throw error;
   }
 }
 
-function frozenApprovalEntries(frozen) {
-  if (Array.isArray(frozen.approved_reset)) {
-    return frozen.approved_reset;
-  }
-  if (frozen.approved_reset && Array.isArray(frozen.approved_reset.entries)) {
-    return frozen.approved_reset.entries;
-  }
-  return null;
-}
-
-function validateApprovalEntries(add, entries) {
-  if (!Array.isArray(entries) || entries.length === 0) {
-    return false;
-  }
-  const seen = new Set();
-  let valid = true;
-  for (const entry of entries) {
-    const fieldsOk =
-      entry &&
-      ['file', 'old_sha256', 'new_sha256', 'approver'].every(
-        (key) => typeof entry[key] === 'string' && entry[key].trim().length > 0,
-      );
-    const hashesOk =
-      fieldsOk &&
-      (entry.old_sha256 === 'absent' || /^[0-9a-f]{64}$/.test(entry.old_sha256)) &&
-      (entry.new_sha256 === 'absent' || /^[0-9a-f]{64}$/.test(entry.new_sha256));
-    const duplicate = fieldsOk && seen.has(entry.file);
-    if (fieldsOk) {
-      seen.add(entry.file);
+function changedPaths(root, baseline) {
+  const diff = git(root, ['diff', '--name-status', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', '-z', baseline, '--', '.']);
+  if (!diff.ok) throw new Error(`git diff failed: ${diff.stderr.trim()}`);
+  const tokens = diff.stdout.split('\0');
+  const files = new Set();
+  for (let index = 0; index < tokens.length - 1; index += 2) {
+    if (!tokens[index] || !tokens[index + 1] || /^[RC]/.test(tokens[index])) {
+      throw new Error('invalid rename-free Git diff');
     }
-    if (!fieldsOk || !hashesOk || duplicate) {
-      valid = false;
-      add(
-        'trusted-frozen-baseline',
-        'approved_reset entry',
-        JSON.stringify(entry),
-        'unique entries with file, old_sha256, new_sha256 and approver (hashes hex64 or absent)',
-        false,
-        'replace boolean/arbitrary reset flags with exact old/new digest approvals bound to an approver',
-      );
-      break;
-    }
-  }
-  return valid;
-}
-
-function approvalFor(frozen, file) {
-  const entries = frozenApprovalEntries(frozen) || [];
-  return entries.find((entry) => entry.file === file) || null;
-}
-
-function approvingFile(add, root, frozen, file, declaration, actualHash, oldHashKnown) {
-  const entry = approvalFor(frozen, file);
-  if (!entry) {
-    return { ok: false, reason: 'no exact approved_reset entry for file' };
-  }
-  const allowed = Array.isArray(frozen.allowed_files) && frozen.allowed_files.includes(file);
-  let baselineOld = oldHashKnown;
-  if (baselineOld === undefined) {
-    const baselineFile = gitFileHash(root, frozen.baselineCommit, file);
-    if (!baselineFile.ok) {
-      return { ok: false, reason: `git baseline read failed: ${baselineFile.error}` };
-    }
-    baselineOld = baselineFile.hash || 'absent';
-  }
-  if (baselineOld === null) {
-    return { ok: false, reason: 'git baseline path lookup failed' };
-  }
-  const currentFile = actualHash === undefined ? currentFileHash(root, file) : { ok: true, hash: actualHash };
-  if (!currentFile.ok) {
-    return { ok: false, reason: `current path read failed: ${currentFile.error}` };
-  }
-  const current = currentFile.hash;
-  const approverOk = Boolean(declaration && declaration.approver === entry.approver);
-  const ok =
-    allowed &&
-    entry.old_sha256 === baselineOld &&
-    entry.new_sha256 === current &&
-    approverOk;
-  let reason = 'exact approval matches';
-  if (!allowed) reason = 'file missing from allowed_files';
-  else if (entry.old_sha256 !== baselineOld) reason = `old_sha256 ${entry.old_sha256} != baseline ${baselineOld}`;
-  else if (entry.new_sha256 !== current) reason = `new_sha256 ${entry.new_sha256} != actual ${current}`;
-  else if (!approverOk) reason = 'declaration approver does not match approved_reset approver';
-  return { ok, reason };
-}
-
-function checkFrozen(add, root, frozenPath, declaration) {
-  if (!frozenPath) {
-    return { ok: true, frozen: null };
-  }
-  const realRoot = fs.realpathSync(root);
-  const realFrozen = fs.existsSync(frozenPath) ? fs.realpathSync(frozenPath) : frozenPath;
-  if (isInside(realFrozen, realRoot)) {
-    add('trusted-frozen-baseline', 'path inside candidate root', realFrozen, 'trusted manifest outside candidate root', false, 'store the frozen manifest with the release owner or protected CI outside the candidate tree');
-    return { ok: false, frozen: null };
-  }
-  const parsed = readJson(frozenPath, 'trusted-frozen-baseline');
-  if (!parsed.ok) {
-    add('trusted-frozen-baseline', 'missing/invalid', parsed.error, 'valid JSON frozen manifest outside candidate root', false, 'provide the trusted frozen manifest and keep it outside the candidate tree');
-    return { ok: false, frozen: null };
-  }
-  const frozen = parsed.value;
-  const required = ['baseline_commit', 'baseline_tree', 'allowed_files', 'samples', 'approved_reset'];
-  const missing = required.filter((key) => !(key in frozen));
-  if (missing.length > 0) {
-    add('trusted-frozen-baseline', 'missing fields', missing.join(', '), required.join(', '), false, 'complete the trusted frozen manifest with baseline commit/tree, allowed files, samples and exact approved reset entries');
-    return { ok: false, frozen: null };
-  }
-  if (
-    typeof frozen.baseline_commit !== 'string' ||
-    typeof frozen.baseline_tree !== 'string' ||
-    !Array.isArray(frozen.allowed_files) ||
-    typeof frozen.samples !== 'object' ||
-    frozen.samples === null
-  ) {
-    add('trusted-frozen-baseline', 'invalid field types', 'baseline_commit/baseline_tree/allowed_files/samples', 'string commit/tree, array allowed_files, object samples', false, 'repair the trusted frozen manifest shape');
-    return { ok: false, frozen: null };
-  }
-  const resolved = gitResolve(root, `${frozen.baseline_commit}^{commit}`);
-  if (!resolved.ok || !isCommitHex(resolved.value)) {
-    add('trusted-frozen-baseline', 'baseline_commit', frozen.baseline_commit, 'reachable commit in repository history', false, `bind the frozen manifest to a real trusted baseline commit${resolved.error ? `: ${resolved.error}` : ''}`);
-    return { ok: false, frozen: null };
-  }
-  const baselineCommit = resolved.value;
-  const actualTree = gitResolve(root, `${baselineCommit}^{tree}`);
-  if (!actualTree.ok || !isCommitHex(actualTree.value)) {
-    add('trusted-frozen-baseline', 'baseline_tree', frozen.baseline_tree, 'valid commit tree resolvable from repository Git objects', false, `verify Git baseline tree read: ${actualTree.error || 'invalid tree output'}`);
-    return { ok: false, frozen: null };
-  }
-  const treeValue = actualTree.value;
-  if (treeValue !== frozen.baseline_tree) {
-    add('trusted-frozen-baseline', 'baseline_tree', frozen.baseline_tree, `commit tree ${treeValue}`, false, 'bind baseline_tree to the actual tree of baseline_commit; candidate cannot substitute either end');
-    return { ok: false, frozen: null };
-  }
-  const head = gitResolve(root, 'HEAD');
-  if (!head.ok || !isCommitHex(head.value)) {
-    add('trusted-frozen-baseline', 'HEAD', head.value || 'unresolved', 'valid HEAD commit to verify frozen baseline ancestry', false, `verify Git HEAD/tag repository state: ${head.error || 'invalid commit output'}`);
-    return { ok: false, frozen: null };
-  }
-  const ancestor = git(root, ['merge-base', '--is-ancestor', baselineCommit, 'HEAD']);
-  if (!ancestor.ok) {
-    add('trusted-frozen-baseline', baselineCommit, 'not an ancestor of HEAD', 'trusted baseline ancestor of candidate', false, `use the trusted baseline commit from the target branch or approved frozen manifest${ancestor.stderr.trim() ? `: ${ancestor.stderr.trim()}` : ''}`);
-    return { ok: false, frozen: null };
-  }
-  const entries = frozenApprovalEntries(frozen);
-  if (entries === null) {
-    add('trusted-frozen-baseline', 'approved_reset shape', JSON.stringify(frozen.approved_reset), 'array of exact {file, old_sha256, new_sha256, approver} entries', false, 'replace boolean/arbitrary approved_reset with exact digest approvals');
-    return { ok: false, frozen: null };
-  }
-  if (entries.length > 0 && !validateApprovalEntries(add, entries)) {
-    return { ok: false, frozen: null };
-  }
-  for (const entry of entries) {
-    if (!frozen.allowed_files.includes(entry.file)) {
-      add('trusted-frozen-baseline', `approved_reset:${entry.file}`, 'not in allowed_files', 'entry file listed in allowed_files', false, 'list every exact approved file in allowed_files');
-      return { ok: false, frozen: null };
-    }
-  }
-  const checked = { ...frozen, baselineCommit };
-  let ok = true;
-  for (const [samplePath, expectedHash] of Object.entries(frozen.samples || {})) {
-    if (!/^[0-9a-f]{64}$/.test(String(expectedHash))) {
-      add(`sample-hash:${samplePath}`, 'frozen hash', String(expectedHash), '64 lowercase hex SHA-256', false, 'repair the trusted frozen sample digest');
-      ok = false;
-      continue;
-    }
-    const baselineFile = gitFileHash(root, baselineCommit, samplePath);
-    if (!baselineFile.ok) {
-      add(`sample-hash:${samplePath}`, 'manifest sample digest', expectedHash, `readable baseline file digest`, false, `git baseline path read failed: ${baselineFile.error}`);
-      ok = false;
-      continue;
-    }
-    const baselineHash = baselineFile.hash || 'absent';
-    if (baselineHash !== expectedHash) {
-      add(`sample-hash:${samplePath}`, 'manifest sample digest', expectedHash, `baseline file digest ${baselineHash}`, false, 'frozen sample digest must match the trusted baseline commit content');
-      ok = false;
-      continue;
-    }
-    const current = currentFileHash(root, samplePath);
-    if (!current.ok) {
-      add(`sample-hash:${samplePath}`, 'current path read failed', current.error, 'regular file or absent path', false, 'inspect the current sample path');
-      ok = false;
-      continue;
-    }
-    const actualHash = current.hash;
-    if (actualHash === expectedHash) {
-      add(`sample-hash:${samplePath}`, `frozen ${expectedHash}`, actualHash, `frozen hash ${expectedHash}`, true, '');
-      continue;
-    }
-    const approval = approvingFile(add, root, checked, samplePath, declaration, actualHash, expectedHash);
-    add(
-      `sample-hash:${samplePath}`,
-      `frozen ${expectedHash}`,
-      actualHash,
-      'frozen hash or exact approved linked old/new digest with matching approver',
-      approval.ok,
-      approval.ok ? '' : `sample changed without exact approved linked reset: ${approval.reason}`,
-    );
-    if (!approval.ok) ok = false;
-  }
-  return { ok, frozen: checked };
-}
-
-function checkFrozenAgainstChanges(add, root, frozen, changedFiles, declaration) {
-  if (!frozen) {
-    return;
-  }
-  const protectedChanges = changedFiles.filter(
-    (file) => isProtectedContract(file) || isProtectedTool(file),
-  );
-  for (const file of protectedChanges) {
-    // Exact old/new digest approval and approver match are required for every
-    // protected file change in frozen mode, including already tracked files.
-    const approval = approvingFile(add, root, frozen, file, declaration);
-    add(
-      `protected-drift:${file}`,
-      `trusted baseline ${frozen.baselineCommit}`,
-      approval.ok ? 'exact approved linked modification' : `modified without valid approval (${approval.reason})`,
-      'exact allowed_files + old_sha256/new_sha256 + matching approver entry',
-      approval.ok,
-      approval.ok ? '' : `restore ${file} or add an exact trusted approved_reset entry with baseline/current digests and matching declaration approver`,
-    );
-  }
-}
-
-function checkDeclaration(add, options, required) {
-  if (!options.declaration) {
-    if (required) {
-      add('change-declaration', 'none', 'missing --declaration', 'all 7 required fields', false, 'add a compatibility impact declaration covering object, old/new values, compatibility, rejection, samples, migration/rollback and approver');
-      return null;
-    }
-    return null;
-  }
-  const parsed = parseDeclaration(options.declaration);
-  add(
-    'change-declaration',
-    path.basename(options.declaration),
-    parsed.ok ? 'complete' : parsed.error,
-    'all 7 required fields present and non-empty',
-    parsed.ok,
-    parsed.ok ? '' : 'complete the compatibility impact declaration; missing fields block merge and release',
-  );
-  return parsed.ok ? parsed.value : null;
-}
-
-function checkBaselineDrift(add, root, options, frozen, declaration) {
-  if (!options.baseline) {
-    return { ok: true, files: [] };
-  }
-  const resolved = gitResolve(root, `${options.baseline}^{commit}`);
-  if (!resolved.ok || !isCommitHex(resolved.value)) {
-    add('trusted-baseline', options.baseline, resolved.error || resolved.value || 'not found in repository history', 'reachable trusted commit', false, 'provide the trusted merge base or latest formal commit; do not invent a baseline');
-    return { ok: false, files: [] };
-  }
-  const baselineCommit = resolved.value;
-  if (frozen && frozen.baselineCommit && frozen.baselineCommit !== baselineCommit) {
-    add('trusted-baseline', baselineCommit, `differs from frozen baseline ${frozen.baselineCommit}`, 'both inputs name the same trusted baseline', false, 'use one trusted baseline for --baseline and --frozen; candidate cannot substitute either end');
-    return { ok: false, files: [] };
-  }
-  const head = gitResolve(root, 'HEAD');
-  if (!head.ok || !isCommitHex(head.value)) {
-    add('trusted-baseline', 'HEAD', head.error || head.value || 'unresolved', 'valid HEAD commit for ancestor and diff checks', false, 'verify the Git repository is readable and HEAD exists before trusting baseline comparison');
-    return { ok: false, files: [] };
-  }
-  const ancestor = git(root, ['merge-base', '--is-ancestor', baselineCommit, 'HEAD']);
-  if (!ancestor.ok) {
-    add('trusted-baseline', baselineCommit, ancestor.stderr.trim() || 'not an ancestor of HEAD', 'trusted merge base ancestor of candidate', false, 'use the trusted base commit from the target branch or a verified frozen manifest');
-    return { ok: false, files: [] };
-  }
-  const changed = new Set();
-  const diff = git(root, ['diff', '--name-status', '--no-renames', '-z', baselineCommit, '--']);
-  if (!diff.ok) {
-    add('baseline-diff', `git diff ${baselineCommit}`, diff.stderr.trim() || diff.error || `exit ${diff.status}`, 'successful tracked diff against trusted baseline', false, 'repair the Git repository/baseline objects; a failed diff is not "no changes"');
-    return { ok: false, files: [] };
-  }
-  const diffTokens = diff.stdout.split('\0');
-  for (let index = 0; index + 1 < diffTokens.length; index += 2) {
-    const status = diffTokens[index];
-    const file = diffTokens[index + 1];
-    if (!status) {
-      index -= 1;
-      continue;
-    }
-    if (!file) {
-      continue;
-    }
-    if (status.startsWith('R') || status.startsWith('C')) {
-      // --no-renames should prevent this, but include both sides defensively.
-      if (index + 2 < diffTokens.length) {
-        const next = diffTokens[index + 2];
-        changed.add(normalizeSlashes(file));
-        changed.add(normalizeSlashes(next));
-        index += 1;
-      }
-      continue;
-    }
-    changed.add(normalizeSlashes(file));
+    files.add(tokens[index + 1]);
   }
   const untracked = git(root, ['ls-files', '-z', '--others', '--exclude-standard']);
-  if (!untracked.ok) {
-    add('untracked-files', 'git ls-files --others', untracked.stderr.trim() || untracked.error || `exit ${untracked.status}`, 'successful untracked-file scan', false, 'repair the Git repository/worktree; a failed file scan is not "no untracked files"');
-    return { ok: false, files: [] };
+  if (!untracked.ok) throw new Error(`git ls-files failed: ${untracked.stderr.trim()}`);
+  for (const file of untracked.stdout.split('\0').filter(Boolean)) files.add(file);
+  return files;
+}
+
+function requireGitObject(root, ref) {
+  const object = gitResolve(root, ref);
+  if (!object.ok || !isCommitHex(object.value)) {
+    throw new Error(`invalid Git object ${ref}: ${object.error || object.value}`);
   }
-  for (const file of untracked.stdout.split('\0')) {
-    if (file) {
-      changed.add(normalizeSlashes(file));
+  return object.value;
+}
+
+function collectProtected(root, baseline, source) {
+  const baselineTree = requireGitObject(root, `${baseline}^{tree}`);
+  const sourceTree = requireGitObject(root, `${source}^{tree}`);
+  const ancestry = git(root, ['merge-base', '--is-ancestor', baseline, source]);
+  if (!ancestry.ok) throw new Error(`baseline is not a verifiable ancestor: ${ancestry.stderr.trim()}`);
+  const old = baselineHashes(root, gitInventory(root, baseline));
+  const target = baseline === source ? old : gitInventory(root, source);
+  const changed = changedPaths(root, baseline);
+  const paths = [...new Set([...old.keys(), ...target.keys(), ...changed])].filter(isProtected).sort();
+  const differences = [];
+  const protectedFiles = new Map();
+  for (const file of paths) {
+    const before = old.get(file) ?? 'absent';
+    const after = currentFileHash(root, file);
+    if (after !== 'absent') protectedFiles.set(file, after);
+    if (changed.has(file) || before !== after) {
+      differences.push({ file, old_sha256: before, new_sha256: after });
     }
   }
-  const files = [...changed].sort();
-  const protectedChanges = files.filter(isProtectedContract);
-  const checkerChanges = files.filter(isProtectedTool);
-  if (protectedChanges.length > 0 && !declaration) {
-    add(
-      'sample-and-contract-drift',
-      `baseline ${baselineCommit}`,
-      `changed without declaration: ${protectedChanges.join(', ')}`,
-      'declared compatibility impact with approval, or unchanged samples/contracts',
-      false,
-      'submit a compatibility impact declaration with approver and sample coverage, or restore the protected samples/contracts',
-    );
-  } else if (protectedChanges.length > 0) {
-    add('sample-and-contract-drift', `baseline ${baselineCommit}`, `declared ${protectedChanges.length} protected change(s)`, 'declared and reviewed changes', true, '');
+  return {
+    baseline_commit: baseline,
+    baseline_tree: baselineTree,
+    source_commit: source,
+    source_tree: sourceTree,
+    protected: Object.fromEntries(protectedFiles),
+    changes: differences,
+  };
+}
+
+function checkDeclaration(add, file, needed) {
+  if (!needed && !file) return;
+  const result = file ? parseDeclaration(file) : { ok: false, error: 'missing declaration' };
+  add('change-declaration', 'protected contracts and samples', result.ok ? 'declaration complete' : result.error,
+    'impact, compatibility and verification', result.ok,
+    'describe the impact, compatibility (including rejection, migration and recovery) and verification');
+}
+
+function loadFrozen(root, file) {
+  const realRoot = fs.realpathSync(root);
+  if (isInside(file, realRoot) || isInside(fs.realpathSync(file), realRoot)) {
+    throw new Error('frozen reference must be outside the source root');
+  }
+  if (!fs.lstatSync(file).isFile()) throw new Error('frozen reference must be a regular file');
+  const bytes = fs.readFileSync(file);
+  const reference = parseStrictJson(bytes);
+  if (!isCommitHex(reference?.baseline_commit)) throw new Error('frozen reference has no full baseline commit ID');
+  return { bytes, baseline: reference.baseline_commit };
+}
+
+function baselineFor(options, reference, version, gitInfo) {
+  const { root, mode } = options;
+  if (options.baseline && reference && options.baseline !== reference.baseline) {
+    throw new Error('baseline differs from the external freeze');
+  }
+  const baseline = reference?.baseline ?? options.baseline ?? (mode === 'freeze' ? gitInfo.shaFull : null);
+  if (!baseline || !gitInfo.shaFull || requireGitObject(root, baseline + '^{commit}') !== baseline) {
+    throw new Error('a trusted baseline commit and known source are required');
+  }
+  if (mode === 'pr' && baseline === gitInfo.shaFull) {
+    throw new Error('PR comparison requires a baseline ancestor other than HEAD');
+  }
+  if (baseline === gitInfo.shaFull &&
+      (version !== '0.1.0' || gitInfo.dirty || (mode !== 'freeze' && !reference))) {
+    throw new Error('the first clean 0.1.0 source needs the externally retained freeze when used as its own baseline');
+  }
+  return baseline;
+}
+
+function freezeBytes(actual, version, sourceInputs) {
+  return Buffer.from(JSON.stringify({
+    ...actual,
+    product_version: version,
+    source_inputs_sha256: sourceInputs,
+  }, null, 2) + '\n');
+}
+
+function compareSource(add, options, version, gitInfo, sourceInputs) {
+  const { root, mode } = options;
+  const frozen = options.frozen ? loadFrozen(root, options.frozen) : null;
+  const baseline = baselineFor(options, frozen, version, gitInfo);
+  const actual = collectProtected(root, baseline, gitInfo.shaFull);
+  let bytes;
+  if (frozen || mode === 'freeze') {
+    bytes = freezeBytes(actual, version, sourceInputs);
+    if (frozen && !bytes.equals(frozen.bytes)) throw new Error('external freeze differs from the current source and protected bytes');
+  }
+  if (mode === 'freeze') return bytes;
+  const contracts = actual.changes.filter(({ file }) => isProtectedContract(file));
+  const tools = actual.changes.filter(({ file }) => isProtectedTool(file));
+  add('sample-and-contract-drift', baseline, contracts.map(({ file }) => file).join(', ') || 'no protected changes',
+    'declare protected contract or sample changes', contracts.length === 0 || Boolean(options.declaration),
+    'provide a compatibility declaration for the protected changes');
+  checkDeclaration(add, options.declaration, contracts.length > 0);
+  if (tools.length && !frozen) {
+    add('checker-self-modification', baseline, tools.map(({ file }) => file).join(', '),
+      'external freeze for protected tool changes', false, 'compare the source with the freeze retained by the release owner');
+  }
+  if (frozen) add('trusted-frozen-baseline', baseline, 'external freeze matches', 'exact frozen bytes', true);
+}
+
+function checkTag(add, { mode, root, tag }, version, { shaFull }) {
+  const candidate = mode === 'candidate';
+  const validVersion = (candidate ? CANDIDATE_VERSION : STABLE_VERSION).test(version);
+  const expected = candidate ? 'X.Y.Z-rc.N with N >= 1' : 'X.Y.Z without a suffix';
+  add('tag-version', 'workspace version', version, expected, validVersion,
+    'use the product version for the selected channel');
+
+  const expectedTag = 'v' + version;
+  add('tag-name', 'workspace version', tag, expectedTag, tag === expectedTag, 'use the tag that matches the workspace version');
+  if (!validVersion || tag !== expectedTag) return;
+  const ref = 'refs/tags/' + tag;
+  const state = gitRefState(root, ref);
+  if (!state.ok) {
+    add('tag-ref', ref, state.error, 'readable local tag reference', false, 'repair access to the checked-out Git repository');
+  } else if (mode !== 'tag') {
+    add('tag-ref', ref, state.exists ? 'already exists' : 'absent', 'unused local tag', !state.exists,
+      'use an available version and tag');
   } else {
-    add('sample-and-contract-drift', `baseline ${baselineCommit}`, 'no protected sample/contract drift', 'unchanged protected files', true, '');
+    const target = state.exists ? gitResolve(root, ref) : { error: 'tag does not exist' };
+    add('tag-ref', ref, target.value ?? target.error, 'lightweight tag at ' + (shaFull ?? 'HEAD'),
+      Boolean(shaFull) && target.value === shaFull, 'check out the commit and its exact lightweight tag');
   }
-  if (checkerChanges.length > 0 && !frozen) {
-    add(
-      'checker-self-modification',
-      `baseline ${baselineCommit}`,
-      `changed checker/CI files: ${checkerChanges.join(', ')}`,
-      'trusted frozen manifest with exact old/new digest approval for checker/CI update',
-      false,
-      'obtain trusted release-owner approval and add exact approved_reset entries for the checker/CI files; candidates cannot self-modify the checker',
-    );
-  }
-  checkFrozenAgainstChanges(add, root, frozen, files, declaration);
-  return { ok: true, files, baselineCommit };
 }
 
-function checkChannelAndTag(add, options, version, gitInfo) {
-  if (options.mode === 'candidate') {
-    const okVersion = /^[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$/.test(version);
-    add('candidate-version', 'root Cargo version', version, 'X.Y.Z-rc.N with N >= 1', okVersion, 'set the candidate version in release preparation only and provide the controlled candidate channel');
-    const expectedTag = `v${version}`;
-    add('candidate-tag-input', options.tag || 'none', options.tag || 'missing', expectedTag, options.tag === expectedTag, `pass --tag ${expectedTag} as a validation input; do not create tags here`);
-    const refState = gitRefState(options.root, `refs/tags/${expectedTag}`);
-    if (!refState.ok) {
-      add('candidate-tag-unique', expectedTag, `git tag query failed: ${refState.error}`, 'successful tag existence check', false, 'repair Git access/objects; a failed tag query must not be treated as an absent tag');
-    } else {
-      add('candidate-tag-unique', expectedTag, refState.exists ? 'already exists' : 'absent', 'tag must not already exist', !refState.exists, 'use the next release candidate sequence; never overwrite or reuse an existing tag');
-    }
-    add('candidate-clean-source', 'git work tree', gitInfo.dirty ? 'dirty' : 'clean', 'clean Git source with known commit', !gitInfo.dirty && Boolean(gitInfo.sha), 'commit the candidate source and build from a clean tree before registering packages');
-  }
-  if (options.mode === 'tag') {
-    const okVersion = /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version);
-    add('formal-version', 'root Cargo version', version, 'pure X.Y.Z without prerelease suffix', okVersion, 'set the formal version at release preparation only and build from S_f');
-    const expectedTag = `v${version}`;
-    add('formal-tag-input', options.tag || 'none', options.tag || 'missing', expectedTag, options.tag === expectedTag, `pass --tag ${expectedTag} as a validation input`);
-    const refState = gitRefState(options.root, `refs/tags/${expectedTag}`);
-    if (!refState.ok) {
-      add('formal-tag-target', expectedTag, `git tag query failed: ${refState.error}`, 'successful tag target check', false, 'repair Git access/objects; a failed tag query must not be treated as an absent or valid tag');
-    } else if (!refState.exists) {
-      add('formal-tag-target', expectedTag, 'tag does not exist', `tag points to S_f ${gitInfo.sha || 'HEAD'}`, false, 'perform tag creation only after the authorized preflight stage; never synthesize a passing tag');
-    } else {
-      const resolvedTag = gitResolve(options.root, `refs/tags/${expectedTag}^{commit}`);
-      if (!resolvedTag.ok || !isCommitHex(resolvedTag.value)) {
-        add('formal-tag-target', expectedTag, `tag target query failed: ${resolvedTag.error || resolvedTag.value}`, 'valid commit target for formal tag', false, 'repair Git tag object accessibility before release verification');
-      } else {
-        const tagCommit = resolvedTag.value;
-        const headCommit = gitResolve(options.root, 'HEAD');
-        if (!headCommit.ok || !isCommitHex(headCommit.value)) {
-          add('formal-tag-target', expectedTag, `HEAD query failed: ${headCommit.error || headCommit.value}`, 'valid HEAD commit', false, 'repair Git repository HEAD access before comparing the formal tag target');
-        } else {
-          const headValue = headCommit.value;
-          add('formal-tag-target', expectedTag, tagCommit, `tag points to S_f ${headValue}`, tagCommit === headValue, 'restore the tag targets to the approved S_f or stop for release-owner reconciliation');
-        }
-      }
-    }
-    add('formal-clean-source', 'git work tree', gitInfo.dirty ? 'dirty' : 'clean', 'clean Git source with known commit', !gitInfo.dirty && Boolean(gitInfo.sha), 'build formal artifacts only from the clean S_f source commit');
-  }
-  return true;
+function readGit(add, root) {
+  const head = gitResolve(root, 'HEAD^{commit}');
+  const shaFull = head.ok && isCommitHex(head.value) ? head.value : null;
+  const top = git(root, ['rev-parse', '--show-toplevel']);
+  const rootMatches = top.ok && fs.realpathSync(top.stdout.trim()) === fs.realpathSync(root);
+  const status = git(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
+  add('git-source-commit', 'HEAD', shaFull ?? head.error ?? 'unavailable', 'readable Git commit', Boolean(shaFull),
+    'run the checker inside a readable Git worktree');
+  add('git-source-root', root, rootMatches ? 'Git worktree root' : 'worktree root mismatch',
+    'Cargo workspace at the Git worktree root', rootMatches, 'point --root at the workspace checkout');
+  add('git-worktree-status', 'git status --porcelain', status.ok ? 'worktree readable' : status.stderr.trim(),
+    'successful Git worktree status query', status.ok, 'repair Git worktree access');
+  return { shaFull, dirty: !status.ok || status.stdout.length > 0 };
 }
 
-function checkManifest(add, options, version, gitInfo, declaration) {
-  if (!['candidate', 'tag'].includes(options.mode)) {
+function checkCompleteSource(add, root, gitInfo, requireClean) {
+  const shallow = git(root, ['rev-parse', '--is-shallow-repository']);
+  const complete = shallow.ok && shallow.stdout.trim() === 'false';
+  add('git-source-history', 'Git history', complete ? 'complete' : 'shallow or unreadable checkout',
+    'complete and readable history', complete, 'use the complete trusted checkout');
+  if (!requireClean) return null;
+  try {
+    if (gitInfo.dirty) throw new Error('worktree is dirty');
+    const digest = inputDigest(true, root);
+    if (gitResolve(root, 'HEAD^{commit}').value !== gitInfo.shaFull) throw new Error('HEAD changed during source checks');
+    add('clean-source', gitInfo.shaFull, digest, 'clean worktree with committed source bytes', true);
+    return digest;
+  } catch (error) {
+    add('clean-source', gitInfo.shaFull, error.message, 'clean worktree with committed source bytes', false,
+      'use a clean full checkout and preserve the committed bytes');
     return null;
   }
-  if (!options.manifest) {
-    add('package-manifest', 'none', 'missing --manifest', 'manifest with source, approvals and all platform packages', false, 'provide the platform package manifest with version, tag, source commit/tree, approvals and package digests');
-    return null;
-  }
-  const parsed = readJson(options.manifest, 'package-manifest');
-  if (!parsed.ok) {
-    add('package-manifest', 'invalid', parsed.error, 'valid JSON manifest', false, 'fix the manifest JSON or regenerate it from the actual packaged artifacts');
-    return null;
-  }
-  const manifest = parsed.value;
-  const expectedChannel = options.mode === 'candidate' ? 'candidate' : 'release';
-  add('manifest-version', 'manifest.version', String(manifest.version), version, manifest.version === version, 'package version must equal the root product version and tag version');
-  add('manifest-channel', 'manifest.channel', String(manifest.channel), expectedChannel, manifest.channel === expectedChannel, `declare channel ${expectedChannel} from the controlled build and do not let candidate masquerade as release`);
-  add('manifest-tag', 'manifest.tag', String(manifest.tag), options.tag, manifest.tag === options.tag, 'manifest tag must equal the validated tag input');
-  const head = git(options.root, ['rev-parse', '--verify', 'HEAD']);
-  const tree = git(options.root, ['rev-parse', '--verify', 'HEAD^{tree}']);
-  const headCommit = head.ok ? head.stdout.trim() : '';
-  const headTree = tree.ok ? tree.stdout.trim() : '';
-  add('manifest-source-commit', 'manifest.source_commit', String(manifest.source_commit), headCommit || 'HEAD commit', manifest.source_commit === headCommit && Boolean(headCommit), 'rebuild packages from the exact clean source commit recorded in the manifest');
-  add('manifest-source-tree', 'manifest.source_tree', String(manifest.source_tree), headTree || 'HEAD tree', manifest.source_tree === headTree && Boolean(headTree), 'record and build from the matching source tree; do not recycle packages from another tree');
-  const approvals = manifest.approvals || {};
-  const approvalOk = ['review', 'qa', 'owner'].every((role) => typeof approvals[role] === 'string' && approvals[role].trim().length > 0);
-  add('manifest-approvals', 'manifest.approvals', approvalOk ? 'review/qa/owner present' : 'missing role', 'independent review, QA and owner approval summary present and bound to final artifacts', approvalOk, 'record all three approval summaries after reviewing the final packaged artifacts; external authority remains unverified here');
-  if (declaration) {
-    const ownerMatches = typeof approvals.owner === 'string' && approvals.owner === declaration.approver;
-    add('manifest-approval-binding', 'declaration.approver', String(declaration.approver), `manifest.approvals.owner ${String(approvals.owner)}`, ownerMatches, 'bind the declaration approver to the final release owner approval');
-  }
-  const packages = Array.isArray(manifest.packages) ? manifest.packages : [];
-  add('manifest-packages', 'manifest.packages', String(packages.length), 'at least one platform package', packages.length > 0, 'register every platform/arch package with path, size and SHA-256');
-  const seenKeys = new Set();
-  for (const [index, pkg] of packages.entries()) {
-    const label = `${pkg.platform || '?'}/${pkg.arch || '?'}`;
-    const key = `${pkg.version || '?'}|${pkg.platform || '?'}|${pkg.arch || '?'}`;
-    const duplicate = seenKeys.has(key);
-    seenKeys.add(key);
-    const validKey = ['platform', 'arch'].every((field) => typeof pkg[field] === 'string' && pkg[field].trim().length > 0);
-    const versionOk = pkg.version === version;
-    add(`package-${index}:${label}:version`, 'package.version', String(pkg.version), version, versionOk && validKey, 'package contents and manifest must carry the same product version; rebuild the mismatched platform package');
-    add(`package-${index}:${label}:duplicate-key`, '(version, platform, arch)', duplicate ? 'duplicate key' : key, 'unique key per platform package', !duplicate, 'register exactly one package per (version, platform, arch); do not overwrite or add duplicate artifacts');
-    if (!pkg.path || typeof pkg.path !== 'string') {
-      add(`package-${index}:${label}:path`, 'package.path', 'missing', 'existing regular package file', false, 'record the packaged artifact path and digest from the actual built package');
-      continue;
-    }
-    const packagePath = path.resolve(path.dirname(options.manifest), pkg.path);
-    if (!fs.existsSync(packagePath) || !fs.statSync(packagePath).isFile()) {
-      add(`package-${index}:${label}:path`, 'package.path', packagePath, 'existing regular package file', false, 'point manifest.path to the actual packaged artifact');
-      continue;
-    }
-    const stat = fs.statSync(packagePath);
-    const actualHash = sha256File(packagePath);
-    add(`package-${index}:${label}:size`, 'actual file size', String(stat.size), String(pkg.size), stat.size === pkg.size, 'regenerate the manifest from the artifact instead of editing size fields');
-    add(`package-${index}:${label}:sha256`, 'actual file SHA-256', actualHash, String(pkg.sha256), actualHash === pkg.sha256, 'do not replace or reuse an artifact; rebuild and record the actual digest');
-  }
-  if (options.released) {
-    const releasedParsed = readJson(options.released, 'released-packages');
-    if (!releasedParsed.ok) {
-      add('duplicate-release', 'released ledger invalid', releasedParsed.error, 'valid released package/tag fixture', false, 'provide the trusted released package ledger');
-    } else {
-      const released = releasedParsed.value;
-      const existingPackages = Array.isArray(released) ? released : (Array.isArray(released.packages) ? released.packages : []);
-      const existingTags = Array.isArray(released.tags) ? released.tags : [];
-      const sameVersion = existingPackages.filter((entry) => entry && entry.version === version);
-      const sameTag = existingTags.includes(options.tag);
-      const duplicate = sameVersion.length > 0 || sameTag;
-      add(
-        'duplicate-release',
-        'released versions/tags',
-        duplicate ? `already released version/tag for ${version}/${options.tag}` : 'no matching released version/tag',
-        'new version and tag not present in released ledger',
-        !duplicate,
-        'never overwrite or reuse a released version/tag; prepare a new authorized release group and version',
-      );
-    }
-  }
-  return manifest;
 }
 
 function main() {
@@ -934,7 +619,7 @@ function main() {
   try {
     options = parseArgs(process.argv.slice(2));
   } catch (error) {
-    process.stderr.write(`check-versions: ${error.message}\n${usage()}`);
+    process.stderr.write('check-versions: ' + error.message + '\n' + usage());
     return 2;
   }
   if (options.help) {
@@ -942,146 +627,55 @@ function main() {
     return 0;
   }
 
+  const { root, mode } = options;
   const checks = [];
   const add = (object, baseline, actual, expected, ok, fix) => {
     checks.push({ object, baseline, actual, expected, ok: Boolean(ok), fix: ok ? '' : fix });
   };
-
-  if (!fs.existsSync(path.join(options.root, 'Cargo.toml'))) {
-    add('workspace', options.root, 'Cargo.toml not found', 'Cargo workspace root', false, 'run from the workspace root or pass --root');
-    return finish(options, checks);
+  const gitInfo = readGit(add, root);
+  const version = checkWorkspace(add, root);
+  const display = version ? devDisplay(version, gitInfo) : null;
+  if (mode === 'dev' && display && checks.every(({ ok }) => ok)) {
+    checkBinaryOutput(add, 'nexcab-version', 'nexcab', options.binNexcab, root, display);
+    checkBinaryOutput(add, 'nexcabd-version', 'nexcabd', options.binNexcabd, root, display);
   }
-
-  const metadata = readCargoMetadata(options.root);
-  let productVersion = null;
-  if (!metadata.ok) {
-    add('workspace-metadata', 'cargo metadata --locked', metadata.error, 'valid locked workspace metadata', false, 'fix Cargo workspace/lockfile consistency before checking versions');
-  } else {
-    const memberIds = new Set(metadata.metadata.workspace_members || []);
-    const members = (metadata.metadata.packages || []).filter((pkg) => memberIds.has(pkg.id));
-    const uniqueVersions = [...new Set(members.map((pkg) => pkg.version))];
-    productVersion = uniqueVersions.length === 1 ? uniqueVersions[0] : null;
-    add(
-      'workspace-version',
-      'root Cargo [workspace.package] resolved through cargo metadata',
-      uniqueVersions.length === 1 ? uniqueVersions[0] : `mixed: ${members.map((pkg) => `${pkg.name}@${pkg.version}`).join(', ')}`,
-      'one shared version for every workspace member',
-      uniqueVersions.length === 1 && members.length > 0,
-      'inherit version.workspace = true from root [workspace.package] in every member crate and keep Cargo.lock locked',
-    );
-    const nonInheriting = members.filter((pkg) => !memberInheritsVersion(pkg.manifest_path));
-    add(
-      'member-version-inheritance',
-      `${members.length} member manifests`,
-      nonInheriting.length === 0 ? 'all inherit version.workspace = true' : nonInheriting.map((pkg) => pkg.name).join(', '),
-      'every member uses version.workspace = true with no explicit package version',
-      members.length > 0 && nonInheriting.length === 0,
-      'replace per-crate package versions with version.workspace = true; only the root workspace declaration is authoritative',
-    );
+  if ((mode === 'dev' || options.checkCi) && version) {
+    checkCiAssertions(add, root, TAG_MODES.includes(mode) ? version : display);
   }
+  if (checks.some(({ ok }) => !ok)) return finish(options, checks);
 
-  const head = gitResolve(options.root, 'HEAD');
-  const shaFull = head.ok && isCommitHex(head.value) ? head.value : null;
-  if (!head.ok || !shaFull) {
-    add(
-      'git-source-commit',
-      'git rev-parse --verify HEAD',
-      head.error || head.value || 'unavailable',
-      'readable Git HEAD with 40 lowercase hex commit',
-      false,
-      'run the checker inside a readable Git worktree; failed Git state queries must not be treated as clean or versionless',
-    );
-  }
-  const sha12 = shaFull ? shaFull.slice(0, 12) : null;
-  const status = git(options.root, ['status', '--porcelain', '--untracked-files=normal']);
-  if (!status.ok) {
-    add(
-      'git-worktree-status',
-      'git status --porcelain',
-      status.stderr.trim() || status.error || `exit ${status.status}`,
-      'successful Git worktree status query',
-      false,
-      'repair Git worktree access; a failed status query must not be treated as clean source',
-    );
-  }
-  const dirty = status.ok ? status.stdout.trim().length > 0 : true;
-  const gitInfo = { sha: sha12, shaFull, dirty };
+  const requireClean = SOURCE_MODES.includes(mode) || Boolean(options.frozen);
+  const sourceInputs = mode !== 'dev' ? checkCompleteSource(add, root, gitInfo, requireClean) : null;
+  if (TAG_MODES.includes(mode)) checkTag(add, options, version, gitInfo);
+  if (checks.some(({ ok }) => !ok)) return finish(options, checks);
 
-  let expectedDisplay = null;
-  if (productVersion) {
-    expectedDisplay = detectChannelDisplay(productVersion, options.mode, sha12, dirty);
-    if (['candidate', 'tag'].includes(options.mode)) {
-      if (dirty || !gitInfo.shaFull) {
-        add('clean-source', 'git work tree', dirty ? 'dirty' : 'no commit', 'clean Git source with known commit', false, 'commit or discard all changes and build candidate/formal artifacts only from clean source');
+  if (mode === 'pr' || mode === 'freeze' || options.frozen || options.baseline || options.declaration) {
+    try {
+      const bytes = compareSource(add, options, version, gitInfo, sourceInputs);
+      if (bytes) {
+        process.stdout.write(bytes);
+        return 0;
       }
-      checkChannelAndTag(add, options, productVersion, gitInfo);
-    } else {
-      checkChannelAndTag(add, options, productVersion, gitInfo);
+    } catch (error) {
+      add(options.frozen ? 'trusted-frozen-baseline' : 'trusted-baseline',
+        'Git source and baseline', error.message, 'complete comparison inputs', false,
+        'select the trusted baseline and use the source owner’s original freeze when applicable');
     }
-    checkBinaryOutput(add, 'nexcab-version', 'nexcab', options.binNexcab, options.root, expectedDisplay);
-    checkBinaryOutput(add, 'nexcabd-version', 'nexcabd', options.binNexcabd, options.root, expectedDisplay);
   }
-
-  const needsBaselineOrFrozen = ['pr', 'candidate', 'tag'].includes(options.mode);
-  const declarationRequired = ['pr', 'candidate', 'tag'].includes(options.mode);
-  const declaration = checkDeclaration(add, options, declarationRequired);
-  let frozenResult = { ok: true, frozen: null };
-  if (options.frozen) {
-    frozenResult = checkFrozen(add, options.root, options.frozen, declaration);
-  }
-  if (needsBaselineOrFrozen && !options.baseline && !options.frozen) {
-    add('trusted-baseline', 'none', 'missing baseline and frozen manifest', 'trusted merge base/latest release or trusted frozen baseline manifest', false, 'pass --baseline <trusted-rev> or --frozen <trusted-manifest>; missing history or baseline blocks PR/release checks');
-  }
-  if (options.baseline) {
-    checkBaselineDrift(add, options.root, options, frozenResult.frozen, declaration);
-  } else if (frozenResult.frozen) {
-    // Bind frozen-only checks to the manifest's verified baseline and include
-    // all tracked changes plus untracked files, not untracked files alone.
-    checkBaselineDrift(
-      add,
-      options.root,
-      { ...options, baseline: frozenResult.frozen.baselineCommit },
-      frozenResult.frozen,
-      declaration,
-    );
-  }
-  const manifest = checkManifest(add, options, productVersion, gitInfo, declaration);
-  if (manifest && declaration) {
-    // checkManifest already bound the declaration approver when a manifest exists.
-  }
-
-  if (options.checkCi || ['dev', 'pr'].includes(options.mode)) {
-    checkCiAssertions(add, options.root, expectedDisplay || '');
-  }
-
   return finish(options, checks);
 }
 
-function finish(options, checks) {
+function finish({ mode, json }, checks) {
   const failed = checks.filter((check) => !check.ok);
-  const result = {
-    mode: options.mode,
-    ok: failed.length === 0,
-    checks,
-    external_checks: [
-      'protected branch and tag protection policy',
-      'approver identity and authority',
-      'release credentials and ledger storage',
-      'public activation completion point',
-    ],
-  };
-  if (options.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  const result = { mode, ok: failed.length === 0, checks };
+  if (json) {
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   } else {
-    for (const check of checks) {
-      const mark = check.ok ? 'PASS' : 'FAIL';
-      process.stdout.write(`${mark} ${check.object}: baseline=${check.baseline}; actual=${check.actual}; expected=${check.expected}\n`);
-      if (!check.ok && check.fix) {
-        process.stdout.write(`  fix: ${check.fix}\n`);
-      }
+    for (const { object, actual, expected, ok, fix } of checks) {
+      process.stdout.write((ok ? 'PASS ' : 'FAIL ') + object + ': ' + actual + ' (expected ' + expected + ')\n');
+      if (!ok && fix) process.stdout.write('  fix: ' + fix + '\n');
     }
-    process.stdout.write(`${failed.length === 0 ? 'OK' : 'FAILED'}: ${checks.filter((check) => check.ok).length} passed, ${failed.length} failed (${options.mode})\n`);
-    process.stdout.write('External controls not verified by this script: protected branches/tags, approver authority, release credentials/ledger, public activation completion.\n');
+    process.stdout.write((failed.length === 0 ? 'OK' : 'FAILED') + ': ' + mode + '\n');
   }
   return failed.length === 0 ? 0 : 1;
 }

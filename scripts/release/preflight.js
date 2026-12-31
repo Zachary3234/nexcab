@@ -15,7 +15,7 @@ async function preflight(archive, sha256) {
   requireCheck(name === `nexcab-${version}-linux-x86_64.tar.gz`, "Linux package name");
   const pkg = await withTemporaryDirectory("nexcab-preflight-", (directory) => {
     const file = snapshot(directory, name, pinned(archive, sha256), sha256);
-    return inspect(file, "linux", { channel: "dev", version }, sha256, lock, null);
+    return inspect(file, "linux", { channel: "dev", version }, sha256, lock);
   });
   return {
     linux_preflight: true, offline_checks: false, release_authorized: false,
