@@ -59,7 +59,7 @@ nexcab
 
 方括号表示可选项，尖括号表示要替换的参数，竖线表示任选一项。`update` 除帮助外的四种操作都接受 `[--prefix <DIR>] [--home <DIR>] [--json]`。
 
-`--version` 显示本地客户端的软件版本，无需连接。`status` 查询当前用户的守护进程，依次输出 `daemon`、`software_version`、`node_id`、`schema_version`。两个程序可以位于不同目录，排查版本时请分别核对。版本来源见[版本与发布规则](../../docs/development/2026-12-24-版本与发布规则.md)。
+`--version` 显示本地客户端的软件版本，无需连接。`status` 查询当前用户的守护进程，依次输出 `daemon`、`software_version`、`node_id`、`schema_version`。两个程序可以位于不同目录，排查版本时请分别核对。版本来源见[版本策略](../../docs/protocols/2026-12-24-版本策略.md)。
 
 ## 节点管理
 
@@ -160,7 +160,7 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 | `--recover` | 按现有账本续做允许自动恢复的中断步骤。无法确定现场状态时保留现场，提示手工处理 |
 | `--restore <BACKUP_DIR>` | 从指定备份恢复到全新的 `--restore-prefix` 和 `--restore-home`。两者都必填，必须相互独立且与原安装隔离，不覆盖原安装 |
 
-由包管理器安装时，使用原渠道管理程序文件。详细要求见[升级、迁移与恢复指南](../../docs/deployment/2026-12-24-升级迁移与恢复指南.md)。
+由包管理器安装时，使用原渠道管理程序文件。详细要求见[升级、迁移与恢复指南](../../docs/guides/2026-12-24-升级迁移与恢复指南.md)。
 
 ## 退出码
 
@@ -180,7 +180,7 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 
 管理操作使用当前用户的本机 IPC 端点。Linux 依赖 `XDG_RUNTIME_DIR`，Windows 使用命名管道。管理帧上限 64 KiB。CLI 不直接访问 SQLite 或 HTTP 网关。离线升级通过校验后的同包 `nexcabd` 独立进程执行。
 
-别名保存在守护进程当前数据目录的 SQLite 数据库中，随[数据库备份和恢复](../../docs/deployment/2026-12-24-升级迁移与恢复指南.md#本地别名备份与恢复)。CLI 终端的 `NEXCAB_HOME` 不会切换已连接的数据库。别名不会写入共享目录或传给对端。`nodes` 只列出有有效关系的节点，单独预设别名不会建立关系。
+别名保存在守护进程当前数据目录的 SQLite 数据库中，随[数据库备份和恢复](../../docs/guides/2026-12-24-升级迁移与恢复指南.md#本地别名备份与恢复)。CLI 终端的 `NEXCAB_HOME` 不会切换已连接的数据库。别名不会写入共享目录或传给对端。`nodes` 只列出有有效关系的节点，单独预设别名不会建立关系。
 
 ## 内部实现与源码地图
 
@@ -196,6 +196,6 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 
 ## 相关文档
 
-- [快速开始](../../README.md)
+- [快速开始](../../README.md#快速开始)
 - [本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)
-- [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
+- [平台验证边界](../../tests/README.md#平台与模拟边界)

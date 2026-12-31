@@ -24,11 +24,8 @@ const REVISION = new RegExp(
 const md = new MarkdownIt("commonmark").enable("table");
 const problems = [];
 const targets = [];
-const capabilities = new Set();
-const PLAN = "docs/development/2026-12-14-NexCab开发计划.md";
 const PROCESS =
   /(?:CAB|MERC|ECO|HUD|BOT|TAB)-[0-9]+|(?<![A-Za-z0-9])(?:R[0-9]{2,}|P[0-9]+-[0-9]+)(?![A-Za-z0-9])/i;
-const mentions = [];
 const headings = new Map();
 const files = new Map();
 const dirs = new Set(["."]);
@@ -122,28 +119,6 @@ function dirnamePosix(input) {
 function basenamePosix(input) {
   const index = input.lastIndexOf("/");
   return index < 0 ? input : input.slice(index + 1);
-}
-
-function relpathPosix(target, start) {
-  const absolute = (value) => {
-    const normalized = normalizePosix(value);
-    if (normalized === ".") return "/";
-    return normalized.startsWith("/") ? normalized : `/${normalized}`;
-  };
-  const targetParts = absolute(target).split("/").filter(Boolean);
-  const startParts = absolute(start).split("/").filter(Boolean);
-  let common = 0;
-  while (
-    common < targetParts.length &&
-    common < startParts.length &&
-    targetParts[common] === startParts[common]
-  ) {
-    common += 1;
-  }
-  const parts = [];
-  for (let i = common; i < startParts.length; i += 1) parts.push("..");
-  parts.push(...targetParts.slice(common));
-  return parts.length > 0 ? parts.join("/") : ".";
 }
 
 function unquote(value) {
@@ -337,20 +312,10 @@ function inspect(source, text) {
   if (PROCESS.test(basenamePosix(source))) {
     error(source, 1, "process identifier in filename");
   }
-  let cited = false;
   const ids = new Set();
   headings.set(source, ids);
-  const planName = basenamePosix(PLAN);
   for (const [index, line] of splitLines(text).entries()) {
     const lineNumber = index + 1;
-    if (source === PLAN && line.startsWith("| CAB-")) {
-      capabilities.add(line.trim().split(/\s+/)[1]);
-    }
-    for (const number of line.match(
-      /(?<![A-Za-z0-9])CAB-[0-9]+(?![0-9])/g,
-    ) || []) {
-      mentions.push([source, lineNumber, number]);
-    }
     if (REVISION.test(line)) {
       error(source, lineNumber, "use a source link instead of a revision");
     }
@@ -390,26 +355,6 @@ function inspect(source, text) {
       }
       ids.add(key);
     }
-    if (
-      token.type === "inline" &&
-      index > 0 &&
-      tokens[index - 1].type !== "heading_open"
-    ) {
-      const visible = (token.children || [])
-        .filter((child) => child.type === "text" || child.type === "code_inline")
-        .map((child) => child.content)
-        .join("");
-      if (visible.includes(`编号来自${planName}`)) {
-        cited =
-          cited ||
-          (token.children || []).some(
-            (child) =>
-              child.type === "link_open" &&
-              unquote(child.attrGet("href") || "") ===
-                relpathPosix(PLAN, dirnamePosix(source) || "."),
-          );
-      }
-    }
     for (const part of [token, ...(token.children || [])]) {
       if (part.type === "link_open" || part.type === "image") {
         targets.push([
@@ -431,13 +376,6 @@ function inspect(source, text) {
         error(source, line, "unresolved reference link");
       }
     }
-  }
-  if (
-    source !== PLAN &&
-    !cited &&
-    mentions.some(([mentionSource]) => mentionSource === source)
-  ) {
-    error(source, 1, "cite the development plan in the body");
   }
 }
 
@@ -493,11 +431,6 @@ for (const [filePath, oid] of files) {
   }
 }
 
-for (const [source, line, number] of mentions) {
-  if (!capabilities.has(number)) {
-    error(source, line, `undefined capability: ${number}`);
-  }
-}
 for (const target of targets) resolve(...target);
 
 if (problems.length > 0) {

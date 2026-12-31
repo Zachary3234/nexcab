@@ -45,7 +45,7 @@ node scripts/release/notices.js
 
 ## 汇总双平台原包
 
-[汇总工具](summary.js)使用当前源码的产品号和锁文件，对照两平台包内的提交、树、构建输入、目标、工具链和原生版本回读。汇总只接受 Linux musl 和 Windows MSVC 静态 CRT 这对目标。使用支持静态 ELF 和 PE 检查的 Linux 环境，按[源码构建说明](../../docs/development/2026-12-30-源码构建与自动打包.md)准备工具。每个输入目录只放一个平台的一份归档和对应的 `.sha256`。各轮独立构建，输出目录必须尚未创建并置于输入目录之外。
+[汇总工具](summary.js)使用当前源码的产品号和锁文件，对照两平台包内的提交、树、构建输入、目标、工具链和原生版本回读。汇总只接受 Linux musl 和 Windows MSVC 静态 CRT 这对目标。使用支持静态 ELF 和 PE 检查的 Linux 环境，按[源码构建说明](../build/README.md)准备工具。每个输入目录只放一个平台的一份归档和对应的 `.sha256`。各轮独立构建，输出目录必须尚未创建并置于输入目录之外。
 
 ```sh
 node scripts/release/summary.js --channel release --version 0.1.0 \
@@ -67,7 +67,7 @@ node scripts/release/summary.js --channel release --version 0.1.0 \
 
 使用一次性、禁止并发改写的只读材料副本。所有 JSON 使用 UTF-8，摘要按文件原始字节计算，均使用小写十六进制 SHA-256。准备两个在源码树以外、互不包含的独立目录。脚本仅比对内容，受信材料和摘要必须从独立渠道取得。
 
-- **暂存目录**只放 `manifest.json`、两份正式归档以及各自的原始 `.sha256` 文件。沿用上文正式清单格式，`size` 是正整数字节数。清单另含下列 `versions` 对象，表示[首发基线](../../docs/architecture/2026-12-24-首次部署版本契约.md#首发版本值)。其他构建参数、目标、工具链、安装与限制说明由验收人逐项核实。
+- **暂存目录**只放 `manifest.json`、两份正式归档以及各自的原始 `.sha256` 文件。沿用上文正式清单格式，`size` 是正整数字节数。清单另含下列 `versions` 对象，表示[首发基线](../../docs/protocols/2026-12-24-版本策略.md#首发版本值)。其他构建参数、目标、工具链、安装与限制说明由验收人逐项核实。
 - **受信目录**保存下表列出的文件。`binding` 对象始终含同一组 `group`、`tag`、`source_commit`、`source_tree`、`manifest_sha256`。如需把内部清单交给用户，先核对可公开字段，不能把内部材料上传到分发区。
 
 ```json

@@ -1,7 +1,5 @@
 # nexcab-core
 
-阶段编号来自[2026-12-14-NexCab开发计划.md](../../docs/development/2026-12-14-NexCab开发计划.md)。
-
 ## 职责与边界
 
 `nexcab-core` 是 NexCab 的纯领域模型 crate，不依赖任何第三方库，也不接触文件系统、网络、SQLite、Tokio 或传输协议。它负责：
@@ -12,7 +10,7 @@
 - 精确/前缀 HTTP 端点重叠判定；
 - 由全部服务组构建的确定性、不可变路由快照 `RouteSnapshot`，以及本地 HTTP 路径匹配 `match_http`。
 
-边界之外：节点身份、节点关系（inbound/outbound）、授权与目录聚合属于 CAB-009 及后续任务，当前尚未建模；健康探针执行属于 CAB-013；TCP 监听与端口分配属于 CAB-016；网关转发、存储和管理协议分别由 `nexcab-gateway`、`nexcab-daemon`、`nexcab-protocol` 实现。本 crate 不做 I/O，也不保存任何运行时状态。
+本 crate 处理内存中的领域数据。节点身份、授权、目录同步、健康探针和 TCP 映射由 [nexcab-daemon](../daemon/README.md) 管理。网关转发和管理协议分别由 `nexcab-gateway` 与 `nexcab-protocol` 实现。
 
 ## 适用场景与调用方式
 
@@ -94,11 +92,8 @@ assert!(snapshot.match_http("/api").is_none());
 
 ## 部分实现 / 原型 / 未实现项
 
-- `HealthCheck` 仅完成声明解析与校验；主动 HTTP/TCP 探测、过期报告和健康状态过滤属于 CAB-013，尚未实现。
-- `EndpointType::TcpPort` 在模型与校验中已支持，但 TCP 监听、自动端口分配与转发属于 CAB-016，当前没有对应数据面实现。
-- `Visibility` 与 `auth` 字段可在服务模型中声明和校验，但节点关系、授权判定、远程目录与跨节点可见性属于 CAB-009～CAB-015，当前不存在相应实现。
-- 节点（Node）、关系（Relation）等设计书概念尚未在本 crate 建模；本 crate 目前只有服务与路由快照领域模型。
-- 不支持最长前缀优先：任意重叠 HTTP 端点都会被快照构建拒绝，这是 CAB-007/CAB-008 的既定契约，不属于缺失。
+- `HealthCheck`、`EndpointType::TcpPort`、`Visibility` 和 `auth` 在此处提供声明和校验。探测、监听、转发和授权由调用方实现。
+- 快照构建拒绝所有重叠的 HTTP 端点。
 - 路径匹配不做百分号解码、点段归一或斜杠合并；非法路径语法在登记/请求入口即被拒绝。
 
 ## 测试
@@ -114,9 +109,9 @@ assert!(snapshot.match_http("/api").is_none());
 
 ## 相关文档
 
-- [快速开始](../../README.md)
-- [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
+- [快速开始](../../README.md#快速开始)
+- [核心系统设计书](../../docs/architecture/2026-12-11-NexCab核心系统设计书.md)
 - [本机管理协议（服务注册与路由快照语义）](../../docs/api/2026-12-14-本机管理协议.md)
 - [本机 HTTP 网关协议（路径映射契约）](../../docs/api/2026-12-14-本机HTTP网关协议.md)
 - [HTTP 路径注册与网关映射](../../.agents/notes/decisions/2026-12-14-HTTP网关路径与映射契约.md)
-- [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
+- [平台验证边界](../../tests/README.md#平台与模拟边界)

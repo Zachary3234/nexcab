@@ -11,10 +11,12 @@ description: 为 NexCab 改动选择定向回归，组织隔离的多实例、�
 
 - Rust 先完成 [russh 准备](../../../scripts/build/prepare-russh.js)。从[白名单脚本](../../../scripts/checks/rust-tests.js)选对应组合，保留包名、目标、过滤条件和线程限制。集中运行用 `node scripts/checks/rust-tests.js`。脚本遇错即停，核对实际运行数、跳过项与尚未执行的组，避免扩大到整个工作区测试。
 - CLI、IPC 或节点变更从命令输出追到管理协议与 daemon 行为。涉及重连时参考[双实例重启用例](../../../crates/daemon/tests/daemon_config_e2e.rs)中获准的精确用例。网关改动按影响选择 HTTP、WebSocket 或 TCP 入口和相应跨节点组合。
-- 脚本、工作流和文档从[工具与测试对照表](../../../docs/README.md#开发工具与测试)选择 [npm 脚本](../../../package.json)。文档检查读取 Git 索引，先确认被测修改已包含在检查输入中，不改变他人的暂存内容。
-- [升级与恢复](../../../tests/upgrade/README.md)在 Linux 用 `npm run test-upgrade`，SQLite 夹具对 Node.js 的要求高于通用工具。Windows 原生解包用 `npm run test-archives`，先按[定向回归说明](../../../docs/development/2026-12-30-源码构建与自动打包.md#手工-cargo-与定向回归)准备当前调试程序。其他平台跳过的 Windows 用例单列。
+- 脚本、工作流和文档从[定向回归](../../../tests/README.md#定向回归)选择 [npm 脚本](../../../package.json)。文档检查读取 Git 索引，先确认被测修改已包含在检查输入中，不改变他人的暂存内容。
+- [升级与恢复](../../../tests/upgrade/README.md)在 Linux 用 `npm run test-upgrade`，SQLite 夹具对 Node.js 的要求高于通用工具。Windows 原生解包用 `npm run test-archives`，先按[定向回归说明](../../../scripts/build/README.md#手工-cargo-与定向回归)准备当前调试程序。其他平台跳过的 Windows 用例单列。
 
 ## 真实入口与隔离
+
+按影响选择[用户路径验收](../../../tests/README.md#用户路径验收)中的场景，按[平台与模拟边界](../../../tests/README.md#平台与模拟边界)判断证据适用范围。
 
 1. 每个实例使用独立私有 home 和新身份。按[运行配置](../../../crates/daemon/README.md)在启动前显式限定回环监听，避免空监听列表展开到所有接口。错开节点端口、网关和 TCP 池。逐进程指定目标 home，核对 CLI 读到的身份与目标一致。
 2. 双实例分别承担服务提供和访问。需要验证多节点歧义或连续加入时增加第三个实例。等待管理端点、关系、在线状态和目录分别就绪，设置观测截止，避免以固定睡眠推断成功。重启同一节点复用其测试 home。

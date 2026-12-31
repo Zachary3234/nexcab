@@ -90,20 +90,33 @@ test("partial commit and target deletion", () => {
   });
 });
 
-test("plan citation", () => {
+test("process identifiers in document names and headings are rejected", () => {
   withRepo((repo) => {
-    const plan = "docs/development/2026-12-14-NexCab开发计划.md";
-    fs.mkdirSync(path.join(repo.root, "docs"), { recursive: true });
-    repo.stage(plan, "| CAB-008 gateway |");
-    const citation = `阶段编号来自[${path.basename(plan)}](${plan})。`;
-    repo.stage("CAB-008.md", citation);
-    repo.commit("process identifier in filename");
-    repo.git(["rm", "-f", "CAB-008.md"]);
-    repo.stage("guide.md", `# **CAB-008**\n\n${citation}`);
-    repo.commit("process identifier in heading");
-    repo.stage("guide.md", "CAB-008");
-    repo.commit("cite the development plan");
-    repo.stage("guide.md", `CAB-008\n\n${citation}`);
+    const badName = "docs/guides/2026-12-24-CAB-42安装.md";
+    repo.stage(badName, "# 安装");
+    repo.commit(`${badName}:1: process identifier in filename`);
+    repo.git(["rm", "-f", badName]);
+    repo.stage("scripts/build/README.md", "# **CAB-42**");
+    repo.commit("scripts/build/README.md:1: process identifier in heading");
+  });
+});
+
+test("checks guides and tool readmes without a development plan", () => {
+  withRepo((repo) => {
+    const guide = "docs/guides/2026-12-24-安装指南.md";
+    const readme = "scripts/build/README.md";
+    repo.stage(guide, "# 安装\n\n参见 [构建](../../scripts/build/README.md#构建)。");
+    repo.stage(readme, `# 构建\n\n参见 [安装](../../${guide}#安装)。\n\n提交消息可引用 CAB-42。`);
+    repo.commit();
+
+    repo.stage(guide, "# 安装\n\n参见 [构建](../../scripts/build/README.md#未知)。");
+    repo.commit(`${guide}:3: unknown anchor:`);
+
+    repo.stage(guide, "# 安装");
+    repo.stage(readme, "# 构建\n\n参见 [安装](../../docs/guides/缺失.md)。");
+    repo.commit(`${readme}:3: missing staged target:`);
+
+    repo.stage(readme, `# 构建\n\n参见 [安装](../../${guide}#安装)。`);
     repo.commit();
   });
 });
@@ -117,7 +130,6 @@ test("rejections", async (t) => {
       ["[missing](#unknown)", "unknown anchor"],
       ["[missing][id]", "unresolved reference"],
       ["`crates/ghost/src/lib.rs`", "unknown source path"],
-      ["CAB-999", "undefined capability"],
       ["commit abc1234", "revision"],
       ["a".repeat(40), "revision"],
       ["## Changelog", "change history"],

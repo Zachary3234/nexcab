@@ -355,10 +355,13 @@ function readmeText(version, channel, platform, arch) {
   const windows = platform === "windows";
   return `# NexCab ${version} 离线安装包（${platform}/${arch}）
 
-构建渠道为 ${channel}。bin/ 内含配套的 nexcab 命令行程序与 nexcabd 守护进程；
-另附安装、卸载、服务控制和诊断脚本。依赖与许可证见 DEPENDENCIES.md。
+NexCab 提供 Linux 和 Windows 的 x86_64 离线安装包。本包的构建渠道为 ${channel}。
+请使用同一安装包 \`bin/\` 中的 \`nexcab\` 命令行程序和 \`nexcabd\` 守护进程。
+包内还提供安装、卸载、服务控制和诊断脚本。依赖与许可证见 \`DEPENDENCIES.md\`。
 
 ## 安装
+
+首次安装请使用全新的程序和数据目录。开发原型和候选版（RC）请继续使用各自隔离的程序和数据目录。
 
 先从独立受信渠道取得归档的 SHA-256，再验证归档后解压并执行入口脚本。
 同下载渠道的 \`.sha256\` 及包内 \`manifest.json\`、\`SHA256SUMS\` 提供完整性检查，
@@ -384,6 +387,7 @@ Set-Location -LiteralPath '${name}' -ErrorAction Stop
 用户，且该用户须拥有“作为服务登录”权限；内置系统账户与专用跨账户服务账户均拒绝。
 程序默认位于 \`%LOCALAPPDATA%\\Programs\\nexcab\`，用 \`-Prefix\` 更改安装位置。
 安装器依次采用 \`-HomeDir\`、非空的 \`NEXCAB_HOME\`、\`%LOCALAPPDATA%\\nexcab\\home\`。
+若 \`LOCALAPPDATA\` 为空或未设置，安装器使用 \`%USERPROFILE%\\AppData\\Local\` 计算默认目录。
 安装记录和服务固定使用选定的目录。重装时须与原记录一致。` : `
 用普通用户执行，prefix 与 NexCab home 必须位于该用户的主目录下：
 
@@ -413,12 +417,15 @@ printf '%s  %s\\n' "$expected" "$archive" | sha256sum -c - &&
 ## 启动、诊断与卸载
 
 以下使用默认路径。用前台方式启动后，在同一用户的另一终端查询状态；停止前台
-进程按 Ctrl+C。${windows ? `Windows 前台进程须附加到控制台。直接启动时，未指定 \`--home\` 且未设置非空 \`NEXCAB_HOME\` 时采用 \`%USERPROFILE%\\.nexcab\`。下面的 \`--home\` 指向安装器的默认目录，使用自定义目录时请换成安装记录中的路径。` : `Linux 两个终端须使用相同且非空的 \`XDG_RUNTIME_DIR\`，其下 \`nexcab/admin.sock\` 的完整路径最多 107 字节。`}
+进程按 Ctrl+C。${windows ? `Windows 前台进程须附加到控制台。直接启动时，未指定 \`--home\` 且未设置非空 \`NEXCAB_HOME\` 时采用 \`%USERPROFILE%\\.nexcab\`。下面按安装时的环境选择程序位置和 home。环境已变更或安装时显式指定过目录时，请使用安装记录中的路径。在另一终端查询状态或运行诊断前，先重新执行设置 \`$base\` 和 \`$program\` 的两行。` : `Linux 两个终端须使用相同且非空的 \`XDG_RUNTIME_DIR\`，其下 \`nexcab/admin.sock\` 的完整路径最多 107 字节。`}
 ${windows ? `
 \`\`\`powershell
-& "$env:LOCALAPPDATA\\Programs\\nexcab\\bin\\nexcabd.exe" --home "$env:LOCALAPPDATA\\nexcab\\home"
-& "$env:LOCALAPPDATA\\Programs\\nexcab\\bin\\nexcab.exe" status
-& "$env:LOCALAPPDATA\\Programs\\nexcab\\service\\diagnose.ps1"
+$base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\\Local' }
+$program = Join-Path $base 'Programs\\nexcab'
+$dataHome = if ($env:NEXCAB_HOME) { $env:NEXCAB_HOME } else { Join-Path $base 'nexcab\\home' }
+& "$program\\bin\\nexcabd.exe" --home $dataHome
+& "$program\\bin\\nexcab.exe" status
+& "$program\\service\\diagnose.ps1"
 \`\`\`
 
 注册服务后可调用安装目录 \`service\\nexcab-service.ps1\` 的 \`start\`、\`stop\`、
@@ -459,10 +466,9 @@ ${windows ? `
 \`--recover\` 只按现场证据处理受支持的中断状态，无法安全续作时转人工；
 升级不会自动回滚。备份恢复使用 \`--restore\`，必须同时指定两个全新、
 互不重叠且与现有安装隔离的 \`--restore-prefix\` 和 \`--restore-home\`。
-${windows ? "" : `Linux 无服务升级和隔离恢复使用临时管理端点。执行前可用 \`TMPDIR\` 指定较短的私有临时目录，使完整端点路径不超过 107 字节。\n`}首发没有受支持的正式前版。原型数据目录须保持隔离，首发包不支持原地升级或接管。
-首发支持 Linux 和 Windows 的 x86_64 分发包。
-服务策略、自定义路径、退出码与恢复流程见源码仓库 docs/deployment/ 下的
-首次部署与安装指南、升级迁移与恢复指南。
+${windows ? "" : `Linux 无服务升级和隔离恢复使用临时管理端点。执行前可用 \`TMPDIR\` 指定较短的私有临时目录，使完整端点路径不超过 107 字节。\n`}
+源码仓库的 \`docs/guides/2026-12-24-首次部署与安装指南.md\` 介绍服务策略和自定义路径。
+退出码与恢复流程见 \`docs/guides/2026-12-24-升级迁移与恢复指南.md\`。
 `;
 }
 

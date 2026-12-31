@@ -9,7 +9,7 @@
 // re-entry, and offline restore. A test-only successor package B (built with
 // `package.js --upgrade <descriptor>` and a declarative migration plan) exercises the migration/cutover/verification machinery.
 //
-// Documented gaps (see docs/deployment/2026-12-24-升级迁移与恢复指南.md):
+// Documented gaps (see docs/guides/2026-12-24-升级迁移与恢复指南.md):
 //   * The production daemon is FullV1 (user_version must be 1, extra objects
 //     rejected), so a successor schema migration cannot complete against it;
 //     the successor path therefore tests migration orchestration and

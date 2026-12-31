@@ -409,6 +409,15 @@ test("development notices describe the actual target and fail closed on missing 
   assert.throws(() => generate("windows", { target: windowsGnu, inspections }), /missing or non-regular notice file: MINGW/);
 });
 
+function checkReadmeInstallGuidance(readme) {
+  assert.match(readme, /请使用同一安装包 `bin\/` 中的 `nexcab` 命令行程序和 `nexcabd` 守护进程/);
+  assert.match(readme, /^## 安装\n\n首次安装请使用全新的程序和数据目录。/m);
+  assert.match(readme, /开发原型和候选版（RC）请继续使用各自隔离的程序和数据目录/);
+  assert.match(readme, /`<home>\/logs\/nexcabd\.log`/);
+  assert.ok(readme.includes("`docs/guides/2026-12-24-首次部署与安装指南.md`"));
+  assert.ok(readme.includes("`docs/guides/2026-12-24-升级迁移与恢复指南.md`"));
+}
+
 test("linux package verifies and lists exact file digests, sizes and modes", async () => {
   const work = makeTempDir("package-linux");
   const archive = buildLinuxPackage(path.join(work, "dist"));
@@ -455,7 +464,7 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
   assert.match(readme, /\/bin\/nexcab" status[\s\S]*diagnose\.sh[\s\S]*卸载保留 home/);
   assert.match(readme, /相同且非空的 `XDG_RUNTIME_DIR`[\s\S]*`nexcab\/admin\.sock` 的完整路径最多 107 字节/);
   assert.match(readme, /`TMPDIR` 指定较短的私有临时目录/);
-  assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
+  checkReadmeInstallGuidance(readme);
   assert.match(dependencies, /取决于实际构建目标及链接方式[\s\S]*musl 静态链接[\s\S]*安装与卸载使用 Bash 和 `flock`/);
   checkToolchainNotices(dependencies);
   assert.match(dependencies, /离线升级和恢复均无需安装 Node\.js、npm、Python 或 Rust 工具链/);
@@ -2416,9 +2425,19 @@ test("windows package builds, verifies and ships the expected entries", async ()
   assert.doesNotMatch(readme, /逐文件比对当前脚本目录|无写入|powershell .* -File|\.sh\b/);
   assert.match(readme, /& \.\\bin\\nexcab\.exe update --archive .*--expected-sha256[\s\S]*\.\\bin\\nexcab\.exe update --status/);
   assert.match(readme, /`--restore`[\s\S]*--restore-prefix` 和 `--restore-home/);
-  assert.match(readme, /\\bin\\nexcab\.exe" status[\s\S]*diagnose\.ps1[\s\S]*卸载保留 home/);
+  const windowsPaths = [
+    "$base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\\Local' }",
+    "$program = Join-Path $base 'Programs\\nexcab'",
+    "$dataHome = if ($env:NEXCAB_HOME) { $env:NEXCAB_HOME } else { Join-Path $base 'nexcab\\home' }",
+    '& "$program\\bin\\nexcabd.exe" --home $dataHome',
+    '& "$program\\bin\\nexcab.exe" status',
+    '& "$program\\service\\diagnose.ps1"',
+  ];
+  assert.ok(readme.includes(windowsPaths.join("\n")), "Windows README should follow the installer path rules");
+  assert.ok(readme.includes("先重新执行设置 `$base` 和 `$program` 的两行"));
+  assert.match(readme, /卸载保留 home/);
   assert.match(readme, /程序目录与 home 须位于本机固定 NTFS 卷，安装和卸载均适用/);
-  assert.match(readme, /`<home>\/logs\/nexcabd\.log`[\s\S]*原型数据目录须保持隔离/);
+  checkReadmeInstallGuidance(readme);
   assert.match(dependencies, /Windows 安装使用 PowerShell[\s\S]*本机固定 NTFS 卷[\s\S]*\.NET Framework v4 的 csc\.exe/);
   assert.match(dependencies, /两个程序从 --bin-dir 导入/);
   assert.match(dependencies, /普通导入：kernel32\.dll\n  延迟导入：无/);

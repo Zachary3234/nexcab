@@ -131,7 +131,7 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 - 未实现端口转发或其他通道类型，业务流直接使用 SSH `session` 通道；这与设计决策“按需开流”一致，但不是通用 SSH 转发实现。
 - 未实现会话级密钥轮换、host key 变更处理或加密存储节点私钥（由 daemon 身份文件权限保护）。
 
-构建前先运行 `node scripts/build/prepare-russh.js`；补丁评估见[依赖与工具链选型](../../docs/development/2026-12-19-依赖与工具链选型.md)。
+构建前先运行 `node scripts/build/prepare-russh.js`；补丁评估见[构建时补丁](../../scripts/build/README.md#构建时补丁)。
 
 ## 测试
 
@@ -150,9 +150,9 @@ async fn example(addr: std::net::SocketAddr) -> Result<(), nexcab_transport::Tra
 
 ## 相关文档
 
-- [快速开始](../../README.md)
+- [快速开始](../../README.md#快速开始)
 - [核心语言与 SSH 传输选型](../../.agents/notes/decisions/2026-12-14-核心语言与SSH传输选型.md)
-- [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
-- [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
+- [核心系统设计书](../../docs/architecture/2026-12-11-NexCab核心系统设计书.md)
+- [平台验证边界](../../tests/README.md#平台与模拟边界)
 
 准备 russh 必须在 Cargo 构建或测试开始前完成，不可与 Cargo 并行执行。

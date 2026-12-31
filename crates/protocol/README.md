@@ -175,11 +175,11 @@ assert_eq!(decode_message(&frames[0]).expect("decode message"), NodeMessage::Dir
 
 ## 相关文档
 
-- [快速开始](../../README.md)
+- [快速开始](../../README.md#快速开始)
 - [节点协议帧规范](../../docs/protocols/2026-12-14-NexCab节点协议帧规范.md)
 - [协议版本兼容表](../../docs/protocols/2026-12-14-协议版本兼容表.md)
 - [协议消息样本](../../docs/protocols/samples/README.md)
 - [本机管理协议](../../docs/api/2026-12-14-本机管理协议.md)
 - [本机 HTTP 网关协议](../../docs/api/2026-12-14-本机HTTP网关协议.md)
-- [核心系统设计书](../../docs/architecture/2026-12-11-nexcab-核心系统设计书.md)
-- [双平台验收矩阵](../../docs/development/2026-12-14-双平台验收矩阵.md)
+- [核心系统设计书](../../docs/architecture/2026-12-11-NexCab核心系统设计书.md)
+- [平台验证边界](../../tests/README.md#平台与模拟边界)

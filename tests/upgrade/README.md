@@ -1,9 +1,9 @@
 # 升级与恢复测试
 
-在仓库根目录按[工程文档](../../docs/README.md#开发工具与测试)准备依赖和构建环境。SQLite 测试夹具使用 Node.js 22.14 或更新版本的内置 SQLite。
+在仓库根目录按[定向回归说明](../README.md#定向回归)准备依赖和构建环境。SQLite 测试夹具使用 Node.js 22.14 或更新版本的内置 SQLite。
 
 - 在 Linux 上运行 `npm run test-upgrade`。[测试入口](test-upgrade.js)加载 [scenarios](scenarios/) 下的六组场景，它们使用[共享环境](fixtures/scene.cjs)创建隔离目录和测试数据。
-- 在 Windows 上运行 `npm run test-archives`，其中的[原生解包测试](test-upgrade-windows.js)会使用当前构建的 Windows 程序。其他平台跳过这些 Windows 专项用例。
+- 在 Windows 上按[构建说明](../../scripts/build/README.md#手工-cargo-与定向回归)准备当前构建的静态 CRT 调试程序，再运行 `npm run test-archives`。[原生解包测试](test-upgrade-windows.js)会使用这两个程序，其他平台跳过其中的 Windows 专项。
 
 ## Linux CI 构建配方
 
@@ -12,6 +12,8 @@
 该步骤先执行 `cargo build --workspace --locked`，再核对 `debug/nexcab` 和 `debug/nexcabd` 都是可执行文件。目录已存在或任一程序缺失时，步骤会在调用 `npm run test-upgrade` 前失败，避免夹具回退到工作区的普通调试产物。配方只在该步骤生效。
 
 ## 被测入口与夹具
+
+验收断言见[故障场景与恢复](../README.md#故障场景与恢复)。
 
 - 常规端到端用例使用真实安装包、`nexcab update` 和配套的原生守护进程，覆盖预检、一致性备份、暂存、同卷切换、验证与隔离恢复。通过 CLI 写入本机别名，检查同版本升级保留原拼写、完整 ID 和映射，在恢复副本中查询并清除后核对原库与备份。畸形别名数据和同名错误索引须在切换前拒绝。命令行用例验证 `--recover` 续做及 `--restore` 恢复到独立目录。
 - 确定性中断用例通过 [native.cjs](fixtures/native.cjs) 启动 Linux 上用 Cargo 生成的 `nexcabd` 单测二进制。该二进制执行相同的 Rust 维护流程，在指定步骤保存前后暂停或结束。发布包只包含普通构建的两个程序。
@@ -23,6 +25,6 @@
 
 测试通过 [打包脚本](../../scripts/build/package.js) 的 `--upgrade` 选项生成带 `upgrade` 声明的包。声明使用 `migration.driver = "builtin"` 和连续的 SQL 计划，配置改动以 TOML 键和值声明。测试运行维护引擎，在 SQLite 暂存副本上执行整段迁移事务，再验证结构、身份和业务数据。
 
-模拟后继包使用同一套只支持正式 v1 存储格式的守护进程。测试验证事务回滚、切换拒绝、验证失败转人工以及证据保留。真实后继版本启动、新版数据库业务读写和系统服务实机验证须用对应候选单独验收。具体操作边界见[升级、迁移与恢复指南](../../docs/deployment/2026-12-24-升级迁移与恢复指南.md)。
+模拟后继包使用同一套只支持正式 v1 存储格式的守护进程。测试验证事务回滚、切换拒绝、验证失败转人工以及证据保留。真实后继版本启动、新版数据库业务读写和系统服务实机验证须用对应候选单独验收。具体操作边界见[升级、迁移与恢复指南](../../docs/guides/2026-12-24-升级迁移与恢复指南.md)。
 
 夹具和模拟后继包仅供隔离测试。测试检查点、观察器和故障注入不进入普通构建或发行包。夹具只使用测试数据和临时目录。
