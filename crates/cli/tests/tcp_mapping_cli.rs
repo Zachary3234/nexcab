@@ -234,64 +234,92 @@ fn service_mapping_usage_errors_exit_two_without_connecting() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     let home = tempfile::tempdir().expect("home temp dir");
     let cases = [
-        // `service tcp` requires both arguments.
+        // `service set` requires both arguments.
         (
-            &["service", "tcp"][..],
-            "service tcp requires <NODE:ENTRY> <PORT|auto>",
+            &["service", "set"][..],
+            "service set requires <NODE:ENTRY> --port <PORT|auto>",
         ),
         (
-            &["service", "tcp", "node:entry"][..],
-            "service tcp requires a port or auto",
+            &["service", "set", "node:entry"][..],
+            "service set requires <NODE:ENTRY> --port <PORT|auto>",
         ),
         (
-            &["service", "tcp", "node:entry", "1", "extra"][..],
+            &["service", "set", "node:entry", "--port"][..],
+            "service set requires <NODE:ENTRY> --port <PORT|auto>",
+        ),
+        (
+            &["service", "set", "node:entry", "5200"][..],
+            "service set requires <NODE:ENTRY> --port <PORT|auto>",
+        ),
+        (
+            &["service", "set", "node:entry", "--port", "--help"][..],
+            "service set --port requires a port between 1 and 65535 or auto",
+        ),
+        (
+            &[
+                "service",
+                "set",
+                "node:entry",
+                "--port",
+                "5200",
+                "--port",
+                "auto",
+            ][..],
+            "unexpected extra arguments",
+        ),
+        (
+            &["service", "tcp", "node:entry", "5200"][..],
+            "unknown service subcommand: tcp",
+        ),
+        (
+            &["service", "set", "node:entry", "--port", "1", "extra"][..],
             "unexpected extra arguments",
         ),
         // The reference must carry a NODE_REF:ENTRY_ID split.
         (
-            &["service", "tcp", "node", "1"][..],
-            "service tcp requires a <NODE_REF>:<ENTRY_ID> reference",
+            &["service", "set", "node", "--port", "1"][..],
+            "service set requires a <NODE_REF>:<ENTRY_ID> reference",
         ),
         (
-            &["service", "tcp", "--help", "1"][..],
-            "service tcp requires a <NODE_REF>:<ENTRY_ID> reference",
+            &["service", "set", "--help", "--port", "1"][..],
+            "service set requires a <NODE_REF>:<ENTRY_ID> reference",
         ),
         (
-            &["service", "tcp", ":entry", "1"][..],
+            &["service", "set", ":entry", "--port", "1"][..],
             "peer reference must not be empty",
         ),
         (
-            &["service", "tcp", "node:", "1"][..],
+            &["service", "set", "node:", "--port", "1"][..],
             "service entry id must not be empty",
         ),
         // Port syntax: 0, > 65535, non-numeric and wrong-case `auto` refused.
         (
-            &["service", "tcp", "node:entry", "0"][..],
-            "service tcp requires a port between 1 and 65535 or auto",
+            &["service", "set", "node:entry", "--port", "0"][..],
+            "service set --port requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "tcp", "node:entry", "65536"][..],
-            "service tcp requires a port between 1 and 65535 or auto",
+            &["service", "set", "node:entry", "--port", "65536"][..],
+            "service set --port requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "tcp", "node:entry", "abc"][..],
-            "service tcp requires a port between 1 and 65535 or auto",
+            &["service", "set", "node:entry", "--port", "abc"][..],
+            "service set --port requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "tcp", "node:entry", "-1"][..],
-            "service tcp requires a port between 1 and 65535 or auto",
+            &["service", "set", "node:entry", "--port", "-1"][..],
+            "service set --port requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "tcp", "node:entry", "AUTO"][..],
-            "service tcp requires a port between 1 and 65535 or auto",
+            &["service", "set", "node:entry", "--port", "AUTO"][..],
+            "service set --port requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "tcp", "node:entry", "Auto"][..],
-            "service tcp requires a port between 1 and 65535 or auto",
+            &["service", "set", "node:entry", "--port", "Auto"][..],
+            "service set --port requires a port between 1 and 65535 or auto",
         ),
         (
-            &["service", "tcp", "node:entry", ""][..],
-            "service tcp requires a port between 1 and 65535 or auto",
+            &["service", "set", "node:entry", "--port", ""][..],
+            "service set --port requires a port between 1 and 65535 or auto",
         ),
         // Both list spellings validate the entry id and node reference.
         (
@@ -338,7 +366,10 @@ fn service_mapping_usage_errors_exit_two_without_connecting() {
             .is_none()
     );
     // A mistyped port value is never echoed back to the terminal.
-    let echo = run_cli(runtime.path(), &["service", "tcp", "node:entry", "s3cr3t"]);
+    let echo = run_cli(
+        runtime.path(),
+        &["service", "set", "node:entry", "--port", "s3cr3t"],
+    );
     assert_eq!(echo.status.code(), Some(2));
     assert!(
         !echo.stderr.contains("s3cr3t"),
@@ -348,7 +379,7 @@ fn service_mapping_usage_errors_exit_two_without_connecting() {
 }
 
 #[test]
-fn service_tcp_boundary_ports_parse_and_reach_connection() {
+fn service_set_boundary_ports_parse_and_reach_connection() {
     // Boundary ports and `auto` pass parsing; with a full node id the command
     // connects directly and, with no server, fails as not running (exit 3).
     // A usage error (exit 2) would mean the port was rejected at parse time.
@@ -361,7 +392,7 @@ fn service_tcp_boundary_ports_parse_and_reach_connection() {
         (reference.as_str(), "auto"),
         ("--nas:web", "5200"),
     ] {
-        let run = run_cli(runtime.path(), &["service", "tcp", target, port]);
+        let run = run_cli(runtime.path(), &["service", "set", target, "--port", port]);
         assert_eq!(
             run.status.code(),
             Some(3),
@@ -369,6 +400,11 @@ fn service_tcp_boundary_ports_parse_and_reach_connection() {
             run.stderr
         );
     }
+    let reordered = run_cli(
+        runtime.path(),
+        &["service", "set", "--port", "5200", "--nas:web"],
+    );
+    assert_eq!(reordered.status.code(), Some(3), "{}", reordered.stderr);
 }
 
 // ---------------------------------------------------------------------------
@@ -650,7 +686,7 @@ fn mapping_reference_errors_use_fixed_text_and_do_not_retry() {
             "node not found",
         ),
         (
-            &["service", "tcp", "prod:webui:admin", "50001"],
+            &["service", "set", "prod:webui:admin", "--port", "50001"],
             AdminRequestBody::TcpMappingSetPort {
                 source_node_ref: "prod".to_owned(),
                 entry_id: "webui:admin".to_owned(),
@@ -660,7 +696,7 @@ fn mapping_reference_errors_use_fixed_text_and_do_not_retry() {
             "ambiguous node reference. Use the full node id",
         ),
         (
-            &["service", "tcp", "prod:webui:admin", "auto"],
+            &["service", "set", "prod:webui:admin", "--port", "auto"],
             AdminRequestBody::TcpMappingSetAuto {
                 source_node_ref: "prod".to_owned(),
                 entry_id: "webui:admin".to_owned(),
@@ -696,11 +732,11 @@ fn mapping_reference_errors_use_fixed_text_and_do_not_retry() {
 }
 
 // ---------------------------------------------------------------------------
-// service tcp: manual port and restore-auto send the matching request.
+// service set: manual port and restore-auto send the matching request.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn service_tcp_set_port_sends_request_and_prints_six_fields() {
+fn service_set_set_port_sends_request_and_prints_six_fields() {
     let id_a = node_id('a');
     let run = run_cli_against(
         |stream| {
@@ -727,7 +763,13 @@ fn service_tcp_set_port_sends_request_and_prints_six_fields() {
             );
             expect_no_more_requests(stream);
         },
-        &["service", "tcp", &format!("{id_a}:webui"), "50001"],
+        &[
+            "service",
+            "set",
+            &format!("{id_a}:webui"),
+            "--port",
+            "50001",
+        ],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert_eq!(
@@ -745,7 +787,7 @@ last_error: -\n"
 }
 
 #[test]
-fn service_tcp_auto_sends_set_auto_request() {
+fn service_set_auto_sends_set_auto_request() {
     let id_a = node_id('a');
     let run = run_cli_against(
         |stream| {
@@ -770,7 +812,7 @@ fn service_tcp_auto_sends_set_auto_request() {
             );
             expect_no_more_requests(stream);
         },
-        &["service", "tcp", &format!("{id_a}:webui"), "auto"],
+        &["service", "set", &format!("{id_a}:webui"), "--port", "auto"],
     );
     assert_eq!(run.status.code(), Some(0), "stderr: {}", run.stderr);
     assert_eq!(
@@ -843,7 +885,7 @@ fn tcp_mapping_errors_print_fixed_labels_and_discard_server_messages() {
                     ),
                 );
             },
-            &["service", "tcp", &format!("{id_a}:webui"), "auto"],
+            &["service", "set", &format!("{id_a}:webui"), "--port", "auto"],
         );
         assert_eq!(run.status.code(), Some(5), "code {code}: {}", run.stderr);
         assert!(run.stdout.is_empty(), "code {code}");
@@ -866,7 +908,7 @@ fn tcp_mapping_daemon_not_running_exits_three() {
     // No listener at the endpoint: the mapping request fails as not running.
     let run = run_cli(
         runtime.path(),
-        &["service", "tcp", &format!("{id_a}:webui"), "auto"],
+        &["service", "set", &format!("{id_a}:webui"), "--port", "auto"],
     );
     assert_eq!(run.status.code(), Some(3), "stderr: {}", run.stderr);
     assert_eq!(run.stderr, "nexcab: daemon is not running\n");
@@ -891,7 +933,7 @@ fn tcp_mapping_incompatible_version_exits_four() {
                 ),
             );
         },
-        &["service", "tcp", &format!("{id_a}:webui"), "auto"],
+        &["service", "set", &format!("{id_a}:webui"), "--port", "auto"],
     );
     assert_eq!(run.status.code(), Some(4), "stderr: {}", run.stderr);
     assert!(run.stdout.is_empty());

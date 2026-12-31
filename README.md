@@ -60,7 +60,7 @@ nexcab services --entry fe9:mysql
 
 总览先列本机，再列有共享服务的远端。离线缓存标有 `(cached)`，不可用地址标有 `(unavailable)`。[服务查询](crates/cli/README.md#服务管理)支持指定节点、组或条目。
 
-在本机网关访问 `/node:fe9/api/demo/`。数据库客户端连接 `nexcab services --entry fe9:mysql` 显示的本机映射端口，使用 HTTP 的 TCP 服务可在浏览器访问 `/node:fe9/tcp/mysql` 跳转。发生节点引用歧义时使用完整 ID。[网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约)
+在本机网关访问 `/node:fe9/api/demo/`。数据库客户端连接 `nexcab services --entry fe9:mysql` 显示的本机映射端口，使用 HTTP 的 TCP 服务可在浏览器访问 `/node:fe9/tcp/mysql` 跳转。通过 `nexcab service set fe9:mysql --port 55000` 可指定本机端口。发生节点引用歧义时使用完整 ID。[网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约)
 
 ## 维护与诊断
 

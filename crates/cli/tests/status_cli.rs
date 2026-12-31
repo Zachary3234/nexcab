@@ -323,7 +323,7 @@ fn version_help_and_usage_outputs_and_exit_codes() {
     assert!(!help.stdout.contains("service show"));
     for detail in [
         "--token <TOKEN>",
-        "service tcp <NODE:ENTRY>",
+        "service set <NODE:ENTRY>",
         "--archive <FILE>",
     ] {
         assert!(
@@ -348,10 +348,10 @@ fn version_help_and_usage_outputs_and_exit_codes() {
 fn group_help_is_local_and_specific_to_the_group() {
     let runtime = tempfile::tempdir().expect("runtime temp dir");
     for (group, example, unrelated) in [
-        ("node", "nexcab node alias <PEER>", "service tcp"),
+        ("node", "nexcab node alias <PEER>", "service set"),
         (
             "service",
-            "nexcab service tcp <NODE:ENTRY> <PORT|auto>",
+            "nexcab service set <NODE:ENTRY> --port <PORT|auto>",
             "node invite",
         ),
     ] {
@@ -381,6 +381,7 @@ fn group_help_is_local_and_specific_to_the_group() {
                 "service --group",
                 "service --local",
                 "service --entry",
+                "service tcp",
             ] {
                 assert!(!long.stdout.contains(usage), "obsolete usage: {usage}");
             }

@@ -55,7 +55,7 @@ nexcab
 │   ├── enable <GROUP>
 │   ├── disable <GROUP>
 │   ├── reload
-│   └── tcp <NODE:ENTRY> <PORT|auto>
+│   └── set <NODE:ENTRY> --port <PORT|auto>
 └── update
     ├── -h, --help
     ├── --check [--json]
@@ -175,7 +175,7 @@ nexcab service reload
 - `service add <FILE> [--group <GROUP>]` 支持指定完整组 ID。例如指定 `--group office/portal` 写入 `services/office/portal.toml`，[分层布局](../daemon/README.md#配置示例)必须已启用。省略选项时，即使源文件位于子目录，也只按文件名导入根组。已有同名组时整组替换，省略的条目会移除，省略的可选字段恢复默认值。请在受管目录之外准备 UTF-8 TOML 文件。若源文件名以 `--` 开头，可用 `nexcab service add ./--name.toml --group name` 指定路径和组 ID。
 - CLI 只发送一次登记请求。守护进程串行提交并校验完整快照。无效文件、路由冲突、查询响应超限或持久化失败会保留旧快照。成功后输出 `snapshot_version` 和 `notification`。远程目录发布是后续步骤，若返回 `publication_failed`，本机修改已经提交。
 - `service enable`、`service disable`、`service remove` 使用完整组 ID。删除移除目标文件并保留父目录。直接在磁盘编辑了服务目录时，先检查内容再运行 `service reload` 加载整个目录。任何一组无效都会保留原快照。尚未加载的同名文件、外部修改或删除受到保护。
-- `service tcp <NODE:ENTRY> <PORT>` 指定本机回环端口，取值 1–65535。末尾用小写 `auto` 恢复端口池自动分配。变更结果包含来源节点、条目 ID、分配端口、模式、状态和最近错误。本机 TCP 服务直接使用上游端口。
+- `service set <NODE:ENTRY> --port <PORT>` 指定远端 TCP 条目在本机的回环端口，取值 1–65535。用 `--port auto` 恢复端口池自动分配。当前必须提供一次 `--port`，它可以位于目标之前或之后。变更结果包含来源节点、条目 ID、分配端口、模式、状态和最近错误。本机 TCP 服务直接使用上游端口。
 
 ## 检查新版本和下载
 

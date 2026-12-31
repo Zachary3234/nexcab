@@ -52,7 +52,7 @@ Shortcuts:
 
 Command help:
   nexcab node --help      Invite, join, revoke, list, alias and address
-  nexcab service --help   Add, remove, enable, disable, reload, list and tcp
+  nexcab service --help   List, add, remove, enable, disable, reload and set
   nexcab update --help    Check and download releases. Upgrade, recover or restore
                           using the verified, extracted target package
 
@@ -125,7 +125,7 @@ Usage: nexcab service list [TARGET]
        nexcab service enable <GROUP>
        nexcab service disable <GROUP>
        nexcab service reload
-       nexcab service tcp <NODE:ENTRY> <PORT|auto>
+       nexcab service set <NODE:ENTRY> --port <PORT|auto>
 
 Commands:
   list       List local and remote HTTP and TCP services by node.
@@ -138,7 +138,7 @@ Commands:
   enable     Enable a local service group
   disable    Disable a local service group
   reload     Reload all local service files from disk
-  tcp        Set a remote mapping's local port (1..=65535) or use auto
+  set        Set a remote TCP mapping's local port (1..=65535) or use auto
              to allocate one from the configured pool
 
 Service references:
@@ -146,7 +146,7 @@ Service references:
   Local groups take precedence over nodes. Use --node to select a node.
   After the first ':', entries take precedence over groups. Use --group
   to select a remote group or --entry to select only an entry.
-  Select one target or one list option. 'service tcp' always requires NODE:ENTRY.
+  Select one target or one list option. 'service set' requires NODE:ENTRY and --port.
   Use 'services' or 'service list' before a positional target.
   Import a file named --name.toml with 'nexcab service add ./--name.toml --group name'.
   NODE can be a full node ID, a lowercase hex prefix (4..63 characters),
@@ -154,7 +154,7 @@ Service references:
   If a display name contains ':', use a node ID or local alias.
 ";
 
-/// Port argument of `service tcp`: a fixed loopback port or automatic
+/// Port argument of `service set`: a fixed loopback port or automatic
 /// allocation.
 enum TcpPort {
     /// Bind the mapping to this port (1..=65535).
@@ -180,7 +180,7 @@ enum Command {
     ServiceDisable(String),
     ServiceCatalog(CatalogQuery),
     ServiceGroup(String),
-    ServiceTcp {
+    ServiceSetPort {
         node_ref: String,
         entry_id: String,
         port: TcpPort,
@@ -582,7 +582,7 @@ fn parse_service_args(args: &[OsString]) -> Result<Command, String> {
             "service disable",
         )?)),
         "list" => parse_service_list(rest),
-        "tcp" => parse_service_tcp_args(rest),
+        "set" => parse_service_set_args(rest),
         other => Err(format!("unknown service subcommand: {other}")),
     }
 }
@@ -664,21 +664,18 @@ fn mapping_reference(target: &str) -> Result<Option<(&str, &str)>, String> {
     Ok(Some((node_ref, entry_id)))
 }
 
-fn parse_service_tcp_args(args: &[OsString]) -> Result<Command, String> {
-    let Some(reference) = args.first() else {
-        return Err("service tcp requires <NODE:ENTRY> <PORT|auto>".to_owned());
-    };
-    if args.len() > 2 {
-        return Err("unexpected extra arguments".to_owned());
-    }
-    let Some(port_arg) = args.get(1) else {
-        return Err("service tcp requires a port or auto".to_owned());
+fn parse_service_set_args(args: &[OsString]) -> Result<Command, String> {
+    let (reference, port_arg) = match args {
+        [reference, option, port] if option == "--port" => (reference, port),
+        [option, port, reference] if option == "--port" => (reference, port),
+        _ if args.len() > 3 => return Err("unexpected extra arguments".to_owned()),
+        _ => return Err("service set requires <NODE:ENTRY> --port <PORT|auto>".to_owned()),
     };
     let reference = reference.to_string_lossy();
     let (node_ref, entry_id) = mapping_reference(&reference)?
-        .ok_or_else(|| "service tcp requires a <NODE_REF>:<ENTRY_ID> reference".to_owned())?;
+        .ok_or_else(|| "service set requires a <NODE_REF>:<ENTRY_ID> reference".to_owned())?;
     let port = parse_tcp_port(port_arg.to_string_lossy().as_ref())?;
-    Ok(Command::ServiceTcp {
+    Ok(Command::ServiceSetPort {
         node_ref: node_ref.to_owned(),
         entry_id: entry_id.to_owned(),
         port,
@@ -701,14 +698,14 @@ fn validate_service_entry_id(entry_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parses the port argument of `service tcp`: the lowercase literal `auto` or
+/// Parses the port argument of `service set`: the lowercase literal `auto` or
 /// an ASCII decimal port in `1..=65535`. Anything else (0, > 65535, non-numeric,
 /// wrong-case `auto`) is a usage error; the value is never echoed.
 fn parse_tcp_port(arg: &str) -> Result<TcpPort, String> {
     if arg == "auto" {
         return Ok(TcpPort::Auto);
     }
-    let invalid = "service tcp requires a port between 1 and 65535 or auto";
+    let invalid = "service set --port requires a port between 1 and 65535 or auto";
     if arg.is_empty() || !arg.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid.to_owned());
     }
@@ -905,7 +902,7 @@ fn run_command(command: Command) -> ExitCode {
         Command::NodeAddress { peer, addresses } => {
             run_node_address(&mut client, &peer, &addresses)
         }
-        Command::ServiceTcp {
+        Command::ServiceSetPort {
             node_ref,
             entry_id,
             port,
