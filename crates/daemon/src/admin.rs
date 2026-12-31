@@ -825,7 +825,8 @@ fn resolve_target(
         AdminRequestBody::ServiceCatalog {
             query:
                 nexcab_protocol::admin::CatalogQuery::Node { peer }
-                | nexcab_protocol::admin::CatalogQuery::Target { peer, .. },
+                | nexcab_protocol::admin::CatalogQuery::Target { peer, .. }
+                | nexcab_protocol::admin::CatalogQuery::Entry { peer, .. },
         }
         | AdminRequestBody::Unlink { peer, .. }
         | AdminRequestBody::NodeShow { peer }

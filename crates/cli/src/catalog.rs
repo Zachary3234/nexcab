@@ -15,7 +15,8 @@ use super::style::{self, OUT, label};
 use super::{EXIT_INCOMPATIBLE_VERSION, EXIT_OK, report_error, report_peer_error};
 
 pub(super) fn run(client: &mut AdminClient, query: CatalogQuery) -> ExitCode {
-    let all = query == CatalogQuery::All;
+    let local_only = query == CatalogQuery::Local;
+    let show_local = matches!(query, CatalogQuery::All | CatalogQuery::Local);
     let catalog = match client.service_catalog(query) {
         Ok(catalog) => catalog,
         Err(AdminError::IncompatibleVersion { client, daemon })
@@ -49,10 +50,12 @@ pub(super) fn run(client: &mut AdminClient, query: CatalogQuery) -> ExitCode {
             IpAddr::V6(Ipv6Addr::LOCALHOST)
         });
     }
-    if !all && (!catalog.local.is_empty() || catalog.remote.len() != 1) {
+    if (local_only && !catalog.remote.is_empty())
+        || (!show_local && (!catalog.local.is_empty() || catalog.remote.len() != 1))
+    {
         return report_error(AdminError::UnexpectedResponse);
     }
-    if all {
+    if show_local {
         println!(
             "snapshot_version: {}\n\n{}",
             catalog.snapshot_version,
@@ -61,7 +64,7 @@ pub(super) fn run(client: &mut AdminClient, query: CatalogQuery) -> ExitCode {
         print_groups(gateway, &catalog.local, None);
     }
     for peer in &catalog.remote {
-        if all {
+        if show_local {
             println!();
         }
         print_node(peer);

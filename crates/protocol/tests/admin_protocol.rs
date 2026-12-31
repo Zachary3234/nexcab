@@ -397,6 +397,14 @@ fn service_catalog_is_gated_and_uses_named_request_and_response_maps() {
     use nexcab_protocol::admin::{CatalogQuery, ServiceCatalog};
     for (query, scope) in [
         (CatalogQuery::All, "all"),
+        (CatalogQuery::Local, "local"),
+        (
+            CatalogQuery::Entry {
+                peer: "nas".into(),
+                entry_id: "web".into(),
+            },
+            "entry",
+        ),
         (CatalogQuery::Node { peer: "nas".into() }, "node"),
         (
             CatalogQuery::Target {

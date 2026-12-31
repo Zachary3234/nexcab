@@ -293,6 +293,7 @@ impl AdminRequestBody {
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum CatalogQuery {
     All,
+    Local,
     Node {
         peer: String,
     },
@@ -300,6 +301,10 @@ pub enum CatalogQuery {
         peer: String,
         target: String,
         group_only: bool,
+    },
+    Entry {
+        peer: String,
+        entry_id: String,
     },
 }
 

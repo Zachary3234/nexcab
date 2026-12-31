@@ -937,6 +937,12 @@ fn service_catalog_filters_by_grant_resolves_collisions_and_bounds_the_aggregate
     let services = temp.path().join("services");
     std::fs::create_dir(&services).unwrap();
     let (registry, _changes) = ServiceRegistry::open(&services, 1).unwrap();
+    registry
+        .add_group(
+            "local",
+            "[[entries]]\nid = \"local\"\nendpoint_type = \"http_path\"\nendpoint = \"/local\"\nupstream = \"http://127.0.0.1:9000\"\n",
+        )
+        .unwrap();
     let endpoint = AdminEndpoint::from_path(temp.path().join("nexcab/admin.sock"));
     let server = AdminServer::bind_with_services(&endpoint, sample_status(), Arc::new(registry))
         .unwrap()
@@ -1006,6 +1012,17 @@ fn service_catalog_filters_by_grant_resolves_collisions_and_bounds_the_aggregate
         assert_eq!(one.remote[0].groups, [first.groups[0].clone()]);
         let group = client.service_catalog(target("tools", true)).unwrap();
         assert_eq!(group.remote[0].groups, [first.groups[1].clone()]);
+        let exact_entry = |entry_id: &str| CatalogQuery::Entry {
+            peer: "box".into(),
+            entry_id: entry_id.into(),
+        };
+        let exact = client.service_catalog(exact_entry("tools")).unwrap();
+        assert_eq!(exact.remote, one.remote);
+        assert!(client.service_catalog(target("other", false)).is_ok());
+        expect_failure(
+            client.service_catalog(exact_entry("other")),
+            AdminErrorCode::ServiceNotFound,
+        );
         expect_failure(
             client.service_catalog(target("missing", false)),
             AdminErrorCode::ServiceNotFound,
@@ -1083,6 +1100,17 @@ fn service_catalog_filters_by_grant_resolves_collisions_and_bounds_the_aggregate
             .unwrap();
         assert!(empty.remote[0].groups.is_empty());
         assert!(!empty.remote[0].cached);
+
+        connection.execute("DROP TABLE relations", []).unwrap();
+        expect_failure(
+            client.service_catalog(CatalogQuery::All),
+            AdminErrorCode::Internal,
+        );
+        let local = client.service_catalog(CatalogQuery::Local).unwrap();
+        assert_eq!(local.local, all.local);
+        assert_eq!(local.snapshot_version, all.snapshot_version);
+        assert_eq!(local.gateway, all.gateway);
+        assert!(local.remote.is_empty());
         drop(client);
         worker.join().unwrap();
     });

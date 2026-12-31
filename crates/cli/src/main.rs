@@ -116,8 +116,10 @@ Peer references:
 const SERVICE_HELP: &str = "\
 Usage: nexcab service list [TARGET]
        nexcab services [TARGET]
+       nexcab service list --local
        nexcab service list --node <NODE>
        nexcab service list --group <NODE:GROUP>
+       nexcab service list --entry <NODE:ENTRY>
        nexcab service add <FILE> [--group <GROUP>]
        nexcab service remove <GROUP>
        nexcab service enable <GROUP>
@@ -127,6 +129,7 @@ Usage: nexcab service list [TARGET]
 
 Commands:
   list       List local and remote HTTP and TCP services by node.
+             Use --local for this node's services only.
              The 'services' shortcut accepts the same options.
   add        Create or fully replace a group from a TOML file.
              Without --group, use the file stem as a root group ID.
@@ -142,7 +145,8 @@ Service references:
   TARGET is GROUP, NODE, NODE:ENTRY or NODE:GROUP.
   Local groups take precedence over nodes. Use --node to select a node.
   After the first ':', entries take precedence over groups. Use --group
-  to select a remote group. 'service tcp' always requires NODE:ENTRY.
+  to select a remote group or --entry to select only an entry.
+  Select one target or one list option. 'service tcp' always requires NODE:ENTRY.
   Use 'services' or 'service list' before a positional target.
   Import a file named --name.toml with 'nexcab service add ./--name.toml --group name'.
   NODE can be a full node ID, a lowercase hex prefix (4..63 characters),
@@ -588,26 +592,50 @@ fn parse_service_list(args: &[OsString]) -> Result<Command, String> {
         if is_help(option) {
             return parse_help(args, SERVICE_HELP);
         }
+        if option == "--local" {
+            reject_extra(args)?;
+            return Ok(Command::ServiceCatalog(CatalogQuery::Local));
+        }
         if option == "--node" {
             let peer = list_target(rest)?
                 .filter(|peer| {
                     !matches!(
                         peer.as_str(),
-                        "--node" | "--group" | "--version" | "--help" | "-h"
+                        "--local"
+                            | "--node"
+                            | "--group"
+                            | "--entry"
+                            | "--version"
+                            | "--help"
+                            | "-h"
                     )
                 })
                 .ok_or("--node requires a node reference")?;
             validate_node_reference(&peer)?;
             return Ok(Command::ServiceCatalog(CatalogQuery::Node { peer }));
         }
-        if option == "--group" {
-            let value = list_target(rest)?.ok_or("--group requires NODE:GROUP")?;
-            let (peer, target) = mapping_reference(&value)?.ok_or("--group requires NODE:GROUP")?;
-            return Ok(Command::ServiceCatalog(CatalogQuery::Target {
-                peer: peer.to_owned(),
-                target: target.to_owned(),
-                group_only: true,
-            }));
+        if option == "--group" || option == "--entry" {
+            let group_only = option == "--group";
+            let missing = if group_only {
+                "--group requires NODE:GROUP"
+            } else {
+                "--entry requires NODE:ENTRY"
+            };
+            let value = list_target(rest)?.ok_or(missing)?;
+            let (peer, target) = mapping_reference(&value)?.ok_or(missing)?;
+            let query = if group_only {
+                CatalogQuery::Target {
+                    peer: peer.to_owned(),
+                    target: target.to_owned(),
+                    group_only: true,
+                }
+            } else {
+                CatalogQuery::Entry {
+                    peer: peer.to_owned(),
+                    entry_id: target.to_owned(),
+                }
+            };
+            return Ok(Command::ServiceCatalog(query));
         }
     }
     let Some(target) = list_target(args)? else {

@@ -584,19 +584,27 @@ fn service_target_preserves_original_reference_and_colons_and_prints_context() {
         ("NAS.Home", Some("--group"), &["services"]),
         ("--nas", Some("--group"), &["service", "list"]),
         ("--nas", None, &["services"]),
+        ("--nas", Some("--entry"), &["service", "list"]),
+        ("--nas", Some("--entry"), &["services"]),
         (full.as_str(), None, &["service", "list"]),
     ] {
         let target = format!("{peer}:webui:admin");
         let mut args = prefix.to_vec();
         args.extend(option);
         args.push(&target);
-        let group_only = option.is_some();
         let run = run_cli_against(
             |stream| {
-                assert_eq!(
-                    read_request(stream).body,
-                    target_query(peer, "webui:admin", group_only)
-                );
+                let expected = if option == Some("--entry") {
+                    AdminRequestBody::ServiceCatalog {
+                        query: CatalogQuery::Entry {
+                            peer: peer.to_owned(),
+                            entry_id: "webui:admin".to_owned(),
+                        },
+                    }
+                } else {
+                    target_query(peer, "webui:admin", option == Some("--group"))
+                };
+                assert_eq!(read_request(stream).body, expected);
                 let entries = vec![CatalogEntry {
                     entry_id: "webui:admin".into(),
                     name: "Admin".into(),

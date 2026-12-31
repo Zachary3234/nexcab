@@ -128,6 +128,15 @@ fn service_commands_work_end_to_end_against_admin_server() {
     assert_eq!(shortcut.status.code(), Some(0));
     assert_eq!(shortcut.stdout, listed.stdout);
     assert_eq!(shortcut.stderr, listed.stderr);
+    for args in [
+        &["service", "list", "--local"][..],
+        &["services", "--local"][..],
+    ] {
+        let local = run_cli_with_server(&server, runtime.path(), args);
+        assert_eq!(local.status.code(), Some(0), "{args:?}: {}", local.stderr);
+        assert_eq!(local.stdout, listed.stdout);
+        assert!(local.stderr.is_empty());
+    }
 
     for args in [&["service", "list", "web"][..], &["services", "web"][..]] {
         let detail = run_cli_with_server(&server, runtime.path(), args);

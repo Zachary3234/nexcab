@@ -38,7 +38,7 @@ nexcab
 ├── --version
 ├── status
 ├── nodes [PEER]
-├── services [TARGET | --node <NODE> | --group <NODE:GROUP>]
+├── services [TARGET | --local | --node <NODE> | --group <NODE:GROUP> | --entry <NODE:ENTRY>]
 ├── node
 │   ├── -h, --help
 │   ├── list [PEER]
@@ -49,7 +49,7 @@ nexcab
 │   └── address <PEER> [<ADDRESS>...|--clear]
 ├── service
 │   ├── -h, --help
-│   ├── list [TARGET | --node <NODE> | --group <NODE:GROUP>]
+│   ├── list [TARGET | --local | --node <NODE> | --group <NODE:GROUP> | --entry <NODE:ENTRY>]
 │   ├── add <FILE> [--group <GROUP>]
 │   ├── remove <GROUP>
 │   ├── enable <GROUP>
@@ -144,21 +144,24 @@ remote: node-9fcb90ff alias=nas state=online
     entry: http://127.0.0.1:5080/node:nas/api/web/ id=web (Web) endpoint_type=http_path
 ```
 
-服务查询统一使用 `service list`。`services` 是等价的简写，接受相同的目标和选项。例如，运行 `services reload` 查看名为 `reload` 的组。
+服务查询统一使用 `service list`。`services` 是等价的简写，接受相同的目标和选项。一次查询可选择一个位置目标或一个选项。例如，运行 `services reload` 查看名为 `reload` 的组。
 
 | 示例 | 查询结果 |
 | --- | --- |
+| `nexcab services --local` | 按本机快照显示本机组及访问地址。无需读取远端目录。 |
 | `nexcab services web` | 先查本机组，显示完整配置。仅在组不存在时把目标当作节点引用。 |
 | `nexcab service list --node nas` | 直接查节点，即使本机存在同名组。没有共享条目时显示 `(no shared services)`。 |
 | `nexcab service list nas:tools` | 首先按条目 ID 查找，未命中再查同名组。均未找到时退出 5。 |
 | `nexcab service list --group nas:tools` | 直接查远端组，即使节点上存在同名条目。 |
-| `nexcab services nas:web` | 显示节点、所属组和单个 HTTP 或 TCP 条目。只按第一个冒号分隔，显示名含冒号时用别名或节点 ID。 |
+| `nexcab service list --entry nas:web` | 精确查询远端 HTTP 或 TCP 条目及其所属组，找不到条目时退出 5。 |
+
+远端组和条目引用只按第一个冒号分隔。显示名含冒号时用别名或节点 ID。
 
 HTTP 地址来自实际网关监听，通配监听显示同地址族的回环地址。远端 URL 优先用能唯一定位目标的别名，其次用显示名，再尝试从八位起的短 ID。若仍有歧义或路径过长，也会尝试四至七位的唯一短 ID。使用短 ID 时在节点行加括号注明。网关按原文匹配服务路径，已转义字符保持不变。需要重新编码才能形成有效 URI、被网关保留或无法唯一定位的 HTTP 地址显示 `- (unavailable)`。网关需要认证时仍须另行提供凭据。
 
 离线或当前会话未确认的授权目录标为 `(cached)`。缓存地址、禁用组及未就绪的 TCP 映射标为 `(unavailable)`。节点行仅在有原因时列出 `offline_reason`。健康状态只显示明确的 `healthy` 或 `unhealthy`，只供参考。总览省略上游、认证和可见性配置。
 
-目录查询需要管理协议 1.1。旧守护进程不支持时会提示升级。完整响应超过 64 KiB 时不输出部分目录，可缩小到单个节点、组或条目。列表供人阅读，脚本如依赖原 `mapping:` 行或远端单条六字段输出，需相应调整。
+目录查询需要管理协议 1.1。旧守护进程不支持时会提示升级。完整响应超过 64 KiB 时不输出部分目录，可缩小到本机、单个节点、组或条目。列表供人阅读，脚本如依赖原 `mapping:` 行或远端单条六字段输出，需相应调整。
 
 ```sh
 nexcab service add ./web.toml

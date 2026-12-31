@@ -375,13 +375,21 @@ fn group_help_is_local_and_specific_to_the_group() {
             }
         }
         if group == "service" {
-            for usage in ["service <TARGET>", "service --node", "service --group"] {
+            for usage in [
+                "service <TARGET>",
+                "service --node",
+                "service --group",
+                "service --local",
+                "service --entry",
+            ] {
                 assert!(!long.stdout.contains(usage), "obsolete usage: {usage}");
             }
             assert!(
                 long.stdout
                     .contains("service add ./--name.toml --group name")
             );
+            assert!(long.stdout.contains("service list --local"));
+            assert!(long.stdout.contains("service list --entry <NODE:ENTRY>"));
         }
     }
 }
@@ -457,6 +465,39 @@ fn command_groups_and_missing_option_values_fail_before_connecting() {
         (
             &["service", "list", "--node", "--help"],
             "--node requires a node reference",
+        ),
+        (
+            &["service", "--local"],
+            "unknown service subcommand: --local",
+        ),
+        (
+            &["service", "--entry", "nas:web"],
+            "unknown service subcommand: --entry",
+        ),
+        (
+            &["service", "list", "--local", "web"],
+            "unexpected extra arguments",
+        ),
+        (
+            &["services", "--node", "--local"],
+            "--node requires a node reference",
+        ),
+        (
+            &["services", "--node", "--entry"],
+            "--node requires a node reference",
+        ),
+        (&["services", "--entry"], "--entry requires NODE:ENTRY"),
+        (
+            &["services", "--entry", "--local"],
+            "--entry requires NODE:ENTRY",
+        ),
+        (
+            &["services", "--entry", "nas:web", "--local"],
+            "unexpected extra arguments",
+        ),
+        (
+            &["services", "web", "--entry", "nas:web"],
+            "unexpected extra arguments",
         ),
         (
             &["services", "--group", "-h"],

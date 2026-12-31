@@ -36,7 +36,7 @@ println!(
 | `service_add(group_id, toml)` / `service_update(group_id, toml)` | `service_add` 按组 ID 新建或整组替换，`service_update` 只替换已存在的组，均返回 `ServiceChange` |
 | `service_remove(group_id)` / `service_enable(group_id)` / `service_disable(group_id)` | 删除/启用/禁用服务组 |
 | `service_list()` / `service_show(group_id)` | 读取当前快照的服务列表/单组视图，返回 `ServiceListResult` / `ServiceShowResult` |
-| `service_catalog(query)` | 管理协议 1.1 的只读服务目录查询，返回 `ServiceCatalog`，支持总览、指定节点、组或条目 |
+| `service_catalog(query)` | 管理协议 1.1 的只读服务目录查询，返回 `ServiceCatalog`，支持总览、仅本机、指定节点、组或精确条目 |
 | `reload()` | 请求守护进程从磁盘重载全部服务文件 |
 | `invite(mode, ttl_secs)` | 签发无来源限制的 v1 邀请，使用管理协议 1.0 定义的 `invite` 请求 |
 | `invite_restricted(mode, ttl_secs, cidrs)` | 发送管理协议 1.1 的 `invite_restricted`，返回 v2 邀请与实际签发的规范网段，遇旧 daemon 直接返回版本错误 |

@@ -27,6 +27,12 @@ type Failure = (AdminErrorCode, &'static str);
 pub(super) const TOO_LARGE: &str = "service catalog response exceeds management frame limit";
 const UNAVAILABLE: Failure = (AdminErrorCode::Internal, "service catalog is unavailable");
 
+enum Selection {
+    Entry,
+    Group,
+    EntryThenGroup,
+}
+
 impl Context<'_> {
     pub(super) fn response(
         &self,
@@ -82,8 +88,11 @@ impl Context<'_> {
             remote: Vec::new(),
         };
         let (peer, filter) = match query {
-            CatalogQuery::All => {
+            scope @ (CatalogQuery::All | CatalogQuery::Local) => {
                 catalog.local = snapshot.groups().iter().map(local_group).collect();
+                if scope == CatalogQuery::Local {
+                    return Ok(catalog);
+                }
                 (None, None)
             }
             CatalogQuery::Node { peer } => (Some(peer), None),
@@ -92,12 +101,22 @@ impl Context<'_> {
                 target,
                 group_only,
             } => {
-                if !valid_service_target(&target) {
-                    return Err((AdminErrorCode::InvalidService, "invalid service target"));
-                }
-                (Some(peer), Some((target, group_only)))
+                let selection = if group_only {
+                    Selection::Group
+                } else {
+                    Selection::EntryThenGroup
+                };
+                (Some(peer), Some((target, selection)))
+            }
+            CatalogQuery::Entry { peer, entry_id } => {
+                (Some(peer), Some((entry_id, Selection::Entry)))
             }
         };
+        if let Some((target, _)) = &filter
+            && !valid_service_target(target)
+        {
+            return Err((AdminErrorCode::InvalidService, "invalid service target"));
+        }
         let Some(nodes) = self.nodes else {
             if peer.is_some() || self.directory_sync.is_some() {
                 return Err(UNAVAILABLE);
@@ -120,8 +139,8 @@ impl Context<'_> {
                 sync.outbound_projection(id).map_err(|_| UNAVAILABLE)?;
             let version = projection.as_ref().map(|update| update.version);
             let mut entries = projection.map(|update| update.entries).unwrap_or_default();
-            if let Some((target, group_only)) = &filter {
-                select_entries(&mut entries, target, *group_only);
+            if let Some((target, selection)) = &filter {
+                select_entries(&mut entries, target, selection);
                 if entries.is_empty() {
                     return Err((AdminErrorCode::ServiceNotFound, "service not found"));
                 }
@@ -242,8 +261,12 @@ fn local_group(group: &nexcab_core::ServiceGroup) -> CatalogGroup {
     }
 }
 
-fn select_entries(entries: &mut Vec<DirectoryEntry>, target: &str, group_only: bool) {
-    let by_entry = !group_only && entries.iter().any(|entry| entry.service.entry_id == target);
+fn select_entries(entries: &mut Vec<DirectoryEntry>, target: &str, selection: &Selection) {
+    let by_entry = match selection {
+        Selection::Entry => true,
+        Selection::Group => false,
+        Selection::EntryThenGroup => entries.iter().any(|entry| entry.service.entry_id == target),
+    };
     entries.retain(|entry| {
         if by_entry {
             entry.service.entry_id == target
