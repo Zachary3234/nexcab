@@ -4,7 +4,9 @@ NexCab 让你在一台电脑上访问可信局域网内设备共享的服务。�
 
 ## 功能与规划
 
-### 已支持的功能
+下列功能对应当前源码。从 GitHub Releases 下载的首版 0.1.0 可按[快速开始](#快速开始)试用。命令以与安装包配套的客户端帮助为准。
+
+### 当前源码支持的功能
 
 - HTTP 网关按路径访问本机和远端 Web 服务，支持 WebSocket 和 HTTPS 上游。
 - 用邀请连接节点并选择要共享的服务。用 `nexcab nodes` 查看节点，用 `nexcab services` 按节点查看 HTTP 和 TCP 访问地址。
@@ -33,7 +35,7 @@ NexCab 让你在一台电脑上访问可信局域网内设备共享的服务。�
 
 打开 `http://127.0.0.1:5080/api/directory`，全新实例的服务列表为空。网关默认只在回环地址提供明文 HTTP，节点默认在所有网络接口监听 TCP 5022。请在可信网络中运行。
 
-保持守护进程运行。在同一用户的另一个终端进入同一解压目录，按[服务文件示例](crates/daemon/README.md#服务文件示例)准备 `web.toml`，运行对应平台的命令再刷新目录。同名组会整组替换。启用[分层服务目录](crates/daemon/README.md#服务文件示例)后，可用 `--group office/web` 指定组路径。
+保持守护进程运行。在同一用户的另一个终端进入同一解压目录，按[服务文件示例](crates/daemon/README.md#服务文件示例)准备 `web.toml`，运行对应平台的命令再刷新目录。同名组会整组替换。首版和后继构建均可按下方命令导入根层服务组。
 
 ```sh
 ./bin/nexcab service add web.toml
@@ -49,18 +51,26 @@ NexCab 让你在一台电脑上访问可信局域网内设备共享的服务。�
 
 ## 访问已加入的节点
 
-运行 `nexcab nodes`。假设目标节点 ID 以 `a3f8c` 开头，并且已共享 Web 路径 `/demo/` 和 TCP 服务 `mysql`，可为它设置一个本机别名。
+运行 `nexcab nodes`。假设目标节点 ID 以 `a3f8c` 开头，已共享 Web 路径 `/demo/` 和 TCP 服务 `mysql`。以下命令把 `nas` 设为该节点的本机别名，再查询节点和 TCP 映射。首版和当前源码都支持这些命令。
 
 ```sh
-nexcab node alias a3f8c fe9
-nexcab nodes fe9
-nexcab service list --node fe9
-nexcab services --entry fe9:mysql
+nexcab node alias a3f8c nas
+nexcab nodes nas
+nexcab services nas:mysql
 ```
 
-总览先列本机，再列有共享服务的远端。离线缓存标有 `(cached)`，不可用地址标有 `(unavailable)`。[服务查询](crates/cli/README.md#服务管理)支持指定节点、组或条目。
+在本机网关访问 `/node:nas/api/demo/`。数据库客户端连接查询结果中的本机映射端口。使用 HTTP 的 TCP 服务可在浏览器访问 `/node:nas/tcp/mysql` 跳转。发生节点引用歧义时使用完整 ID。[网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约)
 
-在本机网关访问 `/node:fe9/api/demo/`。数据库客户端连接 `nexcab services --entry fe9:mysql` 显示的本机映射端口，使用 HTTP 的 TCP 服务可在浏览器访问 `/node:fe9/tcp/mysql` 跳转。通过 `nexcab service set fe9:mysql --port 55000` 可指定本机端口。发生节点引用歧义时使用完整 ID。[网关路径规则](docs/api/2026-12-14-本机HTTP网关协议.md#路径映射契约)
+### 后继构建的服务管理
+
+当前源码的客户端与守护进程可通过管理协议 1.1 显示本机和远端的 HTTP 与 TCP 地址。离线缓存标有 `(cached)`，不可用地址标有 `(unavailable)`。[服务查询](crates/cli/README.md#服务管理)
+
+```sh
+nexcab service list --node nas
+nexcab services --entry nas:mysql
+```
+
+新版 CLI 可用 `nexcab service set nas:mysql --port 55000` 指定本机映射端口。这项写操作兼容管理协议 1.0，可由新版 CLI 对首版守护进程执行。具备[分层服务目录](docs/guides/2026-12-24-首次部署与安装指南.md#后继构建的分层服务文件)的构建可在导入时指定完整组路径。
 
 ## 维护与诊断
 
