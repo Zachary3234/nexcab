@@ -253,6 +253,9 @@ fn preserves_status_json_stderr_and_exit_codes() {
     for code in 0..=4 {
         let output = cli(&exe, tmp.path())
             .args(["update", "--status", "--json"])
+            .env("NEXCAB_COLOR", "always")
+            .env_remove("NO_COLOR")
+            .env("TERM", "xterm")
             .env("FIXTURE_EXIT", code.to_string())
             .output()
             .unwrap();

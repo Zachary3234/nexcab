@@ -11,6 +11,7 @@ use nexcab_protocol::admin::{
 };
 use nexcab_protocol::message::ServiceStatus;
 
+use super::style::{self, OUT, label};
 use super::{EXIT_INCOMPATIBLE_VERSION, EXIT_OK, report_error, report_peer_error};
 
 pub(super) fn run(client: &mut AdminClient, query: CatalogQuery) -> ExitCode {
@@ -20,9 +21,9 @@ pub(super) fn run(client: &mut AdminClient, query: CatalogQuery) -> ExitCode {
         Err(AdminError::IncompatibleVersion { client, daemon })
             if daemon.major == client.major && daemon.minor < 1 =>
         {
-            eprintln!(
-                "nexcab: service catalog requires management protocol 1.1 (daemon {daemon}). Upgrade nexcabd."
-            );
+            style::error(format_args!(
+                "service catalog requires management protocol 1.1 (daemon {daemon}). Upgrade nexcabd."
+            ));
             return ExitCode::from(EXIT_INCOMPATIBLE_VERSION);
         }
         Err(error) => {
@@ -52,7 +53,11 @@ pub(super) fn run(client: &mut AdminClient, query: CatalogQuery) -> ExitCode {
         return report_error(AdminError::UnexpectedResponse);
     }
     if all {
-        println!("snapshot_version: {}\n\nlocal:", catalog.snapshot_version);
+        println!(
+            "snapshot_version: {}\n\n{}",
+            catalog.snapshot_version,
+            OUT.title("local:")
+        );
         print_groups(gateway, &catalog.local, None);
     }
     for peer in &catalog.remote {
@@ -65,12 +70,6 @@ pub(super) fn run(client: &mut AdminClient, query: CatalogQuery) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-// Remote labels can contain control bytes. Never let them create extra lines
-// or inject terminal escape sequences.
-fn label(value: &str) -> String {
-    value.replace(char::is_control, " ")
-}
-
 fn print_node(peer: &CatalogNode) {
     let node = &peer.node;
     let name = if nexcab_core::is_node_id(&node.name) {
@@ -79,8 +78,8 @@ fn print_node(peer: &CatalogNode) {
         &node.name
     };
     print!(
-        "remote: {} alias={}",
-        label(name),
+        "{} alias={}",
+        OUT.title(format_args!("remote: {}", label(name))),
         node.alias.as_deref().map(label).as_deref().unwrap_or("-")
     );
     if let Some(reference) = &peer.reference
@@ -89,12 +88,12 @@ fn print_node(peer: &CatalogNode) {
     {
         print!(" ({})", label(reference));
     }
-    print!(" state={}", node.state);
+    print!(" state={}", OUT.status(node.state.as_str()));
     if let Some(reason) = node.offline_reason {
         print!(" offline_reason={}", reason.as_str());
     }
     if peer.cached {
-        print!(" (cached)");
+        print!(" {}", OUT.warning("(cached)"));
     }
     println!();
     if peer.groups.is_empty() {
@@ -105,9 +104,12 @@ fn print_node(peer: &CatalogNode) {
 fn print_groups(gateway: SocketAddr, groups: &[CatalogGroup], peer: Option<&CatalogNode>) {
     for group in groups {
         print!(
-            "  group: {} ({})",
-            label(&group.group_id),
-            label(&group.name)
+            "  {}",
+            OUT.underline(format_args!(
+                "group: {} ({})",
+                label(&group.group_id),
+                label(&group.name)
+            ))
         );
         if peer.is_none() {
             print!(" enabled={}", group.enabled);
@@ -131,7 +133,8 @@ fn print_groups(gateway: SocketAddr, groups: &[CatalogGroup], peer: Option<&Cata
                     let state = row.map_or(MappingState::Unallocated, |row| row.state);
                     let mode = row.map_or(MappingMode::Auto, |row| row.mode);
                     available &= *ready && state == MappingState::Active;
-                    let mut details = format!("tcp_port mode={mode} state={state}");
+                    let mut details =
+                        format!("tcp_port mode={mode} state={}", OUT.status(state.as_str()));
                     if let Some(error) = row
                         .and_then(|row| row.last_error.as_deref())
                         .filter(|error| !error.is_empty())
@@ -145,19 +148,18 @@ fn print_groups(gateway: SocketAddr, groups: &[CatalogGroup], peer: Option<&Cata
                     )
                 }
             };
-            let unavailable = if available && address.is_some() {
-                ""
-            } else {
-                " (unavailable)"
-            };
+            available &= address.is_some();
+            let mut address = address.map_or_else(|| "-".to_owned(), |s| OUT.underline(s));
+            if !available {
+                write!(address, " {}", OUT.warning("(unavailable)")).unwrap();
+            }
             let health = match entry.status {
-                ServiceStatus::Healthy => " status=healthy",
-                ServiceStatus::Unhealthy => " status=unhealthy",
-                ServiceStatus::Unknown => "",
+                ServiceStatus::Healthy => format!(" status={}", OUT.status("healthy")),
+                ServiceStatus::Unhealthy => format!(" status={}", OUT.status("unhealthy")),
+                ServiceStatus::Unknown => String::new(),
             };
             println!(
-                "    entry: {}{unavailable} id={} ({}) endpoint_type={details}{health}",
-                address.as_deref().unwrap_or("-"),
+                "    entry: {address} id={} ({}) endpoint_type={details}{health}",
                 label(&entry.entry_id),
                 label(&entry.name)
             );

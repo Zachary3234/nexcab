@@ -22,6 +22,14 @@ Run 'nexcab service --help' for usage.
 
 运行时错误保留各自的诊断和恢复建议。升级工具的 `--json` 报告不附加文本用法提示。
 
+## 终端显示
+
+交互终端会突出帮助标题、命令、节点、服务组和可复制的访问地址。绿色表示在线或健康，黄色表示连接中、缓存或暂不可用，红色表示离线、冲突或失败。状态始终有文字说明。邀请凭据、版本行和升级 JSON 保持纯文本。
+
+- 默认 `NEXCAB_COLOR=auto`。标准输出和标准错误分别判断，重定向到文件或管道时默认不加样式。Windows 还要求该控制台已启用虚拟终端处理。
+- `NEXCAB_COLOR=never` 关闭样式，`always` 显式允许在管道中保留样式。其他未知值回退为纯文本。
+- 非空的 `NO_COLOR` 或 `TERM=dumb` 优先关闭全部样式，包括强制模式。
+
 ## 主要公开接口与二进制入口
 
 ```text
@@ -221,6 +229,7 @@ $prefix = Join-Path $env:LOCALAPPDATA 'Programs\nexcab'
 | 文件 | 职责 |
 | --- | --- |
 | [catalog.rs](src/catalog.rs) | 按节点展示服务目录、访问地址和可用性 |
+| [style.rs](src/style.rs) | 终端能力判断与文本样式，见[显示回归](tests/terminal.rs) |
 | [main.rs](src/main.rs) | 解析参数、调用管理客户端、组合和输出结果 |
 | [update.rs](src/update.rs) | 检查解包布局、配套程序摘要，启动离线维护进程 |
 | [Cargo.toml](Cargo.toml) | 二进制与依赖。管理通信由 [nexcab-client](../client/README.md)、[nexcab-protocol](../protocol/README.md) 和 [nexcab-platform](../platform/README.md) 提供 |

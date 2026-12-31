@@ -13,7 +13,9 @@
 //! the active relationships, published display names and private aliases.
 
 mod catalog;
+mod style;
 mod update;
+use style::{OUT, label};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -57,6 +59,10 @@ Command help:
 Options:
   -h, --help    Show help for NexCab or a command group
   --version     Print the software version and exit
+
+Terminal style:
+  NEXCAB_COLOR=auto|always|never (default auto). A nonempty NO_COLOR
+  or TERM=dumb always disables styling. JSON and tokens stay plain.
 
 Management exit codes:
   0  success
@@ -713,7 +719,7 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Ok(Command::Help(text)) => {
-            print!("{text}");
+            print!("{}", OUT.help(text));
             ExitCode::from(EXIT_OK)
         }
         Ok(command) => run_command(command),
@@ -723,7 +729,7 @@ fn main() -> ExitCode {
                 Some("service" | "services") => "nexcab service",
                 _ => "nexcab",
             };
-            eprintln!("nexcab: {}", message.replace(char::is_control, " "));
+            style::error(label(&message));
             eprintln!("Run '{command} --help' for usage.");
             ExitCode::from(EXIT_USAGE)
         }
@@ -734,7 +740,7 @@ fn connect() -> Result<AdminClient, ExitCode> {
     let endpoint = match AdminEndpoint::default_for_user() {
         Ok(endpoint) => endpoint,
         Err(error) => {
-            eprintln!("nexcab: admin request failed: {error}");
+            style::error(format_args!("admin request failed: {error}"));
             return Err(ExitCode::from(EXIT_REQUEST_FAILED));
         }
     };
@@ -902,10 +908,10 @@ fn run_service_file(client: &mut AdminClient, path: &Path, group_id: &str) -> Ex
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) => {
-            eprintln!(
-                "nexcab: admin request failed: failed to read service file {}: {error}",
+            style::error(format_args!(
+                "admin request failed: failed to read service file {}: {error}",
                 path.display()
-            );
+            ));
             return ExitCode::from(EXIT_REQUEST_FAILED);
         }
     };
@@ -925,8 +931,14 @@ fn print_change_result(result: Result<ServiceChange, AdminError>) -> ExitCode {
 
 fn print_group(group: &ServiceGroupView) {
     print!(
-        "group: {} ({}) visibility={} enabled={}",
-        group.group_id, group.name, group.visibility, group.enabled
+        "{} visibility={} enabled={}",
+        OUT.underline(format_args!(
+            "group: {} ({})",
+            label(&group.group_id),
+            label(&group.name)
+        )),
+        group.visibility,
+        group.enabled
     );
     if let Some(health_check) = &group.health_check {
         print!(" health_check={}", format_health_check(health_check));
@@ -984,7 +996,7 @@ fn print_tcp_mapping(mapping: &TcpMappingView) {
             .unwrap_or_else(|| "-".to_owned())
     );
     println!("mode: {}", mapping.mode);
-    println!("state: {}", mapping.state);
+    println!("state: {}", OUT.status(mapping.state.as_str()));
     println!(
         "last_error: {}",
         mapping.last_error.as_deref().unwrap_or("-")
@@ -1002,7 +1014,7 @@ fn report_peer_error(error: AdminError, describe: fn(AdminErrorCode) -> &'static
         AdminErrorCode::AmbiguousNodeReference => "ambiguous node reference. Use the full node id",
         _ => describe(code),
     };
-    eprintln!("nexcab: {label} ({code})");
+    style::error(format_args!("{label} ({code})"));
     ExitCode::from(EXIT_REQUEST_FAILED)
 }
 
@@ -1065,21 +1077,21 @@ fn report_enrollment_error(error: AdminError) -> ExitCode {
 fn report_error(error: AdminError) -> ExitCode {
     match error {
         AdminError::Ipc(IpcError::NotRunning) => {
-            eprintln!("nexcab: daemon is not running");
+            style::error("daemon is not running");
             ExitCode::from(EXIT_NOT_RUNNING)
         }
         AdminError::IncompatibleEnvelope => {
-            eprintln!("nexcab: incompatible management protocol version");
+            style::error("incompatible management protocol version");
             ExitCode::from(EXIT_INCOMPATIBLE_VERSION)
         }
         AdminError::IncompatibleVersion { client, daemon } => {
-            eprintln!(
-                "nexcab: incompatible management protocol version (client {client}, daemon {daemon})"
-            );
+            style::error(format_args!(
+                "incompatible management protocol version (client {client}, daemon {daemon})"
+            ));
             ExitCode::from(EXIT_INCOMPATIBLE_VERSION)
         }
         other => {
-            eprintln!("nexcab: admin request failed: {other}");
+            style::error(format_args!("admin request failed: {other}"));
             ExitCode::from(EXIT_REQUEST_FAILED)
         }
     }
@@ -1120,9 +1132,9 @@ fn print_node_summary(node: &NodeSummaryView) {
     println!(
         "node: {} name={} alias={} state={} offline_reason={}",
         node.node_id,
-        node.name,
+        label(&node.name),
         node.alias.as_deref().unwrap_or("-"),
-        node.state.as_str(),
+        OUT.status(node.state.as_str()),
         node.offline_reason
             .map(|reason| reason.as_str())
             .unwrap_or("-")
@@ -1139,9 +1151,9 @@ fn print_node_address(view: &NodeAddressView) {
 
 fn print_node_detail(node: &NodeDetailView) {
     println!("node_id: {}", node.node_id);
-    println!("name: {}", node.name);
+    println!("name: {}", label(&node.name));
     println!("alias: {}", node.alias.as_deref().unwrap_or("-"));
-    println!("state: {}", node.state.as_str());
+    println!("state: {}", OUT.status(node.state.as_str()));
     println!(
         "offline_reason: {}",
         node.offline_reason

@@ -46,7 +46,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::from(1);
         }
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("{HELP}\n{PACKAGE_GUIDANCE}");
+            println!("{}\n{PACKAGE_GUIDANCE}", super::style::OUT.help(HELP));
             return ExitCode::SUCCESS;
         }
         _ => {}
