@@ -27,6 +27,7 @@ const PACKAGE_JS = require.resolve("../../../scripts/build/package.js");
 const NETWORK_FIXTURE = path.join(__dirname, "network.cjs");
 const WAL_WRITER = path.join(__dirname, "wal.cjs");
 const DB = require("./database.cjs");
+const { assertCleanShutdown, observeShutdown } = require("./shutdown.cjs");
 
 const native = require("./native.cjs");
 const { ENGINE } = native;
@@ -222,10 +223,9 @@ function prepareRuntime(runtimeDir) {
 function startDaemon(installDir, home, runtimeDir, env = {}) {
   const child = spawn(path.join(installDir, "bin", "nexcabd"), home === undefined ? [] : ["--home", home], {
     env: { ...process.env, ...env, XDG_RUNTIME_DIR: runtimeDir },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "ignore", "pipe"],
   });
-  child.stdout.resume();
-  child.stderr.resume();
+  child.fixtureShutdown = observeShutdown(child);
   return child;
 }
 
@@ -344,6 +344,7 @@ async function setupScene(label, aVersion, { defaultHome = false, excludedPorts 
     await stopDaemon(daemon, lockPath);
   }
   const dbPath = path.join(home, "data", "nexcab.sqlite");
+  await assertCleanShutdown(daemon, lockPath, dbPath);
   const configPath = path.join(home, "config.toml");
   const header = DB.readDatabaseHeader(dbPath);
   assert.deepEqual([header.write_version, header.read_version], [2, 2], "stopped fixture uses WAL");
@@ -1043,6 +1044,7 @@ async function setupBusinessScene(label) {
     await stopDaemon(daemon, lockPath);
   }
   const dbPath = path.join(home, "data", "nexcab.sqlite");
+  await assertCleanShutdown(daemon, lockPath, dbPath);
   const other = "cd".repeat(32);
   const grant = "ef".repeat(32);
   const entry = "fixed-entry";

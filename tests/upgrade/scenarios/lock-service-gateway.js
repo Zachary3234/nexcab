@@ -27,7 +27,6 @@ const {
   combinedOutput,
   runUpgradeTool,
   recoverArgs,
-  killProcessGroup,
   waitChildExit,
   readFileIfExists,
   withScene,
@@ -899,6 +898,114 @@ test("gateway verification supports default 5080, IPv6, explicit addresses and r
 });
 
 
+function criticalShellQuote(value) {
+  return "'" + String(value).replaceAll("'", "'\\''") + "'";
+}
+
+const CRITICAL_OUTPUT_LIMIT = 2048;
+
+function classifyCriticalFailure(output, spawnFailed) {
+  if (spawnFailed) return "spawn_failed";
+  if (/not managed by this installation|missing installer marker|foreign unit|is a symlink; refusing/i.test(output)) {
+    return "foreign_unit";
+  }
+  if (/another nexcab (?:install|upgrade)|upgrade or switch is incomplete|holds the home lock|running instance|instance lock|is in progress for/i.test(output)) {
+    return "lock_conflict";
+  }
+  if (/permission denied|operation not permitted|not owned|must be owned|not writable|read-only file system/i.test(output)) {
+    return "permission";
+  }
+  if (/cannot remove|cannot delete|failed to remove|rm: /i.test(output)) return "delete_failed";
+  return "unknown";
+}
+
+function watchCriticalSection(child, phase, marker) {
+  let stdout = "";
+  let stderr = "";
+  let spawnFailed = false;
+  const capture = (stream, chunk) => {
+    if (stream === "stdout") stdout = (stdout + chunk).slice(-CRITICAL_OUTPUT_LIMIT);
+    else stderr = (stderr + chunk).slice(-CRITICAL_OUTPUT_LIMIT);
+  };
+  child.stdout.on("data", (chunk) => capture("stdout", chunk));
+  child.stderr.on("data", (chunk) => capture("stderr", chunk));
+  child.once("error", () => { spawnFailed = true; });
+
+  const detail = () => {
+    const reason = classifyCriticalFailure(stdout + "\n" + stderr, spawnFailed);
+    return `phase=${phase} exit=${child.exitCode} signal=${child.signalCode} stdout=${stdout.length > 0} stderr=${stderr.length > 0} marker=${fs.existsSync(marker)} reason=${reason}`;
+  };
+  return {
+    detail,
+    async wait() {
+      let failure = null;
+      try {
+        await waitFor(() => {
+          if (spawnFailed || child.exitCode !== null || child.signalCode !== null) {
+            throw new Error("child stopped before readiness");
+          }
+          return fs.existsSync(marker);
+        }, 30000, "readiness timed out");
+      } catch (error) {
+        if (error && error.message === "child stopped before readiness") failure = "child stopped before readiness";
+        else if (error && error.message === "readiness timed out") failure = "readiness timed out";
+        else throw new Error(`${phase} readiness check failed (${detail()})`);
+      }
+      if (failure) throw new Error(`${phase} did not reach its critical section (${detail()}): ${failure}`);
+    },
+  };
+}
+
+async function stopCriticalChild(child, releaseFile) {
+  try {
+    fs.writeFileSync(releaseFile, "release\n");
+  } catch {
+    // The directory may already be gone; the bounded wait still runs.
+  }
+  if (!child || !child.pid) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    await waitChildExit(child, 60000);
+  } catch {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // The test-owned process group may already be gone.
+      }
+    }
+    await waitChildExit(child, 5000).catch(() => {});
+  }
+}
+
+test("critical-section failure diagnostics never echo child output", async () => {
+  const dir = makeTempDir("critical-redaction");
+  const marker = path.join(dir, "ready");
+  const stdoutMarker = "FICTITIOUS_STDOUT_MARKER_7f3a";
+  const stderrMarker = "FICTITIOUS_STDERR_MARKER_9b2c";
+  const child = spawn(process.execPath, [
+    "-e",
+    "process.stdout.write(process.argv[1] + '\\n', () => "
+    + "process.stderr.write(process.argv[2] + '\\n', () => process.exit(4)));",
+    stdoutMarker, stderrMarker,
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  const watched = watchCriticalSection(child, "probe", marker);
+  try {
+    await assert.rejects(watched.wait(), (error) => {
+      assert.equal(error.message,
+        "probe did not reach its critical section "
+        + "(phase=probe exit=4 signal=null stdout=true stderr=true marker=false reason=unknown): "
+        + "child stopped before readiness");
+      assert.doesNotMatch(error.message, new RegExp(stdoutMarker));
+      assert.doesNotMatch(error.message, new RegExp(stderrMarker));
+      assert.ok(!error.message.includes(dir), "diagnostic must not include fixture paths");
+      return true;
+    });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }
+});
+
 test("upgrade, install and uninstall hold the shared lock and home mutex across their critical sections", async () => {
   await withScene("cross-tool-critical", "0.1.0", async (scene) => {
     const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
@@ -909,11 +1016,42 @@ test("upgrade, install and uninstall hold the shared lock and home mutex across 
     assert.ok(fs.existsSync(homeLock), "the scene home instance lock exists after the daemon ran");
     const installScript = path.join(bExtract, "install.sh");
     const uninstallScript = path.join(bExtract, "uninstall.sh");
-    const lockIsFree = (lock) => spawnSync("flock", ["-xn", lock, "true"]).status === 0;
+    const sceneEnv = {
+      ...process.env,
+      HOME: scene.homeRoot,
+      XDG_CONFIG_HOME: path.join(scene.homeRoot, ".config"),
+      NEXCAB_HOME: undefined,
+      NEXCAB_FIXTURE_POINT: undefined,
+    };
+    const conflict = 91;
+    const probeLock = (lock) => {
+      const probe = spawnSync("flock", ["-xn", "-E", String(conflict), lock, "true"], {
+        env: sceneEnv,
+        timeout: 10000,
+        killSignal: "SIGKILL",
+      });
+      if (probe.error || probe.signal) return "unavailable";
+      if (probe.status === 0) return "free";
+      if (probe.status === conflict) return "held";
+      return "unavailable";
+    };
+    const assertLockHeld = (lock, message) => {
+      const state = probeLock(lock);
+      if (state === "unavailable") throw new Error(`lock probe unavailable: ${message}`);
+      assert.equal(state, "held", message);
+    };
+    const locksAreFree = () => {
+      const upgradeState = probeLock(upgradeLock);
+      const homeState = probeLock(homeLock);
+      if (upgradeState === "unavailable" || homeState === "unavailable") {
+        throw new Error("lock probe unavailable");
+      }
+      return upgradeState === "free" && homeState === "free";
+    };
 
     // Slow `cp` wrapper: pause during the installer staging copy while the
     // installer already holds the shared upgrade lock and home instance lock.
-    const realCp = run("sh", ["-c", "command -v cp"]).stdout.trim();
+    const realCp = run("sh", ["-c", "command -v cp"], { env: sceneEnv }).stdout.trim();
     const cpDir = path.join(scene.work, "slow-cp");
     fs.mkdirSync(cpDir, { recursive: true });
     const cpReady = path.join(cpDir, "ready");
@@ -922,14 +1060,14 @@ test("upgrade, install and uninstall hold the shared lock and home mutex across 
     fs.writeFileSync(
       path.join(cpDir, "cp"),
       `#!/bin/sh
-if [ ! -e ${JSON.stringify(cpPaused)} ]; then
+if [ ! -e ${criticalShellQuote(cpPaused)} ]; then
   for a in "$@"; do
     case "$a" in
       */.nexcab-stage.*)
-        : > ${JSON.stringify(cpPaused)}
-        : > ${JSON.stringify(cpReady)}
+        : > ${criticalShellQuote(cpPaused)}
+        : > ${criticalShellQuote(cpReady)}
         i=0
-        while [ ! -e ${JSON.stringify(cpRelease)} ] && [ "$i" -lt 1200 ]; do
+        while [ ! -e ${criticalShellQuote(cpRelease)} ] && [ "$i" -lt 1200 ]; do
           sleep 0.05
           i=$((i + 1))
         done
@@ -938,28 +1076,22 @@ if [ ! -e ${JSON.stringify(cpPaused)} ]; then
     esac
   done
 fi
-exec ${JSON.stringify(realCp)} "$@"
+exec ${criticalShellQuote(realCp)} "$@"
 `,
       { mode: 0o755 },
     );
-    const installEnv = {
-      ...process.env,
-      HOME: scene.homeRoot,
-      PATH: `${cpDir}:${process.env.PATH}`,
-    };
-    let installChild = spawn(
+    const installEnv = { ...sceneEnv, PATH: `${cpDir}:${sceneEnv.PATH}` };
+    const installChild = spawn(
       "bash",
       [installScript, "--prefix", scene.prefix, "--home", scene.home, "--no-service"],
-      { env: installEnv, stdio: ["ignore", "pipe", "pipe"] },
+      { env: installEnv, stdio: ["ignore", "pipe", "pipe"], detached: true },
     );
-    let installError = "";
-    installChild.stderr.on("data", (chunk) => { installError += chunk; });
-    installChild.stdout.resume();
+    const installer = watchCriticalSection(installChild, "installer", cpReady);
     try {
-      await waitFor(() => fs.existsSync(cpReady), 30000, "installer did not reach its critical section");
-      assert.equal(lockIsFree(upgradeLock), false, "installer holds the shared upgrade lock");
-      assert.equal(lockIsFree(homeLock), false, "installer holds the home instance write mutex");
-      let blocked = runUpgrade(bExtract, bArchive, scene);
+      await installer.wait();
+      assertLockHeld(upgradeLock, "installer holds the shared upgrade lock");
+      assertLockHeld(homeLock, "installer holds the home instance write mutex");
+      let blocked = runUpgrade(bExtract, bArchive, scene, [], sceneEnv);
       assert.equal(blocked.status, ENGINE.EXIT_REJECTED, `upgrade vs active install: ${combinedOutput(blocked)}`);
       assert.match(combinedOutput(blocked), /in progress|lock/i);
       blocked = run("bash", [uninstallScript, "--prefix", scene.prefix, "--home", scene.home], { env: installEnv });
@@ -972,17 +1104,15 @@ exec ${JSON.stringify(realCp)} "$@"
     } finally {
       // Release the paused staging copy only after the lock assertions ran so
       // the first installer cannot finish and release its locks mid-test.
-      fs.writeFileSync(cpRelease, "release\n");
-      await waitChildExit(installChild, 60000).catch(() => {});
-      killProcessGroup(installChild);
+      await stopCriticalChild(installChild, cpRelease);
     }
-    assert.equal(installChild.exitCode, 0, `installer failed: ${installError}`);
-    await waitFor(() => lockIsFree(upgradeLock) && lockIsFree(homeLock), 15000, "install locks were not released");
+    assert.equal(installChild.exitCode, 0, `installer failed: ${installer.detail()}`);
+    await waitFor(locksAreFree, 15000, "install locks were not released");
     assert.ok(fs.existsSync(path.join(scene.installDir, "bin", "nexcabd")), "program installed");
 
     // Slow `rm` wrapper: pause the uninstaller before deleting the program
     // directory while it holds both locks.
-    const realRm = run("sh", ["-c", "command -v rm"]).stdout.trim();
+    const realRm = run("sh", ["-c", "command -v rm"], { env: sceneEnv }).stdout.trim();
     const rmDir = path.join(scene.work, "slow-rm");
     fs.mkdirSync(rmDir, { recursive: true });
     const rmReady = path.join(rmDir, "ready");
@@ -991,53 +1121,42 @@ exec ${JSON.stringify(realCp)} "$@"
     fs.writeFileSync(
       path.join(rmDir, "rm"),
       `#!/bin/sh
-if [ ! -e ${JSON.stringify(rmPaused)} ]; then
-  case "$*" in
-    *"-rf -- ${scene.installDir}")
-      : > ${JSON.stringify(rmPaused)}
-      : > ${JSON.stringify(rmReady)}
-      i=0
-      while [ ! -e ${JSON.stringify(rmRelease)} ] && [ "$i" -lt 1200 ]; do
-        sleep 0.05
-        i=$((i + 1))
-      done
-      ;;
-  esac
+if [ ! -e ${criticalShellQuote(rmPaused)} ] &&
+   [ "$#" -eq 3 ] && [ "$1" = -rf ] && [ "$2" = -- ] && [ "$3" = ${criticalShellQuote(scene.installDir)} ]; then
+  : > ${criticalShellQuote(rmPaused)}
+  : > ${criticalShellQuote(rmReady)}
+  i=0
+  while [ ! -e ${criticalShellQuote(rmRelease)} ] && [ "$i" -lt 1200 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
 fi
-exec ${JSON.stringify(realRm)} "$@"
+exec ${criticalShellQuote(realRm)} "$@"
 `,
       { mode: 0o755 },
     );
-    const uninstallEnv = {
-      ...process.env,
-      HOME: scene.homeRoot,
-      PATH: `${rmDir}:${process.env.PATH}`,
-    };
+    const uninstallEnv = { ...sceneEnv, PATH: `${rmDir}:${sceneEnv.PATH}` };
     const uninstallChild = spawn(
       "bash",
       [uninstallScript, "--prefix", scene.prefix, "--home", scene.home],
-      { env: uninstallEnv, stdio: ["ignore", "pipe", "pipe"] },
+      { env: uninstallEnv, stdio: ["ignore", "pipe", "pipe"], detached: true },
     );
-    let uninstallError = "";
-    uninstallChild.stderr.on("data", (chunk) => { uninstallError += chunk; });
-    uninstallChild.stdout.resume();
+    const uninstaller = watchCriticalSection(uninstallChild, "uninstaller", rmReady);
     try {
-      await waitFor(() => fs.existsSync(rmReady), 30000, "uninstaller did not reach its critical section");
-      assert.equal(lockIsFree(upgradeLock), false, "uninstaller holds the shared upgrade lock");
-      assert.equal(lockIsFree(homeLock), false, "uninstaller holds the home instance write mutex");
-      let blocked = runUpgrade(bExtract, bArchive, scene);
+      await uninstaller.wait();
+      assertLockHeld(upgradeLock, "uninstaller holds the shared upgrade lock");
+      assertLockHeld(homeLock, "uninstaller holds the home instance write mutex");
+      let blocked = runUpgrade(bExtract, bArchive, scene, [], sceneEnv);
       assert.equal(blocked.status, ENGINE.EXIT_REJECTED, `upgrade vs active uninstall: ${combinedOutput(blocked)}`);
       assert.match(combinedOutput(blocked), /in progress|lock/i);
       blocked = run("bash", [installScript, "--prefix", scene.prefix, "--home", scene.home, "--no-service"], { env: uninstallEnv });
       assert.notEqual(blocked.status, 0, "install must be rejected while uninstall holds the locks");
       assert.match(combinedOutput(blocked), /in progress|lock/i);
     } finally {
-      fs.writeFileSync(rmRelease, "release\n");
-      await waitChildExit(uninstallChild, 60000).catch(() => {});
-      killProcessGroup(uninstallChild);
+      await stopCriticalChild(uninstallChild, rmRelease);
     }
-    assert.equal(uninstallChild.exitCode, 0, `uninstall failed: ${uninstallError}`);
-    await waitFor(() => lockIsFree(upgradeLock) && lockIsFree(homeLock), 15000, "uninstall locks were not released");
+    assert.equal(uninstallChild.exitCode, 0, `uninstall failed: ${uninstaller.detail()}`);
+    await waitFor(locksAreFree, 15000, "uninstall locks were not released");
     assert.ok(!fs.existsSync(scene.installDir), "uninstall removed the program after its critical section");
     assert.ok(fs.existsSync(scene.configPath), "uninstall preserved the home");
   });

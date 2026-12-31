@@ -28,7 +28,8 @@ use windows as platform;
 mod windows_path;
 #[cfg(windows)]
 pub(super) use windows_path::{
-    canonical_windows, check_ancestors, rename_windows, root_id, space_windows, windows_mode,
+    canonical_windows, check_ancestors, rename_windows, root_id, space_windows, temporary_root,
+    windows_mode,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);

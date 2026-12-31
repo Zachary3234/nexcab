@@ -3,7 +3,10 @@
 use super::*;
 use rusqlite::{Connection, params};
 use std::net::SocketAddr;
-use tempfile::tempdir;
+
+fn tempdir() -> Result<tempfile::TempDir> {
+    super::files::tempdir(&tempfile::Builder::new())
+}
 
 #[test]
 fn verify_reports_integrity_foreign_keys_and_identity_from_read_only_files() {

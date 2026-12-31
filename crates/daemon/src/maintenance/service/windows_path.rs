@@ -257,8 +257,13 @@ fn canonical(path: &Path, check_acl: bool) -> io::Result<PathBuf> {
         )));
     }
     check_volume(&full)?;
+    inspect_ancestors(&full, check_acl)?;
+    Ok(full)
+}
+
+fn inspect_ancestors(path: &Path, check_acl: bool) -> io::Result<()> {
     let sid = check_acl.then(current_sid).transpose()?;
-    for ancestor in full.ancestors() {
+    for ancestor in path.ancestors() {
         let Some(file) = inspect_path(ancestor, false)? else {
             continue;
         };
@@ -271,7 +276,30 @@ fn canonical(path: &Path, check_acl: bool) -> io::Result<PathBuf> {
             verify_acl(&file, sid, true)?;
         }
     }
-    Ok(full)
+    Ok(())
+}
+
+pub(in crate::maintenance) fn temporary_root(path: &Path) -> Result<PathBuf> {
+    let unsafe_root = |error: io::Error| {
+        rejected(format!(
+            "unsafe Windows temporary directory {}: {error}",
+            path.display()
+        ))
+    };
+    let full = absolute(path).map_err(unsafe_root)?;
+    let root = crate::maintenance::temporary::long_directory(&full).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            unsafe_root(error)
+        } else {
+            blocked(format!(
+                "cannot access Windows temporary directory {}: {error}",
+                path.display()
+            ))
+        }
+    })?;
+    check_volume(&root).map_err(unsafe_root)?;
+    inspect_ancestors(&root, true).map_err(unsafe_root)?;
+    Ok(root)
 }
 
 pub(in crate::maintenance) fn canonical_windows(path: &Path) -> Result<PathBuf> {

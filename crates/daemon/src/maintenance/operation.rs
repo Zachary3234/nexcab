@@ -14,9 +14,7 @@ impl Target {
                 source.display()
             )));
         }
-        let temp = tempfile::Builder::new()
-            .prefix("nexcab-upgrade-")
-            .tempdir()?;
+        let temp = tempdir(tempfile::Builder::new().prefix("nexcab-upgrade-"))?;
         let private = temp.path().join("input");
         create_private(&private)?;
         let copy = private.join(if cfg!(windows) {

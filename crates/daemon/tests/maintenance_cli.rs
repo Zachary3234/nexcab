@@ -3,7 +3,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
-use tempfile::tempdir;
+
+#[cfg(windows)]
+#[path = "../src/maintenance/temporary.rs"]
+mod temporary;
+
+fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(windows)]
+    {
+        tempfile::tempdir_in(temporary::long_directory(&tempfile::env::temp_dir())?)
+    }
+    #[cfg(unix)]
+    {
+        tempfile::tempdir()
+    }
+}
 
 const STEPS: [&str; 8] = [
     "preflight",
@@ -271,4 +285,110 @@ fn private_extract_rejects_before_creating_an_unverified_target() {
         assert!(!target.exists());
     }
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn update_checks_the_system_temp_parent_and_rejects_a_short_archive_path() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use sha2::{Digest as _, Sha256};
+    use std::ffi::OsString;
+    use std::io::{self, Write as _};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let scratch = root.join("upgrade temporary directory");
+    fs::create_dir(&scratch).unwrap();
+    let source = scratch.join("archive.zip");
+    let contents = b"invalid ZIP fixture";
+    fs::write(&source, contents).unwrap();
+
+    let prefix = root.join("installed");
+    let home = root.join("data");
+    fs::create_dir(&prefix).unwrap();
+    fs::write(
+        prefix.join(".nexcab-install.env"),
+        format!(
+            "NEXCAB_VERSION=0.1.0\nNEXCAB_PREFIX_B64={}\nNEXCAB_HOME_B64={}\nNEXCAB_SERVICE=none\n",
+            STANDARD.encode(prefix.to_str().unwrap()),
+            STANDARD.encode(home.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    let digest = hex::encode(Sha256::digest(contents));
+    let check = |temp_parent: &Path, archive: &Path, expected: &str, code: i32, message: &str| {
+        let output = daemon(root)
+            .env("TEMP", temp_parent)
+            .env("TMP", temp_parent)
+            .env("SystemTemp", temp_parent)
+            .args(["--upgrade-worker", "--dry-run", "--json", "--prefix"])
+            .arg(&prefix)
+            .arg("--archive")
+            .arg(archive)
+            .arg("--expected-sha256")
+            .arg(expected)
+            .output()
+            .unwrap();
+        assert_exit(&output, code);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["message"].as_str().unwrap().contains(message),
+            "{report}"
+        );
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 1);
+        assert_eq!(fs::read(&source).unwrap(), contents);
+        assert!(!state_file(&prefix).parent().unwrap().exists());
+        assert!(!home.exists());
+    };
+
+    let missing = root.join("missing temp directory");
+    check(
+        &missing,
+        &source,
+        &digest,
+        3,
+        "cannot access Windows temporary directory",
+    );
+    assert!(!missing.exists());
+    check(&source, &source, &digest, 3, "expected a Windows directory");
+
+    let input: Vec<_> = scratch.as_os_str().encode_wide().chain([0]).collect();
+    let mut output = vec![0u16; 32768];
+    // SAFETY: input is NUL-terminated and output has the given capacity.
+    let length =
+        unsafe { GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) }
+            as usize;
+    assert!(length > 0, "{}", io::Error::last_os_error());
+    assert!(length < output.len());
+    let short = PathBuf::from(OsString::from_wide(&output[..length]));
+    if short
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&scratch.to_string_lossy())
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Skipping 8.3 path coverage: this NTFS directory has no short name"
+        );
+        return;
+    }
+    assert_eq!(temporary::long_directory(&short).unwrap(), scratch);
+    let short_source = short.join("archive.zip");
+    assert_eq!(fs::read(&short_source).unwrap(), contents);
+    check(&short, &source, &digest, 2, "invalid distribution ZIP");
+    check(
+        &short,
+        &source,
+        &"0".repeat(64),
+        2,
+        "external archive SHA-256 mismatch",
+    );
+    check(
+        &short,
+        &short_source,
+        &digest,
+        2,
+        "Windows alias path is rejected",
+    );
 }

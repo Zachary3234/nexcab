@@ -85,6 +85,18 @@ pub(super) fn plain_dir(path: &Path) -> bool {
     plain(path, true)
 }
 
+pub(super) fn tempdir(builder: &tempfile::Builder<'_, '_>) -> Result<tempfile::TempDir> {
+    #[cfg(windows)]
+    {
+        let parent = service::temporary_root(&tempfile::env::temp_dir())?;
+        Ok(builder.tempdir_in(parent)?)
+    }
+    #[cfg(unix)]
+    {
+        Ok(builder.tempdir()?)
+    }
+}
+
 pub(super) fn private_mode(path: &Path) -> Result<String> {
     #[cfg(windows)]
     {

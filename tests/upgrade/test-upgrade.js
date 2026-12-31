@@ -46,6 +46,7 @@
 //   node --test tests/upgrade/test-upgrade.js
 
 require("./fixtures/scene.cjs");
+require("./test-fixture-shutdown.js");
 require("./scenarios/preflight-backup.js");
 require("./scenarios/migrate-switch.js");
 require("./scenarios/recover-rollback.js");

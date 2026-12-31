@@ -121,7 +121,7 @@ fn reject(archive: &[u8], format: &Format, expected: Option<&str>, diagnostic: &
 }
 
 fn accept(archive: &[u8], format: &Format, expected: &[Fixture]) {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::maintenance::files::tempdir(&tempfile::Builder::new()).unwrap();
     let source = root.path().join("archive");
     let destination = root.path().join("output");
     fs::write(&source, archive).unwrap();

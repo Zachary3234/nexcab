@@ -170,7 +170,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn drive_root_is_a_space_probe_but_not_a_destination() {
-        let directory = std::env::current_dir().unwrap();
+        // The workspace drive on CI may carry an untrusted root ACL, and the
+        // temporary path may use a short name. Probe the trusted long-name
+        // drive root that contains the standard temporary directory.
+        let resolved = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let text = resolved.to_string_lossy();
+        let directory = match text.strip_prefix(r"\\?\") {
+            Some(rest) => std::path::PathBuf::from(rest),
+            None => std::path::PathBuf::from(text.as_ref()),
+        };
         let root = directory.ancestors().last().unwrap();
         assert_ne!(root, directory);
         let name = format!("nexcab.stage-space-test-{}", std::process::id());

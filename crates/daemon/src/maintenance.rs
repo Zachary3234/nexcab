@@ -17,6 +17,8 @@ mod restore;
 mod service;
 mod stage;
 mod switch;
+#[cfg(windows)]
+mod temporary;
 #[cfg(test)]
 mod tests;
 

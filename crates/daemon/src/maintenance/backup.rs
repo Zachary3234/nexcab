@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn sqlite_backup_preserves_local_aliases_and_requires_their_index() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir(&tempfile::Builder::new()).unwrap();
         let source = temp.path().join("live.sqlite");
         let backup = temp.path().join("backup.sqlite");
         let node_id = "a".repeat(64);
