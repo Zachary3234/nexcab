@@ -2,6 +2,24 @@
 
 按改动涉及的用户路径选择定向回归。以[仓库验证要求](../AGENTS.md#目录与验证)和 [CI](../.github/workflows/ci.yml)核对集成检查。以下场景用于核验候选行为，平台和输入范围以实际执行记录为准。
 
+## 一键验证
+
+在仓库根执行 `npm run verify` 做日常综合检查。推送前，在同一候选的 Linux 和 Windows 环境中分别执行 `npm run verify -- --full`。宿主需要 Node.js 20 或更新版本、npm 和 Git。默认、`--full`、`--docs` 需要先运行 `npm ci --ignore-scripts --no-audit --no-fund` 安装锁定依赖，并使用 Node.js 20.19 或更新版本。Linux 的 `--full` 使用非 root 用户，宿主 Node.js 需为 22.15 或更新版本并提供 `module.registerHooks`。推荐使用 CI 固定的 Node.js 24.21.0。Windows 的 Rust 验证从 x64 Visual Studio 开发终端运行。[原生开发环境](../scripts/build/README.md#原生开发环境)
+
+| 命令 | 覆盖范围 |
+| --- | --- |
+| `npm run verify` | 本平台 Rust 验证，以及文档、程序版本、验证入口和 russh 准备检查。 |
+| `npm run verify -- --full` | 增加文档检查器回归和 CI 平台回归。Linux 运行归档、打包、升级、构建入口、版本、发布、工作流及提交消息校验器回归。Windows 构建静态 CRT 调试程序并运行原生归档回归。 |
+| `npm run verify -- --rust` | russh 准备、`cargo fmt`、锁定的工作区 `check`、Clippy、`build` 和 Rust 白名单。 |
+| `npm run verify -- --docs` | 文档检查及其回归。文档检查读取 Git 索引，纳入本次文档修改后再核验。 |
+| `npm run verify -- --build-only` | 按平台构建入口生成并核对两个开发程序。 |
+
+默认构建本平台。Linux 原生预检发现工具缺失或版本不符时，Rust 验证回退到预建的 `linux-verify` 镜像。Windows 无可用原生工具链时，Rust 验证报错，可显式使用 `--build-only` 走构建入口。编译、检查或测试失败时停止在当前步骤。[容器环境](../scripts/build/README.md#容器环境)
+
+`--platform linux` 和 `--platform windows` 可明确指定目标。指定其他平台时自动进入 `--build-only`。例如在 Linux 上运行 `npm run verify -- --platform windows`，使用 `windows-gnu` 构建并静态核对 PE。在 Windows 上指定 `--platform linux` 使用 `linux-musl` 容器构建。`--full`、`--rust` 和 `--docs` 只接受本机平台。
+
+使用 `--offline` 前备齐所选环境的依赖和镜像。日志写入 `target/verify/run-*/run.log`，终端显示步骤和实际日志路径，首次失败时显示日志末尾并返回非零状态。提交消息范围检查仍由 Git 检查脚本和 CI 单独执行，实机验收及正式制品见对应入口。[离线准备](../scripts/build/README.md#离线准备)
+
 ## 定向回归
 
 在仓库根执行。直接调用 Cargo 前按[手工 Cargo 构建](../scripts/build/README.md#手工-cargo-与定向回归)完成 russh 准备。运行 Node.js 脚本测试前按[工具依赖说明](../scripts/build/README.md#nodejs-工具依赖)安装锁定依赖。

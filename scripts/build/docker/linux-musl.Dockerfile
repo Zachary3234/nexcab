@@ -1,4 +1,4 @@
-FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build-base
 
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ENV PIP_INDEX_URL=${PIP_INDEX_URL} RUSTUP_TOOLCHAIN=1.100.1
@@ -16,3 +16,10 @@ RUN apk add --no-cache nodejs=26.15.1-r0 npm=12.2.3-r0 git=2.56.1-r0 \
 ENV RUSTFLAGS="-Clink-self-contained=no -Lnative=/runtime/rust-link"
 COPY --chmod=644 scripts/build/docker/entry.js scripts/build/docker/dependencies.js /opt/
 ENTRYPOINT ["node", "/opt/entry.js", "linux-musl"]
+
+FROM build-base AS local-verification
+RUN apk add --no-cache bash coreutils findutils util-linux \
+    && rustup component add --toolchain "$RUSTUP_TOOLCHAIN" rustfmt clippy \
+    && cargo fmt --version && cargo clippy --version
+
+FROM build-base AS binaries

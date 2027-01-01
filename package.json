@@ -8,10 +8,12 @@
     "node": ">=20"
   },
   "scripts": {
+    "verify": "node scripts/checks/verify.js",
     "check-docs": "node scripts/checks/docs.js",
     "check-versions": "node scripts/checks/versions.js",
     "package": "node scripts/build/package.js",
     "test-docs": "node --test tests/checks/test-docs.js",
+    "test-verify": "node --test tests/checks/test-verify.js",
     "test-versions": "node --test tests/checks/test-versions.js",
     "test-prepare": "node --test tests/build/test-prepare-russh.js",
     "test-archives": "node --test tests/build/test-archive.js tests/upgrade/test-upgrade-windows.js",

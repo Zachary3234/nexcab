@@ -19,30 +19,22 @@ NexCab 用一个本机 HTTP 地址访问多个服务，面向可信局域网。�
 - 项目语言工具链限 Rust 和 Node.js，测试、发布与内嵌脚本也遵守此约束。沿用 Bash、PowerShell 及系统原生构建工具作为平台入口。npm 开发依赖锁定精确版本，安装用 `npm ci --ignore-scripts --no-audit --no-fund`，不得让离线升级依赖开发环境。
 - 按任务选择 [nexcab-build](.agents/skills/nexcab-build/SKILL.md) 处理源码构建、缓存与开发包，[nexcab-test](.agents/skills/nexcab-test/SKILL.md) 选择回归与隔离验证，[nexcab-release](.agents/skills/nexcab-release/SKILL.md) 核对版本影响与受控制品。
 
-Rust 最低版本以 `Cargo.toml` 的 `rust-version` 为准，Node.js 要求以 `package.json` 为准。使用已有工具链，宿主依赖与临时目录遵守上级规范。
+Rust 最低版本以 `Cargo.toml` 的 `rust-version` 为准，Node.js 基础要求以 `package.json` 为准。Linux 的 `verify --full` 要求宿主 Node.js 22.15 或更新版本并提供 `module.registerHooks`，推荐使用 CI 固定的 24.21.0。使用已有工具链，宿主依赖与临时目录遵守上级规范。
 
 使用 [Bash 或 PowerShell 构建入口](scripts/build/README.md)时自动准备 russh。直接调用 Cargo 前先完成 `node scripts/build/prepare-russh.js`。已缓存原始归档时可加 `--offline`。
 
-Rust 变更迭代时按影响范围做定向验证，交付前由集成负责人在最终候选上集中执行与 [.github/workflows/ci.yml](.github/workflows/ci.yml) 一致的工作区检查：
+Rust 变更迭代时按影响范围做定向验证。工作区 Rust 检查用 `npm run verify -- --rust`，日常综合检查用 `npm run verify`，纯文档变更用 `npm run verify -- --docs`。推送前在最终候选的对应平台用 `npm run verify -- --full` 执行与 [.github/workflows/ci.yml](.github/workflows/ci.yml) 对应的本机回归。各模式、平台和日志见[一键验证](tests/README.md#一键验证)。
 
-```sh
-cargo fmt --all -- --check
-cargo check --workspace --locked
-node scripts/checks/rust-tests.js
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --workspace --locked
-```
+Rust 白名单只覆盖已批准的组合，保留测试目标、过滤条件和线程数。未执行的项目须单列。构建与工作流改动按范围运行 `npm run test-build`、`npm run test-workflows` 和 `npm run test-release`。
 
-Rust 白名单只覆盖已批准的组合，未执行的项目须单列。构建与工作流改动按范围运行 `npm run test-build`、`npm run test-workflows` 和 `npm run test-release`。
-
-文档变更运行 `node scripts/checks/docs.js`。该工具读取 **Git 暂存区**，未暂存的修改不在检查范围内。[Node.js 工具依赖](scripts/build/README.md#nodejs-工具依赖)与[定向回归](tests/README.md#定向回归)说明检查环境。启用本地钩子时运行 `git config --local core.hooksPath .githooks`。修改检查脚本时另运行对应回归。
+`node scripts/checks/docs.js` 从 **Git 暂存区**核对文档，检查前确认索引已包含本次修改。[Node.js 工具依赖](scripts/build/README.md#nodejs-工具依赖)与[定向回归](tests/README.md#定向回归)说明检查环境。启用本地钩子时运行 `git config --local core.hooksPath .githooks`。修改检查脚本时另运行对应回归。
 
 ```sh
 node --test tests/checks/test-docs.js
 ./tests/checks/test-commit-messages.sh
 ```
 
-纯文档变更无需运行 Rust 全套检查。交付说明写明修改、实际检查范围、命令、结果及未验证项；平台验证要求遵守上级规范，不把单平台结果当作跨平台通过。
+交付说明写明修改、实际检查范围、命令、结果及未验证项。平台验证要求遵守上级规范，按实际执行的平台报告结果。
 
 ## 实现约束
 

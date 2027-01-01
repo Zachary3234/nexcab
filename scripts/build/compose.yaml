@@ -41,6 +41,18 @@ services:
         target: /git-common
         read_only: true
         bind: { create_host_path: false }
+  linux-verify:
+    <<: *builder
+    profiles: [local-verification]
+    # The approved CLI and upgrade fixtures execute programs generated in /tmp.
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,exec,mode=1777
+    image: nexcab-linux-verify:1.100.1
+    build:
+      context: ../..
+      dockerfile: scripts/build/docker/linux-musl.Dockerfile
+      target: local-verification
+    volumes: [*source, *target, *dist, *git]
   windows-gnu:
     <<: *builder
     image: nexcab-windows-gnu:1.100.0

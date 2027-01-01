@@ -28,7 +28,7 @@ const MUSL_LIBRARIES = {
 };
 const WINDOWS_CRT = ["-C", "target-feature=+crt-static"];
 const WINDOWS_REPRO = [["-C", "link-arg=/Brepro"], ["-C", "strip=debuginfo"], ["-C", "link-arg=/DEBUG:NONE"]];
-const USAGE = "Usage: node scripts/build/build.js [--check] [--debug | --package [--out <dir>]] [--target <triple>] [--crt static|dynamic] [--offline]";
+const USAGE = "Usage: node scripts/build/build.js [--check] [--debug | --package [--out <dir>]] [--target <triple>] [--crt static|dynamic] [--offline] [--workspace] [--json]";
 
 class UsageError extends Error {}
 
@@ -39,6 +39,9 @@ function validateOptions(options) {
   if (options.debug && options.package) throw new UsageError("--debug conflicts with --package");
   if (options.out !== undefined && (!options.out || !options.package)) {
     throw new UsageError("--out requires --package and a nonempty output path");
+  }
+  if ((options.workspace || options.json) && (options.check || options.package)) {
+    throw new UsageError("--workspace and --json apply to binary builds");
   }
   if (options.crt !== undefined && (!["static", "dynamic"].includes(options.crt) ||
       (options.target ?? (process.platform === "win32" ? MSVC : null)) !== MSVC)) {
@@ -539,7 +542,7 @@ async function build(options = {}) {
     Object.assign(cargoEnv, { XWIN_CACHE_DIR: sdk, XWIN_ARCH: "x86_64", XWIN_VARIANT: "desktop", XWIN_HTTP_RETRIES: "0" });
   }
   const profile = options.debug ? "debug" : "release";
-  const args = [...(xwin ? ["xwin"] : []), "build", "--locked", "--bins", "--target", target];
+  const args = [...(xwin ? ["xwin"] : []), "build", "--locked", options.workspace ? "--workspace" : "--bins", "--target", target];
   if (!options.debug) args.push("--release");
   if (options.offline) args.push("--offline");
   args.push("--message-format=json-render-diagnostics");
@@ -570,6 +573,8 @@ async function main(argv) {
       debug: { type: "boolean" },
       offline: { type: "boolean" },
       package: { type: "boolean" },
+      workspace: { type: "boolean" },
+      json: { type: "boolean" },
       target: { type: "string" },
       crt: { type: "string" },
       out: { type: "string" },
@@ -603,8 +608,12 @@ async function main(argv) {
       if (result.error || result.status !== 0) throw commandFailure(process.execPath, args, result);
     } else {
       const result = await build(options);
-      for (const [name, file] of Object.entries(result.binaries)) {
-        console.log(`${name}: ${file}${result.versions[name] ? ` (${result.versions[name]})` : " (cross build, version unavailable)"}`);
+      if (options.json) {
+        console.log(JSON.stringify({ target: result.target, binaries: result.binaries }));
+      } else {
+        for (const [name, file] of Object.entries(result.binaries)) {
+          console.log(`${name}: ${file}${result.versions[name] ? ` (${result.versions[name]})` : " (cross build, version unavailable)"}`);
+        }
       }
     }
     return 0;

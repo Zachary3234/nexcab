@@ -3,7 +3,7 @@
 set -u
 
 usage_error() {
-    printf '%s\nUsage: %s [--native|--docker] [--target linux-gnu|linux-musl|windows-gnu|windows-msvc] [--crt static|dynamic] [--debug|--package] [--check] [--offline] [--accept-microsoft-license]\n' "$1" "$0" >&2
+    printf '%s\nUsage: %s [--native|--docker] [--target linux-gnu|linux-musl|windows-gnu|windows-msvc] [--crt static|dynamic] [--debug|--package] [--check] [--offline] [--accept-microsoft-license] [--verify default|rust|full]\n' "$1" "$0" >&2
     exit 2
 }
 
@@ -22,7 +22,7 @@ bind_mount() {
 }
 
 native=0 docker_only=0 debug=0 package=0 check=0 offline=0 accept=0
-target="" crt=""
+target="" crt="" verify=""
 forward=()
 while (( $# )); do
     argument=$1
@@ -35,7 +35,7 @@ while (( $# )); do
         --check) flag=check ;;
         --offline) flag=offline ;;
         --accept-microsoft-license) flag=accept ;;
-        --target|--crt)
+        --target|--crt|--verify)
             flag=${argument#--}
             [[ -z ${!flag} ]] || usage_error "Duplicate argument: $argument"
             [[ ${1:-} && $1 != -* ]] || usage_error "Missing value for $argument"
@@ -61,6 +61,13 @@ case "$target" in
     windows-msvc) service=windows-xwin; triple=x86_64-pc-windows-msvc ;;
     *) usage_error "Unsupported target: $target" ;;
 esac
+if [[ $verify ]]; then
+    if (( !docker_only || debug || package || accept )) || [[ $target != linux-musl || $verify != default && $verify != rust && $verify != full ]]; then
+        usage_error '--verify default|rust|full requires --docker --target linux-musl and conflicts with --debug, --package and --accept-microsoft-license.'
+    fi
+    service=linux-verify
+    forward+=(--verify "$verify")
+fi
 if [[ $crt ]]; then
     [[ $crt == static || $crt == dynamic ]] || usage_error "Unsupported CRT: $crt"
     [[ $target == windows-msvc ]] || usage_error '--crt requires --target windows-msvc.'
@@ -185,7 +192,7 @@ if [[ $service == windows-* ]]; then
         [[ $actual != "$disabled" ]] || usage_error '--accept-microsoft-license conflicts with NEXCAB_NETWORK_MODE=none.'
     fi
 fi
-if (( check || offline )); then
+if (( check || offline )) || [[ $verify ]]; then
     image=$("${compose[@]}" config --images "$service") || exit "$?"
     if [[ -z $image ]] || ! docker image inspect "$image" >/dev/null 2>&1; then
         unavailable "Local build image is unavailable (${image:-$service}). Build it with docker compose -f \"$root/scripts/build/compose.yaml\" build $service."
@@ -228,7 +235,9 @@ if [[ $service == windows-xwin ]] && (( check || offline )); then
         unavailable 'Windows SDK cache is incomplete or could not be checked. Supply a complete cache with NEXCAB_XWIN_CACHE.'
 fi
 
-printf 'Docker target: %s\nBuild output: %s\n' "$triple" "$root/target/container/$service"
+output_service=$service
+[[ ! $verify ]] || output_service=linux-musl
+printf 'Docker target: %s\nBuild output: %s\n' "$triple" "$root/target/container/$output_service"
 if (( package )); then
     dist=${NEXCAB_DIST_DIR:-$root/dist}
     [[ $dist == /* ]] || dist=$root/scripts/build/$dist

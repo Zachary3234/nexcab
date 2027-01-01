@@ -61,8 +61,10 @@ test("Compose isolates the checkout, SDK and Git metadata from writable outputs"
   assert.equal(services.verify.network_mode, "none");
   assert.equal(services.verify.read_only, true);
   assert.equal(services.verify.volumes, undefined);
+  assert.deepEqual(services.verify.tmpfs, ["/tmp:rw,nosuid,nodev,mode=1777"]);
   for (const name of ["linux-musl", "windows-gnu", "windows-xwin"]) {
     const service = services[name];
+    assert.deepEqual(service.tmpfs, ["/tmp:rw,nosuid,nodev,mode=1777"]);
     assert.equal(service.network_mode, "none");
     assert.equal(service.platform, "linux/amd64");
     assert.equal(service.pull_policy, "never");
@@ -90,6 +92,11 @@ test("Compose isolates the checkout, SDK and Git metadata from writable outputs"
       assert.equal(mounts["/xwin-cache"].volume.nocopy, true);
     }
   }
+  const verification = spawnSync("docker", ["compose", "-f", compose, "config", "--format", "json", "linux-verify"],
+    { cwd: root, env, encoding: "utf8" });
+  assert.equal(verification.status, 0, verification.stderr);
+  assert.deepEqual(JSON.parse(verification.stdout).services["linux-verify"].tmpfs,
+    ["/tmp:rw,nosuid,nodev,exec,mode=1777"]);
 });
 
 test("Linux builds pass the fixed triple and propagate build failures", { skip: !linux }, t => {
@@ -105,6 +112,21 @@ test("Linux builds pass the fixed triple and propagate build failures", { skip: 
     assert.equal(run("linux-musl", args).status, 2);
   }
   assert.deepEqual(fs.readdirSync(path.join(src, "target")), []);
+});
+
+test("Linux container verification forwards the mode, offline flag and mounted build paths", { skip: !linux }, t => {
+  const { run, src } = checkout(t);
+  const checks = path.join(src, "scripts/checks");
+  fs.mkdirSync(checks);
+  fs.writeFileSync(path.join(checks, "verify.js"), `exports.verifyContainer = (mode, offline, env) => {
+    console.log(JSON.stringify({ mode, offline, output: env.CARGO_TARGET_DIR, cargo: env.CARGO_HOME }));
+    return 19;
+  };`);
+  const result = run("linux-musl", ["--verify", "rust", "--offline"], { PATH: "" });
+  const output = path.join(src, "target/container/linux-musl");
+  assert.equal(result.status, 19, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { mode: "rust", offline: true, output, cargo: path.join(output, "cargo") });
+  assert.equal(run("windows-gnu", ["--verify", "rust"], { PATH: "" }).status, 2);
 });
 
 test("Windows GNU uses its own target without Microsoft inputs", { skip: !linux }, t => {

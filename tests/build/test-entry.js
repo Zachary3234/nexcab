@@ -571,6 +571,29 @@ for (const shell of shells) {
   });
 }
 
+test("Bash routes offline Rust verification through the cached Linux verification image", { skip: !shells[0].executable }, (t) => {
+  const { invoke, compose } = fixture(t, shells[0], { node: false });
+  const verify = ["verify", "rust"];
+  const args = ["docker", target("linux-musl"), verify, "offline"];
+  const missing = invoke(args, { MOCK_MISSING_IMAGE: "1" });
+  assertStatus(missing, 3);
+  assert.match(missing.stderr, /image is unavailable.*linux-verify/);
+  assert.ok(!missing.calls.some((call) => call.args.includes("run")));
+
+  const result = invoke(args, { MOCK_DOCKER_EXIT: "19" });
+  assertStatus(result, 19);
+  const run = result.calls.at(-1);
+  assert.deepEqual(run.args, [
+    "compose", "-f", compose, "-f", "-", "run", "--rm", "-T", "--interactive=false",
+    "--no-deps", "--pull", "never", "linux-verify", "--offline", "--verify", "rust",
+  ]);
+  assert.match(run.stdin, /linux-verify:\s+build: !reset null/);
+  assert.equal(run.network, "none");
+  const cross = invoke(["docker", target("windows-gnu"), verify]);
+  assertStatus(cross, 2);
+  assert.deepEqual(cross.calls, []);
+});
+
 describe("Bash Windows SDK input", { skip: !shells[0].executable }, () => {
   test("rejects failed and malformed Compose hashes before starting a container", (t) => {
     const { invoke, compose } = fixture(t, shells[0], { node: false });

@@ -46,7 +46,7 @@ Bash 用 `--target`，PowerShell 用 `-Target`。未指定目标时，原生编�
 
 ### Node.js 工具依赖
 
-原生只编译两个程序时无需安装 npm 开发依赖。打包、文档检查和相应脚本回归在仓库根目录运行 `npm ci --ignore-scripts --no-audit --no-fund`。直接版本由 [package.json](../../package.json)精确声明，传递版本和完整性由 [package-lock.json](../../package-lock.json)锁定。文档检查的传递依赖 `entities` 要求 Node.js 20.19.0 或更新版本，升级回归的内置 SQLite 要求 22.14 或更新版本。[CI](../../.github/workflows/ci.yml)固定 24.21.0。随包的安装、升级、恢复和卸载由原生程序及平台脚本完成。
+原生只编译两个程序时无需安装 npm 开发依赖。打包、文档检查和相应脚本回归在仓库根目录运行 `npm ci --ignore-scripts --no-audit --no-fund`。直接版本由 [package.json](../../package.json)精确声明，传递版本和完整性由 [package-lock.json](../../package-lock.json)锁定。文档检查的传递依赖 `entities` 要求 Node.js 20.19.0 或更新版本，升级回归的内置 SQLite 要求 22.14 或更新版本。Linux 的 `npm run verify -- --full` 还会在宿主运行构建脚本回归，要求 Node.js 22.15 或更新版本并提供 `module.registerHooks`。推荐使用 [CI](../../.github/workflows/ci.yml)固定的 24.21.0。随包的安装、升级、恢复和卸载由原生程序及平台脚本完成。
 
 ### 构建时补丁
 
@@ -54,7 +54,7 @@ Bash 用 `--target`，PowerShell 用 `-Target`。未指定目标时，原生编�
 
 ## 容器环境
 
-准备使用 Linux 容器的 Docker Engine 和 Compose。三种构建服务与独立验包服务均使用 `linux/amd64`。宿主只需 Docker 和 Compose，首次构建镜像需取得基础镜像与锁定依赖。
+准备使用 Linux 容器的 Docker Engine 和 Compose。构建、本地验证及离线验包服务均使用 `linux/amd64`。构建服务首次准备镜像需取得基础镜像与锁定依赖。
 
 ```sh
 docker compose -f scripts/build/compose.yaml run --rm --build linux-musl --package
@@ -66,7 +66,10 @@ docker compose -f scripts/build/compose.yaml run --rm --build windows-gnu --pack
 - [linux-musl](docker/linux-musl.Dockerfile) 使用 Alpine、Rust 1.100.1 和 musl 1.2.6。
 - [windows-gnu](docker/windows-gnu.Dockerfile) 使用 Debian 13、Rust 1.100.0、MinGW-w64 12.0.0 和 GCC 14.2.0。
 - [windows-xwin](docker/windows-xwin.Dockerfile) 使用 LLVM 18 和 cargo-xwin 0.23.1，先准备下节说明的组件。
+- `linux-verify` 在 [linux-musl](docker/linux-musl.Dockerfile) 配方上额外准备 Rustfmt、Clippy 和回归所需工具，供本机 Linux 验证回退使用。
 - [verify](docker/verify.Dockerfile) 是自动化使用的断网验包镜像，包含 Node.js、`readelf` 和 `llvm-readobj`。
+
+Linux 本机验证所需镜像由 `docker compose -f scripts/build/compose.yaml build linux-verify` 预建。`npm run verify` 的 Rust 阶段在原生预检发现工具不可用时使用该镜像，宿主仍需 Node.js、npm、Git 和所选模式所需的锁定依赖。Windows 的 `--build-only` 沿用 PowerShell 构建规则，MSVC 容器构建需先备齐获准的私有 SDK 与 CRT。
 
 镜像构建上下文只含容器配方和入口。[Compose](compose.yaml)只读挂载源码，将程序与 Cargo、npm 缓存写入 `target/container/<服务>/`，russh 产物仍在 `target/russh-patched/`。归档挂载默认指向 `dist/`。可将 `NEXCAB_DIST_DIR` 设为独立输出目录的绝对路径。直接用 Compose 构建 linked worktree 时，将 `NEXCAB_GIT_COMMON_DIR` 设为 `git rev-parse --path-format=absolute --git-common-dir` 返回的绝对路径。平台入口会自动尝试解析。受控渠道使用干净完整检出。
 
@@ -115,6 +118,8 @@ printf 'services:\n  windows-xwin:\n    build: !reset null\n' |
 
 单独给构建工具传 `--offline` 只启用其离线依赖选项。缺少归档、依赖、镜像或私有 SDK 时，按报错补齐已校验的对应输入。
 
+本机 `npm run verify -- --offline` 使用相应环境已有的 russh 归档、Cargo 索引和依赖。默认、`--full` 和 `--docs` 还需要已安装的宿主 npm 依赖。Linux 容器验证复用 `target/container/linux-musl/` 下的 Cargo 缓存，默认与 `--full` 也使用其中的 npm 缓存。容器离线时关闭网络，复用预建镜像。可先在同一环境联网跑一次对应模式，以备齐缓存。
+
 ## 打包与校验
 
 ```sh
@@ -138,6 +143,8 @@ node scripts/build/package.js --help
 `NEXCAB_RELEASE_CHANNEL` 是构建器的渠道输入。受控渠道要求干净完整检出、原生 Linux 静态 musl 和原生 Windows MSVC 静态 CRT，两个程序均需实读版本。Windows 受控工具链固定 MSVC 14.44.35207 和 SDK 10.0.26100.0。可选 RC 用 `X.Y.Z-rc.N`；正式版本由标签工作流在每平台原生构建一次，并由离线容器核对原包与来源。GNU 目标、动态 CRT、Windows 交叉和预编译导入均为开发用途。
 
 ## 手工 Cargo 与定向回归
+
+本机源码检查、测试和构建的一键入口使用 `npm run verify`。只验证两个开发程序的构建时使用 `npm run verify -- --build-only`。各平台选择及实际覆盖见[一键验证](../../tests/README.md#一键验证)。
 
 直接调用 Cargo 前先完成 russh 准备。常规 Cargo 构建从仓库根目录生成 `target/debug/` 下的程序。离线时两个命令均可加 `--offline`。
 

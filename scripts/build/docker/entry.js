@@ -94,11 +94,16 @@ function main(service, args, common = "/git-common", sdk = "/sdk", tmp = "/tmp",
   try {
     const flag = { type: "boolean" };
     ({ values: options } = parseArgs({ args, options: {
-      crt: { type: "string" }, debug: flag, package: flag, offline: flag, check: flag, [ACCEPT]: flag, out: { type: "string" },
+      crt: { type: "string" }, debug: flag, package: flag, offline: flag, check: flag, [ACCEPT]: flag,
+      out: { type: "string" }, verify: { type: "string" },
     } }));
     if (options.debug && options.package) throw new Error("--debug conflicts with --package");
     if (options.out !== undefined && (!options.package || !options.out)) throw new Error("--out requires --package and a path");
     if (!cross && service !== "linux-musl") throw new Error("Unknown container build service");
+    if (options.verify !== undefined && (cross || options.debug || options.package || options.check ||
+        !["default", "rust", "full"].includes(options.verify))) {
+      throw new Error("--verify default|rust|full requires the Linux verification service");
+    }
     if (options.crt !== undefined && (!xwin || !["dynamic", "static"].includes(options.crt))) {
       throw new Error("--crt static|dynamic requires the windows-xwin service");
     }
@@ -114,6 +119,7 @@ function main(service, args, common = "/git-common", sdk = "/sdk", tmp = "/tmp",
   const output = path.resolve("target/container", service);
   const env = { ...process.env, HOME: tmp, CARGO_TARGET_DIR: output, CARGO_HOME: path.join(output, "cargo") };
   if (cross && env.NEXCAB_RELEASE_CHANNEL !== "dev") throw new Error("Windows cross-builds require the dev channel");
+  if (options.verify && env.NEXCAB_RELEASE_CHANNEL !== "dev") throw new Error("Docker verification requires the dev channel");
   dropPrivileges(options.check, options[ACCEPT] && managed);
   configureGit(env, common);
 
@@ -142,8 +148,8 @@ function main(service, args, common = "/git-common", sdk = "/sdk", tmp = "/tmp",
     }
   }
 
-  if (options.package && !options.check) {
-    // Install only the locked packaging dependencies in the disposable filesystem.
+  if ((options.package && !options.check) || ["default", "full"].includes(options.verify)) {
+    // Install the locked development dependencies in the disposable filesystem.
     for (const file of ["package.json", "package-lock.json"]) fs.copyFileSync(file, path.join(tmp, file));
     const install = ["ci", "--ignore-scripts", "--no-audit", "--no-fund", "--cache", path.join(output, "npm")];
     if (options.offline) install.push("--offline");
@@ -151,6 +157,10 @@ function main(service, args, common = "/git-common", sdk = "/sdk", tmp = "/tmp",
     if (status) return status;
     env.NODE_PATH = path.join(tmp, "node_modules");
     env.NODE_OPTIONS = `--require=${JSON.stringify(path.join(__dirname, "dependencies.js"))}`;
+  }
+  if (options.verify) {
+    const { verifyContainer } = require(path.resolve("scripts/checks/verify.js"));
+    return verifyContainer(options.verify, options.offline, env);
   }
   const forward = args.filter(arg => arg !== "--" + ACCEPT);
   return run(process.execPath, ["scripts/build/build.js", "--target", target, ...forward], env);
@@ -163,6 +173,6 @@ if (require.main === module) {
     process.exitCode = main(process.argv[2], process.argv.slice(3));
   } catch (error) {
     console.error(`container build: ${error.message}`);
-    process.exitCode = 1;
+    process.exitCode = error.status || 1;
   }
 }
