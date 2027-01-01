@@ -123,6 +123,19 @@ function buildLinuxPackage(outDir, version) {
   return archive;
 }
 
+let defaultArchive;
+
+function copyLinuxPackage(outDir) {
+  // Reuse the default build, while giving every case its own archive and digest.
+  defaultArchive ??= buildLinuxPackage(path.join(TMP_ROOT, ".default-linux-package"));
+  fs.mkdirSync(outDir, { recursive: true });
+  const archive = path.join(outDir, path.basename(defaultArchive));
+  for (const suffix of ["", ".sha256"]) {
+    fs.copyFileSync(defaultArchive + suffix, archive + suffix, fs.constants.COPYFILE_EXCL);
+  }
+  return archive;
+}
+
 function extractArchive(archive, destination) {
   fs.mkdirSync(destination, { recursive: true });
   // Preserve the modes of our test archives even under a restrictive umask.
@@ -420,7 +433,7 @@ function checkReadmeInstallGuidance(readme) {
 
 test("linux package verifies and lists exact file digests, sizes and modes", async () => {
   const work = makeTempDir("package-linux");
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const verified = verifyArchive(archive, ["--platform", "linux", "--arch", "x86_64"]);
   if (verified.status !== 0) {
     throw new Error(`verify failed: ${verified.stderr}`);
@@ -531,7 +544,7 @@ test("linux package verifies and lists exact file digests, sizes and modes", asy
 
 test("tampered archives are rejected by the verifier", async () => {
   const work = makeTempDir("package-tamper");
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
 
   // 1. Corrupted bytes with a recomputed external digest still fail to decode.
   const corrupted = path.join(work, "corrupted.tar.gz");
@@ -609,7 +622,7 @@ test("Linux foreground and installed service share the same default node and CLI
     XDG_RUNTIME_DIR: runtime, PATH: `${stub}:${process.env.PATH}`,
   };
   prepareRuntime(runtime);
-  const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  const extract = extractArchive(copyLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
   await prepareHome(home);
   const direct = startDaemon(t, extract, undefined, runtime, env);
   const status = await waitForStatus(extract, runtime, env);
@@ -671,7 +684,7 @@ upstream = "http://127.0.0.1:8080/"
 
 test("Linux prefix is independent of home and maintenance follows the install record", () => {
   const work = makeTempDir("home-precedence");
-  const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  const extract = extractArchive(copyLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
   const stub = makeSystemctlStub(work, "stub", path.join(work, "systemctl.log"));
   const overlap = path.join(work, ".nexcab");
   const refused = install({
@@ -733,7 +746,7 @@ test("Linux prefix is independent of home and maintenance follows the install re
 
 test("Linux rejects unusable home and unit paths before creating installation files", () => {
   const work = makeTempDir("invalid-home");
-  const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  const extract = extractArchive(copyLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
   const root = path.join(work, "user");
   const prefix = path.join(root, ".local");
   const home = path.join(root, ".nexcab");
@@ -781,7 +794,7 @@ test("install, daemon lifecycle, reinstall, version conflict and uninstall", asy
   const runtimeDir = fs.mkdtempSync(path.join(TMP_ROOT, "r-"));
   prepareRuntime(runtimeDir);
 
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   await prepareHome(home);
   const installed = install({
@@ -929,7 +942,7 @@ test("pre-existing foreign program directory is refused", () => {
   const foreign = path.join(prefix, "lib", "nexcab");
   fs.mkdirSync(foreign, { recursive: true });
   fs.writeFileSync(path.join(foreign, "unrelated"), "data");
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const result = install({
     extractDir: extract,
@@ -955,7 +968,7 @@ test("diagnostics never print synthetic sensitive sentinels", async (t) => {
   await prepareHome(home);
   const sentinel = "SENTINEL-TOKEN-DO-NOT-PRINT-9f2c4a";
 
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const installed = install({
     extractDir: extract,
@@ -1004,7 +1017,7 @@ test("service unit content and systemctl stub interactions", async () => {
   fs.mkdirSync(configHome, { recursive: true });
   await prepareHome(home);
 
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const installed = install({
     extractDir: extract,
@@ -1095,7 +1108,7 @@ test("service unit content and systemctl stub interactions", async () => {
   const work2 = makeTempDir("install-start-fail");
   const homeRoot2 = path.join(work2, "user");
   fs.mkdirSync(homeRoot2, { recursive: true });
-  const archive2 = buildLinuxPackage(path.join(work2, "dist"));
+  const archive2 = copyLinuxPackage(path.join(work2, "dist"));
   const extract2 = extractArchive(archive2, path.join(work2, "extract"));
   const failEnv = {
     HOME: homeRoot2,
@@ -1146,7 +1159,7 @@ test("linux installer never deletes a pre-existing .old and rolls back a failed 
   const installDir = path.join(prefix, "lib", "nexcab");
   const oldDir = path.join(prefix, "lib", "nexcab.old");
 
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const installed = install({
     extractDir: extract,
@@ -1265,7 +1278,7 @@ exec ${JSON.stringify(realMv)} "$@"
 
 test("external archive digest gates the linux installer", () => {
   const work = makeTempDir("install-digest");
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const trueDigest = sha256(fs.readFileSync(archive));
 
@@ -1337,7 +1350,7 @@ test("external archive digest gates the linux installer", () => {
 
 test("external archive mode uses the controlled extraction tree independent of the executing directory", async () => {
   const work = makeTempDir("install-archive-controlled-tree");
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const genuine = extractArchive(archive, path.join(work, "extract-genuine"));
   const evil = extractArchive(archive, path.join(work, "extract-evil"));
   const trueDigest = sha256(fs.readFileSync(archive));
@@ -1452,7 +1465,7 @@ test("external archive mode uses the controlled extraction tree independent of t
 
 test("verified archive install uses the controlled copy after the original archive path is replaced", () => {
   const work = makeTempDir("install-controlled-copy");
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const genuine = extractArchive(archive, path.join(work, "extract-genuine"));
   const originalBytes = fs.readFileSync(archive);
   const digest = sha256(originalBytes);
@@ -1512,7 +1525,7 @@ test("foreign units are preserved and never enabled or started", () => {
     "[Unit]\nDescription=foreign unit\n\n[Service]\nExecStart=/usr/bin/false\n";
   fs.writeFileSync(unitPath, foreignContent);
 
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const logPath = path.join(work, "systemctl.log");
   const stubDir = makeSystemctlStub(work, "stub", logPath);
@@ -1618,7 +1631,7 @@ test("nexcab-service.sh refuses to control foreign or unowned units", () => {
   const unitPath = path.join(configHome, "systemd", "user", "nexcab.service");
   const installDir = path.join(prefix, "lib", "nexcab");
 
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const installed = install({
     extractDir: extract,
@@ -1696,7 +1709,7 @@ test("nexcab-service.sh refuses to control foreign or unowned units", () => {
 
 test("verify rejects escaping and stray directory entries before extraction", async () => {
   const work = makeTempDir("verify-dir-entries");
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
 
   const tmpDir = os.tmpdir();
@@ -1794,7 +1807,7 @@ test("uninstaller ownership boundaries refuse foreign, unowned and registered un
   const unitPath = path.join(configHome, "systemd", "user", "nexcab.service");
   fs.mkdirSync(path.dirname(unitPath), { recursive: true });
 
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const installDir = path.join(prefix, "lib", "nexcab");
   const uninstallScript = path.join(extract, "uninstall.sh");
@@ -1954,7 +1967,7 @@ test("symlinked service units are refused by installer and uninstaller", async (
   );
   fs.symlinkSync(target, unitPath);
 
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
 
   // The installer refuses before any write: the link and its target survive.
@@ -2013,7 +2026,7 @@ test("symlinked service units are refused by installer and uninstaller", async (
 
 test("installer and uninstaller verify common.sh before sourcing it and reject tampered helpers", () => {
   const work = makeTempDir("common-helper-gate");
-  const archive = buildLinuxPackage(path.join(work, "dist"));
+  const archive = copyLinuxPackage(path.join(work, "dist"));
   const extract = extractArchive(archive, path.join(work, "extract"));
   const commonPath = path.join(extract, "common.sh");
   const sumsPath = path.join(extract, "SHA256SUMS");
@@ -2716,7 +2729,7 @@ test.after(() => {
 
 test("Linux package maintenance requires a complete ledger without a language runtime", async () => {
   const work = makeTempDir("native-ledger");
-  const extract = extractArchive(buildLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
+  const extract = extractArchive(copyLinuxPackage(path.join(work, "dist")), path.join(work, "extract"));
   const homeRoot = path.join(work, "user");
   const prefix = path.join(homeRoot, "prefix with spaces");
   const home = path.join(homeRoot, "home");

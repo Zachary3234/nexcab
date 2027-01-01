@@ -8,7 +8,6 @@ const test = require('node:test');
 const { parse } = require('yaml');
 
 const ROOT = path.resolve(__dirname, '../..');
-const RUNNERS = ['ubuntu-24.04', 'windows-2022'];
 const COMMIT = 'ab'.repeat(20);
 const OTHER_COMMIT = 'cd'.repeat(20);
 const CREDENTIALS = /\b(?:secrets|GH_TOKEN|GITHUB_TOKEN)\b|github\s*(?:\.\s*token|\[\s*['"]token)/i;
@@ -62,58 +61,96 @@ function checkSteps(steps, actions) {
 test('CI checks both platforms and calls the explicit Rust test whitelist', () => {
   const workflow = loadWorkflow('ci');
   assert.deepEqual(Object.keys(workflow.on).sort(), ['pull_request', 'push']);
-  assert.deepEqual(workflow.on.push, { branches: ['**'] });
+  assert.deepEqual(workflow.on.push, { branches: ['main'] });
+  assert.equal(workflow.on.pull_request, null);
   const job = workflow.jobs.verify;
-  assert.deepEqual(job.strategy.matrix.os, RUNNERS);
+  assert.equal(job.if, undefined);
+  assert.equal(job.needs, undefined);
+  assert.deepEqual(job.strategy, {
+    'fail-fast': false,
+    matrix: { include: [
+      { os: 'ubuntu-24.04', name: 'ubuntu-24.04', verify: true, upgrade: 'migration' },
+      { os: 'windows-2022', name: 'windows-2022', verify: true },
+      { os: 'ubuntu-24.04', name: 'Ubuntu upgrade recovery', upgrade: 'recovery' },
+    ] },
+  });
   assert.equal(job['runs-on'], '${{ matrix.os }}');
+  assert.equal(job.name, '${{ matrix.name }}');
   assert.equal(job.env.RUSTUP_TOOLCHAIN, '1.100.0');
   assert.equal(job.env.NEXCAB_RELEASE_CHANNEL, 'dev');
-  const commands = job.steps.flatMap(step => step.run?.trim().split('\n').map(line => line.trim()) ?? []);
+
+  const linuxVerify = "matrix.verify && runner.os == 'Linux'";
+  for (const command of ['node scripts/build/prepare-russh.js', 'cargo build --workspace --locked']) {
+    const steps = job.steps.filter(step => step.run?.trim() === command);
+    assert.equal(steps.length, 1, command);
+    assert.equal(steps[0].if, undefined, command);
+    assert.equal(steps[0].env, undefined, command);
+  }
   for (const command of [
-    'node scripts/build/build.js --debug --target x86_64-pc-windows-msvc --crt static',
-    'node scripts/build/prepare-russh.js', 'cargo fmt --all -- --check', 'cargo check --workspace --locked',
+    'npm run test-prepare',
+    'cargo check --workspace --locked',
     'cargo clippy --workspace --all-targets --locked -- -D warnings',
-    'node scripts/checks/versions.js --mode dev --check-ci', 'node scripts/checks/rust-tests.js', 'npm run test-workflows',
-  ]) assert.ok(commands.includes(command), command);
-  const locked = job.steps.filter(step => step.run?.trim() === 'cargo build --workspace --locked');
-  assert.equal(locked.length, 1, 'both platforms need the independent locked build');
-  assert.equal(locked[0].if, undefined);
-  assert.equal(locked[0].env?.CARGO_TARGET_DIR, undefined);
-  const whitelist = job.steps.find(step => step.run?.trim() === 'node scripts/checks/rust-tests.js');
-  assert.equal(whitelist.if, undefined);
+    'node scripts/checks/rust-tests.js',
+  ]) assert.equal(job.steps.find(step => step.run?.trim() === command)?.if, 'matrix.verify', command);
+  for (const command of [
+    'cargo fmt --all -- --check',
+    'npm run test-versions',
+    'npm run test-release',
+    'npm run test-packaging',
+    'npm run test-build',
+    'npm run test-workflows',
+  ]) assert.equal(job.steps.find(step => step.run?.trim() === command)?.if, linuxVerify, command);
+
+  const archives = job.steps.filter(step => step.run === 'npm run test-archives');
+  assert.deepEqual(archives.map(step => step.if), ["runner.os == 'Windows'", linuxVerify]);
+  const staticCrt = job.steps.find(step => step.id === 'windows-archives');
+  assert.equal(staticCrt.if, "runner.os == 'Windows'");
+  assert.equal(staticCrt.env.CARGO_TARGET_DIR, '${{ runner.temp }}/nexcab-archives');
+  assert.match(staticCrt.run, /node scripts\/build\/build\.js --debug --target x86_64-pc-windows-msvc --crt static\b/);
+  assert.equal(archives[0].env.CARGO_TARGET_DIR, '${{ steps.windows-archives.outputs.target_dir }}');
+
+  const versions = job.steps.find(step => /scripts\/checks\/versions\.js/.test(step.run));
+  const build = job.steps.find(step => step.run === 'cargo build --workspace --locked');
+  assert.ok(job.steps.indexOf(build) < job.steps.indexOf(versions));
+  assert.equal(versions.if, 'matrix.verify');
+  assert.match(versions.run, /node scripts\/checks\/versions\.js --mode dev --check-ci/);
+  assert.ok(versions.run.includes('--bin-nexcab "$bin_dir/nexcab$suffix" --bin-nexcabd "$bin_dir/nexcabd$suffix"'));
   assert.doesNotMatch(JSON.stringify(workflow.jobs), /\bcargo\s+(?:\+\S+\s+)?test\b/);
 });
 
-test('Linux CI builds fresh paired debug executables before running upgrade tests', () => {
+test('Linux CI upgrade groups reuse each runner’s fresh paired debug executables', () => {
   const workflow = loadWorkflow('ci');
   const { verify } = workflow.jobs;
-  const [upgrade, ...duplicates] = verify.steps.filter(step => /\bnpm run test-upgrade\b/.test(step.run));
+  const configure = verify.steps.find(step => /CARGO_PROFILE_DEV_DEBUG=0/.test(step.run));
+  const build = verify.steps.find(step => step.run === 'cargo build --workspace --locked');
+  const [upgrade, ...duplicates] = verify.steps.filter(step => /\btests\/upgrade\/test-upgrade\.js\b/.test(step.run));
   assert.ok(upgrade);
   assert.equal(duplicates.length, 0);
-  assert.equal(upgrade.if, "runner.os == 'Linux'");
+  assert.ok(verify.steps.indexOf(configure) < verify.steps.indexOf(build));
+  assert.ok(verify.steps.indexOf(build) < verify.steps.indexOf(upgrade));
+  assert.equal(configure.if, "runner.os == 'Linux'");
+  assert.match(configure.run, /target_dir="\$RUNNER_TEMP\/nexcab"/);
+  assert.match(configure.run, /\[ -e "\$target_dir" \] \|\| \[ -L "\$target_dir" \]/);
+  assert.match(configure.run, /echo "CARGO_TARGET_DIR=\$target_dir"/);
+  assert.match(configure.run, /echo "CARGO_PROFILE_TEST_DEBUG=0"/);
+  assert.match(configure.run, />> "\$GITHUB_ENV"/);
+  assert.equal(upgrade.if, 'matrix.upgrade');
   assert.equal(upgrade.shell, 'bash');
   assert.deepEqual(upgrade.env, {
-    CARGO_TARGET_DIR: '${{ runner.temp }}/nexcab-upgrade',
-    CARGO_PROFILE_DEV_DEBUG: '0',
-    CARGO_PROFILE_TEST_DEBUG: '0',
     NEXCAB_TEST_PROFILE: 'debug',
+    UPGRADE_TEST_GROUP: '${{ matrix.upgrade }}',
   });
   for (const key of ['CARGO_PROFILE_DEV_DEBUG', 'CARGO_PROFILE_TEST_DEBUG']) {
     for (const scope of [workflow, ...Object.values(workflow.jobs),
-      ...Object.values(workflow.jobs).flatMap(job => job.steps).filter(step => step !== upgrade)]) {
-      assert.equal(scope.env?.[key], undefined, `${key} must be scoped to the upgrade step`);
+      ...Object.values(workflow.jobs).flatMap(job => job.steps)]) {
+      assert.equal(scope.env?.[key], undefined, `${key} must be confined to the Linux runner`);
     }
   }
-  assert.ok(verify.steps.slice(0, verify.steps.indexOf(upgrade))
+  assert.ok(verify.steps.slice(0, verify.steps.indexOf(build))
     .some(step => step.run === 'node scripts/build/prepare-russh.js'));
   const commands = upgrade.run.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
   assert.deepEqual(commands, [
     'set -euo pipefail',
-    'if [ -e "$CARGO_TARGET_DIR" ] || [ -L "$CARGO_TARGET_DIR" ]; then',
-    'echo "Upgrade build directory already exists: $CARGO_TARGET_DIR" >&2',
-    'exit 1',
-    'fi',
-    'cargo build --workspace --locked',
     'for binary in nexcab nexcabd; do',
     'file="$CARGO_TARGET_DIR/debug/$binary"',
     'if [ ! -f "$file" ] || [ ! -x "$file" ]; then',
@@ -121,7 +158,7 @@ test('Linux CI builds fresh paired debug executables before running upgrade test
     'exit 1',
     'fi',
     'done',
-    'npm run test-upgrade',
+    'node tests/upgrade/test-upgrade.js --group "$UPGRADE_TEST_GROUP"',
   ]);
 });
 

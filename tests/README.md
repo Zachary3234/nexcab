@@ -20,6 +20,12 @@
 
 使用 `--offline` 前备齐所选环境的依赖和镜像。日志写入 `target/verify/run-*/run.log`，终端显示步骤和实际日志路径，首次失败时显示日志末尾并返回非零状态。提交消息范围检查仍由 Git 检查脚本和 CI 单独执行，实机验收及正式制品见对应入口。[离线准备](../scripts/build/README.md#离线准备)
 
+## 托管 CI
+
+[CI](../.github/workflows/ci.yml)在推送 `main` 和拉取请求时运行。提交消息任务同时验证文档。Ubuntu 和 Windows 均执行锁定的工作区 `check`、Clippy、构建、版本检查及 Rust 白名单。格式检查只在主 Ubuntu 任务执行。Windows 单独构建静态 CRT 调试程序作原生归档验证。
+
+两项 Ubuntu 任务在独立运行器上并行跑完[升级与恢复场景](upgrade/README.md#linux-ci-构建配方)，各自串行运行分配的场景。主 Ubuntu 任务复用同一次锁定构建作版本、打包和升级测试。每次 CI 运行只读仓库且不上传工件。正式标签以目标提交最新一次 `main` 推送的整次 CI 成功为依据。[正式发布核对](../scripts/release/README.md#正式发布核对)
+
 ## 定向回归
 
 在仓库根执行。直接调用 Cargo 前按[手工 Cargo 构建](../scripts/build/README.md#手工-cargo-与定向回归)完成 russh 准备。运行 Node.js 脚本测试前按[工具依赖说明](../scripts/build/README.md#nodejs-工具依赖)安装锁定依赖。

@@ -45,11 +45,32 @@
 // in ./fixtures/scene.cjs. Run with:
 //   node --test tests/upgrade/test-upgrade.js
 
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const scenarios = [
+  ["migration", "test-fixture-shutdown.js"],
+  ["recovery", "scenarios/preflight-backup.js"],
+  ["migration", "scenarios/migrate-switch.js"],
+  ["recovery", "scenarios/recover-rollback.js"],
+  ["recovery", "scenarios/restore-new-root.js"],
+  ["recovery", "scenarios/lock-service-gateway.js"],
+  ["migration", "scenarios/cli-package.js"],
+];
+const args = process.argv.slice(2);
+const [option, group] = args;
+assert.ok(
+  args.length === 0 || (args.length === 2 && option === "--group" && scenarios.some(([name]) => name === group)),
+  "usage: node tests/upgrade/test-upgrade.js [--group migration|recovery]",
+);
+assert.deepEqual(
+  scenarios.map(([, file]) => file).filter(file => file.startsWith("scenarios/")).sort(),
+  fs.readdirSync(path.join(__dirname, "scenarios")).map(file => `scenarios/${file}`).sort(),
+  "each upgrade scenario file must appear in exactly one test group",
+);
+
 require("./fixtures/scene.cjs");
-require("./test-fixture-shutdown.js");
-require("./scenarios/preflight-backup.js");
-require("./scenarios/migrate-switch.js");
-require("./scenarios/recover-rollback.js");
-require("./scenarios/restore-new-root.js");
-require("./scenarios/lock-service-gateway.js");
-require("./scenarios/cli-package.js");
+for (const [name, file] of scenarios) {
+  if (group === undefined || group === name) require(`./${file}`);
+}

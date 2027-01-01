@@ -2,14 +2,14 @@
 
 在仓库根目录按[定向回归说明](../README.md#定向回归)准备依赖和构建环境。SQLite 测试夹具使用 Node.js 22.14 或更新版本的内置 SQLite。
 
-- 在 Linux 上运行 `npm run test-upgrade`。[测试入口](test-upgrade.js)加载 [scenarios](scenarios/) 下的六组场景，它们使用[共享环境](fixtures/scene.cjs)创建隔离目录和测试数据。
+- 在 Linux 上运行 `npm run test-upgrade`。[测试入口](test-upgrade.js)串行加载停机观察测试和 [scenarios](scenarios/) 下的六组场景。它们使用[共享环境](fixtures/scene.cjs)创建隔离目录和测试数据。
 - 在 Windows 上按[构建说明](../../scripts/build/README.md#手工-cargo-与定向回归)准备当前构建的静态 CRT 调试程序，再运行 `npm run test-archives`。[原生解包测试](test-upgrade-windows.js)会使用这两个程序，其他平台跳过其中的 Windows 专项。
 
 ## Linux CI 构建配方
 
-[CI 的 Linux 升级步骤](../../.github/workflows/ci.yml)在运行器临时目录下使用全新的 `CARGO_TARGET_DIR`，以 `CARGO_PROFILE_DEV_DEBUG=0` 和 `CARGO_PROFILE_TEST_DEBUG=0` 分别为普通程序和故障注入驱动关闭调试信息。`NEXCAB_TEST_PROFILE=debug` 选择这组调试构建，保留调试断言。升级会反复校验和复制程序，减小文件体积有助于在现有时限内到达预期故障点。
+[CI](../../.github/workflows/ci.yml)在两个独立的 Ubuntu 运行器上并行执行。主任务串行运行停机观察、迁移与切换、CLI 场景。另一任务串行运行预检与备份、恢复与回滚、隔离恢复、锁与服务及网关场景。CI 用 `node tests/upgrade/test-upgrade.js --group migration` 或 `node tests/upgrade/test-upgrade.js --group recovery` 选择场景组。测试入口检查 [scenarios](scenarios/) 目录中的每个文件是否已分组。常规 `npm run test-upgrade` 运行全部场景。
 
-该步骤先执行 `cargo build --workspace --locked`，再核对 `debug/nexcab` 和 `debug/nexcabd` 都是可执行文件。目录已存在或任一程序缺失时，步骤会在调用 `npm run test-upgrade` 前失败，避免夹具回退到工作区的普通调试产物。配方只在该步骤生效。
+每个运行器在其临时目录中使用全新的 `CARGO_TARGET_DIR`，并通过 `CARGO_PROFILE_DEV_DEBUG=0` 和 `CARGO_PROFILE_TEST_DEBUG=0` 为普通程序和故障注入驱动关闭调试信息。减小文件体积可降低升级反复校验和复制程序的开销。每个运行器执行一次 `cargo build --workspace --locked`。主任务将这次构建同时用于版本、打包和升级测试。升级步骤通过 `NEXCAB_TEST_PROFILE=debug` 选用调试构建，确认 `debug/nexcab` 和 `debug/nexcabd` 都是可执行文件后再调用测试。已有构建目录或缺失程序都会使任务提前失败。
 
 ## 被测入口与夹具
 

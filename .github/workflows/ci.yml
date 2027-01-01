@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
 
 permissions:
@@ -67,12 +67,22 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.100.0'
       NEXCAB_RELEASE_CHANNEL: dev
-    name: ${{ matrix.os }}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        include:
+          - os: ubuntu-24.04
+            name: ubuntu-24.04
+            verify: true
+            upgrade: migration
+          - os: windows-2022
+            name: windows-2022
+            verify: true
+          - os: ubuntu-24.04
+            name: Ubuntu upgrade recovery
+            upgrade: recovery
 
     steps:
       - name: Checkout
@@ -91,13 +101,40 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Test russh preparation
+        if: matrix.verify
         run: npm run test-prepare
 
       - name: Prepare russh
         run: node scripts/build/prepare-russh.js
 
       - name: Set up Rust
-        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+        shell: bash
+        env:
+          VERIFY: ${{ matrix.verify }}
+        run: |
+          components=()
+          if [ "$VERIFY" = true ]; then
+            components+=(--component clippy)
+            if [ "$RUNNER_OS" = Linux ]; then
+              components+=(--component rustfmt)
+            fi
+          fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal "${components[@]}"
+
+      - name: Configure fresh Linux debug builds
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          target_dir="$RUNNER_TEMP/nexcab"
+          if [ -e "$target_dir" ] || [ -L "$target_dir" ]; then
+            echo "Linux build directory already exists: $target_dir" >&2
+            exit 1
+          fi
+          {
+            echo "CARGO_TARGET_DIR=$target_dir"
+            echo "CARGO_PROFILE_DEV_DEBUG=0"
+            echo "CARGO_PROFILE_TEST_DEBUG=0"
+          } >> "$GITHUB_ENV"
 
       - name: Set up the Windows x64 native build environment
         if: runner.os == 'Windows'
@@ -105,12 +142,15 @@ jobs:
         run: . ./scripts/build/windows-ci.ps1
 
       - name: Format check
+        if: matrix.verify && runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Locked check
+        if: matrix.verify
         run: cargo check --workspace --locked
 
       - name: Clippy
+        if: matrix.verify
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Locked build
@@ -147,40 +187,39 @@ jobs:
         run: npm run test-archives
 
       - name: Test distribution archive checks
-        if: runner.os == 'Linux'
+        if: matrix.verify && runner.os == 'Linux'
         run: npm run test-archives
 
       - name: Check version consistency and channel output
-        run: node scripts/checks/versions.js --mode dev --check-ci
+        if: matrix.verify
+        shell: bash
+        run: |
+          bin_dir="${CARGO_TARGET_DIR:-target}/debug"
+          suffix=
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          node scripts/checks/versions.js --mode dev --check-ci \
+            --bin-nexcab "$bin_dir/nexcab$suffix" --bin-nexcabd "$bin_dir/nexcabd$suffix"
 
       - name: Test version checker regression fixtures
-        if: runner.os == 'Linux'
+        if: matrix.verify && runner.os == 'Linux'
         run: npm run test-versions
 
       - name: Test offline release checks
-        if: runner.os == 'Linux'
+        if: matrix.verify && runner.os == 'Linux'
         run: npm run test-release
 
       - name: Test offline packaging pipeline
-        if: runner.os == 'Linux'
+        if: matrix.verify && runner.os == 'Linux'
         run: npm run test-packaging
 
-      - name: Test upgrade and recovery pipeline
-        if: runner.os == 'Linux'
+      - name: Test upgrade and recovery pipeline (${{ matrix.upgrade }})
+        if: matrix.upgrade
         shell: bash
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/nexcab-upgrade
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
           NEXCAB_TEST_PROFILE: debug
+          UPGRADE_TEST_GROUP: ${{ matrix.upgrade }}
         run: |
           set -euo pipefail
-          if [ -e "$CARGO_TARGET_DIR" ] || [ -L "$CARGO_TARGET_DIR" ]; then
-            echo "Upgrade build directory already exists: $CARGO_TARGET_DIR" >&2
-            exit 1
-          fi
-
-          cargo build --workspace --locked
           # The upgrade fixture can fall back to the ordinary workspace binaries.
           for binary in nexcab nexcabd; do
             file="$CARGO_TARGET_DIR/debug/$binary"
@@ -189,15 +228,16 @@ jobs:
               exit 1
             fi
           done
-          npm run test-upgrade
+          node tests/upgrade/test-upgrade.js --group "$UPGRADE_TEST_GROUP"
 
       - name: Test build entry points and binary inspection
-        if: runner.os == 'Linux'
+        if: matrix.verify && runner.os == 'Linux'
         run: npm run test-build
 
       - name: Test workflow contracts
-        if: runner.os == 'Linux'
+        if: matrix.verify && runner.os == 'Linux'
         run: npm run test-workflows
 
       - name: Run the approved locked Rust tests
+        if: matrix.verify
         run: node scripts/checks/rust-tests.js
