@@ -12,6 +12,7 @@ const { test } = require("node:test");
 
 const {
   ENGINE,
+  WORKSPACE_VERSION,
   callNative,
   fileSha256,
   buildLinuxPackage,
@@ -172,8 +173,8 @@ test("verification refuses a committed WAL write and preserves the switched data
 
 test("verification save errors use only results and hashes actually published to the ledger", async () => {
   for (const when of ["before", "after"]) {
-    await withScene("verify-save-" + when, "0.1.0", async (scene) => {
-      const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    await withScene("verify-save-" + when, WORKSPACE_VERSION, async (scene) => {
+      const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
       const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
       const point = "verified-" + when + "-publish";
       const result = runUpgrade(extract, archive, scene, [], { NEXCAB_FIXTURE_POINT: point });
@@ -283,8 +284,8 @@ test("post-verification unconfirmed stop records needs-manual with the manual re
 
 
 test("pre-switch crash recovery completes once and preserves old/staging/backup artifacts", async () => {
-  await withScene("recover-preswitch", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("recover-preswitch", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
     await interruptUpgrade(bExtract, bArchive, scene, "backed-up");
@@ -346,8 +347,8 @@ test("recover at switched/post-switch intent goes manual without completion, ver
 
 
 test("recover completes a verified ledger read-only and tampered verified targets go manual", async () => {
-  await withScene("recover-verified-readonly", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("recover-verified-readonly", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const stateFile = path.join(scene.prefix, "lib", "nexcab-upgrade-state", ".upgrade-state.json");
     const upgrade = runUpgrade(bExtract, bArchive, scene);
@@ -461,8 +462,8 @@ test("interrupted backup and missing metadata are preserved and refused, never r
 
 
 test("active-service verified recovery completes read-only without stopping the running service", async () => {
-  await withScene("service-verified-recovery", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("service-verified-recovery", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const active = await prepareActiveServiceScene(scene, "verified");
     try {
@@ -516,8 +517,8 @@ test("active-service verified recovery completes read-only without stopping the 
 
 async function refuseManagedWalChange(duringObservation) {
   const timing = duringObservation ? "during-observation" : "before-recovery";
-  await withScene(`service-verified-wal-${timing}`, "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene(`service-verified-wal-${timing}`, WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const configHome = path.join(scene.homeRoot, ".config");
     const inheritedConfigHome = process.env.XDG_CONFIG_HOME;
@@ -653,8 +654,8 @@ test("active-service verified recovery refuses a WAL-only commit during the owne
 
 
 test("active-service verified recovery refuses an untrusted lock holder as manual", async () => {
-  await withScene("service-verified-foreign", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("service-verified-foreign", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const active = await prepareActiveServiceScene(scene, "verified-foreign");
     try {
@@ -695,8 +696,8 @@ test("active-service verified recovery refuses an untrusted lock holder as manua
 });
 
 test("terminal recover and status re-entry perform no file writes and create no lock files", async () => {
-  await withScene("recover-terminal-readonly", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("recover-terminal-readonly", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `upgrade failed: ${combinedOutput(upgrade)}`);

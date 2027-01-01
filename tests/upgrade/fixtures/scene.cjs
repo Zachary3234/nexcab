@@ -22,6 +22,7 @@ const path = require("node:path");
 const { listenOn, closeServer, freeLoopbackPort, freeLoopbackPorts } = require("../../fixtures/ports.cjs");
 
 const REPO_ROOT = path.resolve(__dirname, "../../..");
+const WORKSPACE_VERSION = require("../../../scripts/release/rehearse.js").cargoVersion();
 
 const PACKAGE_JS = require.resolve("../../../scripts/build/package.js");
 const NETWORK_FIXTURE = path.join(__dirname, "network.cjs");
@@ -116,7 +117,7 @@ const PACKAGE_CACHE = path.join(TMP_ROOT, ".package-cache");
 
 function buildLinuxPackage(outDir, version, upgradeDescriptorPath) {
   fs.mkdirSync(outDir, { recursive: true });
-  const effectiveVersion = version || "0.1.0";
+  const effectiveVersion = version ?? WORKSPACE_VERSION;
   const archiveName = `nexcab-${effectiveVersion}-linux-x86_64.tar.gz`;
   const cacheKey = sha256(
     JSON.stringify({
@@ -1018,7 +1019,7 @@ async function setupBusinessScene(label) {
   const home = path.join(homeRoot, "data");
   const runtimeDir = fs.mkdtempSync(path.join(TMP_ROOT, "r-"));
   prepareRuntime(runtimeDir);
-  const aArchive = buildLinuxPackage(path.join(work, "dist-a"), "0.1.0");
+  const aArchive = buildLinuxPackage(path.join(work, "dist-a"), WORKSPACE_VERSION);
   const aExtract = extractArchive(aArchive, path.join(work, "extract-a"));
   const [nodePort, gatewayPort, upstreamPort, fixedPort] = await freeLoopbackPorts(4);
   prepareHome(home, nodePort, gatewayPort);
@@ -1199,6 +1200,7 @@ process.on("exit", () => {
 
 module.exports = {
   FIXTURE_NODE_ID,
+  WORKSPACE_VERSION,
   REPO_ROOT,
   ...native,
   saveLedger,

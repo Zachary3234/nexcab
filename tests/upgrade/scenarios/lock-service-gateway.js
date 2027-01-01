@@ -11,6 +11,7 @@ const { test } = require("node:test");
 
 const {
   ENGINE,
+  WORKSPACE_VERSION,
   FIXTURE_NODE_ID,
   callNative,
   fileSha256,
@@ -517,8 +518,8 @@ test("managed readiness cannot publish verification with invalid database eviden
 
 
 test("shared upgrade lock: stale takeover, non-terminal ledger guard, rotation and cross-tool concurrency", async () => {
-  await withScene("lock-and-ledger-guards", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("lock-and-ledger-guards", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const stateDir = path.join(scene.prefix, "lib", "nexcab-upgrade-state");
     const stateFile = path.join(stateDir, ".upgrade-state.json");
@@ -691,8 +692,8 @@ test("shared upgrade lock: stale takeover, non-terminal ledger guard, rotation a
 
 
 test("active managed service holding the instance lock is allowed into the stop path; gateway preflight uses the configured address", async () => {
-  await withScene("active-service-lock", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("active-service-lock", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const configHome = path.join(scene.work, "systemd-config");
     const unitPath = path.join(configHome, "systemd", "user", "nexcab.service");
@@ -1164,8 +1165,8 @@ exec ${criticalShellQuote(realRm)} "$@"
 
 
 test("active managed service holding the instance lock and listening on configured ports upgrades; foreign post-stop occupancy rejects", async () => {
-  await withScene("active-listening-service", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("active-listening-service", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const configHome = path.join(scene.work, "systemd-config");
     const unitPath = path.join(configHome, "systemd", "user", "nexcab.service");
@@ -1275,8 +1276,8 @@ test("active managed service holding the instance lock and listening on configur
         // detected after stop confirmation, before backing up or cutting over.
         fs.writeFileSync(configPath, originalConfig);
         const targetArchive = buildSuccessorPackage(scene.work, "post-stop-target-port", {
-          version: "0.1.0",
-          fromVersions: ["0.1.0"],
+          version: WORKSPACE_VERSION,
+          fromVersions: [WORKSPACE_VERSION],
           schemaFrom: 1,
           schemaTo: 1,
           plan: [],

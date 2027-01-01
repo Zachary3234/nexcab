@@ -10,6 +10,7 @@ const { withDatabase } = require("../fixtures/database.cjs");
 
 const {
   ENGINE,
+  WORKSPACE_VERSION,
   fileSha256,
   parseShellCommand,
   run,
@@ -65,8 +66,8 @@ function restoreRuntimes(f) {
 // and permission binding intact. Substitute just the executable contents so
 // the real restore can observe both verification and shutdown outcomes.
 function withRestoreVerification(label, daemonScript, identityMatches, callback) {
-  return withScene(label, "0.1.0", async (scene) => {
-    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  return withScene(label, WORKSPACE_VERSION, async (scene) => {
+    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(extract, archive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `cannot create restore backup: ${combinedOutput(upgrade)}`);
@@ -175,8 +176,8 @@ async function interruptRestoration(f, afterHomePublished) {
 }
 
 test("restore requires both fresh isolated-root targets and rejects in-place or overlapping requests", async () => {
-  await withScene("restore-targets", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("restore-targets", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `upgrade failed: ${combinedOutput(upgrade)}`);
@@ -207,8 +208,8 @@ test("restore requires both fresh isolated-root targets and rejects in-place or 
 });
 
 test("restore CLI builds an isolated new root and preserves the current installation", async () => {
-  await withScene("restore-newroot-cli", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("restore-newroot-cli", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `upgrade failed: ${combinedOutput(upgrade)}`);
@@ -281,8 +282,8 @@ test("restore CLI builds an isolated new root and preserves the current installa
 });
 
 test("restore rejects tampered backup evidence and leaves the current installation untouched", async () => {
-  await withScene("restore-evidence-tamper", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("restore-evidence-tamper", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `upgrade failed: ${combinedOutput(upgrade)}`);
@@ -335,8 +336,8 @@ test("restore rejects tampered backup evidence and leaves the current installati
 
 
 test("restore rejects zero listener ports in a complete backup before creating temporary roots", async () => {
-  await withScene("restore-invalid-listener", "0.1.0", async (scene) => {
-    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("restore-invalid-listener", WORKSPACE_VERSION, async (scene) => {
+    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(extract, archive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, combinedOutput(upgrade));
@@ -524,8 +525,10 @@ test("restore-to-new-root kill between the two atomic renames leaves identifiabl
 });
 
 test("restore succeeds from a needs-manual current ledger without modifying it", async () => {
-  await withScene("restore-from-needs-manual", "0.1.0", async (scene) => {
-    const successorArchive = buildSuccessorPackage(scene.work, "restore-needs-manual", CRASH_SUCCESSOR_SPEC);
+  await withScene("restore-from-needs-manual", WORKSPACE_VERSION, async (scene) => {
+    const successorArchive = buildSuccessorPackage(scene.work, "restore-needs-manual", {
+      ...CRASH_SUCCESSOR_SPEC, fromVersions: [WORKSPACE_VERSION],
+    });
     const successorExtract = extractArchive(successorArchive, path.join(scene.work, "extract-successor"));
     const failed = runUpgrade(successorExtract, successorArchive, scene);
     assert.equal(failed.status, ENGINE.EXIT_MANUAL, `successor failure must create needs-manual scene: ${combinedOutput(failed)}`);
@@ -576,8 +579,8 @@ test("restore succeeds from a needs-manual current ledger without modifying it",
 });
 
 test("new-root restore rejects targets overlapping an external source backup without touching it", async () => {
-  await withScene("restore-overlap-external-backup", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("restore-overlap-external-backup", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const backupDir = path.join(scene.work, "external-backup");
     const upgrade = runUpgrade(bExtract, bArchive, scene, ["--backup-dir", backupDir]);
@@ -635,8 +638,8 @@ test("new-root restore rejects targets overlapping an external source backup wit
 });
 
 test("new-root restore rejects a source backup overlapping the upgrade state/lock directory before writing anything", async () => {
-  await withScene("restore-overlap-state-lock", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("restore-overlap-state-lock", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `precondition upgrade failed: ${combinedOutput(upgrade)}`);

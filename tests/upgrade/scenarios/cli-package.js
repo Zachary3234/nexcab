@@ -6,7 +6,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
-const { extractArchive, buildLinuxPackage, makeTempDir, run } = require("../fixtures/scene.cjs");
+const { WORKSPACE_VERSION, extractArchive, buildLinuxPackage, makeTempDir, run } = require("../fixtures/scene.cjs");
 
 function packageCli(work) {
   const archive = buildLinuxPackage(path.join(work, "dist"), "0.1.0");
@@ -196,7 +196,7 @@ test("Packaged upgrade reports parameter errors and the usage hint on stderr", (
 test("Linux update and restore use the installed default home even after the shell environment changes", async () => {
   const { withScene, runUpgradeTool, fileSha256, readLedger, dbSnapshot,
     startDaemon, waitForStatus, stopDaemon } = require("../fixtures/scene.cjs");
-  await withScene("default-home", "0.1.0", async (scene) => {
+  await withScene("default-home", WORKSPACE_VERSION, async (scene) => {
     const other = path.join(scene.homeRoot, "other");
     const env = {
       HOME: scene.homeRoot, NEXCAB_HOME: other, XDG_CONFIG_HOME: path.join(scene.homeRoot, ".config"),
@@ -253,7 +253,7 @@ test("Linux update and restore use the installed default home even after the she
 
 test("nexcab update uses the extracted target package for offline upgrade and recovery", async () => {
   const { withScene, run, fileSha256, readLedger, dbSnapshot } = require("../fixtures/scene.cjs");
-  await withScene("update-cli", "0.1.0", async (scene) => {
+  await withScene("update-cli", WORKSPACE_VERSION, async (scene) => {
     const cli = path.join(scene.aExtract, "bin", "nexcab");
     const options = { cwd: scene.work, env: { ...process.env, HOME: scene.homeRoot } };
     const roots = ["--prefix", scene.prefix, "--home", scene.home];

@@ -276,7 +276,11 @@ test("rejects inconsistent source and build evidence", async (t) => {
   const fixture = new SummaryFixture(t);
   await fixture.package("linux");
   const cases = [
-    [(manifest) => { manifest.channel = "release"; }, /channel or version mismatch/],
+    [(manifest) => {
+      manifest.channel = "release";
+      const upgrade = releaseUpgrade(manifest.channel, manifest.version);
+      if (upgrade) manifest.upgrade = upgrade;
+    }, /channel or version mismatch/],
     [(manifest) => { manifest.version = OTHER_VERSION; }, /channel or version mismatch/],
     [(manifest) => { manifest.source.git.tree = "d".repeat(40); }, /Git mismatch/],
     [(manifest) => { manifest.source.git.head = TREE; }, /Git mismatch/],

@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "nexcab-client",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nexcab-platform",
  "nexcab-protocol",
@@ -1168,11 +1168,11 @@ dependencies = [
 
 [[package]]
 name = "nexcab-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nexcab-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bytes",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-gateway"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64ct",
  "bytes",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rmp",
  "rmp-serde",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "nexcab-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "nexcab-protocol",

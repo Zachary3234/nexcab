@@ -10,6 +10,7 @@ const { test } = require("node:test");
 const { context, client, main } = require("../../scripts/release/github.js");
 const { ArchiveFixture } = require("./fixtures.js");
 const { cargoVersion } = require("../../scripts/release/rehearse.js");
+const { releaseUpgrade } = require("../../scripts/lib/upgrade.js");
 
 const version = cargoVersion();
 const OTHER_VERSION = `${Number(version.split(".")[0]) + 1}.0.0`;
@@ -527,9 +528,10 @@ test("a full retry publishes both original archives through the offline summary 
     fixture.release.channel = "release";
     fixture.release.source_commit = head;
     const binary = Buffer.from("nexcab-summary-fixture:" + platform + ":valid");
-    await fixture.package(platform, { binary, daemonBinary: binary, editProvenance(source) {
-      source.inputs_sha256 = inputs;
-    } });
+    await fixture.package(platform, {
+      binary, daemonBinary: binary, upgrade: releaseUpgrade("release", version),
+      editProvenance(source) { source.inputs_sha256 = inputs; },
+    });
     const [pkg] = fixture.release.packages;
     fs.writeFileSync(path.join(fixture.root, pkg.path + ".sha256"), pkg.sha256 + "  " + pkg.path + "\n");
     return { directory: fixture.root, name: pkg.path };

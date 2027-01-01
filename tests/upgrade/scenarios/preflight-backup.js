@@ -10,6 +10,7 @@ const { withDatabase } = require("../fixtures/database.cjs");
 
 const {
   ENGINE,
+  WORKSPACE_VERSION,
   spawnNative,
   sha256,
   fileSha256,
@@ -60,8 +61,8 @@ function treeDigestMap(root) {
 
 
 test("preflight rejects zero listener ports in the source config and successor transform", async () => {
-  await withScene("reject-zero-listener-ports", "0.1.0", async (scene) => {
-    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("reject-zero-listener-ports", WORKSPACE_VERSION, async (scene) => {
+    const archive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const extract = extractArchive(archive, path.join(scene.work, "extract-b"));
     const stateDir = path.join(scene.prefix, "lib", "nexcab-upgrade-state");
     const ledgerFile = path.join(stateDir, ".upgrade-state.json");
@@ -121,7 +122,7 @@ test("preflight rejects zero listener ports in the source config and successor t
       const label = "zero-" + invalid.key;
       const successor = buildSuccessorPackage(scene.work, label, {
         version: "0.2.0",
-        fromVersions: ["0.1.0"],
+        fromVersions: [WORKSPACE_VERSION],
         schemaFrom: 1,
         schemaTo: 1,
         plan: [],
@@ -294,8 +295,8 @@ test("preflight rejects malformed local alias data or indexes before touching th
 });
 
 test("preflight rejects backup destinations under protected paths and keeps default backups", async () => {
-  await withScene("backup-path", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("backup-path", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const dbBefore = fileSha256(scene.dbPath);
     const badDirs = [
@@ -355,8 +356,8 @@ test("preflight rejects a package built for the wrong platform without changing 
 
 // The native volume arithmetic has direct tests in maintenance/preflight/space.rs.
 test("backup truncation or lost directory mode is rejected by new-root restore", async () => {
-  await withScene("backup-damaged", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("backup-damaged", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `upgrade failed: ${combinedOutput(upgrade)}`);
@@ -394,8 +395,8 @@ test("backup truncation or lost directory mode is rejected by new-root restore",
 
 
 test("an existing backup directory is never overwritten, deleted or rebuilt", async () => {
-  await withScene("backup-existing", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("backup-existing", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `upgrade failed: ${combinedOutput(upgrade)}`);
@@ -423,15 +424,15 @@ test("an existing backup directory is never overwritten, deleted or rebuilt", as
 });
 
 test("two independent prefixes sharing one custom backup directory allow only one exclusive creator", async () => {
-  const sceneA = await setupScene("backup-race-a", "0.1.0");
+  const sceneA = await setupScene("backup-race-a", WORKSPACE_VERSION);
   let sceneB = null;
   let childA = null;
   let childB = null;
   try {
-    sceneB = await setupScene("backup-race-b", "0.1.0", {
+    sceneB = await setupScene("backup-race-b", WORKSPACE_VERSION, {
       excludedPorts: [sceneA.nodePort, sceneA.gatewayPort],
     });
-    const bArchive = buildLinuxPackage(path.join(sceneA.work, "dist-b"), "0.1.0");
+    const bArchive = buildLinuxPackage(path.join(sceneA.work, "dist-b"), WORKSPACE_VERSION);
     const archiveDigest = fileSha256(bArchive);
     const backupParent = path.join(sceneA.work, "shared-backup-parent");
     fs.mkdirSync(backupParent, { recursive: true, mode: 0o700 });

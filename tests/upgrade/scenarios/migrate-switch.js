@@ -14,6 +14,7 @@ const { freeLoopbackPorts } = require("../../fixtures/ports.cjs");
 
 const {
   ENGINE,
+  WORKSPACE_VERSION,
   spawnNative,
   fileSha256,
   run,
@@ -128,8 +129,8 @@ function consumeFixtureInvite(db, label) {
 
 
 test("same-version replacement completes and preserves business state", async () => {
-  await withScene("replace-success", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("replace-success", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
 
     const result = runUpgrade(bExtract, bArchive, scene);
@@ -180,7 +181,7 @@ test("same-version replacement completes and preserves business state", async ()
 
 test("program-only successor preserves schema and can recheck the installed package", async () => {
   // The source version is synthetic. The target must match the actual verification daemon.
-  const target = require("../../../scripts/release/rehearse.js").cargoVersion();
+  const target = WORKSPACE_VERSION;
   await withScene("program-only", "0.0.9", async (scene) => {
     const descriptor = path.join(scene.work, "upgrade.json");
     for (const to of [2, 1]) {
@@ -288,12 +289,14 @@ const sameSchemaConfig = {
 
 test("daemon config semantics allow valid root and inline tables through cutover", async () => {
   for (const layout of ["root", "inline"]) {
-    await withScene(`config-valid-${layout}`, "0.1.0", async (scene) => {
+    await withScene(`config-valid-${layout}`, WORKSPACE_VERSION, async (scene) => {
       if (layout === "inline") {
         fs.writeFileSync(scene.configPath, `daemon = { port = ${scene.nodePort}, listen = ["127.0.0.1"], mode = "passive", gateway = "127.0.0.1:${scene.gatewayPort}" }\n`);
       }
       const archive = buildSuccessorPackage(scene.work, "valid-config", {
         ...sameSchemaConfig,
+        version: WORKSPACE_VERSION,
+        fromVersions: [WORKSPACE_VERSION],
         transform: configTransform({ "daemon.name": "Upgraded node" }),
         expectRootKeys: ["daemon"],
       });
@@ -524,7 +527,7 @@ test("business state survives upgrade, successor failure keeps it, and the real 
   let upstream = null;
   let daemon = null;
   try {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const upgrade = runUpgrade(bExtract, bArchive, scene);
     assert.equal(upgrade.status, ENGINE.EXIT_OK, `business upgrade failed: ${combinedOutput(upgrade)}`);
@@ -587,7 +590,9 @@ test("business state survives upgrade, successor failure keeps it, and the real 
     // switched schema-v2 database preserves consumed/revoked/watermark/fixed
     // port business state and the backup remains intact for manual recovery.
     const stateBeforeSuccessor = businessState(scene.dbPath, scene);
-    const successorArchive = buildSuccessorPackage(scene.work, "business-successor", CRASH_SUCCESSOR_SPEC);
+    const successorArchive = buildSuccessorPackage(scene.work, "business-successor", {
+      ...CRASH_SUCCESSOR_SPEC, fromVersions: [WORKSPACE_VERSION],
+    });
     const successorExtract = extractArchive(successorArchive, path.join(scene.work, "extract-successor"));
     const successor = runUpgrade(successorExtract, successorArchive, scene);
     assert.equal(successor.status, ENGINE.EXIT_MANUAL, `successor failure exit ${successor.status}: ${combinedOutput(successor)}`);
@@ -692,15 +697,15 @@ test("migration cutover re-entry refuses to replace a newer database committed a
 
 
 test("migration checks source and transformed listener conflicts and verifies the new gateway address", async () => {
-  await withScene("gateway-transform", "0.1.0", async (scene) => {
+  await withScene("gateway-transform", WORKSPACE_VERSION, async (scene) => {
     const newPort = await freeLoopbackPort([scene.gatewayPort, scene.nodePort]);
     const transform = configTransform({
       "daemon.port": newPort,
       "daemon.gateway": `127.0.0.1:${newPort}`,
     });
     const bArchive = buildSuccessorPackage(scene.work, "gateway-transform", {
-      version: "0.1.0",
-      fromVersions: ["0.1.0"],
+      version: WORKSPACE_VERSION,
+      fromVersions: [WORKSPACE_VERSION],
       schemaFrom: 1,
       schemaTo: 1,
       plan: [],
@@ -1074,8 +1079,8 @@ test("pre-switch recovery rejects a ledger backup digest mismatch without touchi
 
 
 test("upgrade uses the controlled archive copy after the original archive path is replaced", async () => {
-  await withScene("archive-controlled-copy", "0.1.0", async (scene) => {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+  await withScene("archive-controlled-copy", WORKSPACE_VERSION, async (scene) => {
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     const originalDigest = fileSha256(bArchive);
     const replacement = path.join(scene.work, "replacement-archive");
@@ -1195,9 +1200,9 @@ test("config transform recovery refuses operator changes to the live config afte
 
 
 test("partial switch between program renames recovers via the emitted isolated restore command", async () => {
-  const scene = await setupScene("partial-switch-program-rename", "0.1.0");
+  const scene = await setupScene("partial-switch-program-rename", WORKSPACE_VERSION);
   try {
-    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), "0.1.0");
+    const bArchive = buildLinuxPackage(path.join(scene.work, "dist-b"), WORKSPACE_VERSION);
     const bExtract = extractArchive(bArchive, path.join(scene.work, "extract-b"));
     await interruptUpgrade(bExtract, bArchive, scene, "progress-1");
     const partialLedger = readLedger(scene);
@@ -1406,7 +1411,7 @@ test("manual recovery command safely shell-quotes paths with spaces and literal 
     const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "r-"));
     fs.mkdirSync(homeRoot, { recursive: true, mode: 0o700 });
     prepareRuntime(runtimeDir);
-    const aArchive = buildLinuxPackage(path.join(work, "dist-a"), "0.1.0");
+    const aArchive = buildLinuxPackage(path.join(work, "dist-a"), WORKSPACE_VERSION);
     const aExtract = extractArchive(aArchive, path.join(work, "extract-a"));
     const installed = install(aExtract, prefix, home, { HOME: homeRoot });
     assert.equal(installed.status, 0, `install into space/dollar path failed: ${installed.stderr}`);
@@ -1424,7 +1429,9 @@ test("manual recovery command safely shell-quotes paths with spaces and literal 
     daemon = null;
 
     const backupDir = path.join(work, "backup dir $literal");
-    const bArchive = buildSuccessorPackage(work, "shell-quote-successor", CRASH_SUCCESSOR_SPEC);
+    const bArchive = buildSuccessorPackage(work, "shell-quote-successor", {
+      ...CRASH_SUCCESSOR_SPEC, fromVersions: [WORKSPACE_VERSION],
+    });
     const bExtract = extractArchive(bArchive, path.join(work, "extract-b"));
     const sceneLike = { prefix, home, homeRoot, installDir, work };
     const failed = runUpgrade(bExtract, bArchive, sceneLike, ["--backup-dir", backupDir]);
