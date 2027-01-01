@@ -88,9 +88,11 @@ class SummaryFixture {
     const target = TARGETS[platform];
     const display = this.channel === "dev"
       ? `${this.version}+dev.${COMMIT.slice(0, 12)}${dirty ? ".dirty" : ""}` : this.version;
+    const upgrade = releaseUpgrade(this.channel, this.version);
     const manifest = {
       product: "nexcab", platform, arch: "x86_64", channel: this.channel, version: this.version,
       license: { file: "LICENSE", spdx: "MIT" },
+      ...(upgrade && { upgrade }),
       source: {
         lock_sha256: digest(readRootLock()), inputs_sha256: INPUTS,
         git: { head: COMMIT, tree: TREE, dirty },
@@ -301,14 +303,15 @@ test("rejects inconsistent source and build evidence", async (t) => {
 });
 
 test("release summary requires the exact successor declaration on both platforms", async (t) => {
+  const target = "0.1.1";
   const exact = { from_versions: ["0.1.0"], schema: { from: 1, to: 1 } };
-  assert.deepEqual(releaseUpgrade("release", "0.2.0"), exact);
-  for (const [channel, version] of [["dev", "0.2.0"], ["candidate", "0.2.0-rc.1"],
-    ["release", "0.1.0"], ["release", "0.2.1"]]) {
+  assert.deepEqual(releaseUpgrade("release", target), exact);
+  for (const [channel, version] of [["dev", target], ["candidate", `${target}-rc.1`],
+    ["release", "0.1.0"], ["release", "0.2.0"]]) {
     assert.equal(releaseUpgrade(channel, version), undefined);
   }
   const fixture = new SummaryFixture(t, "release");
-  fixture.useSourceVersion("0.2.0");
+  fixture.useSourceVersion(target);
   for (const platform of Object.keys(PLATFORMS)) {
     await fixture.package(platform, { alter(manifest) { manifest.upgrade = exact; } });
   }

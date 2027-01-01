@@ -8,25 +8,23 @@
 2. 用 [Docker 本地打包](../build/README.md#打包与校验)内部验收。Linux 静态 musl 开发包与 Windows 交叉开发包分别检查归档、声明和两个程序的链接目标。Windows 的运行、安装及恢复证据按[平台验收](../../tests/README.md#平台与模拟边界)核对。可选 RC 用独立的程序和数据目录，留作内部验收。首发面向全新程序和数据目录，正式包由标签运行原生生成。适用场景见[安装指南](../../docs/guides/2026-12-24-首次部署与安装指南.md)和[恢复指南](../../docs/guides/2026-12-24-升级迁移与恢复指南.md)。
 3. 核查拟公开的源码、可达历史、许可和敏感内容。获权后另行公开源码。确认所用版本和标签尚未占用，并按[仓库配置](#受控工作流输入)核对保护。冻结变量指向本次 `main` 的完整提交，确认该提交最新一次 `main` 推送触发的 CI 成功。查询失败或证据不足时暂停。
 
-先设置本次标签，后续预检、推送和汇总均复用这个值；当前首发示例为 `v0.1.0`，后续版本替换为与工作区版本一致的标签：
-
-```sh
-TAG="v0.1.0"
-```
+预检、推送和汇总复用与本次工作区发行版本一致的 `TAG` 值。
 
 首次发行（干净 `0.1.0` 可用自身作基线）：
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
+TAG="v0.1.0"
 FROZEN="/path/outside/source/frozen.json"
 node scripts/checks/versions.js --mode freeze > "$FROZEN"
 node scripts/checks/versions.js --mode release --tag "$TAG" --frozen "$FROZEN"
 ```
 
-后续版本（`BASELINE` 为经核定的祖先提交；触及受保护契约或样本时提供 `DECLARATION`，否则去掉 `--declaration`）：
+后续版本以待发布的 `v0.1.1` 为例。`BASELINE` 取经核定的祖先提交。触及受保护契约或样本时提供 `DECLARATION`，其余情况可省略 `--declaration`。
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
+TAG="v0.1.1"
 FROZEN="/path/outside/source/frozen.json"
 BASELINE="<approved-ancestor-commit>"
 DECLARATION="/path/outside/source/declaration.md"
@@ -145,7 +143,9 @@ gh api --paginate "repos/$REPOSITORY/releases/$DRAFT_ID/assets?per_page=100" \
 
 正式前版须已公开、匿名可验证且未撤回。后继使用实际前版和最终新包验证互通或明确拒绝、迁移和失败恢复。工作流受理与工作区版本一致的稳定版本标签 `vX.Y.Z`。
 
-[正式升级声明](../lib/upgrade.js)按目标版本逐项限定来源和格式。打包写入清单，双平台汇总要求逐字段相等。仅为 0.2.0 预设从 0.1.0 升级的程序替换路径，数据库保持 NXCB v1，沿用已登记的配置和 home。首版、其他未列明版本和开发渠道不会继承该声明。定号、发布与原件验收须另行完成。见[版本策略](../../docs/protocols/2026-12-24-版本策略.md#混版与升级顺序)。
+下一发行采用一次性核准的产品号 `0.1.1`，其余发行继续遵循[版本策略](../../docs/protocols/2026-12-24-版本策略.md)。工作区产品号在准备发行时同步，正式发布及原包验收按本页流程执行。
+
+[正式升级声明](../lib/upgrade.js)按目标版本逐项限定来源和格式。打包写入清单，双平台汇总要求逐字段相等。当前预设路径适用于从正式 `0.1.0` 升级到正式 `0.1.1`。只替换程序和维护文件，数据库保持 NXCB v1，沿用已登记的配置和 home。按[升级指南](../../docs/guides/2026-12-24-升级迁移与恢复指南.md#正向升级)调整现有 CLI 脚本。
 
 ## 第三方声明
 
