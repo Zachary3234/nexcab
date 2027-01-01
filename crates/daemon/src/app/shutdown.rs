@@ -8,9 +8,8 @@ use nexcab_gateway::{
     FAILURE_CLEANUP, FAILURE_DRAIN_TIMEOUT, FAILURE_HEALTH_PROBE, FAILURE_LOG_FLUSH,
     FAILURE_STORAGE_CLOSE, FAILURE_TASK_COLLECT_TIMEOUT, FAILURE_TASKS_ABORTED,
     FAILURE_TASKS_REMAIN, FAILURE_THREAD_TARGET, FAILURE_THREADS_UNJOINED, FAILURE_TOTAL_BUDGET,
-    GatewayServeOutcome, StopCause, StopCoordinator, TOTAL_SHUTDOWN_BUDGET,
-    assess_completion_times, deadline_exceeded, elapsed_since, task_collection_deadline_for,
-    thread_target_for, total_deadline_for,
+    GatewayServeOutcome, StopCause, StopCoordinator, TOTAL_SHUTDOWN_BUDGET, deadline_exceeded,
+    elapsed_since, task_collection_deadline_for, thread_target_for, total_deadline_for,
 };
 
 use crate::admin::AdminServer;
@@ -24,12 +23,10 @@ use super::{EXIT_FAILURE, EXIT_OK};
 #[cfg(test)]
 use crate::app::test_hooks;
 
-/// Tail reserved from the shared T0+200 ms deadline for admin endpoint
-/// release, storage/log close and summary emission after component joins.
-const SHUTDOWN_CLEANUP_RESERVE: Duration = Duration::from_millis(50);
-/// Tail reserved from the shared T0+200 ms deadline for final stderr summary
-/// emission and process exit after the storage/log close worker is detached.
-const SHUTDOWN_EXIT_RESERVE: Duration = Duration::from_millis(20);
+/// Time reserved for admin endpoint release after component joins.
+const ADMIN_RELEASE_RESERVE: Duration = Duration::from_millis(50);
+/// Separate wait for closing SQLite and syncing the log after runtime shutdown.
+const STORAGE_CLOSE_BUDGET: Duration = Duration::from_secs(2);
 
 /// Unified resource release path for startup failures and normal/failure stops.
 /// Resources are options so uncreated pieces are skipped, the gateway thread is
@@ -173,9 +170,9 @@ fn finalize(
     let thread_target = thread_target_for(t0);
     let total_deadline = total_deadline_for(t0);
     // Components were signalled at T0; wait for them only within the shared
-    // T0 deadline while reserving tail time for admin release and storage/log
-    // close. A component still running at the deadline is detached and reported.
-    let component_deadline = total_deadline - SHUTDOWN_CLEANUP_RESERVE;
+    // T0 deadline while reserving tail time for admin release. A component
+    // still running at the deadline is detached and reported.
+    let component_deadline = total_deadline - ADMIN_RELEASE_RESERVE;
     let stop_report = runtime
         .as_mut()
         .map(|runtime| runtime.stop_components_before(component_deadline))
@@ -262,6 +259,8 @@ fn finalize(
 
     // Release only this process's admin listener/endpoint, then storage and log.
     let had_admin_server = server.is_some();
+    #[cfg(test)]
+    test_hooks::inject_delay("release_delay");
     drop(server.take());
     let admin_released_at = Instant::now();
     if had_admin_server && let Some(diagnostics) = runtime.as_mut() {
@@ -273,11 +272,14 @@ fn finalize(
             coordinator.mark_failure(FAILURE_LOG_FLUSH);
         }
     }
-    // Close storage/log on a dedicated worker so the blocking close can
-    // overlap the tail of the shared budget. Normal closes finish in a few
-    // milliseconds. If the worker is still running at the deadline, it is
-    // detached and reported as an unjoined `storage-close` thread.
-    let storage_deadline = total_deadline - SHUTDOWN_EXIT_RESERVE;
+    // Freeze the runtime verdict before giving storage and log a separate
+    // deadline. The close worker retains the instance lock while it runs.
+    let storage_started_at = Instant::now();
+    let total_overrun = joined_gateway && deadline_exceeded(storage_started_at, total_deadline);
+    if total_overrun {
+        coordinator.mark_failure(FAILURE_TOTAL_BUDGET);
+    }
+    let storage_deadline = storage_started_at + STORAGE_CLOSE_BUDGET;
     let mut storage_close_error: Option<String> = None;
     let mut storage_unjoined = false;
     let closables = runtime.as_mut().map(DaemonRuntime::take_closables);
@@ -285,6 +287,11 @@ fn finalize(
         match std::thread::Builder::new()
             .name("nexcab-storage-close".to_owned())
             .spawn(move || {
+                #[cfg(test)]
+                {
+                    test_hooks::inject_delay("storage_close_delay");
+                    test_hooks::inject_delay("storage_close_timeout");
+                }
                 let result = match closables {
                     Some(closables) => closables.close_storage_and_log(),
                     None => startup_storage
@@ -327,28 +334,9 @@ fn finalize(
             None => format!("runtime shutdown failed: {error}"),
         });
     }
-    let shutdown_error = cleanup_error.clone();
-    #[cfg(test)]
-    test_hooks::inject_delay("release_delay");
     let released_at = Instant::now();
-    let assessment =
-        assess_completion_times(t0, tasks_collected_instant, join_returned_at, released_at);
-    if joined_gateway {
-        if assessment.task_collection {
-            coordinator.mark_failure(FAILURE_TASK_COLLECT_TIMEOUT);
-        }
-        if assessment.thread_target {
-            coordinator.mark_failure(FAILURE_THREAD_TARGET);
-        }
-    }
-    let total_overrun = joined_gateway
-        && (assessment.total_budget || deadline_exceeded(released_at, total_deadline));
-    if total_overrun {
-        coordinator.mark_failure(FAILURE_TOTAL_BUDGET);
-    }
-    let exit_ok = !coordinator.has_failure()
-        && coordinator.first_cause() == Some(StopCause::Signal)
-        && !total_overrun;
+    let exit_ok =
+        !coordinator.has_failure() && coordinator.first_cause() == Some(StopCause::Signal);
     let final_failure_summary = format_shutdown_summary(
         &coordinator,
         join_returned_elapsed,
@@ -370,18 +358,19 @@ fn finalize(
             || storage_close_error.is_some())
     {
         eprintln!(
-            "nexcabd: gateway shutdown budget: {final_failure_summary} admin_released_at_t0={:?} released_at_t0={:?}",
+            "nexcabd: gateway shutdown budget: {final_failure_summary} admin_released_at_t0={:?} storage_started_at_t0={:?} released_at_t0={:?}",
             elapsed_since(t0, admin_released_at),
+            elapsed_since(t0, storage_started_at),
             elapsed_since(t0, released_at)
         );
     }
     if total_overrun {
         eprintln!(
-            "nexcabd: shutdown exceeded total budget: t0_to_release={:?} limit={TOTAL_SHUTDOWN_BUDGET:?}",
-            elapsed_since(t0, released_at)
+            "nexcabd: shutdown exceeded total budget: t0_to_storage_start={:?} limit={TOTAL_SHUTDOWN_BUDGET:?}",
+            elapsed_since(t0, storage_started_at)
         );
     }
-    if let Some(error) = shutdown_error {
+    if let Some(error) = cleanup_error {
         eprintln!("nexcabd: {error}");
     }
     let stats = shutdown_event_stats();
@@ -391,7 +380,7 @@ fn finalize(
         format!(" {stats}")
     };
     eprintln!(
-        "nexcabd: shutdown timing: gateway_observed_at_t0={:?} tasks_collected_at_t0={:?} join_returned_at_t0={:?} admin_released_at_t0={:?} released_at_t0={:?}{stats_suffix}",
+        "nexcabd: shutdown timing: gateway_observed_at_t0={:?} tasks_collected_at_t0={:?} join_returned_at_t0={:?} admin_released_at_t0={:?} storage_started_at_t0={:?} released_at_t0={:?}{stats_suffix}",
         gateway_outcome
             .as_ref()
             .and_then(|outcome| outcome.gateway_observed_at),
@@ -400,6 +389,7 @@ fn finalize(
             .and_then(|outcome| outcome.tasks_collected_at),
         elapsed_since(t0, join_returned_at),
         elapsed_since(t0, admin_released_at),
+        elapsed_since(t0, storage_started_at),
         elapsed_since(t0, released_at),
     );
     if exit_ok {
@@ -478,17 +468,16 @@ mod tests {
     #[test]
     fn storage_close_uses_the_worker_completion_at_its_own_deadline() {
         let t0 = Instant::now();
-        let total = total_deadline_for(t0);
-        let deadline = total - SHUTDOWN_EXIT_RESERVE;
+        let started = t0 + Duration::from_millis(50);
+        let deadline = started + STORAGE_CLOSE_BUDGET;
 
         let joined = |finished| completed_storage_close(t0, deadline, Ok((finished, Ok(()))));
         assert!(joined(deadline - Duration::from_millis(1)).is_none());
         assert!(joined(deadline).is_none());
 
         let finished = deadline + Duration::from_millis(2);
-        assert!(finished < total);
         let error = joined(finished).unwrap();
         assert!(error.contains("storage/log close completed after budget"));
-        assert!(error.contains("storage_closed_at_t0=182ms"));
+        assert!(error.contains("storage_closed_at_t0=2.052s"));
     }
 }

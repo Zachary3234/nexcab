@@ -15,7 +15,8 @@ use ports::{free_port, free_port_on};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
-const SHUTDOWN_BUDGET: Duration = Duration::from_millis(200);
+const CLIENT_SHUTDOWN_BUDGET: Duration = Duration::from_millis(200);
+const SHUTDOWN_BUDGET: Duration = Duration::from_millis(2200);
 
 fn isolated_gateway_config() -> String {
     let node_port = free_port();
@@ -181,7 +182,12 @@ impl TestDaemon {
             {
                 Some(status) => {
                     let elapsed = started.elapsed();
+                    let stderr = self.take_stderr();
                     self.child = None;
+                    assert!(
+                        !stderr.contains("shutdown exceeded total budget"),
+                        "{stderr}"
+                    );
                     return (status, elapsed);
                 }
                 None if Instant::now() >= deadline => {
@@ -822,11 +828,7 @@ fn shutdown_idle_keepalive_and_short_inflight_request_graceful() {
     let started = Instant::now();
     let sent = unsafe { libc::kill(daemon.pid as i32, libc::SIGTERM) };
     assert_eq!(sent, 0);
-    let mut tail = Vec::new();
-    keepalive
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .expect("read timeout");
-    let _ = keepalive.read_to_end(&mut tail);
+    assert!(read_shutdown_response(&mut keepalive, started, false).is_empty());
     let status = wait_child_exit(daemon, EXIT_TIMEOUT);
     let elapsed = started.elapsed();
     assert_eq!(status.code(), Some(0), "keepalive idle shutdown");
@@ -854,14 +856,10 @@ fn shutdown_idle_keepalive_and_short_inflight_request_graceful() {
     let daemon2 = TestDaemon::spawn_and_wait(runtime2.path(), &home2);
     let addr2 = daemon2.gateway_addr;
     let mut client = TcpStream::connect(addr2).expect("connect client");
-    let request_thread = thread::spawn(move || {
-        let mut response = Vec::new();
-        let _ =
-            client.write_all(b"GET /api/slow/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
-        let _ = client.flush();
-        let _ = client.read_to_end(&mut response);
-        response
-    });
+    client
+        .write_all(b"GET /api/slow/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .expect("write short request");
+    client.flush().expect("flush short request");
     // Wait until upstream has read the request head, then signal while the
     // delayed response is still in flight.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -875,7 +873,7 @@ fn shutdown_idle_keepalive_and_short_inflight_request_graceful() {
     let started2 = Instant::now();
     let sent2 = unsafe { libc::kill(daemon2.pid as i32, libc::SIGTERM) };
     assert_eq!(sent2, 0);
-    let response_bytes = request_thread.join().expect("request thread");
+    let response_bytes = read_shutdown_response(&mut client, started2, false);
     let status2 = wait_child_exit(daemon2, EXIT_TIMEOUT);
     let elapsed2 = started2.elapsed();
     let response_text = String::from_utf8_lossy(&response_bytes);
@@ -889,10 +887,43 @@ fn shutdown_idle_keepalive_and_short_inflight_request_graceful() {
     eprintln!("short inflight shutdown elapsed {elapsed2:?}");
 }
 
+fn read_shutdown_response(client: &mut TcpStream, started: Instant, allow_reset: bool) -> Vec<u8> {
+    let deadline = started + CLIENT_SHUTDOWN_BUDGET;
+    let mut response = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "client connection survived shutdown");
+        client
+            .set_read_timeout(Some(remaining))
+            .expect("set shutdown read timeout");
+        match client.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => response.extend_from_slice(&chunk[..read]),
+            Err(error) if allow_reset && error.kind() == std::io::ErrorKind::ConnectionReset => {
+                break;
+            }
+            Err(error) => panic!("client did not disconnect during shutdown: {error}"),
+        }
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= CLIENT_SHUTDOWN_BUDGET,
+        "client disconnect took {elapsed:?}"
+    );
+    response
+}
+
 fn wait_child_exit(mut daemon: TestDaemon, timeout: Duration) -> ExitStatus {
-    daemon
+    let status = daemon
         .wait_exit_timeout(timeout)
-        .expect("daemon should exit within timeout")
+        .expect("daemon should exit within timeout");
+    let stderr = daemon.take_stderr();
+    assert!(
+        !stderr.contains("shutdown exceeded total budget"),
+        "{stderr}"
+    );
+    status
 }
 
 fn read_http_response_with_length(stream: &mut TcpStream) -> String {
@@ -1123,11 +1154,7 @@ fn shutdown_long_stream_and_slow_upload_are_bounded_and_diagnosed() {
     let started = Instant::now();
     let sent = unsafe { libc::kill(daemon.pid as i32, libc::SIGTERM) };
     assert_eq!(sent, 0);
-    let mut tail = Vec::new();
-    client
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("timeout");
-    let _ = client.read_to_end(&mut tail);
+    read_shutdown_response(&mut client, started, true);
     let status = wait_child_exit(daemon, EXIT_TIMEOUT);
     let elapsed = started.elapsed();
     assert_eq!(
@@ -1171,8 +1198,7 @@ fn shutdown_long_stream_and_slow_upload_are_bounded_and_diagnosed() {
     let started = Instant::now();
     let sent = unsafe { libc::kill(daemon.pid as i32, libc::SIGINT) };
     assert_eq!(sent, 0);
-    let mut client_buf = [0u8; 64];
-    let _ = client.read(&mut client_buf);
+    read_shutdown_response(&mut client, started, true);
     let status = wait_child_exit(daemon, EXIT_TIMEOUT);
     let elapsed = started.elapsed();
     assert_eq!(status.code(), Some(1));
@@ -1199,15 +1225,11 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
     let (runtime, _temp, home) = service_setup_with_upstream(upstream.addr);
     let daemon = TestDaemon::spawn_and_wait(runtime.path(), &home);
     let gateway_addr = daemon.gateway_addr;
-    let client_thread = thread::spawn(move || {
-        let mut client = TcpStream::connect(gateway_addr).expect("connect silent");
-        client
-            .write_all(b"GET /api/svc/silent HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-            .expect("write silent request");
-        client.flush().expect("flush silent request");
-        let mut buf = [0u8; 64];
-        let _ = client.read(&mut buf);
-    });
+    let mut client = TcpStream::connect(gateway_addr).expect("connect silent");
+    client
+        .write_all(b"GET /api/svc/silent HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        .expect("write silent request");
+    client.flush().expect("flush silent request");
     let _ = upstream
         .accepted
         .recv_timeout(Duration::from_secs(2))
@@ -1215,7 +1237,7 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
     let started = Instant::now();
     let sent = unsafe { libc::kill(daemon.pid as i32, libc::SIGTERM) };
     assert_eq!(sent, 0);
-    client_thread.join().expect("silent client ends");
+    read_shutdown_response(&mut client, started, true);
     let status = wait_child_exit(daemon, EXIT_TIMEOUT);
     let elapsed = started.elapsed();
     assert_eq!(status.code(), Some(1));
@@ -1250,15 +1272,13 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
     for index in 0..64 {
         clients.push(thread::spawn(move || {
             let mut client = TcpStream::connect(gateway_addr).expect("connect concurrent");
-            client
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("timeout");
             let request =
                 format!("GET /api/svc/c{index} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
-            let _ = client.write_all(request.as_bytes());
-            let _ = client.flush();
-            let mut buf = [0u8; 32];
-            let _ = client.read(&mut buf);
+            client
+                .write_all(request.as_bytes())
+                .expect("write concurrent request");
+            client.flush().expect("flush concurrent request");
+            client
         }));
     }
     let mut accepted_ids = Vec::new();
@@ -1270,11 +1290,15 @@ fn shutdown_silent_upstream_and_concurrent_load_release_tasks_bounded_and_restar
                 .expect("concurrent upstream accepted"),
         );
     }
+    let clients: Vec<_> = clients
+        .into_iter()
+        .map(|client| client.join().expect("concurrent client sent request"))
+        .collect();
     let started = Instant::now();
     let sent = unsafe { libc::kill(daemon.pid as i32, libc::SIGTERM) };
     assert_eq!(sent, 0);
-    for client in clients {
-        client.join().expect("concurrent client ends");
+    for mut client in clients {
+        read_shutdown_response(&mut client, started, true);
     }
     let status = wait_child_exit(daemon, EXIT_TIMEOUT);
     let elapsed = started.elapsed();

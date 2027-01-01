@@ -326,8 +326,6 @@ pub struct RuntimeClosables {
 impl RuntimeClosables {
     /// Closes the health/directory coordinators, SQLite stores and log file.
     pub fn close_storage_and_log(self) -> Result<(), RuntimeError> {
-        #[cfg(test)]
-        crate::app::test_hooks::inject_delay("storage_close_delay");
         let health_close = self.health.close().map_err(RuntimeError::Health);
         let node_store_close = self.nodes.close_store().map_err(RuntimeError::Enrollment);
         let directory_sync_close = self
@@ -383,8 +381,6 @@ pub(crate) struct StartupStorage {
 
 impl StartupStorage {
     pub(crate) fn close_storage_and_log(self) -> Result<(), RuntimeError> {
-        #[cfg(test)]
-        crate::app::test_hooks::inject_delay("storage_close_delay");
         let result = close_storage_and_log(&self.scheduler, Some(self.logger), None);
         drop(self.files);
         result

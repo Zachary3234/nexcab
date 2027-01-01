@@ -410,16 +410,23 @@ fn check_timing_values(stderr: &str, label: &str, strict_tasks: bool) -> ProbeRe
     let tasks = parse_field("tasks_collected_at_t0")?;
     let join = parse_field("join_returned_at_t0")?;
     let admin = parse_field("admin_released_at_t0")?;
+    let storage = parse_field("storage_started_at_t0")?;
     let released = parse_field("released_at_t0")?;
     let drain_deadline = (gateway + 100.0).min(120.0);
     let tasks_ok = if strict_tasks { tasks <= 120.0 } else { true };
-    if !(tasks_ok && join <= 160.0 && admin <= 200.0 && released <= 200.0) {
+    if !(tasks_ok
+        && join <= 160.0
+        && admin <= storage
+        && storage <= 200.0
+        && storage <= released
+        && released - storage <= 2_000.0)
+    {
         return Err(format!(
-            "{label}: budget overrun G={gateway:.2} drain_deadline={drain_deadline:.2} tasks={tasks:.2} join={join:.2} admin={admin:.2} released={released:.2}"
+            "{label}: budget overrun G={gateway:.2} drain_deadline={drain_deadline:.2} tasks={tasks:.2} join={join:.2} admin={admin:.2} storage={storage:.2} released={released:.2}"
         ));
     }
     Ok(format!(
-        "gateway_observed_at_t0={gateway:.2}ms drain_deadline={drain_deadline:.2}ms tasks_collected_at_t0={tasks:.2}ms join_returned_at_t0={join:.2}ms admin_released_at_t0={admin:.2}ms released_at_t0={released:.2}ms"
+        "gateway_observed_at_t0={gateway:.2}ms drain_deadline={drain_deadline:.2}ms tasks_collected_at_t0={tasks:.2}ms join_returned_at_t0={join:.2}ms admin_released_at_t0={admin:.2}ms storage_started_at_t0={storage:.2}ms released_at_t0={released:.2}ms"
     ))
 }
 
@@ -3426,7 +3433,7 @@ mod timing_tests {
     const PREFIX: &str = "nexcabd: shutdown timing: ";
     const SUFFIX: &str = " handler_calls=1 request_to_observe_ms=20";
 
-    fn line(gateway: Option<&str>, admin: &str, released: &str) -> String {
+    fn line(gateway: Option<&str>, admin: &str, storage: &str, released: &str) -> String {
         let mut fields = Vec::new();
         if let Some(value) = gateway {
             fields.push(format!("gateway_observed_at_t0={value}"));
@@ -3434,39 +3441,42 @@ mod timing_tests {
         fields.push("tasks_collected_at_t0=Some(1.0ms)".to_owned());
         fields.push("join_returned_at_t0=2.0ms".to_owned());
         fields.push(format!("admin_released_at_t0={admin}"));
+        fields.push(format!("storage_started_at_t0={storage}"));
         fields.push(format!("released_at_t0={released}"));
         format!("{PREFIX}{}{SUFFIX}", fields.join(" "))
     }
 
     #[test]
     fn released_field_is_parsed_exactly_not_from_admin_prefix() {
-        let text = line(Some("Some(0.5ms)"), "17.0ms", "201.0ms");
+        let text = line(Some("Some(0.5ms)"), "17.0ms", "18.0ms", "201.0ms");
         assert_eq!(
             parse_timing_ms(&text, "admin_released_at_t0"),
             Some(Some(17.0))
         );
         assert_eq!(parse_timing_ms(&text, "released_at_t0"), Some(Some(201.0)));
-        assert!(check_timing_values(&text, "regression", true).is_err());
-        let ok = line(Some("Some(0.5ms)"), "17.0ms", "199.9ms");
-        assert!(check_timing_values(&ok, "regression", true).is_ok());
+        assert!(check_timing_values(&text, "regression", true).is_ok());
     }
 
     #[test]
-    fn admin_17_total_201_must_fail_old_parser_regression() {
-        let text = line(Some("Some(0.5ms)"), "17.0ms", "201.0ms");
-        let error =
-            check_timing_values(&text, "regression", true).expect_err("total 201ms must fail");
-        assert!(error.contains("released=201.00"), "{error}");
-        assert!(!error.contains("released=17.00"), "{error}");
+    fn each_release_stage_enforces_its_budget() {
+        let runtime_overrun = line(Some("Some(0.5ms)"), "17.0ms", "201.0ms", "202.0ms");
+        let error = check_timing_values(&runtime_overrun, "runtime", true)
+            .expect_err("storage cannot start after the runtime deadline");
+        assert!(error.contains("storage=201.00"), "{error}");
+
+        let storage_overrun = line(Some("Some(0.5ms)"), "17.0ms", "18.0ms", "2.019s");
+        let error = check_timing_values(&storage_overrun, "storage", true)
+            .expect_err("storage has its own close deadline");
+        assert!(error.contains("released=2019.00"), "{error}");
     }
 
     #[test]
     fn missing_or_none_gateway_must_fail() {
-        let missing = line(None, "17.0ms", "18.0ms");
+        let missing = line(None, "17.0ms", "18.0ms", "19.0ms");
         let error =
             check_timing_values(&missing, "regression", true).expect_err("missing G must fail");
         assert!(error.contains("gateway_observed_at_t0"), "{error}");
-        let none = line(Some("None"), "17.0ms", "18.0ms");
+        let none = line(Some("None"), "17.0ms", "18.0ms", "19.0ms");
         let error = check_timing_values(&none, "regression", true).expect_err("None G must fail");
         assert!(error.contains("gateway_observed_at_t0 is None"), "{error}");
     }

@@ -102,7 +102,7 @@ match route_request(&snapshot, "GET", "/api/directory") {
 |---|---|
 | `StopCoordinator` | 进程级唯一 `T0` 与首因（`OnceLock`）、原子失败位累积、线程退出标志、活动任务计数、可注入信号检查；`request_stop`、`observe_signal`、`observe_stop`、`mark_failure*`、`thread_exited`、任务计数与期限查询 |
 | `StopCause` / `StopRecord` / `SignalCheck` | 停止原因（Signal、AdminFailure、StartupFailure、GatewayFailed、GatewayPanic、ControlLost、ThreadExitedUnexpected 等）与记录 |
-| 期限常量 | `GATEWAY_DRAIN_BUDGET = 100ms`、`DRAIN_HARD_DEADLINE = 120ms`、`THREAD_TARGET = 160ms`、`TOTAL_SHUTDOWN_BUDGET = 200ms` |
+| 期限常量 | `GATEWAY_DRAIN_BUDGET = 100ms`、`DRAIN_HARD_DEADLINE = 120ms`、`THREAD_TARGET = 160ms`、`TOTAL_SHUTDOWN_BUDGET = 200ms`（运行时释放，存储收尾另计） |
 | 期限/评估函数 | `drain_deadline_for`、`task_collection_deadline_for`、`thread_target_for`、`total_deadline_for`、`deadline_exceeded`、`elapsed_since`、`assess_completion_times`、`TimelineOverruns` |
 | 失败位常量 | `FAILURE_ADMIN`、`FAILURE_LISTENER`、`FAILURE_PANIC`、`FAILURE_THREAD_EXIT`、`FAILURE_CONTROL_LOST`、`FAILURE_STARTUP`、`FAILURE_DRAIN_TIMEOUT`、`FAILURE_TASKS_ABORTED`、`FAILURE_TASK_COLLECT_TIMEOUT`、`FAILURE_THREAD_TARGET`、`FAILURE_TOTAL_BUDGET`、`FAILURE_TASK_PANIC`、`FAILURE_TASKS_REMAIN`、`FAILURE_LOG_FLUSH`、`FAILURE_CLEANUP`、`FAILURE_TASK_UNEXPECTED_CANCEL` |
 

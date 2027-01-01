@@ -92,6 +92,7 @@ pub fn inject_delay(name: &str) {
         "release_delay" => 240,
         "probe_stop_delay" => 350,
         "storage_close_delay" => 350,
+        "storage_close_timeout" => 3_500,
         _ => 0,
     };
     if millis > 0 {

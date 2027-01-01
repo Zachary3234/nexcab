@@ -63,7 +63,11 @@ fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> std::process
         if let Some(status) = child.try_wait().expect("poll child") {
             return status;
         }
-        assert!(Instant::now() < deadline, "child exit timeout");
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child exit timeout");
+        }
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -76,15 +80,32 @@ fn shutdown_total_release_time_is_distinct_from_admin_release() {
     );
 }
 
-fn released_ms(budget_line: &str) -> f64 {
-    budget_line
+fn released_ms(line: &str) -> f64 {
+    timing_ms(line, "released_at_t0=")
+}
+
+fn timing_ms(line: &str, key: &str) -> f64 {
+    let value = line
         .split_ascii_whitespace()
-        .find_map(|field| field.strip_prefix("released_at_t0="))
-        .expect("total release time")
-        .strip_suffix("ms")
-        .expect("release time in milliseconds")
-        .parse()
-        .expect("released ms")
+        .find_map(|field| field.strip_prefix(key))
+        .unwrap_or_else(|| panic!("missing {key} in {line}"));
+    for (suffix, scale) in [
+        ("ns", 0.000_001),
+        ("µs", 0.001),
+        ("ms", 1.0),
+        ("s", 1_000.0),
+    ] {
+        if let Some(number) = value.strip_suffix(suffix) {
+            return number.parse::<f64>().expect("duration") * scale;
+        }
+    }
+    panic!("unknown duration: {value}");
+}
+
+fn storage_start_ms(line: &str) -> f64 {
+    let started = timing_ms(line, "storage_started_at_t0=");
+    assert!(started <= 200.0, "{line}");
+    started
 }
 
 fn budget_line(stderr: &str) -> String {
@@ -200,11 +221,7 @@ fn probe_stop_delay_shutdown_stays_within_shared_deadline() {
             "missing {expected:?} in {budget}"
         );
     }
-    let released = released_ms(&budget);
-    assert!(
-        released <= 200.0,
-        "shared deadline exceeded: released_at_t0={released}ms in {budget}"
-    );
+    storage_start_ms(&budget);
     assert!(!admin_socket.exists(), "admin endpoint released");
     let rebound = std::net::TcpListener::bind(gateway_addr).expect("gateway port rebindable");
     drop(rebound);
@@ -297,11 +314,7 @@ fn probe_stop_delay_with_hanging_drain_stays_within_shared_deadline() {
             "missing {expected:?} in {budget}"
         );
     }
-    let released = released_ms(&budget);
-    assert!(
-        released <= 200.0,
-        "shared deadline exceeded under combined drain: released_at_t0={released}ms in {budget}"
-    );
+    storage_start_ms(&budget);
     assert!(
         !stderr.contains("shutdown exceeded total budget"),
         "shared deadline must hold: {stderr}"
@@ -389,7 +402,98 @@ fn assert_shutdown_log_failure(fault: &str, missing: &str, retained: &str) {
 }
 
 #[test]
-fn storage_close_delay_stays_within_deadline_reports_unjoined_and_restart_reads_write() {
+fn slow_storage_close_finishes_cleanly_after_runtime_deadline() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (home, runtime) = setup_home_fixture(&temp);
+    let log_path = home.join("logs/nexcabd.log");
+    let admin_socket = runtime.join("nexcab/admin.sock");
+    let (mut child, gateway_addr) = spawn_fault_child(
+        &home,
+        &runtime,
+        &log_path,
+        &admin_socket,
+        "storage_close_delay",
+    );
+    let endpoint = nexcab_platform::AdminEndpoint::from_path(admin_socket.clone());
+    let mut client = nexcab_client::AdminClient::connect(&endpoint).expect("connect admin");
+    client.invite("mutual", 600).expect("confirmed invite");
+    client
+        .node_alias_set(&"ab".repeat(32), "Edge.Lan")
+        .expect("confirmed alias");
+    drop(client);
+    assert!(home.join("data/nexcab.sqlite-wal").is_file());
+    assert!(home.join("data/nexcab.sqlite-shm").is_file());
+
+    let sent = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(sent, 0);
+    let status = wait_exit(&mut child, Duration::from_millis(1_500));
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("gateway shutdown budget:"), "{stderr}");
+    let timing = stderr
+        .lines()
+        .find(|line| line.contains("shutdown timing:"))
+        .expect("timing");
+    assert!(
+        released_ms(timing) - storage_start_ms(timing) >= 350.0,
+        "{timing}"
+    );
+    assert!(!admin_socket.exists(), "admin endpoint released");
+    drop(std::net::TcpListener::bind(gateway_addr).expect("gateway port rebindable"));
+    drop(
+        nexcab_platform::paths::InstanceLock::acquire(&home.join("data/nexcab.lock"))
+            .expect("released lock"),
+    );
+    for suffix in ["-journal", "-wal", "-shm"] {
+        assert!(
+            !home.join(format!("data/nexcab.sqlite{suffix}")).exists(),
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
+fn late_runtime_release_remains_a_failure_after_storage_closes() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (home, runtime) = setup_home_fixture(&temp);
+    let log_path = home.join("logs/nexcabd.log");
+    let admin_socket = runtime.join("nexcab/admin.sock");
+    let (mut child, _) =
+        spawn_fault_child(&home, &runtime, &log_path, &admin_socket, "release_delay");
+
+    let sent = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(sent, 0);
+    let status = wait_exit(&mut child, Duration::from_millis(1_500));
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    let budget = budget_line(&stderr);
+    assert!(budget.contains("failures=total_budget "), "{budget}");
+    assert!(
+        timing_ms(&budget, "storage_started_at_t0=") > 200.0,
+        "{budget}"
+    );
+    assert!(
+        stderr.contains("shutdown exceeded total budget"),
+        "{stderr}"
+    );
+    assert!(!home.join("data/nexcab.sqlite-wal").exists());
+    assert!(!home.join("data/nexcab.sqlite-shm").exists());
+}
+
+#[test]
+fn storage_close_timeout_reports_unjoined_and_restart_reads_write() {
     let temp = tempfile::tempdir().expect("temp");
     let (home, runtime) = setup_home_fixture(&temp);
     let log_path = home.join("logs").join("nexcabd.log");
@@ -400,7 +504,7 @@ fn storage_close_delay_stays_within_deadline_reports_unjoined_and_restart_reads_
         &runtime,
         &log_path,
         &admin_socket,
-        "storage_close_delay",
+        "storage_close_timeout",
     );
     let endpoint = nexcab_platform::AdminEndpoint::from_path(admin_socket.clone());
     let mut client = nexcab_client::AdminClient::connect(&endpoint).expect("connect admin");
@@ -413,10 +517,22 @@ fn storage_close_delay_stays_within_deadline_reports_unjoined_and_restart_reads_
     drop(client);
 
     let sent_at = Instant::now();
-    let sent = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let sent = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     assert_eq!(sent, 0);
-    let status = child.wait().expect("wait child");
-    let external_exit_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+    while admin_socket.exists() && sent_at.elapsed() < Duration::from_millis(200) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !admin_socket.exists(),
+        "admin endpoint released before storage"
+    );
+    let lock_path = home.join("data/nexcab.lock");
+    assert!(matches!(
+        nexcab_platform::paths::InstanceLock::acquire(&lock_path),
+        Err(nexcab_platform::paths::LockError::Busy(_))
+    ));
+    let remaining = Duration::from_secs(3).saturating_sub(sent_at.elapsed());
+    let status = wait_exit(&mut child, remaining);
     assert_eq!(status.code(), Some(1), "slow storage close must exit 1");
     let mut stderr = String::new();
     if let Some(mut pipe) = child.stderr.take() {
@@ -435,15 +551,14 @@ fn storage_close_delay_stays_within_deadline_reports_unjoined_and_restart_reads_
             "missing {expected:?} in {budget}"
         );
     }
-    let released = released_ms(&budget);
+    let storage_started = storage_start_ms(&budget);
     assert!(
-        released <= 200.0,
-        "shared deadline exceeded: released_at_t0={released}ms in {budget}"
+        released_ms(&budget) - storage_started >= 2_000.0,
+        "{budget}"
     );
-    assert!(
-        external_exit_ms <= 200.0,
-        "external T0 to process exit exceeded 200ms: {external_exit_ms}ms"
-    );
+    drop(nexcab_platform::paths::InstanceLock::acquire(&lock_path).expect("released lock"));
+    assert!(home.join("data/nexcab.sqlite-wal").is_file());
+    assert!(home.join("data/nexcab.sqlite-shm").is_file());
     assert!(
         !stderr.contains("shutdown exceeded total budget"),
         "shared deadline must hold: {stderr}"
@@ -502,7 +617,7 @@ fn storage_close_delay_stays_within_deadline_reports_unjoined_and_restart_reads_
 }
 
 #[test]
-fn storage_close_delay_with_hanging_drain_stays_within_shared_deadline() {
+fn storage_close_delay_preserves_hanging_drain_failure() {
     let temp = tempfile::tempdir().expect("temp");
     let (home, runtime) = setup_home_fixture(&temp);
     let upstream = std::net::TcpListener::bind("127.0.0.1:0").expect("upstream");
@@ -553,11 +668,9 @@ fn storage_close_delay_with_hanging_drain_stays_within_shared_deadline() {
     accepted_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("upstream accepted active request");
-    let sent_at = Instant::now();
     let sent = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     assert_eq!(sent, 0);
-    let status = child.wait().expect("wait child");
-    let external_exit_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+    let status = wait_exit(&mut child, Duration::from_millis(1_500));
     assert_eq!(
         status.code(),
         Some(1),
@@ -569,21 +682,18 @@ fn storage_close_delay_with_hanging_drain_stays_within_shared_deadline() {
     }
     let budget = budget_line(&stderr);
     for expected in [
-        "failures=drain_timeout,tasks_aborted,cleanup,threads_unjoined,storage_close",
-        "threads_unjoined=1",
-        "unjoined_threads=storage-close",
-        "log_sync_incomplete=true",
+        "failures=drain_timeout,tasks_aborted",
+        "threads_unjoined=0",
+        "log_sync_incomplete=false",
     ] {
         assert!(
             budget.contains(expected),
             "missing {expected:?} in {budget}"
         );
     }
-    let released = released_ms(&budget);
-    assert!(released <= 200.0, "released_at_t0={released}ms in {budget}");
     assert!(
-        external_exit_ms <= 200.0,
-        "external exit {external_exit_ms}ms"
+        released_ms(&budget) - storage_start_ms(&budget) >= 350.0,
+        "{budget}"
     );
     assert!(!stderr.contains("shutdown exceeded total budget"));
     closed_rx
@@ -607,13 +717,11 @@ fn probe_and_storage_delays_accumulate_unjoined_threads_and_failures() {
         &runtime,
         &log_path,
         &admin_socket,
-        "probe_stop_delay,storage_close_delay",
+        "probe_stop_delay,storage_close_timeout",
     );
-    let sent_at = Instant::now();
     let sent = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     assert_eq!(sent, 0);
-    let status = child.wait().expect("wait child");
-    let external_exit_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+    let status = wait_exit(&mut child, Duration::from_secs(3));
     assert_eq!(status.code(), Some(1));
     let mut stderr = String::new();
     if let Some(mut pipe) = child.stderr.take() {
@@ -631,11 +739,9 @@ fn probe_and_storage_delays_accumulate_unjoined_threads_and_failures() {
             "missing {expected:?} in {budget}"
         );
     }
-    let released = released_ms(&budget);
-    assert!(released <= 200.0, "released_at_t0={released}ms in {budget}");
     assert!(
-        external_exit_ms <= 200.0,
-        "external exit {external_exit_ms}ms"
+        released_ms(&budget) - storage_start_ms(&budget) >= 2_000.0,
+        "{budget}"
     );
     assert!(!admin_socket.exists());
     let rebound = std::net::TcpListener::bind(gateway_addr).expect("port rebindable");

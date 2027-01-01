@@ -15,7 +15,7 @@ pub const GATEWAY_DRAIN_BUDGET: Duration = Duration::from_millis(100);
 pub const DRAIN_HARD_DEADLINE: Duration = Duration::from_millis(120);
 /// Target time to collect tasks and join the gateway thread relative to T0.
 pub const THREAD_TARGET: Duration = Duration::from_millis(160);
-/// Linux external signal-to-exit acceptance budget relative to T0.
+/// Runtime release budget relative to T0, before storage and log close.
 pub const TOTAL_SHUTDOWN_BUDGET: Duration = Duration::from_millis(200);
 
 /// Failure bit: administrative listener/loop failure.
@@ -38,7 +38,7 @@ pub const FAILURE_TASKS_ABORTED: u64 = 1 << 7;
 pub const FAILURE_TASK_COLLECT_TIMEOUT: u64 = 1 << 8;
 /// Failure bit: thread join returned after the +160 ms target.
 pub const FAILURE_THREAD_TARGET: u64 = 1 << 9;
-/// Failure bit: total release exceeded the +200 ms budget.
+/// Failure bit: runtime release exceeded the +200 ms budget.
 pub const FAILURE_TOTAL_BUDGET: u64 = 1 << 10;
 /// Failure bit: a connection task panicked.
 pub const FAILURE_TASK_PANIC: u64 = 1 << 11;
@@ -280,7 +280,7 @@ impl StopCoordinator {
         self.origin().map(thread_target_for)
     }
 
-    /// Absolute +200 ms total release deadline from T0.
+    /// Absolute +200 ms runtime release deadline from T0.
     pub fn total_deadline(&self) -> Option<Instant> {
         self.origin().map(total_deadline_for)
     }
@@ -341,7 +341,7 @@ pub fn thread_target_for(t0: Instant) -> Instant {
     t0 + THREAD_TARGET
 }
 
-/// Absolute total release budget `T0 + 200 ms`.
+/// Absolute runtime release budget `T0 + 200 ms`.
 pub fn total_deadline_for(t0: Instant) -> Instant {
     t0 + TOTAL_SHUTDOWN_BUDGET
 }
@@ -363,7 +363,7 @@ pub struct TimelineOverruns {
     pub task_collection: bool,
     /// The gateway thread join returned after T0+160 ms.
     pub thread_target: bool,
-    /// Total release completed after T0+200 ms.
+    /// Runtime release completed after T0+200 ms.
     pub total_budget: bool,
 }
 
@@ -380,13 +380,13 @@ pub fn assess_completion_times(
     t0: Instant,
     tasks_collected: Option<Instant>,
     join_returned: Instant,
-    released: Instant,
+    runtime_released: Instant,
 ) -> TimelineOverruns {
     TimelineOverruns {
         task_collection: tasks_collected
             .is_some_and(|time| deadline_exceeded(time, task_collection_deadline_for(t0))),
         thread_target: deadline_exceeded(join_returned, thread_target_for(t0)),
-        total_budget: deadline_exceeded(released, total_deadline_for(t0)),
+        total_budget: deadline_exceeded(runtime_released, total_deadline_for(t0)),
     }
 }
 

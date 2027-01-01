@@ -1378,11 +1378,9 @@ fn stop_capturing_stderr(daemon: &mut Daemon) -> String {
     stderr
 }
 
-/// Parses the standalone `released_at_t0` duration of the shutdown timing
-/// line into milliseconds. The `admin_released_at_t0=` field never matches
-/// because the search key includes the leading space of the standalone key.
-fn released_at_t0_ms(stderr: &str) -> Option<f64> {
-    const KEY: &str = " released_at_t0=";
+/// Parses when runtime release completed and the storage close budget began.
+fn storage_started_at_t0_ms(stderr: &str) -> Option<f64> {
+    const KEY: &str = " storage_started_at_t0=";
     let line = stderr
         .lines()
         .find(|line| line.contains("shutdown timing:") && line.contains(KEY))?;
@@ -1390,12 +1388,12 @@ fn released_at_t0_ms(stderr: &str) -> Option<f64> {
     let value = &rest[..rest.find(' ').unwrap_or(rest.len())];
     if let Some(millis) = value.strip_suffix("ms") {
         millis.parse::<f64>().ok()
-    } else if let Some(seconds) = value.strip_suffix('s') {
-        seconds.parse::<f64>().ok().map(|value| value * 1000.0)
     } else if let Some(micros) = value.strip_suffix("µs") {
         micros.parse::<f64>().ok().map(|value| value / 1000.0)
     } else if let Some(nanos) = value.strip_suffix("ns") {
         nanos.parse::<f64>().ok().map(|value| value / 1_000_000.0)
+    } else if let Some(seconds) = value.strip_suffix('s') {
+        seconds.parse::<f64>().ok().map(|value| value * 1000.0)
     } else {
         None
     }
@@ -1404,8 +1402,8 @@ fn released_at_t0_ms(stderr: &str) -> Option<f64> {
 /// Under continuous `tcp_mapping_list` load the consumer administration
 /// service and mapping worker stay busy while an outbound revocation still
 /// removes the mapping row and releases the port within the existing WAIT,
-/// and a SIGTERM under the same load exits cleanly within the shared
-/// T0+200ms budget with the query connections closed.
+/// and a SIGTERM under the same load exits cleanly within the runtime and storage
+/// release budgets with the query connections closed.
 #[test]
 fn continuous_mapping_queries_survive_outbound_revoke_and_bounded_stop() {
     let _serial = serial();
@@ -1477,11 +1475,11 @@ fn continuous_mapping_queries_survive_outbound_revoke_and_bounded_stop() {
         !log.contains("gateway shutdown budget:"),
         "log reported failure bits: {log}"
     );
-    let released_ms = released_at_t0_ms(&stderr)
-        .unwrap_or_else(|| panic!("missing released_at_t0 timing: {stderr}"));
+    let storage_started_ms = storage_started_at_t0_ms(&stderr)
+        .unwrap_or_else(|| panic!("missing storage_started_at_t0 timing: {stderr}"));
     assert!(
-        released_ms <= 200.0,
-        "shared deadline exceeded: released_at_t0={released_ms}ms in {stderr}"
+        storage_started_ms <= 200.0,
+        "runtime release deadline exceeded: storage_started_at_t0={storage_started_ms}ms in {stderr}"
     );
 
     // The stop closed the query connections: after the endpoint release
@@ -1517,9 +1515,9 @@ fn continuous_mapping_queries_survive_outbound_revoke_and_bounded_stop() {
 
 /// Under a persistent external enrollment-store write lock the management
 /// unlink enters its bounded contention retry on the administration thread.
-/// A SIGTERM during that retry must still release within the shared
-/// T0+200ms budget and exit cleanly: the retry observes the stop instead of
-/// sitting out its deadline, and nothing is revoked while the lock is held.
+/// A SIGTERM during that retry stays within the runtime and storage release
+/// budgets and exits cleanly. The retry observes the stop promptly and
+/// nothing is revoked while the lock is held.
 #[test]
 fn unlink_under_write_lock_stop_stays_within_shared_budget() {
     let _serial = serial();
@@ -1568,11 +1566,11 @@ fn unlink_under_write_lock_stop_stays_within_shared_budget() {
         !stderr.contains("shutdown exceeded total budget"),
         "shutdown exceeded the total budget: {stderr}"
     );
-    let released_ms = released_at_t0_ms(&stderr)
-        .unwrap_or_else(|| panic!("missing released_at_t0 timing: {stderr}"));
+    let storage_started_ms = storage_started_at_t0_ms(&stderr)
+        .unwrap_or_else(|| panic!("missing storage_started_at_t0 timing: {stderr}"));
     assert!(
-        released_ms <= 200.0,
-        "shared deadline exceeded: released_at_t0={released_ms}ms in {stderr}"
+        storage_started_ms <= 200.0,
+        "runtime release deadline exceeded: storage_started_at_t0={storage_started_ms}ms in {stderr}"
     );
 
     // The blocked administration request must not have committed a
