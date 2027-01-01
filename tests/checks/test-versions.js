@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
+const { releaseNotes } = require('../../scripts/release/notes.js');
 
 const SCRIPT = require.resolve('../../scripts/checks/versions.js');
 
@@ -63,6 +64,7 @@ function fixture(t, version = '0.1.0') {
   ].join('\n'));
   put(root, 'crates/a/src/lib.rs', 'pub const VALUE: usize = 1;\n');
   put(root, 'scripts/build/recipe.js', '// initial recipe\n');
+  put(root, '.github/RELEASE.md', '## 新增功能\n\n- Release fixture\n');
   put(root, 'docs/protocols/samples/original.hex', '0100\n');
   git(root, 'init', '--quiet', '--template=');
   git(root, 'config', 'user.name', 'Version Fixture');
@@ -135,6 +137,32 @@ test('release checks clean workspace version and local tag before any build', (t
   expect(checker(repo, ['--mode', 'release', '--tag', 'v0.1.0', '--manifest', '/unused'], env), 2);
   assert.equal(fs.existsSync(path.join(repo.dir, 'cargo-called')), false);
   assert.deepEqual(fs.readdirSync(repo.bin), ['cargo']);
+});
+
+test('release and tag require nonempty UTF-8 notes tracked as a regular file', (t) => {
+  const repo = fixture(t);
+  const { root } = repo;
+  const notes = '.github/RELEASE.md';
+  const release = () => checker(repo, ['--mode', 'release', '--tag', 'v0.1.0']);
+  expect(release(), 0, 'release-notes');
+  for (const value of [' \r\n\t', Buffer.from([0xff]), 'text\0']) {
+    put(root, notes, value);
+    commit(root, 'invalid notes');
+    expect(release(), 1, 'release-notes');
+  }
+  fs.unlinkSync(path.join(root, notes));
+  fs.symlinkSync('../Cargo.toml', path.join(root, notes));
+  commit(root, 'symlink notes');
+  expect(release(), 1, 'release-notes');
+  fs.unlinkSync(path.join(root, notes));
+  put(root, '.gitignore', notes + '\n');
+  commit(root, 'no tracked notes');
+  put(root, notes, 'untracked notes');
+  assert.equal(git(root, 'status', '--porcelain'), '');
+  assert.equal(releaseNotes(root, repo.baseline), '## 新增功能\n\n- Release fixture\n');
+  expect(release(), 1, 'release-notes');
+  git(root, 'tag', 'v0.1.0');
+  expect(checker(repo, ['--mode', 'tag', '--tag', 'v0.1.0']), 1, 'release-notes');
 });
 
 test('formal tag must exist as a lightweight reference to the exact commit', (t) => {

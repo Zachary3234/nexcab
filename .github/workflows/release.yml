@@ -74,7 +74,7 @@ jobs:
           node-version: '24.21.0'
           package-manager-cache: false
           token: ''
-      - name: Check the tag and workspace version
+      - name: Check the tag, workspace version and committed release notes
         shell: bash
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
@@ -158,7 +158,7 @@ jobs:
             --channel release --version "$version" --commit "$GITHUB_SHA" --tree "$RELEASE_TREE" \
             --linux /in/linux --windows /in/windows \
             --inputs-sha256 "$inputs" --out /out/bundle
-      - name: Complete the draft, read back all six files, and publish
+      - name: Publish the verified draft with its release notes and check the public body and six files
         shell: bash
         env:
           RELEASE_TOKEN: ${{ github.token }}

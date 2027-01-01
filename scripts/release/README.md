@@ -4,6 +4,8 @@
 
 ## 正式发布核对
 
+准备每个发行版本时，按[发布说明编写规则](../../.agents/skills/nexcab-release/SKILL.md#编写发布说明)更新 [GitHub Release 正文](../../.github/RELEASE.md)，在冻结源码前随本版版本变更提交。正式的 `release`、`tag` 预检要求正文路径为普通文件，内容为有效 UTF-8 且至少含一个非空白字符。
+
 1. 选择干净、完整、保留提交原始字节的检出。从仓库根运行下列检查。`FROZEN` 是源码树外的全新文件路径。负责人原样留存自动生成的冻结清单及本地验收结果。首次发行以选定的 `0.1.0` 源码为基线；后续版本按版本策略选定基线并核对变更声明。
 2. 用 [Docker 本地打包](../build/README.md#打包与校验)内部验收。Linux 静态 musl 开发包与 Windows 交叉开发包分别检查归档、声明和两个程序的链接目标。Windows 的运行、安装及恢复证据按[平台验收](../../tests/README.md#平台与模拟边界)核对。可选 RC 用独立的程序和数据目录，留作内部验收。首发面向全新程序和数据目录，正式包由标签运行原生生成。适用场景见[安装指南](../../docs/guides/2026-12-24-首次部署与安装指南.md)和[恢复指南](../../docs/guides/2026-12-24-升级迁移与恢复指南.md)。
 3. 核查拟公开的源码、可达历史、许可和敏感内容。获权后另行公开源码。确认所用版本和标签尚未占用，并按[仓库配置](#受控工作流输入)核对保护。冻结变量指向本次 `main` 的完整提交，确认该提交最新一次 `main` 推送触发的 CI 成功。查询失败或证据不足时暂停。
@@ -111,7 +113,7 @@ gh variable set NEXCAB_RELEASE_TAG_RULES --repo "$REPOSITORY" < "$RULES_FILE"
 
 ## 汇总双平台原包
 
-标签工作流从冻结提交分别在 Linux 静态 musl 和 Windows MSVC 静态 CRT 环境原生构建一次，实读两程序的版本。草稿先接收每平台的原始归档及旁车。离线容器再校验实际二进制、包成员、来源和锁文件，生成 `SHA256SUMS` 与 `summary.json`。动作随后回读六份原件并公开同一个 Release，再匿名下载比对六件。Linux 与 Windows 各保留一份原包。本地复核两平台原生正式包时，可使用同一个[汇总脚本](summary.js)。在具备 ELF 和 PE 检查工具的 Linux 环境，从相同源码运行。两个输入目录各自只放一份包和旁车，`BUNDLE` 须是输入目录之外、尚未创建的目录；可用 `--inputs-sha256` 比对源码输入摘要。
+标签工作流从冻结提交分别在 Linux 静态 musl 和 Windows MSVC 静态 CRT 环境原生构建一次，实读两程序的版本。草稿先接收每平台的原始归档及旁车。离线容器再校验实际二进制、包成员、来源和锁文件，生成 `SHA256SUMS` 与 `summary.json`。草稿正文保留原有运行身份标记。六份原件验回后，发布控制器在同一次 PATCH 中用冻结提交的 `.github/RELEASE.md` 填入正文并公开同一个 Release，随后匿名核对公开正文与冻结文件一致，并下载比对六件原件。Linux 与 Windows 各保留一份原包。本地复核两平台原生正式包时，可使用同一个[汇总脚本](summary.js)。在具备 ELF 和 PE 检查工具的 Linux 环境，从相同源码运行。两个输入目录各自只放一份包和旁车，`BUNDLE` 须是输入目录之外、尚未创建的目录；可用 `--inputs-sha256` 比对源码输入摘要。
 
 ```sh
 node scripts/release/summary.js --channel release --version "${TAG#v}" \
@@ -122,16 +124,16 @@ node scripts/release/summary.js --channel release --version "${TAG#v}" \
 
 ## 中断处理
 
-先只读核对指定运行、轻量标签、实际 Release 是否公开、草稿 ID 和资产清单。可以用以下命令查询已确认的 `DRAFT_ID`。控制接口以实际远端状态为准，接口定义见 GitHub REST API 的 Releases 页面。
+先只读核对指定运行、轻量标签、实际 Release 是否公开、Release ID、正文和资产清单。仍为草稿时核对正文的原有运行身份标记，已公开时核对正文与冻结文件一致。可以用以下命令查询已确认的 `DRAFT_ID`。控制接口以实际远端状态为准，接口定义见 GitHub REST API 的 Releases 页面。
 
 ```sh
-gh api "repos/$REPOSITORY/releases/$DRAFT_ID" --jq '{id,tag_name,target_commitish,draft}'
+gh api "repos/$REPOSITORY/releases/$DRAFT_ID" --jq '{id,tag_name,target_commitish,draft,body}'
 gh api --paginate "repos/$REPOSITORY/releases/$DRAFT_ID/assets?per_page=100" \
   --jq '.[] | {id,name,state,size,digest}'
 ```
 
 - 仅当同一运行尚未上传两份汇总件中的任何一份（`SHA256SUMS` 和 `summary.json` 均缺席）、草稿身份及已上传文件均无异常且保护与冻结状态一致时，原负责人可在该运行选择 **Re-run all jobs**。若重新构建的原包及旁车与草稿已有文件不一致，阶段步骤会拒绝覆盖，应保留现场并人工核对。跳过单独重跑失败作业的选项。
-- 汇总件已存在、草稿出现未知或不完整资产、字节失配，或发布结果不确定时，停在只读检查。公开后先匿名核对六件是否完整且与验收记录一致。保留草稿、原件、日志和标签，不删除、覆盖、改指或重新推送标签。无法恢复时按[分发和撤回](#分发和撤回)处置。
+- 汇总件已存在、草稿出现未知或不完整资产、字节失配，或发布结果不确定时，停在只读检查。公开后先匿名核对正文和六件是否完整且与冻结正文和验收记录一致。保留草稿、原件、日志和标签，不删除、覆盖、改指或重新推送标签。无法恢复时按[分发和撤回](#分发和撤回)处置。
 
 ## 分发和撤回
 

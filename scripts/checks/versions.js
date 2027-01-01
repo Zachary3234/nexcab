@@ -9,6 +9,7 @@ const { spawnSync } = require('node:child_process');
 const { parseArgs: parseOptions } = require('node:util');
 const { parseStrictJson, parseToml } = require('../lib/metadata.js');
 const { inputDigest } = require('../build/package.js');
+const { releaseNotes } = require('../release/notes.js');
 
 const PROTECTED_SAMPLE_PREFIX = 'docs/protocols/samples/';
 const PROTECTED_FILES = new Set([
@@ -647,6 +648,15 @@ function main() {
   const requireClean = SOURCE_MODES.includes(mode) || Boolean(options.frozen);
   const sourceInputs = mode !== 'dev' ? checkCompleteSource(add, root, gitInfo, requireClean) : null;
   if (TAG_MODES.includes(mode)) checkTag(add, options, version, gitInfo);
+  if (mode === 'release' || mode === 'tag') {
+    try {
+      releaseNotes(root, gitInfo.shaFull);
+      add('release-notes', '.github/RELEASE.md', 'valid', 'committed UTF-8 Markdown', true);
+    } catch {
+      add('release-notes', '.github/RELEASE.md', 'missing or invalid', 'committed UTF-8 Markdown', false,
+        'commit a nonempty regular UTF-8 file at .github/RELEASE.md');
+    }
+  }
   if (checks.some(({ ok }) => !ok)) return finish(options, checks);
 
   if (mode === 'pr' || mode === 'freeze' || options.frozen || options.baseline || options.declaration) {

@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { isDeepStrictEqual: equal } = require("node:util");
+const { releaseNotes } = require("./notes.js");
 
 const WORKFLOW = ".github/workflows/release.yml";
 const CI = ".github/workflows/ci.yml";
@@ -209,12 +210,17 @@ function draftMarker(request, tree) {
   return `NexCab draft ${request.repoId}/${request.run}/${request.commit}/${tree}`;
 }
 
-function checkRelease(release, request, draft, expectedId) {
+// Accept transport line endings and an optional final newline, preserving Markdown spaces.
+function publicBody(body) {
+  return body.replaceAll("\r\n", "\n").replace(/\n$/, "");
+}
+
+function checkRelease(release, request, { draft, body, id: expectedId }) {
   check(number(release?.id) && (!expectedId || String(release.id) === expectedId) &&
     release.tag_name === request.tag && release.name === request.tag &&
     [request.commit, "main"].includes(release.target_commitish) &&
-    release.prerelease === false && release.draft === Boolean(draft) &&
-    (draft ? release.body === draft : [null, ""].includes(release.body)), "release identity or state conflict");
+    release.prerelease === false && release.draft === draft && typeof release.body === "string" &&
+    (draft ? release.body === body : publicBody(release.body) === publicBody(body)), "release identity or state conflict");
   return String(release.id);
 }
 
@@ -332,12 +338,20 @@ function savePackages(directory, version, assets) {
   }
 }
 
-async function main(mode, env, fetchImpl = fetch, now = Date.now) {
+async function main(mode, env, fetchImpl = fetch, now = Date.now, readNotes = releaseNotes) {
   check(["gate", "stage", "fetch", "publish"].includes(mode), "invalid release command");
   const request = context(env, JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, "utf8")));
   const api = client(request.repository, env.RELEASE_TOKEN, fetchImpl, request.tag, request.repoId);
   const { tree, expires } = await liveSource(api, request, now);
   const marker = draftMarker(request, tree);
+  let notes;
+  if (mode === "gate" || mode === "publish") {
+    try {
+      notes = readNotes(path.resolve(__dirname, "../.."), request.commit);
+    } catch {
+      throw new Rejected("Missing or invalid .github/RELEASE.md in the frozen commit.");
+    }
+  }
   const originalNames = packages(request.version);
   const output = (text) => fs.appendFileSync(env.GITHUB_OUTPUT, text);
   const current = () => check(now() < expires, "release run expired before mutation");
@@ -359,7 +373,7 @@ async function main(mode, env, fetchImpl = fetch, now = Date.now) {
         } });
       }
     }
-    const verified = checkRelease(release, request, marker);
+    const verified = checkRelease(release, request, { draft: true, body: marker });
     await inventory(api, verified, request.version, { originalsOnly: true });
     output(`draft=${verified}\ntree=${tree}\nattempt=${request.attempt}\n`);
     return;
@@ -368,7 +382,8 @@ async function main(mode, env, fetchImpl = fetch, now = Date.now) {
   const draft = env.RELEASE_DRAFT;
   check(id(draft) && env.RELEASE_TREE === tree && env.RELEASE_ATTEMPT === request.attempt,
     "missing or mismatched gate result");
-  const verifyDraft = async () => checkRelease(await api(`/releases/${draft}`), request, marker, draft);
+  const verifyDraft = async () => checkRelease(await api(`/releases/${draft}`), request,
+    { draft: true, body: marker, id: draft });
   await verifyDraft();
 
   async function upload(assets, options) {
@@ -437,13 +452,14 @@ async function main(mode, env, fetchImpl = fetch, now = Date.now) {
   current();
   let published;
   try {
-    published = await api(`/releases/${draft}`, { method: "PATCH", json: { draft: false, body: "" } });
+    published = await api(`/releases/${draft}`, { method: "PATCH", json: { draft: false, body: notes } });
   } catch {
     throw new Rejected("Publication outcome is uncertain. Inspect the actual Release before acting.");
   }
   try {
-    checkRelease(published, request, null, draft);
-    checkRelease(await api(`/releases/tags/${request.tag}`, { anonymous: true }), request, null, draft);
+    const expected = { draft: false, body: notes, id: draft };
+    checkRelease(published, request, expected);
+    checkRelease(await api(`/releases/tags/${request.tag}`, { anonymous: true }), request, expected);
     await matches(api, draft, request.version, bundle, true);
   } catch {
     throw new Rejected("Publication was acknowledged but public verification failed. Inspect the actual Release and downloads.");

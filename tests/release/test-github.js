@@ -34,6 +34,7 @@ const releaseList = "/releases?per_page=100";
 const publicRoute = `/releases/tags/${tag}`;
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const stamp = "2026-12-29T07:00:00Z";
+const notes = "## 新增功能\n\n- A line  \n  continuing in English.\n";
 
 function scenario(t, hasDraft = false, releaseVersion = version) {
   const releaseTag = `v${releaseVersion}`;
@@ -150,6 +151,7 @@ function scenario(t, hasDraft = false, releaseVersion = version) {
       assert.equal(json.body, release.body);
       assert.equal(json.target_commitish, head);
       assert.equal(json.draft, true);
+      assert.equal(json.generate_release_notes, false);
       data[releaseList].push(release);
       return Response.json(release, { status: 201 });
     }
@@ -160,14 +162,18 @@ function scenario(t, hasDraft = false, releaseVersion = version) {
       add(name, options.body);
       return Response.json({}, { status: 201 });
     }
-    assert.deepEqual([options.method, route, JSON.parse(options.body)], ["PATCH", releaseRoute, { draft: false, body: "" }]);
+    assert.deepEqual([options.method, route, JSON.parse(options.body)], ["PATCH", releaseRoute, { draft: false, body: notes }]);
     assert.equal(data[assetsRoute].length, 6);
     release.draft = false;
-    release.body = "";
+    release.body = notes;
     return Response.json(release);
   }
   const exec = (mode, patch = {}, fetcher = fetchImpl, clock = () => now) =>
-    main(mode, { ...env, ...patch }, fetcher, clock);
+    main(mode, { ...env, ...patch }, fetcher, clock, (root, commit) => {
+      assert.equal(root, path.resolve(__dirname, "../.."));
+      assert.equal(commit, head);
+      return notes;
+    });
   return {
     data, release, exec, env, event, file, parts, all, manifest, writes, reads, add, addPackages, fetchImpl,
     releaseTag, releaseVersion, routes: { tagRoute: scenarioTagRoute, publicRoute: scenarioPublicRoute },
@@ -484,6 +490,41 @@ test("a run that expires during the final gate check leaves no draft", async (t)
     return s.fetchImpl(url, args);
   }, () => time), /expired before mutation/);
   assert.deepEqual(s.writes, []);
+});
+
+test("unreadable frozen notes block draft creation and summary uploads", async (t) => {
+  for (const mode of ["gate", "publish"]) {
+    const s = scenario(t, mode === "publish");
+    if (mode === "publish") s.addPackages();
+    await assert.rejects(main(mode, s.env, s.fetchImpl, () => now, () => {
+      throw new Error("missing blob");
+    }), /invalid \.github\/RELEASE\.md/);
+    assert.deepEqual(s.writes, []);
+  }
+});
+
+test("publication verifies notes on the PATCH response and the anonymous release", async (t) => {
+  for (const outcome of ["newlines", "patch mismatch", "public mismatch"]) {
+    const s = scenario(t, true);
+    s.addPackages();
+    const publication = s.exec("publish", {}, async (url, args) => {
+      const response = await s.fetchImpl(url, args);
+      if (args.method === "PATCH") {
+        const body = outcome === "patch mismatch" ? "" : notes.replaceAll("\n", "\r\n");
+        return Response.json({ ...s.release, body });
+      }
+      if (url.endsWith(publicRoute)) {
+        assert.equal(args.headers.Authorization, undefined);
+        const body = outcome === "public mismatch" ? notes.replace("  \n", "\n") : notes.slice(0, -1);
+        return Response.json({ ...s.release, body });
+      }
+      return response;
+    });
+    if (outcome === "newlines") await publication;
+    else await assert.rejects(publication, /public verification failed/);
+    assert.deepEqual(s.writes.map(([method]) => method), ["POST", "POST", "PATCH"]);
+    assert.equal(s.release.body, notes);
+  }
 });
 
 test("an uncertain publication or failed public verification never triggers another write", async (t) => {
